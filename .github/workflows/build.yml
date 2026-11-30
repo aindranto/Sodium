@@ -13,9 +13,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with: { node-version: 22 }
+        with: { node-version: 22, cache: npm }
       - uses: dtolnay/rust-toolchain@stable
-      - run: npm install
+      - uses: Swatinem/rust-cache@v2
+      - run: npm ci
       - name: Generate app icon (512x512 "Na" tile)
         shell: powershell
         run: |
@@ -49,6 +50,11 @@ jobs:
           }
           if (!(Test-Path "src-tauri/icons/icon.ico")) { throw "icon.ico not found in src-tauri/icons after generation" }
           Get-ChildItem "src-tauri/icons" | Select-Object Name
+      # tauri-build needs icons/icon.ico at compile time (tests
+      # included), so tests must run after the icon step.
+      - name: Run Rust tests
+        working-directory: src-tauri
+        run: cargo test
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
