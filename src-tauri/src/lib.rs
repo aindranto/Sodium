@@ -50,6 +50,16 @@ struct AppState {
     /// the same time. 1 = lightest (default). 0 = unlimited (Ferdium-like,
     /// RAM grows with every service opened).
     max_alive: Mutex<usize>,
+    /// Serializes the create/evict half of the service lifecycle:
+    /// switch_service, start_service_hidden and split_set_companion
+    /// (all async commands, running off the main thread) hold this
+    /// guard for their whole body, so two rapid switches cannot both
+    /// pass their is_none()/limit checks and exceed max_alive.
+    /// Sync commands deliberately do NOT take it: they run on the
+    /// main thread, and main-thread work must never wait on this
+    /// guard — webview creation inside a guarded body proxies to
+    /// the main thread and blocks until it is processed.
+    lifecycle: Mutex<()>,
     /// Browser-style page zoom per service (service id -> scale,
     /// 1.0 = 100%). Each service remembers its own zoom; services without
     /// an entry use 100%.
@@ -111,6 +121,11 @@ struct AppState {
     /// several writes, only the newest one touches the disk.
     /// Same pattern as the split gate's gate_gen.
     notif_save_gen: std::sync::atomic::AtomicU64,
+    /// Whether a notification-persist worker thread is currently
+    /// running (see schedule_persist_notifications): the same
+    /// one-worker rule as gate_check_worker, for notification
+    /// bursts instead of window-move bursts.
+    notif_save_worker: std::sync::atomic::AtomicBool,
     /// Bridge liveness per service id (v0.10.1): how many RAW
     /// WebMessageReceived callbacks the service's webview has
     /// produced, and when the last one arrived. The counter is
@@ -181,6 +196,11 @@ struct AppState {
     /// of move/resize events schedules several checks, only the
     /// newest one actually recomputes.
     gate_gen: std::sync::atomic::AtomicU64,
+    /// Whether a gate-recheck worker thread is currently running
+    /// (see schedule_gate_check): events only spawn a worker when
+    /// this flips false->true, so a monitor drag reserves one
+    /// thread instead of one per event.
+    gate_check_worker: std::sync::atomic::AtomicBool,
     /// True while service webviews are hidden because a UI panel
     /// is open (see set_services_visible). The layout pass reads
     /// it so a resize or split change mid-panel cannot flash the
@@ -602,20 +622,41 @@ fn refresh_split_gate(app: &tauri::AppHandle) {
 
 /// Debounced gate recheck (~150ms): dragging the window between
 /// monitors fires move events continuously, so each event only
-/// schedules a check and a generation counter lets just the
-/// newest scheduled check recompute.
+/// bumps the generation, and one worker thread — never a thread
+/// per event — recomputes once the generation has been quiet for
+/// a full window. The newest event still wins, exactly like the
+/// old spawn-per-event scheme, minus dozens of sleeping stacks.
 fn schedule_gate_check(app: &tauri::AppHandle) {
     let state = app.state::<AppState>();
-    let gen = state
+    state
         .gate_gen
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-        + 1;
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if state
+        .gate_check_worker
+        .swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        return;
+    }
     let handle = app.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(150));
         let state = handle.state::<AppState>();
-        if state.gate_gen.load(std::sync::atomic::Ordering::SeqCst) == gen {
-            refresh_split_gate(&handle);
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let gen = state.gate_gen.load(std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            if state.gate_gen.load(std::sync::atomic::Ordering::SeqCst) == gen {
+                // Hand the worker role back only when firing: while
+                // the flag is still true, events during a sustained
+                // stream are absorbed by this loop instead of
+                // spawning extra workers — one worker, ever. An
+                // event after the hand-back re-arms a fresh one, so
+                // no wakeup is lost either way.
+                state
+                    .gate_check_worker
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                refresh_split_gate(&handle);
+                return;
+            }
         }
     });
 }
@@ -1600,8 +1641,13 @@ fn download_live_ids(state: State<'_, AppState>) -> Vec<String> {
 /// row is removed, so the stored handle and the eviction
 /// protection end with the row.
 #[tauri::command]
-fn download_forget(state: State<'_, AppState>, id: String) {
+fn download_forget(app: tauri::AppHandle, state: State<'_, AppState>, id: String) {
     state.dl_ops.lock().unwrap().remove(&id);
+    // A removed row can be the popup's last tracked download
+    // (v0.16.1): settle the deferred close exactly like the
+    // observer's state handler does, or the hidden popup webview
+    // would outlive the drawer entry that promised to end with it.
+    settle_popup_close(&app);
 }
 
 /// Which of these paths still name an existing file
@@ -1834,21 +1880,37 @@ fn persist_notifications(app: &tauri::AppHandle) {
 
 /// Debounced persist (v0.11.0): notifications can arrive in
 /// bursts (a chatty group chat), so each new entry only bumps
-/// the generation; the newest scheduled writer, ~400 ms
-/// later, snapshots whatever the store holds by then. Same
-/// generation-counter pattern as schedule_gate_check.
+/// the generation; one worker thread — not one per entry —
+/// snapshots whatever the store holds once the generation has
+/// been quiet. Same pattern as schedule_gate_check.
 fn schedule_persist_notifications(app: &tauri::AppHandle) {
     let state = app.state::<AppState>();
-    let gen = state
+    state
         .notif_save_gen
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-        + 1;
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if state
+        .notif_save_worker
+        .swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        return;
+    }
     let handle = app.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(400));
         let state = handle.state::<AppState>();
-        if state.notif_save_gen.load(std::sync::atomic::Ordering::SeqCst) == gen {
-            persist_notifications(&handle);
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let gen = state.notif_save_gen.load(std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            if state.notif_save_gen.load(std::sync::atomic::Ordering::SeqCst) == gen {
+                // Same hand-back-only-when-firing rule as the gate
+                // worker: extra concurrent persist writers would
+                // rename over the same tmp file.
+                state
+                    .notif_save_worker
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                persist_notifications(&handle);
+                return;
+            }
         }
     });
 }
@@ -1902,6 +1964,9 @@ async fn start_service_hidden(
         return Err("invalid service url".into());
     }
     let label = label_for(&id);
+    // Same lifecycle serialization as switch_service: concurrent
+    // hidden starts must not overshoot the alive limit together.
+    let _lifecycle = state.lifecycle.lock().unwrap();
     if app.get_webview(&label).is_some() {
         return Ok(());
     }
@@ -1917,10 +1982,21 @@ async fn start_service_hidden(
         let _ = wv.set_zoom(z);
         park_webview(&wv);
     }
-    let mut mru = state.alive_mru.lock().unwrap();
-    if !mru.contains(&label) {
-        mru.push(label);
+    // Same MRU discipline as switch_service: newest first, so a
+    // just-created hidden webview is the LAST eviction candidate.
+    // push() put it in the LRU slot — the first startup eviction
+    // would have killed the newest hidden service first.
+    {
+        let mut mru = state.alive_mru.lock().unwrap();
+        mru.retain(|l| l != &label);
+        mru.insert(0, label.clone());
     }
+    // A hidden startup webview is a full webview with its RAM, so
+    // it counts against the alive limit exactly like a switch:
+    // pinned services (the ones the UI starts hidden) are exempt
+    // from eviction anyway, but the limit must stay honest for
+    // every caller.
+    evict_over_limit(&app, &state);
     // Keep the layout authoritative: if split view is on and this
     // service is one of the panes, it belongs in its pane, not in
     // the park.
@@ -2075,6 +2151,9 @@ async fn switch_service(
         return Err("invalid service url".into());
     }
     let label = label_for(&id);
+    // Serialize the create/evict half of the lifecycle (see the
+    // lifecycle field's docs): held to the end of the body.
+    let _lifecycle = state.lifecycle.lock().unwrap();
     let window = state
         .main_window
         .lock()
@@ -2440,6 +2519,16 @@ fn close_service(app: tauri::AppHandle, state: State<'_, AppState>, id: String) 
     // The UI is told about each dropped entry (v0.16.1).
     clear_download_state(&app, &state, &label, &id);
     state.alive_mru.lock().unwrap().retain(|l| l != &label);
+    // The service is gone for good (unlike close_webview, which
+    // config import uses and whose state the import re-pushes):
+    // forget its per-service settings too. A future service that
+    // mints the same id must start fresh, not silently inherit
+    // the old zoom, permission policies and pin — and the maps
+    // must not grow over add/delete cycles.
+    state.zoom.lock().unwrap().remove(&id);
+    state.notif_policy.lock().unwrap().remove(&id);
+    state.media_policy.lock().unwrap().remove(&id);
+    state.pinned.lock().unwrap().remove(&id);
     let mut active = state.active.lock().unwrap();
     if active.as_deref() == Some(label.as_str()) {
         *active = None;
@@ -2461,9 +2550,21 @@ fn close_service(app: tauri::AppHandle, state: State<'_, AppState>, id: String) 
         if let Ok(dir) = app.path().app_data_dir() {
             let profile = dir.join("profiles").join(&id);
             if profile.exists() && std::fs::remove_dir_all(&profile).is_err() {
+                // The retry must never race a re-added service: ids
+                // are minted from the catalog slug with a per-slug
+                // number, so deleting the only service of a slug and
+                // adding it again mints the SAME id — and the same
+                // profile path. Once a webview with that label is
+                // alive again, the folder is live session data, not
+                // garbage: stop retrying and let the new login be.
+                let retry_app = app.clone();
+                let retry_label = label.clone();
                 std::thread::spawn(move || {
                     for _ in 0..5 {
                         std::thread::sleep(std::time::Duration::from_secs(2));
+                        if retry_app.get_webview(&retry_label).is_some() {
+                            break;
+                        }
                         if !profile.exists() || std::fs::remove_dir_all(&profile).is_ok() {
                             break;
                         }
@@ -2649,6 +2750,9 @@ async fn split_set_companion(
     id: Option<String>,
     url: Option<String>,
 ) -> Result<(), String> {
+    // Same lifecycle serialization as switch_service: two rapid
+    // companion choices must not create the same label twice.
+    let _lifecycle = state.lifecycle.lock().unwrap();
     let window = state
         .main_window
         .lock()
@@ -3881,7 +3985,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_unread;
+    use super::{parse_unread, valid_id, valid_url};
 
     #[test]
     fn unread_from_titles() {
@@ -3890,5 +3994,32 @@ mod tests {
         assert_eq!(parse_unread("Kotak Masuk (3) - a@b.com"), 3);
         assert_eq!(parse_unread("(2024) Rekap"), 0);
         assert_eq!(parse_unread("WhatsApp"), 0);
+    }
+
+    #[test]
+    fn id_guard_rejects_paths_and_junk() {
+        // The path-traversal guard: everything that could climb out
+        // of the profiles folder or smuggle separators is rejected.
+        assert!(valid_id("wa"));
+        assert!(valid_id("wa-1"));
+        assert!(valid_id("custom-1a2b"));
+        assert!(valid_id("x".repeat(64).as_str()));
+        assert!(!valid_id(""));
+        assert!(!valid_id("../etc"));
+        assert!(!valid_id("wa/1"));
+        assert!(!valid_id("wa\\1"));
+        assert!(!valid_id("WA"));
+        assert!(!valid_id("x".repeat(65).as_str()));
+    }
+
+    #[test]
+    fn url_guard_only_allows_web_schemes() {
+        assert!(valid_url("https://web.whatsapp.com/"));
+        assert!(valid_url("http://localhost:8080/"));
+        assert!(valid_url("HTTPS://example.com"));
+        assert!(!valid_url("file:///C:/Windows/calc.exe"));
+        assert!(!valid_url("javascript:alert(1)"));
+        assert!(!valid_url("ftp://example.com"));
+        assert!(!valid_url(""));
     }
 }
