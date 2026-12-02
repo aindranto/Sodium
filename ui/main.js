@@ -54,7 +54,7 @@ const store = {
     try { return JSON.parse(localStorage.getItem("sodium.services")) || structuredClone(DEFAULT_SERVICES); }
     catch { return structuredClone(DEFAULT_SERVICES); }
   },
-  save(list) { localStorage.setItem("sodium.services", JSON.stringify(list)); scheduleConfigSave(); },
+  save(list) { localStorage.setItem("sodium.services", JSON.stringify(list)); scheduleConfigSave(); if (typeof pushAgentConfig === "function") pushAgentConfig(); },
   pinned() {
     try { return new Set(JSON.parse(localStorage.getItem("sodium.pinned") || "[]")); }
     catch { return new Set(); }
@@ -71,7 +71,7 @@ const store = {
 // side: localStorage is the working copy, but it dies with the
 // webview profile data; config.json survives that. Saves are
 // debounced and revisioned; at startup a newer config.json wins.
-const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.showNames", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.ytAdblockScript", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.mute", "sodium.lockAuto"];
+const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.showNames", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.updateSource", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.ytAdblockScript", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.mute", "sodium.lockAuto", "sodium.agent.enabled", "sodium.agent.tgChatId", "sodium.agent.apiBase", "sodium.agent.model", "sodium.agent.allowedServices", "sodium.agent.pollEnabled"];
 let cfgRev = parseInt(localStorage.getItem("sodium.cfgRev") || "0", 10) || 0;
 let cfgTimer = null;
 let applyingConfig = false;
@@ -661,6 +661,7 @@ const confirmPanel = el("confirmPanel");
 const settingsPanel = el("settingsPanel");
 const dlPanel = el("dlPanel");
 const inboxPanel = el("inboxPanel");
+const agentPanel = el("agentPanel");
 // The inbox drawer's ⋯ menu is NOT in allPanels on purpose:
 // like the Kelola group menu, it opens over its (already open)
 // parent panel and is shown / hidden by hand (hideInboxMenu),
@@ -668,6 +669,7 @@ const inboxPanel = el("inboxPanel");
 const inboxMenu = el("inboxMenu");
 // Same for the downloads drawer's ⋯ menu (v0.14.0).
 const dlMenu = el("dlMenu");
+const agentMenu = el("agentMenu");
 const updatePanel = el("updatePanel");
 const quickPanel = el("quickPanel");
 const groupPanel = el("groupPanel");
@@ -680,7 +682,7 @@ const groupNamePanel = el("groupNamePanel");
 // hidden by hand (see openGroupMenu), so the panel machinery
 // never tears Kelola down underneath it.
 const groupMenu = el("groupMenu");
-const allPanels = [pickerPanel, ctxPanel, editPanel, confirmPanel, settingsPanel, dlPanel, inboxPanel, updatePanel, quickPanel, groupPanel, notifMenu, muteMenu, permPanel, groupNamePanel];
+const allPanels = [pickerPanel, ctxPanel, editPanel, confirmPanel, settingsPanel, dlPanel, inboxPanel, agentPanel, updatePanel, quickPanel, groupPanel, notifMenu, muteMenu, permPanel, groupNamePanel];
 let ctxService = null;
 
 let lastFocus = null;
@@ -705,13 +707,15 @@ async function openPanel(panel) {
   hideGroupMenu();
   hideInboxMenu();
   hideDlMenu();
+  hideAgentMenu();
+  hideAgentMenu();
   panelSeq++;
   lastFocus = document.activeElement;
   for (const p of allPanels) { p.hidden = true; p.classList.remove("closing"); }
   // Only the modal popups (picker / Kelola / right-click menu,
   // class "picker") get the dimmed backdrop.
   el("scrim").hidden = !panel.classList.contains("picker");
-  if (panel === inboxPanel || panel === dlPanel) {
+  if (panel === inboxPanel || panel === dlPanel || panel === agentPanel) {
     // A right-side drawer (v0.11.1 notifications; v0.14.0
     // downloads) does NOT hide the services: Rust shrinks
     // the active service by the drawer width (push), or
@@ -742,6 +746,7 @@ async function closePanels() {
   hideGroupMenu();
   hideInboxMenu();
   hideDlMenu();
+  hideAgentMenu();
   const open = allPanels.filter(p => !p.hidden);
   const seq = ++panelSeq;
   if (open.length) {
@@ -784,6 +789,7 @@ document.addEventListener("click", (e) => {
   if (!inboxMenu.hidden && !path.includes(inboxMenu) && !path.includes(el("inboxMenuBtn"))) hideInboxMenu();
   // The downloads drawer's ⋯ menu gets the same treatment.
   if (!dlMenu.hidden && !path.includes(dlMenu) && !path.includes(el("dlMenuBtn"))) hideDlMenu();
+  if (!agentMenu.hidden && !path.includes(agentMenu) && !path.includes(el("agentMenuBtn"))) hideAgentMenu();
   if (!groupMenu.hidden) {
     if (path.includes(groupMenu)) return;
     hideGroupMenu();
@@ -1941,6 +1947,7 @@ function paintSettings() {
   paintAdblockPanel();
   paintMuteSettings();
   paintLockSettings();
+  paintAgentSettings();
   // Default zoom: snap the stored value to the nearest step
   // so the select always shows a real choice.
   let dz = getDefaultZoom();
@@ -1949,6 +1956,7 @@ function paintSettings() {
   }
   el("defaultZoomSel").value = String(dz);
   el("settingsVersion").textContent = appVer ? "Sodium v" + appVer : "Sodium";
+  el("updateSourceSel").value = getUpdateSource();
   paintSettingsSection();
 }
 
@@ -2016,6 +2024,17 @@ el("settingsClose").addEventListener("click", async () => {
 el("settingsUpdateBtn").addEventListener("click", () => {
   if (pendingLatest) { openPanel(updatePanel); return; }
   checkUpdate(true);
+});
+el("updateSourceSel").addEventListener("change", () => {
+  const v = el("updateSourceSel").value === "upstream" ? "upstream" : "fork";
+  localStorage.setItem("sodium.updateSource", v); scheduleConfigSave();
+  // A pending result belongs to the old source: drop it so the dot
+  // and the panel never offer an installer from the other repo.
+  // (The downloaded file itself stays in the download history.)
+  pendingLatest = "";
+  updateAssetUrl = "";
+  installerPath = "";
+  refreshUpdateDot();
 });
 el("defaultZoomSel").addEventListener("change", () => {
   const v = parseFloat(el("defaultZoomSel").value);
@@ -2794,6 +2813,7 @@ function dlActBtn(label, fn) {
 // Icon-only actions for history rows (folder / trash),
 // Feather paths drawn the same way as MG_ICONS/QUICK_ICONS.
 const DL_ICONS = {
+  copy: '<rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
   folder: '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>',
   trash: '<path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/>',
 };
@@ -2936,6 +2956,14 @@ function renderDownloads() {
     const acts = document.createElement("div");
     acts.className = "dlActs";
     if ((status === "completed" && !missing) || (status === "failed" && d.path && !missing)) {
+      acts.appendChild(dlIconBtn("copy", "", "Salin file (tinggal Ctrl+V di WhatsApp)", async () => {
+        try {
+          await invoke("copy_file_to_clipboard", { path: d.path });
+          showToast("File disalin — tekan Ctrl+V di WhatsApp untuk mengirim.");
+        } catch (err) {
+          showToast(typeof err === "string" ? err : "Gagal menyalin file.");
+        }
+      }));
       acts.appendChild(dlIconBtn("folder", "", "Buka folder", () => invoke("reveal_file", { path: d.path }).catch(() => {})));
     }
     acts.appendChild(dlIconBtn("trash", "danger", "Hapus", () => {
@@ -3805,10 +3833,25 @@ el("permSave").addEventListener("click", async () => {
   await closePanels();
 });
 
-// Update check against the public GitHub repo: the latest release
+// Update check: the latest release from the chosen update source
 // is compared with the running version. The installer downloads
 // inside Sodium (the UI webview has the same download handler as
 // the service webviews); once it lands, the panel offers to run it.
+// Update source (fork build): "fork" (default) keeps this build on
+// the AI Agent line; "upstream" follows standard Sodium, which has
+// no AI — installing it replaces this build with the standard one.
+// Stored in localStorage (a CFG_KEYS entry, so it rides config.json
+// and exports); any unknown value means "fork".
+const UPDATE_SOURCES = {
+  fork: "https://api.github.com/repos/Thecaracter/Sodium/releases/latest",
+  upstream: "https://api.github.com/repos/aindranto/Sodium/releases/latest",
+};
+function getUpdateSource() {
+  return localStorage.getItem("sodium.updateSource") === "upstream" ? "upstream" : "fork";
+}
+function updateSourceUrl() {
+  return UPDATE_SOURCES[getUpdateSource()];
+}
 let appVer = "";
 let updateAssetUrl = "";
 let pendingLatest = "";
@@ -3834,7 +3877,7 @@ function versionNewer(latest, current) {
 
 async function checkUpdate(manual) {
   try {
-    const res = await fetch("https://api.github.com/repos/aindranto/Sodium/releases/latest", {
+    const res = await fetch(updateSourceUrl(), {
       headers: { "Accept": "application/vnd.github+json" },
     });
     if (!res.ok) throw new Error("http " + res.status);
@@ -4739,6 +4782,7 @@ async function applyImport(snap) {
   renderDlBtn();
   el("showNamesToggle").checked = showNames;
   el("maxAlive").value = localStorage.getItem("sodium.maxAlive") || "1";
+  el("updateSourceSel").value = getUpdateSource();
 
   // Push the restored settings into Rust. The maxAlive value
   // goes through parseInt with a hard fallback so a corrupt
@@ -4746,6 +4790,7 @@ async function applyImport(snap) {
   const importedMax = parseInt(localStorage.getItem("sodium.maxAlive") || "1", 10);
   invoke("set_max_alive", { max: Number.isNaN(importedMax) ? 1 : importedMax });
   resyncMute();
+  pushAgentConfig();
   for (const id of pinned) invoke("set_pinned", { id, pinned: true });
   for (const s of services) { pushNotifPolicy(s); pushMediaPolicy(s); }
   for (const id of oldPinned) {
@@ -4860,6 +4905,710 @@ el("zoomOut").addEventListener("click", () => { const i = zoomIdxFor(activeId); 
 el("zoomLabel").addEventListener("click", () => setZoomIdx(ZOOM_STEPS.indexOf(1.0)));
 showZoom();
 
+// Sodium AI Agent (v0.17.0 Fase 1): drawer kanan + integrasi Telegram.
+const agentList = el("agentList");
+const agentInput = el("agentInput");
+const agentStatusDot = el("agentStatusDot");
+const agentStatusText = el("agentStatusText");
+const agentAbortBtn = el("agentAbortBtn");
+let agentMessages = [];
+let agentStatusState = "idle";
+
+function hideAgentMenu() {
+  if (!agentMenu.hidden) {
+    agentMenu.hidden = true;
+    el("agentMenuBtn").setAttribute("aria-expanded", "false");
+  }
+}
+
+function agentAllowedSet() {
+  try {
+    const raw = localStorage.getItem("sodium.agent.allowedServices");
+    if (raw) return new Set(JSON.parse(raw));
+  } catch {}
+  return new Set();
+}
+
+let agentSecrets = { tgToken: "", apiKey: "" };
+let agentSecretsReady = false;
+
+async function initAgentSecrets() {
+  if (agentSecretsReady) return;
+  const legacyTg = localStorage.getItem("sodium.agent.tgToken") || "";
+  const legacyApi = localStorage.getItem("sodium.agent.apiKey") || "";
+  if (legacyTg || legacyApi) {
+    await invoke("agent_save_secrets", { tgToken: legacyTg, apiKey: legacyApi }).catch(() => {});
+    localStorage.removeItem("sodium.agent.tgToken");
+    localStorage.removeItem("sodium.agent.apiKey");
+  }
+  try {
+    const sec = await invoke("agent_load_secrets");
+    agentSecrets.tgToken = (sec && sec.tg_token) || "";
+    agentSecrets.apiKey = (sec && sec.api_key) || "";
+  } catch {}
+  agentSecretsReady = true;
+}
+
+function agentCfg() {
+  return {
+    enabled: localStorage.getItem("sodium.agent.enabled") === "1",
+    tgToken: agentSecrets.tgToken,
+    tgChatId: localStorage.getItem("sodium.agent.tgChatId") || "",
+    apiBase: localStorage.getItem("sodium.agent.apiBase") || "",
+    apiKey: agentSecrets.apiKey,
+    model: localStorage.getItem("sodium.agent.model") || "",
+    pollEnabled: localStorage.getItem("sodium.agent.pollEnabled") !== "0",
+    allowed: agentAllowedSet(),
+  };
+}
+
+async function pushAgentConfig() {
+  await initAgentSecrets();
+  const c = agentCfg();
+  el("agentDot").hidden = !c.enabled;
+  paintAgentStatus();
+  const svcList = services.map(s => ({
+    id: s.id,
+    name: s.name,
+    url: s.url,
+    allowed: c.allowed.has(s.id),
+  }));
+  return invoke("agent_set_config", {
+    enabled: c.enabled,
+    tgToken: c.tgToken || null,
+    tgChatId: c.tgChatId || null,
+    apiBase: c.apiBase || null,
+    apiKey: c.apiKey || null,
+    model: c.model || null,
+    pollEnabled: c.pollEnabled,
+    services: svcList,
+  }).catch(() => {});
+}
+
+let agentModelOptions = [];
+function paintAgentModelSelect(selected) {
+  const sel = el("agentModelSel");
+  sel.innerHTML = "";
+  const list = [...agentModelOptions];
+  if (selected && !list.includes(selected)) list.unshift(selected);
+  if (!list.length) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = "— Belum ada model —";
+    sel.appendChild(opt);
+    return;
+  }
+  for (const id of list) {
+    const opt = document.createElement("option");
+    opt.value = id;
+    opt.textContent = id;
+    sel.appendChild(opt);
+  }
+  if (selected) sel.value = selected;
+}
+
+function agentPlatformLabel(url) {
+  const h = hostOf(url).toLowerCase();
+  if (h.includes("shopee")) return "Shopee";
+  if (h.includes("tokopedia")) return "Tokopedia";
+  if (h.includes("whatsapp")) return "WhatsApp";
+  if (h.includes("telegram")) return "Telegram";
+  return h || "Web";
+}
+
+function paintAgentServicesList(allowed) {
+  const box = el("agentServicesList");
+  box.innerHTML = "";
+  if (!services.length) {
+    const d = document.createElement("div");
+    d.className = "setHelp";
+    d.textContent = "Belum ada layanan terdaftar.";
+    box.appendChild(d);
+    return;
+  }
+  for (const s of services) {
+    const row = document.createElement("label");
+    row.className = "agentSvcRow";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = allowed.has(s.id);
+    cb.addEventListener("change", () => {
+      const next = agentAllowedSet();
+      if (cb.checked) next.add(s.id);
+      else next.delete(s.id);
+      localStorage.setItem("sodium.agent.allowedServices", JSON.stringify([...next]));
+      scheduleConfigSave();
+      pushAgentConfig();
+    });
+    const nm = document.createElement("span");
+    nm.className = "agentSvcName";
+    nm.textContent = s.name;
+    const tag = document.createElement("span");
+    tag.className = "agentSvcTag";
+    tag.textContent = agentPlatformLabel(s.url);
+    row.append(cb, nm, tag);
+    box.appendChild(row);
+  }
+}
+
+function paintAgentSettings() {
+  const c = agentCfg();
+  el("agentEnabledToggle").checked = c.enabled;
+  el("agentTgToken").value = c.tgToken;
+  if (c.tgToken) scheduleAgentTokenCheck(c.tgToken);
+  el("agentTgChatId").value = c.tgChatId;
+  el("agentApiBase").value = c.apiBase;
+  el("agentApiKey").value = c.apiKey;
+  el("agentPollToggle").checked = c.pollEnabled;
+  paintAgentModelSelect(c.model);
+  paintAgentServicesList(c.allowed);
+  refreshAgentSkills();
+}
+
+async function refreshAgentSkills() {
+  const box = el("agentSkillsList");
+  let list = [];
+  try { list = await invoke("agent_list_skills"); } catch { list = []; }
+  box.innerHTML = "";
+  if (!list.length) {
+    const d = document.createElement("div");
+    d.className = "setHelp";
+    d.textContent = "Belum ada file skill.";
+    box.appendChild(d);
+    return;
+  }
+  for (const sk of list) {
+    const row = document.createElement("div");
+    row.className = "agentSvcRow";
+    const nm = document.createElement("span");
+    nm.className = "agentSvcName";
+    nm.textContent = sk.name;
+    const sz = document.createElement("span");
+    sz.className = "agentSvcTag";
+    sz.textContent = fmtBytes(sk.size);
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "agentSkillDel";
+    del.textContent = "Hapus";
+    del.addEventListener("click", async () => {
+      await invoke("agent_delete_skill", { name: sk.name }).catch(() => {});
+      refreshAgentSkills();
+    });
+    row.append(nm, sz, del);
+    box.appendChild(row);
+  }
+}
+
+function paintAgentStatus(detail) {
+  const c = agentCfg();
+  agentStatusDot.classList.remove("on", "busy");
+  if (!c.enabled) {
+    agentStatusText.textContent = "Agent nonaktif (aktifkan di Pengaturan → Agent)";
+    agentAbortBtn.hidden = true;
+    return;
+  }
+  if (agentStatusState === "thinking") {
+    agentStatusDot.classList.add("busy");
+    agentStatusText.textContent = detail || "Memproses perintah…";
+    agentAbortBtn.hidden = false;
+  } else {
+    agentStatusDot.classList.add("on");
+    agentStatusText.textContent = detail || "Menunggu perintah";
+    agentAbortBtn.hidden = true;
+  }
+}
+
+function appendFormattedAgentText(container, text) {
+  const parts = String(text || "").split(/```([a-zA-Z0-9_-]*)\r?\n([\s\S]*?)```/g);
+  for (let i = 0; i < parts.length; i += 3) {
+    const plain = parts[i];
+    if (plain && plain.trim()) {
+      const span = document.createElement("span");
+      span.textContent = plain.trim();
+      container.appendChild(span);
+    }
+    if (i + 2 < parts.length) {
+      const lang = parts[i + 1] || "text";
+      const code = parts[i + 2].replace(/\r?\n$/, "");
+      const wrap = document.createElement("div");
+      wrap.className = "agentCodeWrap";
+      const head = document.createElement("div");
+      head.className = "agentCodeHead";
+      const lbl = document.createElement("span");
+      lbl.textContent = lang;
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "agentCodeCopy";
+      copyBtn.textContent = "Salin";
+      copyBtn.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(code);
+          copyBtn.textContent = "Tersalin ✓";
+          setTimeout(() => { copyBtn.textContent = "Salin"; }, 1400);
+        } catch {
+          showToast("Gagal menyalin teks.");
+        }
+      });
+      head.append(lbl, copyBtn);
+      const pre = document.createElement("pre");
+      pre.className = "agentCode";
+      const codeEl = document.createElement("code");
+      codeEl.textContent = code;
+      pre.appendChild(codeEl);
+      wrap.append(head, pre);
+      container.appendChild(wrap);
+    }
+  }
+}
+
+function renderAgentMessages() {
+  agentList.innerHTML = "";
+  if (!agentMessages.length) {
+    const empty = document.createElement("div");
+    empty.className = "dlEmpty";
+    empty.textContent = "Belum ada percakapan. Ketik perintah (mis. ping) atau kirim lewat Telegram.";
+    agentList.appendChild(empty);
+    return;
+  }
+  for (const m of agentMessages) {
+    const b = document.createElement("div");
+    b.className = "agentBubble " + (m.role === "user" ? "user" : "agent");
+    if (m.role === "user") b.textContent = m.text;
+    else appendFormattedAgentText(b, m.text);
+    const meta = document.createElement("div");
+    meta.className = "agentMeta";
+    const srcLabel = m.source === "telegram" ? "Telegram" : m.source === "panel" ? "Panel" : "Agent";
+    let tokTxt = m.tokens && m.tokens.total ? " · " + m.tokens.total.toLocaleString("id-ID") + " token (" + m.tokens.prompt + " in / " + m.tokens.completion + " out)" : "";
+    meta.textContent = srcLabel + " · " + relTimeNotif(m.time) + tokTxt;
+    b.appendChild(meta);
+    agentList.appendChild(b);
+  }
+  agentList.scrollTop = agentList.scrollHeight;
+}
+
+async function openAgentDrawer() {
+  try { agentMessages = await invoke("agent_history"); } catch { agentMessages = []; }
+  renderAgentMessages();
+  paintAgentStatus();
+  await openPanel(agentPanel);
+  agentInput.focus();
+}
+
+el("agentBtn").addEventListener("click", () => {
+  if (!agentPanel.hidden) { closePanels(); return; }
+  openAgentDrawer();
+});
+el("agentClose").addEventListener("click", closePanels);
+el("agentMenuBtn").addEventListener("click", (e) => {
+  e.stopPropagation();
+  const open = agentMenu.hidden;
+  agentMenu.hidden = !open;
+  el("agentMenuBtn").setAttribute("aria-expanded", open ? "true" : "false");
+});
+el("agentOpenSkills").addEventListener("click", async () => {
+  hideAgentMenu();
+  await openSettings("agent");
+  el("agentAddFileBtn").scrollIntoView({ block: "center" });
+});
+el("agentOpenSettings").addEventListener("click", async () => {
+  hideAgentMenu();
+  await openSettings("agent");
+});
+el("agentClearBtn").addEventListener("click", async () => {
+  hideAgentMenu();
+  await invoke("agent_clear_history").catch(() => {});
+  agentMessages = [];
+  renderAgentMessages();
+});
+agentAbortBtn.addEventListener("click", () => {
+  invoke("agent_abort").catch(() => {});
+});
+let agentAttachment = null; // { name, text, rows }
+
+async function unzipReadEntry(view, bytes, entry) {
+  const lfhOffset = entry.offset;
+  if (view.getUint32(lfhOffset, true) !== 0x04034b50) throw new Error("ZIP header invalid");
+  const fnLen = view.getUint16(lfhOffset + 26, true);
+  const exLen = view.getUint16(lfhOffset + 28, true);
+  const dataStart = lfhOffset + 30 + fnLen + exLen;
+  const slice = bytes.subarray(dataStart, dataStart + entry.csize);
+  if (entry.method === 0) return new TextDecoder("utf-8").decode(slice);
+  if (entry.method === 8) {
+    const ds = new DecompressionStream("deflate-raw");
+    const stream = new Blob([slice]).stream().pipeThrough(ds);
+    return await new Response(stream).text();
+  }
+  throw new Error("Metode kompresi ZIP tidak didukung: " + entry.method);
+}
+
+async function parseXlsxToCsv(buffer) {
+  const bytes = new Uint8Array(buffer);
+  const view = new DataView(buffer);
+  let eocd = -1;
+  for (let i = bytes.length - 22; i >= Math.max(0, bytes.length - 65557); i--) {
+    if (view.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error("File Excel (.xlsx) tidak valid");
+  const cdOffset = view.getUint32(eocd + 16, true);
+  const totalEntries = view.getUint16(eocd + 10, true);
+  const entries = new Map();
+  let ptr = cdOffset;
+  const dec = new TextDecoder("utf-8");
+  for (let i = 0; i < totalEntries; i++) {
+    if (view.getUint32(ptr, true) !== 0x02014b50) break;
+    const method = view.getUint16(ptr + 10, true);
+    const csize = view.getUint32(ptr + 20, true);
+    const fnLen = view.getUint16(ptr + 28, true);
+    const exLen = view.getUint16(ptr + 30, true);
+    const cmLen = view.getUint16(ptr + 32, true);
+    const offset = view.getUint32(ptr + 42, true);
+    const name = dec.decode(bytes.subarray(ptr + 46, ptr + 46 + fnLen));
+    entries.set(name, { name, method, csize, offset });
+    ptr += 46 + fnLen + exLen + cmLen;
+  }
+  const shared = [];
+  if (entries.has("xl/sharedStrings.xml")) {
+    const xml = await unzipReadEntry(view, bytes, entries.get("xl/sharedStrings.xml"));
+    const doc = new DOMParser().parseFromString(xml, "text/xml");
+    for (const si of doc.getElementsByTagName("si")) {
+      let s = "";
+      for (const t of si.getElementsByTagName("t")) s += t.textContent || "";
+      shared.push(s);
+    }
+  }
+  const sheetNames = [...entries.keys()].filter(k => /^xl\/worksheets\/sheet\d+\.xml$/i.test(k)).sort();
+  if (!sheetNames.length) throw new Error("Tidak ada worksheet di file Excel");
+  const csvEsc = (v) => (/[",\n\r]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v);
+  const parts = [];
+  let totalRows = 0;
+  for (const sname of sheetNames) {
+    const xml = await unzipReadEntry(view, bytes, entries.get(sname));
+    const doc = new DOMParser().parseFromString(xml, "text/xml");
+    const lines = [];
+    for (const row of doc.getElementsByTagName("row")) {
+      const cells = [];
+      for (const c of row.getElementsByTagName("c")) {
+        const ref = c.getAttribute("r") || "";
+        const colMatch = /^([A-Z]+)/.exec(ref);
+        let colIdx = cells.length;
+        if (colMatch) {
+          colIdx = 0;
+          for (const ch of colMatch[1]) colIdx = colIdx * 26 + (ch.charCodeAt(0) - 64);
+          colIdx -= 1;
+        }
+        while (cells.length < colIdx) cells.push("");
+        const t = c.getAttribute("t") || "";
+        let val = "";
+        if (t === "inlineStr") {
+          for (const it of c.getElementsByTagName("t")) val += it.textContent || "";
+        } else {
+          const vEl = c.getElementsByTagName("v")[0];
+          const raw = vEl ? (vEl.textContent || "") : "";
+          val = t === "s" ? (shared[parseInt(raw, 10)] ?? raw) : raw;
+        }
+        cells.push(csvEsc(String(val).trim()));
+      }
+      if (cells.some(x => x !== "")) { lines.push(cells.join(",")); totalRows++; }
+    }
+    const shortName = sname.replace(/^xl\/worksheets\//i, "").replace(/\.xml$/i, "");
+    parts.push("=== " + shortName + " ===\n" + lines.join("\n"));
+  }
+  return { text: parts.join("\n\n"), rows: totalRows };
+}
+
+function clearAgentAttachment() {
+  agentAttachment = null;
+  el("agentFileInput").value = "";
+  el("agentAttachPill").hidden = true;
+  el("agentAttachName").textContent = "";
+}
+
+el("agentAttachBtn").addEventListener("click", () => el("agentFileInput").click());
+el("agentAttachClear").addEventListener("click", clearAgentAttachment);
+el("agentFileInput").addEventListener("change", async (e) => {
+  const file = e.target.files && e.target.files[0];
+  if (!file) return;
+  try {
+    let text = "";
+    let rows = 0;
+    if (/\.xlsx$/i.test(file.name)) {
+      const buf = await file.arrayBuffer();
+      const parsed = await parseXlsxToCsv(buf);
+      text = parsed.text;
+      rows = parsed.rows;
+    } else {
+      text = await file.text();
+      rows = text.split(/\r?\n/).filter(Boolean).length;
+    }
+    if (!text.trim()) { showToast("File kosong."); clearAgentAttachment(); return; }
+    agentAttachment = { name: file.name, text: text.slice(0, 200000), rows };
+    el("agentAttachName").textContent = "📄 " + file.name + " (" + rows + " baris)";
+    el("agentAttachPill").hidden = false;
+    agentInput.focus();
+  } catch (err) {
+    showToast("Gagal membaca file: " + (err && err.message ? err.message : "format tidak didukung"));
+    clearAgentAttachment();
+  }
+});
+
+el("agentForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  let text = agentInput.value.trim();
+  const att = agentAttachment;
+  if (!text && !att) return;
+  if (!text && att) text = "Tolong analisis isi file ini.";
+  agentInput.value = "";
+  clearAgentAttachment();
+  try {
+    if (att) {
+      const safeName = ("data_" + att.name).replace(/[^a-zA-Z0-9._ -]/g, "_").replace(/\.xlsx$/i, ".csv");
+      await invoke("agent_save_skill", { name: safeName, content: att.text }).catch(() => {});
+      refreshAgentSkills();
+      const preview = att.text.slice(0, 6000);
+      const extra = att.text.length > 6000 ? "\n...(data dipotong; gunakan read_skill('" + safeName + "') untuk membaca lengkap)" : "";
+      text = text + "\n\n[Lampiran file: " + att.name + " -> disimpan sebagai skill '" + safeName + "']\n" + preview + extra;
+    }
+    await invoke("agent_send", { text });
+  } catch (err) {
+    showToast(typeof err === "string" ? err : "Agent belum diaktifkan.");
+  }
+});
+
+// Settings → Agent handlers
+el("agentEnabledToggle").addEventListener("change", () => {
+  localStorage.setItem("sodium.agent.enabled", el("agentEnabledToggle").checked ? "1" : "0");
+  scheduleConfigSave();
+  pushAgentConfig();
+});
+el("agentPollToggle").addEventListener("change", () => {
+  localStorage.setItem("sodium.agent.pollEnabled", el("agentPollToggle").checked ? "1" : "0");
+  scheduleConfigSave();
+  pushAgentConfig();
+});
+let agentTokenCheckTimer = null;
+function scheduleAgentTokenCheck(tok) {
+  clearTimeout(agentTokenCheckTimer);
+  const msgEl = el("agentTgTokenCheck");
+  const clean = (tok || "").trim();
+  if (!clean) {
+    msgEl.textContent = "Tempel token dari @BotFather — Sodium otomatis cek koneksinya.";
+    return;
+  }
+  if (!/^\d+:[A-Za-z0-9_-]{20,}$/.test(clean)) {
+    msgEl.textContent = "Format token belum lengkap (contoh: 123456789:ABCdef…).";
+    return;
+  }
+  msgEl.textContent = "Memeriksa token bot…";
+  agentTokenCheckTimer = setTimeout(async () => {
+    try {
+      const bot = await invoke("agent_test_telegram", { token: clean });
+      if (el("agentTgToken").value.trim() === clean) {
+        msgEl.textContent = "🟢 Token valid · Terhubung ke " + bot;
+      }
+    } catch (err) {
+      if (el("agentTgToken").value.trim() === clean) {
+        msgEl.textContent = "🔴 Token tidak valid: " + (typeof err === "string" ? err : "gagal terhubung");
+      }
+    }
+  }, 450);
+}
+
+el("agentTgToken").addEventListener("input", () => {
+  const val = el("agentTgToken").value.trim();
+  agentSecrets.tgToken = val;
+  invoke("agent_save_secrets", { tgToken: agentSecrets.tgToken, apiKey: agentSecrets.apiKey }).catch(() => {});
+  pushAgentConfig();
+  scheduleAgentTokenCheck(val);
+});
+el("agentTgChatId").addEventListener("input", () => {
+  localStorage.setItem("sodium.agent.tgChatId", el("agentTgChatId").value.trim());
+  scheduleConfigSave();
+  pushAgentConfig();
+});
+el("agentTgTokenShow").addEventListener("click", () => {
+  const inp = el("agentTgToken");
+  const show = inp.type === "password";
+  inp.type = show ? "text" : "password";
+  el("agentTgTokenShow").textContent = show ? "Tutup" : "Lihat";
+});
+el("agentTgTestBtn").addEventListener("click", async () => {
+  const st = el("agentTgStatus");
+  const tok = el("agentTgToken").value.trim();
+  const cid = el("agentTgChatId").value.trim();
+  st.textContent = cid ? "Mengirim pesan tes ke Telegram…" : "Menguji token bot…";
+  try {
+    if (cid) {
+      const bot = await invoke("agent_test_telegram_send", { token: tok, chatId: cid });
+      st.textContent = "🟢 Terkirim lewat " + bot + " — cek Telegram kamu!";
+    } else {
+      const bot = await invoke("agent_test_telegram", { token: tok });
+      st.textContent = "🟢 Bot " + bot + " valid (isi Chat ID untuk tes kirim pesan)";
+    }
+  } catch (err) {
+    st.textContent = "🔴 " + (typeof err === "string" ? err : "Gagal terhubung");
+  }
+});
+el("agentTgDetectBtn").addEventListener("click", async () => {
+  const btn = el("agentTgDetectBtn");
+  const st = el("agentTgStatus");
+  btn.disabled = true;
+  st.textContent = "Menunggu pesan /start di Telegram (maks 25 dtk)…";
+  try {
+    const res = await invoke("agent_detect_chat_id", { token: el("agentTgToken").value });
+    el("agentTgChatId").value = res.chat_id;
+    localStorage.setItem("sodium.agent.tgChatId", res.chat_id);
+    scheduleConfigSave();
+    pushAgentConfig();
+    st.textContent = "Chat ID ditemukan (" + res.label + ")";
+  } catch (err) {
+    st.textContent = typeof err === "string" ? err : "Gagal mengambil Chat ID";
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+el("agentApiBase").addEventListener("input", () => {
+  localStorage.setItem("sodium.agent.apiBase", el("agentApiBase").value.trim());
+  scheduleConfigSave();
+  pushAgentConfig();
+});
+el("agentApiKey").addEventListener("input", () => {
+  agentSecrets.apiKey = el("agentApiKey").value.trim();
+  invoke("agent_save_secrets", { tgToken: agentSecrets.tgToken, apiKey: agentSecrets.apiKey }).catch(() => {});
+  pushAgentConfig();
+});
+el("agentApiKeyShow").addEventListener("click", () => {
+  const inp = el("agentApiKey");
+  const show = inp.type === "password";
+  inp.type = show ? "text" : "password";
+  el("agentApiKeyShow").textContent = show ? "Tutup" : "Lihat";
+});
+el("agentModelSel").addEventListener("change", () => {
+  localStorage.setItem("sodium.agent.model", el("agentModelSel").value);
+  scheduleConfigSave();
+  pushAgentConfig();
+});
+el("agentModelRefreshBtn").addEventListener("click", async () => {
+  const btn = el("agentModelRefreshBtn");
+  const st = el("agentModelStatus");
+  btn.disabled = true;
+  st.textContent = "Memuat daftar model…";
+  try {
+    const models = await invoke("agent_fetch_models", {
+      apiBase: el("agentApiBase").value,
+      apiKey: el("agentApiKey").value,
+    });
+    agentModelOptions = models;
+    const prev = localStorage.getItem("sodium.agent.model") || "";
+    const chosen = models.includes(prev) ? prev : models[0];
+    localStorage.setItem("sodium.agent.model", chosen);
+    scheduleConfigSave();
+    paintAgentModelSelect(chosen);
+    pushAgentConfig();
+    st.textContent = "Model tersedia: " + models.length + " model";
+  } catch (err) {
+    st.textContent = typeof err === "string" ? err : "Gagal memuat model";
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+window.__TAURI__.event.listen("agent-confirm", (e) => {
+  const c = e.payload;
+  if (!c) return;
+  const card = document.createElement("div");
+  card.className = "agentConfirmCard";
+  const title = document.createElement("div");
+  title.className = "agentConfirmTitle";
+  title.textContent = "⚠️ Konfirmasi aksi";
+  const desc = document.createElement("div");
+  desc.className = "agentConfirmDesc";
+  desc.textContent = c.description || "";
+  card.append(title, desc);
+  if (c.details) {
+    const det = document.createElement("div");
+    det.className = "agentConfirmDetails";
+    det.textContent = c.details;
+    card.appendChild(det);
+  }
+  const btns = document.createElement("div");
+  btns.className = "agentConfirmBtns";
+  const ok = document.createElement("button");
+  ok.type = "button";
+  ok.className = "btnPrimary";
+  ok.textContent = "Ya, lakukan";
+  const no = document.createElement("button");
+  no.type = "button";
+  no.className = "btnGhost";
+  no.textContent = "Batalkan";
+  const finish = (approved) => {
+    ok.disabled = true;
+    no.disabled = true;
+    invoke("agent_confirm", { id: c.id, approved }).catch(() => {});
+  };
+  ok.addEventListener("click", () => finish(true));
+  no.addEventListener("click", () => finish(false));
+  btns.append(ok, no);
+  card.appendChild(btns);
+  agentList.appendChild(card);
+  agentList.scrollTop = agentList.scrollHeight;
+});
+
+el("agentAddFileBtn").addEventListener("click", async () => {
+  try {
+    const added = await invoke("agent_add_skill_file");
+    if (added) { showToast("Skill ditambahkan: " + added); refreshAgentSkills(); }
+  } catch (err) {
+    showToast(typeof err === "string" ? err : "Gagal menambahkan skill.");
+  }
+});
+el("agentNewSkillBtn").addEventListener("click", () => {
+  el("agentSkillName").value = "";
+  el("agentSkillContent").value = "";
+  el("agentSkillForm").hidden = false;
+  el("agentSkillName").focus();
+});
+el("agentSkillCancelBtn").addEventListener("click", () => {
+  el("agentSkillForm").hidden = true;
+});
+el("agentSkillSaveBtn").addEventListener("click", async () => {
+  try {
+    const saved = await invoke("agent_save_skill", {
+      name: el("agentSkillName").value,
+      content: el("agentSkillContent").value,
+    });
+    el("agentSkillForm").hidden = true;
+    showToast("Skill disimpan: " + saved);
+    refreshAgentSkills();
+  } catch (err) {
+    showToast(typeof err === "string" ? err : "Gagal menyimpan skill.");
+  }
+});
+
+window.__TAURI__.event.listen("agent-message", (e) => {
+  const m = e.payload;
+  if (!m) return;
+  agentMessages.push(m);
+  if (agentMessages.length > 100) agentMessages.shift();
+  if (!agentPanel.hidden) renderAgentMessages();
+});
+window.__TAURI__.event.listen("agent-status", (e) => {
+  const s = e.payload;
+  if (!s) return;
+  agentStatusState = s.status || "idle";
+  paintAgentStatus(s.detail);
+});
+window.__TAURI__.event.listen("agent-poll-status", (e) => {
+  if (typeof e.payload === "string") el("agentPollStatus").textContent = e.payload;
+});
+
+el("printBtn").addEventListener("click", () => {
+  invoke("print_active_service").catch((err) => showToast(typeof err === "string" ? err : "Belum ada layanan aktif."));
+});
+el("linkPrint").addEventListener("click", () => {
+  invoke("print_link_popup").catch(() => {});
+});
+
 // Startup: a newer config.json (Rust side) replaces the local
 // working copy first; only then are settings pushed to Rust and
 // the last session restored.
@@ -4902,6 +5651,7 @@ async function init() {
   // stored model during applyConfigFromRust, so reload it and
   // push the effective bool before any webview exists.
   resyncMute();
+  pushAgentConfig();
   render();
   renderDlBtn();
 

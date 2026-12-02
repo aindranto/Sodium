@@ -5,6 +5,8 @@ use tauri::webview::{
 };
 use tauri::{Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewUrl, WindowEvent};
 
+mod agent;
+
 /// Width of the sidebar rendered by Sodium's own UI (ui/index.html).
 const SIDEBAR_W: f64 = 76.0;
 
@@ -191,6 +193,11 @@ struct AppState {
     /// move/resize events arms one worker thread, not one thread
     /// per event. Same pattern as notif_save_worker.
     gate_check_worker: std::sync::atomic::AtomicBool,
+    /// Sodium AI Agent (v0.17.0): Telegram bot + panel chat state.
+    agent: Mutex<agent::AgentState>,
+    /// Serialises service webview creation/eviction from background agent callers.
+    service_lifecycle: Mutex<()>,
+
     /// True while service webviews are hidden because a UI panel
     /// is open (see set_services_visible). The layout pass reads
     /// it so a resize or split change mid-panel cannot flash the
@@ -402,7 +409,7 @@ fn is_youtube_host(host: &str) -> bool {
     host == "youtube.com" || host.ends_with(".youtube.com")
 }
 
-fn label_for(id: &str) -> String {
+pub(crate) fn label_for(id: &str) -> String {
     format!("service-{id}")
 }
 
@@ -1752,7 +1759,7 @@ fn record_notification(list: &mut Vec<PageNotification>, note: PageNotification)
 /// every field is type-checked and clamped. Anything else
 /// is dropped silently.
 fn handle_bridge_message(app: &tauri::AppHandle, id: &str, text: &str) {
-    if text.len() > 8192 {
+    if text.len() > 65536 {
         return;
     }
     let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
@@ -1761,8 +1768,15 @@ fn handle_bridge_message(app: &tauri::AppHandle, id: &str, text: &str) {
     if v.get("v").and_then(|x| x.as_u64()) != Some(1) {
         return;
     }
+    let msg_type = v.get("t").and_then(|x| x.as_str());
+    if msg_type != Some("agent_res") && text.len() > 8192 {
+        return;
+    }
     let state = app.state::<AppState>();
-    match v.get("t").and_then(|x| x.as_str()) {
+    match msg_type {
+        Some("agent_res") => {
+            agent::handle_eval_result(&state, id, &v);
+        }
         Some("notif") => {
             // Recorded for the notification panel (v0.11.0),
             // capped so a notification-happy page cannot grow
@@ -2026,6 +2040,73 @@ async fn start_service_hidden(
     // the park.
     layout_services(&app, &state, &window);
     Ok(())
+}
+
+/// Pastikan webview layanan tersedia untuk Agent (dipanggil dari thread latar).
+/// Mengikuti disiplin lifecycle yang sama dengan `switch_service`: kunci
+/// `service_lifecycle`, evict sebelum create jika perlu, `retain` + `insert(0)`
+/// di `alive_mru`, serta `evict_over_limit` sesudahnya.
+pub(crate) fn ensure_service_webview(
+    app: &tauri::AppHandle,
+    id: &str,
+    url: &str,
+) -> Result<tauri::Webview, String> {
+    let label = label_for(id);
+    if let Some(wv) = app.get_webview(&label) {
+        return Ok(wv);
+    }
+    if !valid_id(id) || !valid_url(url) {
+        return Err("Layanan tidak valid".to_string());
+    }
+    let app_clone = app.clone();
+    let id_s = id.to_string();
+    let url_s = url.to_string();
+    let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    app.run_on_main_thread(move || {
+        let res = (|| {
+            let state = app_clone.state::<AppState>();
+            let _lifecycle = state.service_lifecycle.lock().unwrap();
+            let lbl = label_for(&id_s);
+            if app_clone.get_webview(&lbl).is_some() {
+                return Ok(());
+            }
+            let window = state
+                .main_window
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| "main window missing".to_string())?;
+            if !state.pinned.lock().unwrap().contains(&id_s) {
+                let max = *state.max_alive.lock().unwrap();
+                if max > 0 {
+                    evict_down_to(&app_clone, &state, max - 1);
+                }
+            }
+            create_service_webview(&app_clone, &state, &window, &id_s, &url_s)?;
+            if let Some(wv) = app_clone.get_webview(&lbl) {
+                let z = state.zoom.lock().unwrap().get(&id_s).copied().unwrap_or(1.0);
+                let _ = wv.set_zoom(z);
+                park_webview(&wv);
+            }
+            ensure_bridge_attached(&app_clone, &state, &id_s);
+            {
+                let mut mru = state.alive_mru.lock().unwrap();
+                mru.retain(|l| l != &lbl);
+                mru.insert(0, lbl);
+            }
+            layout_services(&app_clone, &state, &window);
+            evict_over_limit(&app_clone, &state);
+            Ok(())
+        })();
+        let _ = tx.send(res);
+    })
+    .map_err(|e| e.to_string())?;
+    rx.recv_timeout(std::time::Duration::from_secs(10))
+        .map_err(|_| "Timeout membuat webview layanan".to_string())??;
+    // Beri jeda singkat agar halaman awal mulai termuat
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    app.get_webview(&label)
+        .ok_or_else(|| "Webview layanan gagal dibuka".to_string())
 }
 
 fn show_main_window(app: &tauri::AppHandle) {
@@ -3113,17 +3194,22 @@ fn preserve_lock_key(path: &std::path::Path, data: String) -> String {
     let Some(obj) = incoming.as_object_mut() else {
         return data;
     };
-    if obj.contains_key("sodium.lock") {
-        return data;
-    }
     let Ok(text) = std::fs::read_to_string(path) else {
         return data;
     };
     let Ok(existing) = serde_json::from_str::<serde_json::Value>(&text) else {
         return data;
     };
-    if let Some(lock) = existing.get("sodium.lock") {
-        obj.insert("sodium.lock".to_string(), lock.clone());
+    let mut changed = false;
+    for key in ["sodium.lock", "sodium.agentSecrets"] {
+        if !obj.contains_key(key) {
+            if let Some(val) = existing.get(key) {
+                obj.insert(key.to_string(), val.clone());
+                changed = true;
+            }
+        }
+    }
+    if changed {
         if let Ok(out) = serde_json::to_string(&incoming) {
             return out;
         }
@@ -3175,7 +3261,7 @@ fn config_file_path(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
     app.path().app_data_dir().ok().map(|d| d.join("config.json"))
 }
 
-fn read_config_value(app: &tauri::AppHandle) -> serde_json::Value {
+pub(crate) fn read_config_value(app: &tauri::AppHandle) -> serde_json::Value {
     let Some(path) = config_file_path(app) else {
         return serde_json::Value::Null;
     };
@@ -3185,7 +3271,7 @@ fn read_config_value(app: &tauri::AppHandle) -> serde_json::Value {
     serde_json::from_str(&text).unwrap_or(serde_json::Value::Null)
 }
 
-fn write_config_value(app: &tauri::AppHandle, value: &serde_json::Value) -> Result<(), String> {
+pub(crate) fn write_config_value(app: &tauri::AppHandle, value: &serde_json::Value) -> Result<(), String> {
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let tmp = dir.join("config.json.tmp");
@@ -3222,7 +3308,7 @@ fn write_lock_store(app: &tauri::AppHandle, store: Option<&LockStore>) -> Result
 
 /// Minimal standard-base64 codec for the DPAPI blobs — small
 /// enough to write by hand rather than take a dependency for.
-fn b64_encode(data: &[u8]) -> String {
+pub(crate) fn b64_encode(data: &[u8]) -> String {
     const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
     for chunk in data.chunks(3) {
@@ -3240,7 +3326,7 @@ fn b64_encode(data: &[u8]) -> String {
     out
 }
 
-fn b64_decode(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn b64_decode(text: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
             b'A'..=b'Z' => Some((c - b'A') as u32),
@@ -3284,7 +3370,7 @@ fn b64_decode(text: &str) -> Option<Vec<u8>> {
 /// (the PIN). CRYPTPROTECT_UI_FORBIDDEN guarantees no system
 /// prompt can ever appear from this call.
 #[cfg(windows)]
-fn dpapi_protect(data: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
+pub(crate) fn dpapi_protect(data: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
     use windows::Win32::Foundation::{LocalFree, HLOCAL};
     use windows::Win32::Security::Cryptography::{
         CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
@@ -3319,14 +3405,14 @@ fn dpapi_protect(data: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, String>
 }
 
 #[cfg(not(windows))]
-fn dpapi_protect(_data: &[u8], _entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
+pub(crate) fn dpapi_protect(_data: &[u8], _entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
     Err("DPAPI hanya tersedia di Windows.".to_string())
 }
 
 /// Trial decryption is the PIN check: DPAPI integrity makes a
 /// wrong entropy fail instead of returning garbage.
 #[cfg(windows)]
-fn dpapi_unprotect(blob: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
+pub(crate) fn dpapi_unprotect(blob: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
     use windows::Win32::Foundation::{LocalFree, HLOCAL};
     use windows::Win32::Security::Cryptography::{
         CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
@@ -3361,14 +3447,14 @@ fn dpapi_unprotect(blob: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, Strin
 }
 
 #[cfg(not(windows))]
-fn dpapi_unprotect(_blob: &[u8], _entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
+pub(crate) fn dpapi_unprotect(_blob: &[u8], _entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
     Err("DPAPI hanya tersedia di Windows.".to_string())
 }
 
 /// The lock token: 32 bytes from the Windows cryptographic
 /// RNG (BCryptGenRandom with the system-preferred RNG).
 #[cfg(windows)]
-fn random_token() -> Result<Vec<u8>, String> {
+pub(crate) fn random_token() -> Result<Vec<u8>, String> {
     use windows::Win32::Security::Cryptography::{
         BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
     };
@@ -3381,7 +3467,7 @@ fn random_token() -> Result<Vec<u8>, String> {
 }
 
 #[cfg(not(windows))]
-fn random_token() -> Result<Vec<u8>, String> {
+pub(crate) fn random_token() -> Result<Vec<u8>, String> {
     Err("RNG sistem hanya tersedia di Windows.".to_string())
 }
 
@@ -3764,6 +3850,104 @@ fn import_config() -> Result<Option<String>, String> {
     Ok(Some(text))
 }
 
+#[tauri::command]
+fn print_active_service(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let active = state.active.lock().unwrap().clone();
+    let Some(label) = active else {
+        return Err("Belum ada layanan yang aktif.".to_string());
+    };
+    let Some(wv) = app.get_webview(&label) else {
+        return Err("Webview layanan belum terbuka.".to_string());
+    };
+    wv.eval("window.print();").map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn print_link_popup(app: tauri::AppHandle) -> Result<(), String> {
+    let Some(wv) = app.get_webview(POPUP_LABEL) else {
+        return Err("Popup tautan belum terbuka.".to_string());
+    };
+    wv.eval("window.print();").map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+#[tauri::command]
+fn copy_file_to_clipboard(path: String) -> Result<(), String> {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
+    };
+
+    if !std::path::Path::new(&path).is_file() {
+        return Err("Berkas tidak ditemukan.".to_string());
+    }
+
+    #[repr(C)]
+    struct DropFiles {
+        p_files: u32,
+        pt_x: i32,
+        pt_y: i32,
+        f_nc: i32,
+        f_wide: i32,
+    }
+
+    let mut wide: Vec<u16> = path.encode_utf16().collect();
+    wide.push(0); // null-terminate path
+    wide.push(0); // double-null-terminate file list
+
+    let header_size = std::mem::size_of::<DropFiles>();
+    let total_bytes = header_size + wide.len() * 2;
+
+    unsafe {
+        let hglobal = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_bytes)
+            .map_err(|e| format!("GlobalAlloc gagal: {e}"))?;
+        let ptr = GlobalLock(hglobal) as *mut u8;
+        if ptr.is_null() {
+            let _ = GlobalFree(Some(hglobal));
+            return Err("GlobalLock gagal".to_string());
+        }
+
+        let df = DropFiles {
+            p_files: header_size as u32,
+            pt_x: 0,
+            pt_y: 0,
+            f_nc: 0,
+            f_wide: 1,
+        };
+        std::ptr::copy_nonoverlapping(&df as *const DropFiles as *const u8, ptr, header_size);
+        std::ptr::copy_nonoverlapping(
+            wide.as_ptr() as *const u8,
+            ptr.add(header_size),
+            wide.len() * 2,
+        );
+        let _ = GlobalUnlock(hglobal);
+
+        if let Err(e) = OpenClipboard(None) {
+            let _ = GlobalFree(Some(hglobal));
+            return Err(format!("OpenClipboard gagal: {e}"));
+        }
+        let _ = EmptyClipboard();
+        // CF_HDROP = 15; if SetClipboardData succeeds, the OS owns hglobal.
+        let set_res = SetClipboardData(15, Some(HANDLE(hglobal.0)));
+        let _ = CloseClipboard();
+        if let Err(e) = set_res {
+            let _ = GlobalFree(Some(hglobal));
+            return Err(format!("SetClipboardData gagal: {e}"));
+        }
+        let _ = HGLOBAL::default(); // keep import clean
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+#[tauri::command]
+fn copy_file_to_clipboard(_path: String) -> Result<(), String> {
+    Err("Salin file ke clipboard hanya tersedia di Windows.".to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -3919,6 +4103,9 @@ pub fn run() {
             reload_service,
             reveal_file,
             open_file,
+            copy_file_to_clipboard,
+            print_active_service,
+            print_link_popup,
             download_cancel,
             download_pause,
             download_resume,
@@ -3942,7 +4129,23 @@ pub fn run() {
             lock_hello_disable,
             lock_hello_verify,
             set_lock_idle,
-            set_app_locked
+            set_app_locked,
+            agent::agent_set_config,
+            agent::agent_test_telegram,
+            agent::agent_test_telegram_send,
+            agent::agent_detect_chat_id,
+            agent::agent_send,
+            agent::agent_abort,
+            agent::agent_history,
+            agent::agent_clear_history,
+            agent::agent_fetch_models,
+            agent::agent_confirm,
+            agent::agent_list_skills,
+            agent::agent_add_skill_file,
+            agent::agent_save_skill,
+            agent::agent_delete_skill,
+            agent::agent_load_secrets,
+            agent::agent_save_secrets
         ])
         .on_window_event(|window, event| {
             if window.label() != "main" {

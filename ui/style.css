@@ -71,15 +71,15 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .mgFormBtns{display:flex;justify-content:space-between;gap:8px;margin-top:12px;flex-wrap:wrap}
 .mgFormBtnsSide{display:flex;gap:8px;flex-wrap:wrap}
 .mgFormBtns button{padding:7px 12px;border-radius:8px;border:0;font-weight:600;cursor:pointer;font-size:12px}
-#topbar{position:fixed;left:76px;top:0;right:0;height:44px;background:var(--chrome);border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:flex-start;gap:12px;padding:0 14px;z-index:9}
-.topLeft{display:flex;align-items:center;gap:8px;min-width:0}
+#topbar{position:fixed;left:76px;top:0;right:0;height:44px;background:var(--chrome);border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:flex-start;gap:10px;padding:0 12px;z-index:9}
+.topLeft{display:flex;align-items:center;gap:8px;min-width:0;flex:1}
 .topLeft #reloadBtn{flex:none}
 #activeName{font-weight:600;font-size:14px;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .naTile{width:56px;height:56px;border-radius:14px;background:var(--accent);color:var(--on-accent);font-size:26px;font-weight:800;display:flex;align-items:center;justify-content:center;margin:0 0 16px}
 ::-webkit-scrollbar{width:10px;height:10px}
 ::-webkit-scrollbar-thumb{background:var(--border-strong);border-radius:5px;border:2px solid var(--bg)}
 ::-webkit-scrollbar-track{background:transparent}
-.topTools{display:flex;align-items:center;gap:16px;margin-left:auto}
+.topTools{display:flex;align-items:center;gap:10px;margin-left:auto;flex:none}
 .zoomCtl{display:flex;align-items:center;gap:4px}
 .zoomCtl button{background:var(--raised);color:var(--text);border:1px solid var(--border-strong);border-radius:8px;min-width:30px;height:28px;font-weight:600;cursor:pointer}
 .zoomCtl button:hover{background:var(--hover)}
@@ -187,11 +187,11 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .inboxEmptyTitle{font-size:14px;font-weight:600;color:var(--text-2)}
 .inboxEmptySub{font-size:12.5px;color:var(--muted);line-height:1.55}
 .updateBody{white-space:pre-wrap;font-size:13px;line-height:1.5;color:var(--text-2);overflow-y:auto;overscroll-behavior:contain;max-height:300px}
-#welcome{margin-left:76px;margin-top:44px;min-height:calc(100vh - 44px);display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:48px 24px}
-#welcome h1{font-size:36px;margin:0 0 10px}
-.tagline{color:var(--muted);font-size:16px;line-height:1.55;margin:0;max-width:520px}
-.featureCards{display:flex;gap:12px;flex-wrap:wrap;justify-content:center;margin:30px 0 6px;max-width:780px}
-.fCard{background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:18px;text-align:left;width:238px;animation:fadeUp .3s var(--ease-out) both}
+#welcome{margin-left:76px;margin-top:44px;height:calc(100vh - 44px);overflow-y:auto;overscroll-behavior:contain;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:clamp(20px,4vh,48px) clamp(16px,3vw,24px)}
+#welcome h1{font-size:clamp(28px,4vw,36px);margin:0 0 10px}
+.tagline{color:var(--muted);font-size:clamp(14px,1.8vw,16px);line-height:1.55;margin:0;max-width:520px}
+.featureCards{display:flex;gap:12px;flex-wrap:wrap;justify-content:center;margin:26px 0 6px;width:100%;max-width:800px}
+.fCard{background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:18px;text-align:left;flex:1 1 210px;max-width:260px;animation:fadeUp .3s var(--ease-out) both}
 .fCard:nth-child(2){animation-delay:.04s}
 .fCard:nth-child(3){animation-delay:.08s}
 @keyframes fadeUp{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:translateY(0)}}
@@ -241,9 +241,9 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .popItem:hover{background:var(--raised)}
 .popDot{width:8px;height:8px;border-radius:50%;border:1.5px solid var(--muted);flex:none;box-sizing:border-box}
 .popItem.on .popDot{background:var(--accent);border-color:var(--accent)}
-.pickerHead{display:flex;gap:12px;align-items:center;justify-content:space-between}
+.pickerHead{display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap}
 .pickerHead h2{margin:0;font-size:18px;font-weight:600}
-#pickerSearch,#quickSearch{flex:0 1 280px;padding:9px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg);color:var(--text)}
+#pickerSearch,#quickSearch{flex:1 1 200px;max-width:280px;padding:9px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg);color:var(--text)}
 .pickerGrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(108px,1fr));gap:10px;overflow-y:auto;overscroll-behavior:contain;margin:16px 0;padding-right:4px;flex:1;min-height:0}
 .tile{position:relative;background:var(--raised);border:2px solid transparent;border-radius:14px;padding:14px 6px 10px;color:var(--text);cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:8px}
 .tile:hover{background:var(--hover)}
@@ -451,7 +451,7 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
    and its X button jumped around when switching sections).
    One height for every section; short sections simply leave
    empty space at the bottom, tall ones scroll inside. */
-#settingsPanel{width:min(720px,calc(100vw - 32px));height:min(680px,calc(100vh - 56px));max-height:none}
+#settingsPanel{width:min(760px,calc(100vw - 108px));height:min(680px,calc(100vh - 64px));max-height:none}
 #settingsPanel .pickerHead{flex:none}
 .settingsBody{display:flex;flex:1;min-height:0;margin-top:14px;border-top:1px solid var(--border)}
 .settingsNav{display:flex;flex-direction:column;gap:4px;width:184px;flex:none;padding:12px 10px 12px 0;border-right:1px solid var(--border);overflow-y:auto;overscroll-behavior:contain}
@@ -484,10 +484,18 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .dataRow span{color:var(--muted)}
 .settingsFoot{margin-top:12px;padding-top:10px;border-top:1px solid var(--border);font-size:12px;color:var(--muted);display:flex;align-items:center;gap:8px;flex:none}
 .settingsFoot svg{color:var(--accent);flex:none}
-@media (max-width:640px){
+@media (max-width:780px){
   .settingsBody{flex-direction:column}
   .settingsNav{flex-direction:row;width:auto;border-right:0;border-bottom:1px solid var(--border);padding:8px 0;overflow-x:auto;overflow-y:hidden}
   .setSection{padding:12px 0 0}
+}
+@media (max-width:980px){
+  .appVersion{display:none}
+  .topTools{gap:6px}
+}
+@media (max-width:600px){
+  .mgRow{grid-template-columns:20px 36px 1fr;gap:8px}
+  .mgStatusSlot,.mgActs{grid-column:2 / -1;justify-self:start}
 }
 
 /* App lock (v0.15.0): full-screen gate in the UI webview.
@@ -513,3 +521,48 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 @media (prefers-reduced-motion: reduce){
   #lockPin.shake{animation:none}
 }
+
+/* Sodium AI Agent drawer + settings (v0.17.0 Fase 1) */
+#agentBtn{position:relative}
+.agentStatusBar{display:flex;align-items:center;gap:8px;padding:8px 16px;border-bottom:1px solid var(--border);font-size:12px;color:var(--muted);flex:none}
+.agentDot{width:8px;height:8px;border-radius:50%;background:var(--faint);flex:none}
+.agentDot.on{background:#30a46c}
+.agentDot.busy{background:var(--accent)}
+.agentAbortBtn{margin-left:auto;padding:4px 10px;font-size:11.5px}
+.agentChatList{display:flex;flex-direction:column;gap:10px;padding:14px 16px}
+.agentBubble{max-width:88%;padding:9px 12px;border-radius:12px;font-size:13px;line-height:1.45;word-break:break-word;white-space:pre-wrap}
+.agentBubble.user{align-self:flex-end;background:var(--accent-dim);border:1px solid rgba(245,197,24,.28);color:var(--text)}
+.agentBubble.agent{align-self:flex-start;background:var(--raised);border:1px solid var(--border);color:var(--text)}
+.agentMeta{font-size:10.5px;color:var(--faint);margin-top:4px;display:flex;gap:6px;align-items:center}
+.agentInputBar{display:flex;gap:8px;padding:10px 14px 14px;border-top:1px solid var(--border);background:var(--panel);flex:none;align-items:center}
+.agentInputBar input{flex:1;min-width:0;padding:9px 11px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg);color:var(--text);font:inherit;font-size:13px}
+.agentInputBar #agentSendBtn{padding:9px 14px;border-radius:8px;border:0;font-weight:600;cursor:pointer;flex:none}
+.agentAttachPill{display:flex;align-items:center;gap:8px;padding:6px 14px;background:var(--accent-dim);border-top:1px solid var(--border);font-size:12px;color:var(--accent);flex:none}
+.agentAttachPill span{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:600}
+.agentAttachPill button{background:none;border:0;color:var(--accent);cursor:pointer;font-size:13px;padding:2px 4px;flex:none}
+.agentFormRow{margin-top:10px}
+.agentField{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--muted)}
+.agentField input,.agentField select{flex:1;min-width:0;padding:8px 10px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg);color:var(--text);font:inherit;font-size:13px}
+.agentField button{padding:8px 12px;border-radius:8px;border:0;font-weight:600;cursor:pointer;flex:none}
+.agentField .setRow{flex-wrap:wrap}
+.agentSvcList{display:flex;flex-direction:column;gap:6px;margin-top:8px}
+.agentSvcRow{display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:10px;background:var(--raised);border:1px solid var(--border);font-size:13px;cursor:pointer}
+.agentSvcRow input{accent-color:var(--accent);flex:none}
+.agentSvcName{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:600}
+.agentSvcTag{font-size:11px;color:var(--muted);padding:2px 8px;border-radius:99px;border:1px solid var(--border-strong);flex:none}
+.agentConfirmCard{align-self:stretch;padding:12px;border-radius:12px;background:var(--panel);border:1px solid var(--accent);display:flex;flex-direction:column;gap:8px}
+.agentConfirmTitle{font-size:12.5px;font-weight:700;color:var(--accent)}
+.agentConfirmDesc{font-size:13px;color:var(--text);line-height:1.45;white-space:pre-wrap}
+.agentConfirmDetails{font-size:11.5px;color:var(--muted);white-space:pre-wrap}
+.agentConfirmBtns{display:flex;gap:8px;margin-top:2px}
+.agentConfirmBtns button{padding:7px 12px;border-radius:8px;border:0;font-weight:600;cursor:pointer;font-size:12px}
+.agentSkillForm{display:flex;flex-direction:column;gap:8px;margin-top:10px;padding:10px;border-radius:10px;background:var(--raised);border:1px solid var(--border)}
+.agentSkillForm input,.agentSkillForm textarea{padding:8px 10px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg);color:var(--text);font:inherit;font-size:12.5px;resize:vertical}
+.agentSkillDel{padding:4px 8px;border-radius:6px;border:0;background:transparent;color:var(--danger-text);font-size:11.5px;font-weight:600;cursor:pointer}
+.agentSkillDel:hover{background:var(--danger-dim)}
+.agentCodeWrap{margin:6px 0;border:1px solid var(--border-strong);border-radius:10px;background:var(--bg);overflow:hidden}
+.agentCodeHead{display:flex;align-items:center;justify-content:space-between;padding:4px 8px;background:var(--panel);border-bottom:1px solid var(--border);font-size:11px;color:var(--muted)}
+.agentCodeCopy{padding:3px 8px;border-radius:6px;border:1px solid var(--border-strong);background:var(--raised);color:var(--text);font:inherit;font-size:11px;font-weight:600;cursor:pointer}
+.agentCodeCopy:hover{background:var(--hover);border-color:var(--accent);color:var(--accent)}
+.agentCode{margin:0;padding:8px 10px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;line-height:1.45;white-space:pre-wrap;word-break:break-word;color:var(--text);user-select:text}
+

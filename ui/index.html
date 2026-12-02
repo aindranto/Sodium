@@ -16,6 +16,7 @@
   <header id="topbar">
     <div class="topLeft">
       <button id="reloadBtn" class="toolBtn" title="Muat ulang layanan aktif" aria-label="Muat ulang layanan aktif"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66"/><path d="M20 3v4h-4"/></svg></button>
+      <button id="printBtn" class="toolBtn" title="Cetak halaman aktif (Ctrl+P)" aria-label="Cetak halaman aktif"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg></button>
       <button id="notifBtn" class="toolBtn" title="Notifikasi" aria-label="Pengaturan notifikasi layanan aktif" aria-haspopup="menu" hidden></button>
       <button id="splitBtn" class="toolBtn" title="Tampilan split" aria-label="Aktifkan atau matikan tampilan split" aria-pressed="false" hidden><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M12 5v14"/></svg></button>
       <div id="activeName">Sodium</div>
@@ -31,6 +32,7 @@
       <button id="muteBtn" class="toolBtn" title="Mode Senyap" aria-label="Mode Senyap" aria-haspopup="menu"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg></button>
       <button id="inboxBtn" class="toolBtn" title="Notifikasi semua layanan" aria-label="Buka panel notifikasi semua layanan"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg><span id="inboxBadge" class="inboxBadge" hidden></span></button>
       <button id="dlBtn" class="toolBtn" title="Unduhan" aria-label="Buka panel unduhan"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11"/><path d="m6.5 10.5 5.5 5.5 5.5-5.5"/><path d="M4.5 20h15"/></svg><svg id="dlRing" class="dlRing" viewBox="0 0 36 36" width="30" height="30" hidden aria-hidden="true"><circle class="dlRingTrack" cx="18" cy="18" r="16"/><circle id="dlRingFill" class="dlRingFill" cx="18" cy="18" r="16"/></svg><span id="dlCount" class="inboxBadge" hidden></span></button>
+      <button id="agentBtn" class="toolBtn" title="Sodium AI Agent" aria-label="Buka panel AI Agent"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg><span id="agentDot" class="updateDot" hidden></span></button>
       <button id="updateBtn" class="toolBtn wide" title="Periksa update Sodium">Cek update<span id="updateDot" class="updateDot" hidden></span></button>
       <span id="appVersion" class="appVersion"></span>
     </div>
@@ -38,6 +40,7 @@
   <div id="linkBar" hidden>
     <span id="linkUrlText"></span>
     <div class="linkBtns">
+      <button id="linkPrint">Cetak</button>
       <button id="linkCopy">Salin link</button>
       <button id="linkExternal">Buka di browser</button>
       <button id="linkClose" title="Tutup popup" aria-label="Tutup popup">✕</button>
@@ -155,6 +158,7 @@
         <button type="button" class="setNavItem" role="tab" id="setTab-tampilan" data-section="tampilan" aria-controls="secTampilan" aria-selected="false" tabindex="-1"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>Tampilan</button>
         <button type="button" class="setNavItem" role="tab" id="setTab-adblock" data-section="adblock" aria-controls="secAdblock" aria-selected="false" tabindex="-1"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>Adblock</button>
         <button type="button" class="setNavItem" role="tab" id="setTab-data" data-section="data" aria-controls="secData" aria-selected="false" tabindex="-1"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>Data &amp; Tentang</button>
+        <button type="button" class="setNavItem" role="tab" id="setTab-agent" data-section="agent" aria-controls="secAgent" aria-selected="false" tabindex="-1"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>Agent</button>
       </div>
       <div class="settingsContent">
         <section id="secLayanan" class="setSection" data-section="layanan" role="tabpanel" aria-labelledby="setTab-layanan" hidden>
@@ -318,6 +322,13 @@
             <div class="setGroup">
               <div class="setLabel">Pembaruan</div>
               <p class="setHelp">Periksa apakah ada versi Sodium yang lebih baru. Tombol "Cek update" di bar atas melakukan hal yang sama.</p>
+              <label class="mgSetItem"><span>Sumber pembaruan</span>
+                <select id="updateSourceSel" aria-label="Sumber pembaruan">
+                  <option value="fork">Fork — Thecaracter (AI Agent)</option>
+                  <option value="upstream">Pusat — aindranto (standar)</option>
+                </select>
+              </label>
+              <p class="setHelp">Fork adalah build ini: tetap mendapat pembaruan berisi AI Agent. Pusat adalah Sodium standar tanpa AI — memasangnya akan mengganti build ini dengan versi standar.</p>
               <div class="setBtnRow">
                 <button id="settingsUpdateBtn" class="btnGhost">Cek pembaruan</button>
               </div>
@@ -331,6 +342,99 @@
               </div>
             </div>
             <p class="setHelp">Sodium adalah aplikasi independen. WhatsApp, YouTube, dan nama serta logo layanan lain adalah merek dagang pemiliknya masing-masing dan tidak berafiliasi dengan Sodium.</p>
+          </div>
+        </section>
+        <section id="secAgent" class="setSection" data-section="agent" role="tabpanel" aria-labelledby="setTab-agent" hidden>
+          <h3>Sodium AI Agent</h3>
+          <div class="setScroll">
+            <div class="setGroup">
+              <label class="mgToggle adblockToggleRow">
+                <input type="checkbox" id="agentEnabledToggle"/>
+                <span>Aktifkan Sodium Agent</span>
+              </label>
+              <p class="setHelp">Terima perintah lewat panel Agent di aplikasi dan dari bot Telegram. Hanya menerima pesan dari Chat ID Anda sendiri.</p>
+            </div>
+            <div class="setGroup">
+              <div class="setLabel">Telegram Bot</div>
+              <p class="setHelp">Buat bot di <strong>@BotFather</strong> di Telegram, tempel token-nya di sini, lalu klik Ambil otomatis dan kirim <code>/start</code> ke bot Anda.</p>
+              <div class="agentFormRow">
+                <label class="agentField">Bot Token
+                  <div class="setRow">
+                    <input id="agentTgToken" type="password" autocomplete="off" spellcheck="false" placeholder="123456:ABC-DEF…"/>
+                    <button id="agentTgTokenShow" type="button" class="btnGhost">Lihat</button>
+                  </div>
+                </label>
+                <p id="agentTgTokenCheck" class="setHelp" style="margin:4px 0 0">Tempel token dari @BotFather — Sodium otomatis cek koneksinya.</p>
+              </div>
+              <div class="agentFormRow">
+                <label class="agentField">Chat ID (ID Telegram kamu sendiri)
+                  <div class="setRow">
+                    <input id="agentTgChatId" type="text" inputmode="numeric" spellcheck="false" placeholder="mis. 123456789"/>
+                    <button id="agentTgDetectBtn" type="button" class="btnGhost">Ambil otomatis</button>
+                  </div>
+                </label>
+                <p class="setHelp" style="margin:4px 0 0">Supaya bot hanya nurut perintah dari akun Telegram kamu saja (orang lain diabaikan).</p>
+              </div>
+              <div class="setBtnRow" style="margin-top:10px">
+                <button id="agentTgTestBtn" type="button" class="btnGhost">Tes kirim pesan</button>
+                <span id="agentTgStatus" class="setHelp" style="margin:0;align-self:center">Belum diuji</span>
+              </div>
+            </div>
+            <div class="setGroup">
+              <div class="setLabel">Model AI (9router / OpenAI-compatible)</div>
+              <div class="agentFormRow">
+                <label class="agentField">API Base URL
+                  <input id="agentApiBase" type="url" spellcheck="false" placeholder="https://api.9router.com/v1"/>
+                </label>
+              </div>
+              <div class="agentFormRow">
+                <label class="agentField">API Key
+                  <div class="setRow">
+                    <input id="agentApiKey" type="password" autocomplete="off" spellcheck="false" placeholder="sk-…"/>
+                    <button id="agentApiKeyShow" type="button" class="btnGhost">Lihat</button>
+                  </div>
+                </label>
+              </div>
+              <div class="agentFormRow">
+                <label class="agentField">Model
+                  <div class="setRow">
+                    <select id="agentModelSel"></select>
+                    <button id="agentModelRefreshBtn" type="button" class="btnGhost">Muat model</button>
+                  </div>
+                </label>
+              </div>
+              <p id="agentModelStatus" class="setHelp">Klik "Muat model" untuk menarik daftar model dari provider.</p>
+            </div>
+            <div class="setGroup">
+              <div class="setLabel">Layanan yang bisa diakses Agent</div>
+              <p class="setHelp">Agent hanya dapat membaca dan bertindak pada layanan yang dicentang.</p>
+              <div id="agentServicesList" class="agentSvcList"></div>
+            </div>
+            <div class="setGroup">
+              <div class="setLabel">Skill &amp; File (SOP / Template)</div>
+              <p class="setHelp">Tambahkan file instruksi (mis. <code>shopee-create-resi.md</code>) atau data (.txt, .csv, .json) agar Agent tahu langkah kerja toko Anda.</p>
+              <div class="setBtnRow">
+                <button id="agentAddFileBtn" type="button" class="btnGhost">+ Tambah file</button>
+                <button id="agentNewSkillBtn" type="button" class="btnGhost">+ Buat skill baru</button>
+              </div>
+              <div id="agentSkillForm" class="agentSkillForm" hidden>
+                <input id="agentSkillName" type="text" placeholder="Nama skill (mis. create-resi.md)" spellcheck="false"/>
+                <textarea id="agentSkillContent" rows="4" placeholder="Tulis langkah SOP untuk Agent di sini…"></textarea>
+                <div class="setBtnRow">
+                  <button id="agentSkillSaveBtn" type="button" class="btnPrimary">Simpan skill</button>
+                  <button id="agentSkillCancelBtn" type="button" class="btnGhost">Batal</button>
+                </div>
+              </div>
+              <div id="agentSkillsList" class="agentSvcList"></div>
+            </div>
+            <div class="setGroup">
+              <div class="setLabel">Polling Otomatis</div>
+              <label class="mgToggle adblockToggleRow">
+                <input type="checkbox" id="agentPollToggle"/>
+                <span>Cek pesanan baru setiap 10 menit</span>
+              </label>
+              <p id="agentPollStatus" class="setHelp">Berjalan otomatis untuk layanan Shopee/Tokopedia yang sedang hidup dan dicentang.</p>
+            </div>
           </div>
         </section>
       </div>
@@ -364,6 +468,35 @@
       </div>
     </div>
     <div id="inboxList" class="drawerList"></div>
+  </div>
+
+  <div id="agentPanel" class="drawer" hidden>
+    <div class="drawerHead">
+      <h2>Agent</h2>
+      <button id="agentMenuBtn" class="toolBtn" title="Opsi agent" aria-label="Opsi agent" aria-haspopup="menu" aria-expanded="false"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg></button>
+      <button id="agentClose" class="toolBtn" title="Tutup panel" aria-label="Tutup panel agent"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+      <div id="agentMenu" class="popMenu" hidden role="menu" aria-label="Opsi agent">
+        <button id="agentOpenSkills" class="popItem" role="menuitem">Skill &amp; File…</button>
+        <button id="agentOpenSettings" class="popItem" role="menuitem">Pengaturan Agent…</button>
+        <button id="agentClearBtn" class="popItem" role="menuitem">Bersihkan riwayat</button>
+      </div>
+    </div>
+    <div class="agentStatusBar">
+      <span id="agentStatusDot" class="agentDot"></span>
+      <span id="agentStatusText">Menunggu perintah</span>
+      <button id="agentAbortBtn" type="button" class="btnGhost agentAbortBtn" hidden>Hentikan</button>
+    </div>
+    <div id="agentList" class="drawerList agentChatList"></div>
+    <div id="agentAttachPill" class="agentAttachPill" hidden>
+      <span id="agentAttachName"></span>
+      <button id="agentAttachClear" type="button" title="Hapus lampiran" aria-label="Hapus lampiran">✕</button>
+    </div>
+    <form id="agentForm" class="agentInputBar">
+      <input id="agentFileInput" type="file" accept=".xlsx,.csv,.tsv,.txt,.json,.md" hidden/>
+      <button id="agentAttachBtn" type="button" class="toolBtn" title="Lampirkan Excel / CSV / teks" aria-label="Lampirkan file untuk dianalisis"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></button>
+      <input id="agentInput" type="text" autocomplete="off" placeholder="Ketik perintah atau lampirkan Excel…"/>
+      <button id="agentSendBtn" type="submit" class="btnPrimary">Kirim</button>
+    </form>
   </div>
 
   <div id="updatePanel" class="picker" hidden>
