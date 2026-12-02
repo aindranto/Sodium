@@ -2494,7 +2494,16 @@ fn open_external(url: String) -> Result<(), String> {
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return Err("only http/https links can be opened externally".into());
     }
-    std::process::Command::new("explorer")
+    // Porting Fase 0: the opener differs per OS — Explorer on
+    // Windows, `open` on macOS, `xdg-open` on Linux/other Unix.
+    // The URL still goes as a single argument (no shell).
+    #[cfg(target_os = "windows")]
+    let opener = "explorer";
+    #[cfg(target_os = "macos")]
+    let opener = "open";
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let opener = "xdg-open";
+    std::process::Command::new(opener)
         .arg(parsed.as_str())
         .spawn()
         .map_err(|e| e.to_string())?;
@@ -3005,14 +3014,41 @@ fn reload_service(app: tauri::AppHandle, state: State<'_, AppState>) {
     }
 }
 
-/// Show a downloaded file selected in Explorer.
+/// Show a downloaded file selected in the file manager
+/// (Explorer on Windows, Finder on macOS). On Linux there is
+/// no portable "select this file" verb, so the containing
+/// folder is opened with `xdg-open` instead (Fase 0).
 #[tauri::command]
 fn reveal_file(path: String) -> Result<(), String> {
-    std::process::Command::new("explorer")
-        .arg(format!("/select,\"{path}\""))
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(format!("/select,\"{path}\""))
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let target = std::path::Path::new(&path)
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| std::path::PathBuf::from(&path));
+        std::process::Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
 }
 
 /// Open a downloaded file with its default application
@@ -3051,9 +3087,24 @@ fn open_file(path: String) -> Result<(), String> {
         }
         Ok(())
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
-        Err("windows only".into())
+        // `open` hands the file to its default application,
+        // the macOS counterpart of the ShellExecuteW "open"
+        // verb above (Fase 0).
+        std::process::Command::new("open")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 }
 
