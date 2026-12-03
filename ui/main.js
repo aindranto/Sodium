@@ -67,6 +67,63 @@ const store = {
   saveDisabled(set) { localStorage.setItem("sodium.disabled", JSON.stringify([...set])); scheduleConfigSave(); },
 };
 
+// Service ids (v0.16.6). An id names the webview (service-<id>),
+// the profile folder (profiles/<id>) and every per-service policy
+// key, so two services sharing one id corrupt each other: rename
+// and delete hit the wrong twin, and both fight over one profile.
+// Ids used to be derived from the display name or a timestamp,
+// which could collide (rename "WhatsApp 2" away, add WhatsApp
+// again, and the new service reused "whatsapp-2"). New ids are
+// minted here instead: a readable stem plus a random suffix,
+// checked against every id already in use.
+const ID_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz";
+function randSuffix6() {
+  const bytes = new Uint8Array(6);
+  crypto.getRandomValues(bytes);
+  let out = "";
+  for (const b of bytes) out += ID_ALPHABET[b % 36];
+  return out;
+}
+// A safe id stem from arbitrary text: lowercase [a-z0-9-], no
+// leading/trailing dash, at most 48 chars, never empty.
+function slugPrefix(raw) {
+  let s = String(raw == null ? "" : raw).toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  if (s.length > 48) s = s.slice(0, 48).replace(/-+$/g, "");
+  return s || "layanan";
+}
+// stem already carries its trailing separator ("whatsapp-",
+// "whatsapp-d"); taken is the Set of ids that must not be reused.
+// The result always satisfies Rust's valid_id ([a-z0-9-], <= 64).
+function mintServiceId(stem, taken) {
+  let candidate = stem + randSuffix6();
+  for (let i = 0; i < 100 && (taken.has(candidate) || candidate.length > 64); i++) {
+    candidate = stem + randSuffix6();
+  }
+  return candidate;
+}
+// Heal a list that already contains duplicate ids (an old config,
+// an imported file): the FIRST occurrence keeps its id — and with
+// it the profile folder and every keyed setting — while each later
+// twin is minted a fresh id and therefore starts with an empty
+// profile folder. Mutates the list; returns how many were healed.
+// Silent by design: a duplicate was already broken, and no healthy
+// data is lost.
+function healDuplicateIds(list) {
+  const taken = new Set(list.map(s => s.id));
+  const seen = new Set();
+  let healed = 0;
+  for (const s of list) {
+    if (!seen.has(s.id)) { seen.add(s.id); continue; }
+    const nid = mintServiceId(slugPrefix(s.id) + "-", taken);
+    s.id = nid;
+    taken.add(nid);
+    seen.add(nid);
+    healed++;
+  }
+  return healed;
+}
+
 // Durable mirror of the local settings in config.json on the Rust
 // side: localStorage is the working copy, but it dies with the
 // webview profile data; config.json survives that. Saves are
@@ -91,6 +148,7 @@ function scheduleConfigSave() {
 }
 
 let services = store.load();
+if (healDuplicateIds(services) > 0) store.save(services);
 // Unread counts per service id, reported by Rust from page titles
 // ("(3) WhatsApp"). Only alive webviews report; Rust sends 0 when a
 // webview is closed or evicted, so a badge never shows a stale count.
@@ -1167,15 +1225,18 @@ function instanceCount(cat) {
 
 // Add one instance of a catalog service. The first keeps the catalog
 // id and name; further instances (another account) get the smallest
-// free number: "WhatsApp 2", "WhatsApp 3", ... Each instance is its
-// own service with its own empty profile folder, so logins never mix.
+// free number in the NAME: "WhatsApp 2", "WhatsApp 3", ... The id of
+// a further instance is minted random (v0.16.6): numbering it from
+// the name let a renamed-away "WhatsApp 2" hand its id to the next
+// add, producing a duplicate. Each instance is its own service with
+// its own empty profile folder, so logins never mix.
 function addCatalogService(cat) {
   let id = cat.id;
   let name = cat.name;
   if (instanceCount(cat) > 0) {
     let n = 2;
     while (services.some(s => s.name === cat.name + " " + n)) n++;
-    id = cat.id + "-" + n;
+    id = mintServiceId(cat.id + "-", new Set(services.map(s => s.id)));
     name = cat.name + " " + n;
   }
   const svc = { id, name, url: cat.url, icon: cat.name.slice(0, 2), color: cat.color, iconColor: "#ffffff" };
@@ -1335,7 +1396,7 @@ el("customAdd").addEventListener("click", async () => {
   if (!url) { cerr.textContent = "URL layanan wajib diisi."; cerr.hidden = false; el("cUrl").focus(); return; }
   cerr.hidden = true;
   if (!/^https?:\/\//i.test(url)) url = "https://" + url;
-  const id = name.toLowerCase().replace(/[^a-z0-9]+/g, "-") + "-" + Date.now().toString(36);
+  const id = mintServiceId(slugPrefix(name) + "-", new Set(services.map(s => s.id)));
   const svc = { id, name, url, icon: name.slice(0, 2) };
   if (customGlyph) svc.glyph = customGlyph;
   if (customImg) svc.img = customImg;
@@ -1443,7 +1504,7 @@ function duplicateService(srcSvc) {
   const base = srcSvc.name.replace(/\s+\d+$/, "");
   let n = 2;
   while (services.some(s => s.name === base + " " + n)) n++;
-  const copy = { ...srcSvc, id: srcSvc.id + "-d" + Date.now().toString(36), name: base + " " + n };
+  const copy = { ...srcSvc, id: mintServiceId(srcSvc.id.slice(0, 55) + "-d", new Set(services.map(s => s.id))), name: base + " " + n };
   // The copy is a fresh service: it has not been asked about
   // permissions yet, so the first-open dialog appears for it too
   // (its inherited notif/media values become the dialog's initial
@@ -4638,6 +4699,11 @@ function validateImport(snap) {
     if (s.color !== undefined && !hex.test(String(s.color))) s.color = "#262a33";
     if (s.iconColor !== undefined && !hex.test(String(s.iconColor))) s.iconColor = "#ffffff";
   }
+  // Duplicate ids inside the file are healed, not rejected
+  // (v0.16.6) — the same coercive style as the colour fields
+  // above: the first occurrence keeps its id, later twins are
+  // minted fresh ones before the list is stored.
+  healDuplicateIds(list);
   // The sanitised list is what applyImport will store.
   snap.data["sodium.services"] = JSON.stringify(list);
   // sodium.maxAlive must be one of the values the settings
@@ -4727,6 +4793,7 @@ async function applyImport(snap) {
 
   // Reload the in-memory state, mirroring applyConfigFromRust().
   services = store.load();
+  if (healDuplicateIds(services) > 0) store.save(services);
   pinned = store.pinned();
   disabled = store.disabled();
   loadGroups();
@@ -4992,6 +5059,7 @@ async function applyConfigFromRust() {
     localStorage.setItem("sodium.cfgRev", String(cfgRev));
     applyingConfig = false;
     services = store.load();
+    if (healDuplicateIds(services) > 0) store.save(services);
     pinned = store.pinned();
     disabled = store.disabled();
     loadGroups();
