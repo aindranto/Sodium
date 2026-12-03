@@ -2230,6 +2230,22 @@ async fn switch_service(
     Ok(())
 }
 
+/// Hand OS keyboard focus back to the active service webview
+/// (v0.16.7). The UI calls this when the quick switcher is
+/// dismissed without a choice (Escape / outside click): while
+/// the palette is up the UI webview holds the focus, and DOM
+/// focus alone cannot hand it across native webview controls.
+/// No active service (welcome screen) is a successful no-op.
+#[tauri::command]
+fn focus_active_service(app: tauri::AppHandle, state: State<'_, AppState>) {
+    let label = state.active.lock().unwrap().clone();
+    if let Some(label) = label {
+        if let Some(wv) = app.get_webview(&label) {
+            let _ = wv.set_focus();
+        }
+    }
+}
+
 /// Destroy least-recently-used non-pinned webviews while more of
 /// them are alive than the user's "Hidup bareng" limit. Called after
 /// every switch and immediately when the limit itself changes, so
@@ -3835,12 +3851,27 @@ pub fn run() {
                     use tauri_plugin_global_shortcut::{Code, Modifiers, ShortcutState};
                     if event.state() == ShortcutState::Pressed {
                         if shortcut.key == Code::Space && shortcut.mods == Modifiers::ALT {
+                            // Focus the UI webview first (v0.16.7): the
+                            // event alone only reaches the page — while
+                            // the user sits inside a service webview,
+                            // that control holds the OS keyboard focus,
+                            // so keystrokes would keep landing in the
+                            // service page instead of the palette.
+                            if let Some(wv) = app.get_webview(UI_LABEL) {
+                                let _ = wv.set_focus();
+                            }
                             let _ = app.emit_to(UI_LABEL, "quick-switch", ());
                         } else if shortcut.key == Code::Comma && shortcut.mods == Modifiers::CONTROL {
+                            if let Some(wv) = app.get_webview(UI_LABEL) {
+                                let _ = wv.set_focus();
+                            }
                             let _ = app.emit_to(UI_LABEL, "shortcut-settings", ());
                         } else if shortcut.key == Code::KeyL
                             && shortcut.mods == (Modifiers::ALT | Modifiers::SHIFT)
                         {
+                            if let Some(wv) = app.get_webview(UI_LABEL) {
+                                let _ = wv.set_focus();
+                            }
                             let _ = app.emit_to(UI_LABEL, "lock-app", ());
                         } else if let Some(idx) = shortcut_index(shortcut.key) {
                             let _ = app.emit_to(UI_LABEL, "shortcut-switch", idx);
@@ -3943,6 +3974,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             switch_service,
+            focus_active_service,
             start_service_hidden,
             set_services_visible,
             set_drawer_open,

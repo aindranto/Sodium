@@ -825,6 +825,24 @@ async function closePanels() {
   if (lastFocus && document.contains(lastFocus)) lastFocus.focus();
 }
 
+// Dismissing the quick switcher WITHOUT choosing (Escape /
+// outside click) hands keyboard focus back to the active
+// service webview (v0.16.7): while the palette is up, the UI
+// webview holds the OS focus, and focus() inside this page
+// cannot move it across native webview controls — Rust has
+// to set_focus the service again, the mirror image of the
+// global-shortcut handler focusing the UI on the way in.
+// Choosing a row never lands here: activateQuick and the
+// quick actions close the palette themselves, and the switch
+// they run focuses the target service. If another panel took
+// over during the exit beat, focus stays where it is.
+async function dismissQuickSwitch() {
+  await closePanels();
+  if (allPanels.every(p => p.hidden)) {
+    invoke("focus_active_service").catch(() => {});
+  }
+}
+
 // Clicking outside an open panel (welcome area, top bar) closes it.
 // Sidebar clicks are excluded: they run their own open/switch logic.
 // Two implicit-dismiss guards: a dirty edit draft asks before it is
@@ -858,6 +876,7 @@ document.addEventListener("click", (e) => {
   if (path.some(n => n && n.id === "sidebar")) return;
   if (open === confirmPanel && confirmReturnTo) { cancelConfirm(); return; }
   if (open === editPanel && editIsDirty()) { confirmDiscardEdit(); return; }
+  if (open === quickPanel) { dismissQuickSwitch(); return; }
   closePanels();
 });
 
@@ -4880,6 +4899,7 @@ window.addEventListener("keydown", async (e) => {
       // edit dialog; Escape on a dirty edit draft asks first.
       if (open === confirmPanel && confirmReturnTo) { await cancelConfirm(); return; }
       if (open === editPanel && editIsDirty()) { confirmDiscardEdit(); return; }
+      if (open === quickPanel) { await dismissQuickSwitch(); return; }
       await closePanels();
       return;
     }
