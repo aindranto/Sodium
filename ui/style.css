@@ -12,6 +12,14 @@
   --ease-in-out:cubic-bezier(0.77,0,0.175,1);
   --svc:48px; --svc-sm:28px}
 *{box-sizing:border-box}
+/* Text selection is off across the app UI (5 Des 2026): Sodium is a
+   desktop app, not a web page, so labels, buttons and panel text must
+   not highlight or drag like browser content. Editable controls are
+   re-enabled below; the #manageList.dragging rule further down stays
+   as-is (now redundant, kept for clarity). */
+body{-webkit-user-select:none;user-select:none}
+input,textarea,select,[contenteditable]{-webkit-user-select:text;user-select:text}
+img,.svcImg{-webkit-user-drag:none}
 body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--text);overflow:hidden}
 #sidebar{position:fixed;left:0;top:0;bottom:0;width:76px;background:var(--chrome);display:flex;flex-direction:column;align-items:center;padding:10px 0;gap:8px;z-index:10}
 #activePill{position:absolute;left:3px;top:0;width:4px;height:24px;border-radius:2px;background:var(--accent);transition:transform .18s var(--ease-in-out),opacity .15s ease;z-index:11;pointer-events:none}
