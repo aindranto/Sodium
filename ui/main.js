@@ -128,7 +128,16 @@ function healDuplicateIds(list) {
 // side: localStorage is the working copy, but it dies with the
 // webview profile data; config.json survives that. Saves are
 // debounced and revisioned; at startup a newer config.json wins.
-const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.showNames", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.ytAdblockScript", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.mute", "sodium.lockAuto"];
+// M1 (5 Des 2026, audit 3 Des 2026): "sodium.ytAdblockScript" is
+// deliberately NOT a CFG_KEYS entry. The script is code injected
+// into YouTube webviews, so it must never ride config import,
+// export, or the config.json mirror — a crafted config file could
+// otherwise overwrite it silently. The script lives only in
+// localStorage and is updated solely from the repo by
+// checkYtAdblock(); the on/off switch (sodium.ytAdblock) and its
+// version metadata (sodium.ytAdblockInfo, no script content) stay
+// in CFG_KEYS as ordinary settings.
+const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.showNames", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.mute", "sodium.lockAuto"];
 let cfgRev = parseInt(localStorage.getItem("sodium.cfgRev") || "0", 10) || 0;
 let cfgTimer = null;
 let applyingConfig = false;
@@ -3994,8 +4003,9 @@ el("updateInstall").addEventListener("click", async () => {
 // (adblock/youtube.js) and injected by Rust into YouTube service
 // webviews at creation time. It updates independently of app
 // releases: this UI periodically downloads the newest script from
-// the repo, stores it (localStorage, mirrored to config.json) and
-// hands it to Rust via set_adblock_script. The copy bundled with
+// the repo, stores it in localStorage only (M1, 5 Des 2026: never
+// mirrored to config.json, imported, or exported) and hands it to
+// Rust via set_adblock_script. The copy bundled with
 // the app is the fallback until a download succeeds. The on/off
 // switch is global for every youtube.com service.
 const ADBLOCK_BUNDLED_VERSION = "1.0.0";
@@ -4723,6 +4733,11 @@ function validateImport(snap) {
   // above: the first occurrence keeps its id, later twins are
   // minted fresh ones before the list is stored.
   healDuplicateIds(list);
+  // M1 (5 Des 2026): drop any adblock script the file carries.
+  // The script key is not in CFG_KEYS, so applyImport would
+  // ignore it — but strip it here too, so no later code path
+  // can ever pick it up from the snapshot.
+  delete snap.data["sodium.ytAdblockScript"];
   // The sanitised list is what applyImport will store.
   snap.data["sodium.services"] = JSON.stringify(list);
   // sodium.maxAlive must be one of the values the settings
