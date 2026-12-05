@@ -551,6 +551,15 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .setCard .setRow{justify-content:space-between}
 .statusPill{align-self:flex-start;font-size:12px;font-weight:600;padding:3px 10px;border-radius:99px;background:var(--raised);border:1px solid var(--border-strong);color:var(--muted)}
 .pinFormBox{background:var(--raised);border:1px solid var(--border-strong);border-radius:10px;padding:12px}
+/* v0.16.14: saklar ala mockup di panel Pengaturan (koreksi K1, 6 Des:
+   Agung suka saklar Gemini). Checkbox native dipertahankan di balik
+   visual saklar, jadi wiring .checked di main.js tidak berubah. */
+.setSection .mgSetItem input[type="checkbox"]{position:absolute;width:1px;height:1px;opacity:0;margin:0}
+.setSection .switchVisual{position:relative;width:40px;height:22px;flex:none;border-radius:99px;border:1px solid var(--border-strong);background:var(--raised);transition:background 160ms var(--ease-out),border-color 160ms var(--ease-out)}
+.setSection .switchVisual::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:var(--muted);transition:transform 160ms var(--ease-out),background 160ms var(--ease-out)}
+.setSection .mgSetItem input[type="checkbox"]:checked ~ .switchVisual{background:var(--accent);border-color:var(--accent)}
+.setSection .mgSetItem input[type="checkbox"]:checked ~ .switchVisual::after{transform:translateX(18px);background:var(--on-accent)}
+.setSection .mgSetItem input[type="checkbox"]:focus-visible ~ .switchVisual{outline:2px solid var(--accent);outline-offset:2px}
 .setSection .mgSetItem{font-size:13px}
 .setSection .manageList{margin-bottom:2px}
 .comingSoon{border:1px solid var(--border);border-radius:12px;padding:12px 14px}

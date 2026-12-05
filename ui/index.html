@@ -220,7 +220,7 @@
                 <button id="muteStopBtn" class="btnGhost" hidden>Akhiri sekarang</button>
               </div>
               <div class="muteSched">
-                <label class="mgSetItem"><span>Jadwal Tenang</span><input type="checkbox" id="muteSchedOn"/></label>
+                <label class="mgSetItem"><span>Jadwal Tenang</span><input type="checkbox" id="muteSchedOn"/><span class="switchVisual" aria-hidden="true"></span></label>
                 <div class="setRow muteRow">
                   <input type="time" id="muteSchedStart" aria-label="Jam mulai Jadwal Tenang"/>
                   <span class="muteTimeSep">–</span>
@@ -253,7 +253,7 @@
             <div class="setGroup" data-group="kunci" data-open="false" id="lockGroup">
               <button type="button" class="setLabel setGroupHead" aria-expanded="false" aria-controls="sgBody-kunci"><span class="setGroupChev" aria-hidden="true"></span>Kunci Aplikasi</button>
               <div class="setGroupBody" id="sgBody-kunci"><div class="setGroupInner">
-              <label class="mgSetItem"><span>Kunci aplikasi dengan PIN</span><input type="checkbox" id="lockOnToggle"/></label>
+              <label class="mgSetItem"><span>Kunci aplikasi dengan PIN</span><input type="checkbox" id="lockOnToggle"/><span class="switchVisual" aria-hidden="true"></span></label>
               <div id="lockControls" hidden>
                 <div class="setRow lockBtnRow">
                   <button id="lockChangeBtn" class="btnGhost">Ubah PIN</button>
@@ -275,7 +275,7 @@
                     <option value="idle">Setelah tidak aktif</option>
                   </select>
                 </label>
-                <label class="mgSetItem"><span>Buka dengan Windows Hello</span><input type="checkbox" id="lockHelloToggle"/></label>
+                <label class="mgSetItem"><span>Buka dengan Windows Hello</span><input type="checkbox" id="lockHelloToggle"/><span class="switchVisual" aria-hidden="true"></span></label>
                 <p class="setHelp" id="lockHelloNote" hidden></p>
                 <p class="setHelp">Lupa PIN? Bila Windows Hello aktif, buka kunci dengan Hello lalu atur PIN baru di sini. Bila tidak, satu-satunya jalan adalah mengatur ulang dari luar aplikasi: tutup Sodium, buka berkas <b>config.json</b> di folder data aplikasi (<b>%APPDATA%\id.sodium.desktop</b>), hapus kunci <b>sodium.lock</b>, lalu buka Sodium lagi — kunci menjadi nonaktif dan sesi login semua layanan tetap utuh, karena sesi tersimpan di folder profil masing-masing, bukan di berkas itu.</p>
               </div>
@@ -301,7 +301,7 @@
           <div class="setScroll">
             <div class="setCard">
             <div class="mgSettings">
-              <label class="mgSetItem"><span>Tampilkan nama di ikon sidebar</span><input type="checkbox" id="showNamesToggle"/></label>
+              <label class="mgSetItem"><span>Tampilkan nama di ikon sidebar</span><input type="checkbox" id="showNamesToggle"/><span class="switchVisual" aria-hidden="true"></span></label>
               <label class="mgSetItem"><span>Ukuran ikon</span>
                 <select id="iconSizeSel" aria-label="Ukuran ikon sidebar">
                   <option value="40">Kecil</option>
@@ -317,7 +317,7 @@
           <h3>Adblock</h3>
           <div class="setScroll">
             <div class="setCard">
-            <label class="mgSetItem adblockToggleRow"><input type="checkbox" id="adblockToggle"/><span>Adblock aktif untuk layanan YouTube</span></label>
+            <label class="mgSetItem adblockToggleRow"><input type="checkbox" id="adblockToggle"/><span>Adblock aktif untuk layanan YouTube</span><span class="switchVisual" aria-hidden="true"></span></label>
             <div class="setRow"><span>Versi skrip</span><strong id="adblockVersion">-</strong></div>
             <div class="setRow"><span>Terakhir dicek</span><strong id="adblockChecked">-</strong></div>
             <p class="muted">Tidak 100%: sebagian iklan datang dari domain yang sama dengan videonya. Perubahan berlaku untuk layanan YouTube yang dibuka setelah ini.</p>
