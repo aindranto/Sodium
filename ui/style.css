@@ -1,25 +1,35 @@
+/* Token roles (v0.16.8, A1 langkah 1): one role per token, no new
+   tokens. Surfaces climb one step per level — a control's hover is
+   one step up from its resting surface (transparent/panel → raised,
+   raised → hover). --pressed is the single press background for
+   ghost-style buttons (a step down, darker). --accent is the only
+   brand colour; everything else is neutral. */
 :root{color-scheme:dark;
+  /* surfaces: app background / window chrome (sidebar, topbar) /
+     container (panels, drawers) / container-high (cards, rows,
+     resting buttons) */
   --bg:#0e0f12; --chrome:#15171c; --panel:#17191f; --raised:#1f2127;
+  /* state layer: hover step / press background */
   --hover:#26282f; --pressed:#1a1c21;
+  /* outline: hairline / strong */
   --border:#22242a; --border-strong:#2c2e36;
+  /* on-surface text: primary / secondary / muted / faint */
   --text:#f2f3f5; --text-2:#c9cdd4; --muted:#9ba1ab; --faint:#6e727c;
+  /* accent (Sodium yellow): rest / hover / press / dim wash /
+     text on accent */
   --accent:#f5c518; --accent-hover:#ffd23d; --accent-press:#e0af14;
   --accent-dim:rgba(245,197,24,.12); --on-accent:#14161a;
+  /* danger: wash / wash hover / text; badge (unread, update dot) */
   --danger-bg:rgba(229,72,77,.14); --danger-bg-hover:rgba(229,72,77,.2);
   --danger-text:#f09399; --badge:#e5484d;
+  /* elevation */
   --shadow:0 12px 40px rgba(0,0,0,.5);
+  /* motion */
   --ease-out:cubic-bezier(0.23,1,0.32,1);
   --ease-in-out:cubic-bezier(0.77,0,0.175,1);
+  /* geometry: service tile / small tile */
   --svc:48px; --svc-sm:28px}
 *{box-sizing:border-box}
-/* Text selection is off across the app UI (5 Des 2026): Sodium is a
-   desktop app, not a web page, so labels, buttons and panel text must
-   not highlight or drag like browser content. Editable controls are
-   re-enabled below; the #manageList.dragging rule further down stays
-   as-is (now redundant, kept for clarity). */
-body{-webkit-user-select:none;user-select:none}
-input,textarea,select,[contenteditable]{-webkit-user-select:text;user-select:text}
-img,.svcImg{-webkit-user-drag:none}
 body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--text);overflow:hidden}
 #sidebar{position:fixed;left:0;top:0;bottom:0;width:76px;background:var(--chrome);display:flex;flex-direction:column;align-items:center;padding:10px 0;gap:8px;z-index:10}
 #activePill{position:absolute;left:3px;top:0;width:4px;height:24px;border-radius:2px;background:var(--accent);transition:transform .18s var(--ease-in-out),opacity .15s ease;z-index:11;pointer-events:none}
@@ -321,8 +331,16 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .swatch.sel{outline:2px solid var(--accent);outline-offset:2px}
 .colorRow{margin-top:12px;font-size:13px;color:var(--muted)}
 
-.svc,.tile,.toolBtn,.btnGhost,.btnPrimary,.btnDanger,.mgAct,.mgFormBtns button,.zoomCtl button,.linkBtns button,.compBtn,#addBtn,#settingsBtn,.swatch,.glyphBtn,.panel button,.pickerFoot button,.customRow button,.imgRow button{transition:background-color .12s ease,color .12s ease,border-color .12s ease,transform .12s ease}
-.svc:active,.tile:active,.toolBtn:active,.compBtn:active,#addBtn:active,#settingsBtn:active,.zoomCtl button:active,.linkBtns button:active,.panel button:active,.pickerFoot button:active,.mgAct:active,.mgFormBtns button:active,.customRow button:active{transform:scale(.98)}
+/* Press feedback (v0.16.8, A1 langkah 1): one pattern for every
+   pressable control — scale(.98) on :active, with the short transform
+   transition above. Controls that had a hover state but no press
+   feedback (.dlActBtn, .dlIconBtn, .popItem, .qRow, .glyphBtn,
+   .iconModes button, .permSeg button, .mgAddGroup, .setNavItem,
+   .inboxRow.clickable) now share it. Text links (.dlNameLink,
+   .lockLink), drag controls (.mgGrip, #splitDivider) and disabled
+   controls keep their existing behaviour by design. */
+.svc,.tile,.toolBtn,.btnGhost,.btnPrimary,.btnDanger,.mgAct,.mgFormBtns button,.zoomCtl button,.linkBtns button,.compBtn,#addBtn,#settingsBtn,.swatch,.glyphBtn,.panel button,.pickerFoot button,.customRow button,.imgRow button,.dlActBtn,.dlIconBtn,.popItem,.qRow,.iconModes button,.permSeg button,.mgAddGroup,.setNavItem,.inboxRow.clickable{transition:background-color .12s ease,color .12s ease,border-color .12s ease,transform .12s ease}
+.svc:active,.tile:active,.toolBtn:active,.compBtn:active,#addBtn:active,#settingsBtn:active,.zoomCtl button:active,.linkBtns button:active,.panel button:active,.pickerFoot button:active,.mgAct:active,.mgFormBtns button:active,.customRow button:active,.glyphBtn:active,.dlActBtn:active,.dlIconBtn:active,.popItem:active,.qRow:active,.iconModes button:active,.permSeg button:active,.mgAddGroup:active,.setNavItem:active,.inboxRow.clickable:active{transform:scale(.98)}
 /* Exit states (v0.8.6): closePanels() adds .closing for one short
    beat before [hidden] lands, so dismissal is faster than entry
    (110ms vs 160-180ms) instead of an instant vanish. These rules
