@@ -1,7 +1,7 @@
-/* Token roles (v0.16.8, A1 langkah 1): one role per token, no new
-   tokens. Surfaces climb one step per level — a control's hover is
-   one step up from its resting surface (transparent/panel → raised,
-   raised → hover). --pressed is the single press background for
+/* Token roles (v0.16.8, A1 langkah 1; v0.16.10 menambah --border-dash):
+   one role per token. Surfaces climb one step per level — a control's
+   hover is one step up from its resting surface (transparent/panel →
+   raised, raised → hover). --pressed is the single press background for
    ghost-style buttons (a step down, darker). --accent is the only
    brand colour; everything else is neutral. */
 :root{color-scheme:dark;
@@ -11,8 +11,9 @@
   --bg:#0e0f12; --chrome:#15171c; --panel:#17191f; --raised:#1f2127;
   /* state layer: hover step / press background */
   --hover:#26282f; --pressed:#1a1c21;
-  /* outline: hairline / strong */
-  --border:#22242a; --border-strong:#2c2e36;
+  /* outline: hairline / strong / dashed (tombol tambah layanan +
+     tombol tambah grup, dulu literal #3a3d46 di dua tempat) */
+  --border:#22242a; --border-strong:#2c2e36; --border-dash:#3a3d46;
   /* on-surface text: primary / secondary / muted / faint */
   --text:#f2f3f5; --text-2:#c9cdd4; --muted:#9ba1ab; --faint:#6e727c;
   /* accent (Sodium yellow): rest / hover / press / dim wash /
@@ -51,7 +52,7 @@ body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--
 .svcImg{width:100%;height:100%;object-fit:cover;display:block}
 .svc.disabled{filter:grayscale(1);opacity:.4}
 .svc.disabled:hover{background:var(--raised)}
-#addBtn{width:44px;height:44px;border-radius:14px;border:1px dashed #3a3d46;background:transparent;color:var(--muted);font-size:22px;cursor:pointer}
+#addBtn{width:44px;height:44px;border-radius:14px;border:1px dashed var(--border-dash);background:transparent;color:var(--muted);font-size:22px;cursor:pointer}
 #settingsBtn{width:44px;height:44px;border-radius:14px;border:1px solid var(--border-strong);background:var(--raised);color:var(--muted);cursor:pointer;display:flex;align-items:center;justify-content:center}
 #settingsBtn:hover{background:var(--hover);color:var(--text)}
 .svc{display:flex;flex-direction:column;align-items:center;justify-content:center}
@@ -306,6 +307,11 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .muteDays label{display:flex;align-items:center;gap:4px;font-size:12px;background:var(--raised);border:1px solid var(--border-strong);padding:4px 8px;border-radius:8px;cursor:pointer}
 .muteNote{font-size:12px;margin-top:12px}
 .imgRow{display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap}
+/* .imgRow button (v0.16.10): no generic :hover here on purpose — the
+   two real buttons carry .btnGhost/.btnDanger, whose own hover rules
+   already give feedback; a generic rule would outrank
+   .btnDanger:hover and kill its red wash. :active scale rides the
+   shared press rule below. */
 .imgRow button{padding:8px 12px;border-radius:8px;border:0;font-weight:600;cursor:pointer;font-size:12px}
 .iconPreview{width:40px;height:40px;border-radius:10px;object-fit:cover;border:1px solid var(--border-strong)}
 #cIconPreview{cursor:pointer}
@@ -336,6 +342,12 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .tileIcon .svgIcon,.tileIcon .txtIcon{width:auto;height:auto}
 .swatches{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
 .swatch{width:28px;height:28px;border-radius:8px;border:1px solid var(--border-strong);cursor:pointer;padding:0}
+/* .swatch feedback (v0.16.10): hover darkens the border, not the
+   background — the colour is set as an inline style by
+   paintSwatches(), which outranks any stylesheet :hover background,
+   so a background rule would be a no-op. :active scale rides the
+   shared press rule below. */
+.swatch:hover{border-color:var(--muted)}
 .swatch.sel{outline:2px solid var(--accent);outline-offset:2px}
 .colorRow{margin-top:12px;font-size:13px;color:var(--muted)}
 
@@ -346,9 +358,15 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
    .iconModes button, .permSeg button, .mgAddGroup, .setNavItem,
    .inboxRow.clickable) now share it. Text links (.dlNameLink,
    .lockLink), drag controls (.mgGrip, #splitDivider) and disabled
-   controls keep their existing behaviour by design. */
+   controls keep their existing behaviour by design.
+   Press background (v0.16.10, temuan tes Agung): the scale alone is
+   invisible on small square chrome controls (under 1px at 30–48px),
+   so the six sidebar/topbar controls below also darken to --pressed
+   on :active — the same pattern .btnGhost:active already uses.
+   Scale is kept; the background-color transition above covers it. */
 .svc,.tile,.toolBtn,.btnGhost,.btnPrimary,.btnDanger,.mgAct,.mgFormBtns button,.zoomCtl button,.linkBtns button,.compBtn,#addBtn,#settingsBtn,.swatch,.glyphBtn,.panel button,.pickerFoot button,.customRow button,.imgRow button,.dlActBtn,.dlIconBtn,.popItem,.qRow,.iconModes button,.permSeg button,.mgAddGroup,.setNavItem,.inboxRow.clickable{transition:background-color .12s ease,color .12s ease,border-color .12s ease,transform .12s ease}
-.svc:active,.tile:active,.toolBtn:active,.compBtn:active,#addBtn:active,#settingsBtn:active,.zoomCtl button:active,.linkBtns button:active,.panel button:active,.pickerFoot button:active,.mgAct:active,.mgFormBtns button:active,.customRow button:active,.glyphBtn:active,.dlActBtn:active,.dlIconBtn:active,.popItem:active,.qRow:active,.iconModes button:active,.permSeg button:active,.mgAddGroup:active,.setNavItem:active,.inboxRow.clickable:active{transform:scale(.98)}
+.svc:active,.tile:active,.toolBtn:active,.compBtn:active,#addBtn:active,#settingsBtn:active,.zoomCtl button:active,.linkBtns button:active,.panel button:active,.pickerFoot button:active,.mgAct:active,.mgFormBtns button:active,.customRow button:active,.glyphBtn:active,.dlActBtn:active,.dlIconBtn:active,.popItem:active,.qRow:active,.iconModes button:active,.permSeg button:active,.mgAddGroup:active,.setNavItem:active,.inboxRow.clickable:active,.swatch:active,.imgRow button:active{transform:scale(.98)}
+.svc:active,#addBtn:active,#settingsBtn:active,.toolBtn:active,.zoomCtl button:active,.linkBtns button:active{background:var(--pressed)}
 /* Exit states (v0.8.6): closePanels() adds .closing for one short
    beat before [hidden] lands, so dismissal is faster than entry
    (110ms vs 160-180ms) instead of an instant vanish. These rules
@@ -423,7 +441,7 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .mgGroupTag{font-size:10px;font-weight:600;padding:2px 8px;border-radius:99px;border:1px solid var(--border-strong);color:var(--faint);white-space:nowrap}
 .mgDropSlot{border:1.5px dashed var(--border-strong);border-radius:12px;min-height:56px;display:flex;align-items:center;justify-content:center;color:var(--faint);font-size:12px;padding:10px 12px;text-align:center}
 .mgDropSlot.dropTarget{border-color:var(--accent);color:var(--accent);background:var(--accent-dim)}
-.mgAddGroup{width:100%;padding:9px;border-radius:10px;border:1px dashed #3a3d46;background:transparent;color:var(--muted);font:inherit;font-size:13px;font-weight:600;cursor:pointer}
+.mgAddGroup{width:100%;padding:9px;border-radius:10px;border:1px dashed var(--border-dash);background:transparent;color:var(--muted);font:inherit;font-size:13px;font-weight:600;cursor:pointer}
 .mgAddGroup:hover{background:var(--raised);color:var(--text)}
 .popItem[aria-disabled="true"]{opacity:.45;cursor:default}
 .popItem[aria-disabled="true"]:hover{background:transparent}
