@@ -2039,6 +2039,7 @@ function paintSettings() {
   el("defaultZoomSel").value = String(dz);
   el("settingsVersion").textContent = appVer ? "Sodium v" + appVer : "Sodium";
   paintSettingsSection();
+  paintSetGroups();
 }
 
 function paintSettingsSection() {
@@ -2057,6 +2058,39 @@ for (const b of settingsPanel.querySelectorAll(".setNavItem")) {
   b.addEventListener("click", () => {
     settingsSectionName = b.dataset.section;
     paintSettingsSection();
+  });
+}
+// Collapsible settings groups (v0.16.11): folded state per group,
+// kept in its own localStorage key — NOT a CFG_KEYS entry, because
+// UI presentation state must never ride config import/export.
+// Default: every group open; a stored entry means folded.
+const SET_COLLAPSED_KEY = "sodium.setCollapsed";
+function readSetCollapsed() {
+  try {
+    const v = JSON.parse(localStorage.getItem(SET_COLLAPSED_KEY) || "{}");
+    return v && typeof v === "object" && !Array.isArray(v) ? v : {};
+  } catch { return {}; }
+}
+function paintSetGroups() {
+  const collapsed = readSetCollapsed();
+  for (const g of settingsPanel.querySelectorAll(".setGroup[data-group]")) {
+    const open = collapsed[g.dataset.group] !== true;
+    g.dataset.open = open ? "true" : "false";
+    const head = g.querySelector(".setGroupHead");
+    if (head) head.setAttribute("aria-expanded", open ? "true" : "false");
+  }
+}
+for (const head of settingsPanel.querySelectorAll(".setGroupHead")) {
+  head.addEventListener("click", () => {
+    const g = head.closest(".setGroup");
+    if (!g || !g.dataset.group) return;
+    const collapsed = readSetCollapsed();
+    const nowOpen = g.dataset.open !== "true";
+    g.dataset.open = nowOpen ? "true" : "false";
+    head.setAttribute("aria-expanded", nowOpen ? "true" : "false");
+    if (nowOpen) delete collapsed[g.dataset.group];
+    else collapsed[g.dataset.group] = true;
+    try { localStorage.setItem(SET_COLLAPSED_KEY, JSON.stringify(collapsed)); } catch {}
   });
 }
 // Tablist keyboard support: arrows move between sections and

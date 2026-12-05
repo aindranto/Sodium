@@ -521,6 +521,21 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .setScroll{overflow-y:auto;overscroll-behavior:contain;flex:1;min-height:0;padding-right:4px}
 .setGroup{margin-bottom:20px}
 .setLabel{font-size:13px;font-weight:600;margin-bottom:4px}
+/* Collapsible settings groups (v0.16.11, fix perapian UI): the group
+   title is a real button; its body folds with a grid-rows transition
+   (0fr = folded, 1fr = open). The chevron is a CSS border triangle
+   (no emoji): it points right when folded, down when open. */
+.setGroupHead{display:flex;align-items:center;gap:8px;width:100%;padding:2px 6px;margin:0 0 4px;border:0;border-radius:8px;background:transparent;color:var(--text);font-family:inherit;text-align:left;cursor:pointer}
+.setGroupHead:hover{background:var(--hover)}
+.setGroupHead:active{background:var(--pressed)}
+.setGroupChev{flex:none;width:0;height:0;border-top:5px solid transparent;border-bottom:5px solid transparent;border-left:6px solid var(--muted);transition:transform .18s ease}
+.setGroup[data-open="true"] .setGroupChev{transform:rotate(90deg)}
+.setGroupBody{display:grid;grid-template-rows:1fr;transition:grid-template-rows .18s var(--ease-out),visibility 0s}
+.setGroupInner{overflow:hidden;min-height:0}
+.setGroup[data-open="false"] .setGroupBody{grid-template-rows:0fr;visibility:hidden;transition:grid-template-rows .18s var(--ease-out),visibility 0s linear .18s}
+@media (prefers-reduced-motion: reduce){
+  .setGroupChev,.setGroupBody{transition:none}
+}
 .setHelp{font-size:12px;color:var(--muted);line-height:1.55;margin:4px 0 8px}
 .setRow{display:flex;align-items:center;gap:10px}
 .setBtnRow{display:flex;gap:8px;flex-wrap:wrap;margin-top:4px}
