@@ -11,6 +11,7 @@
     <div id="activePill" hidden></div>
     <nav id="services"></nav>
     <button id="addBtn" title="Tambah layanan" aria-label="Tambah layanan">+</button>
+    <button id="lockBtn" title="Kunci aplikasi" aria-label="Kunci aplikasi"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></button>
     <button id="settingsBtn" title="Pengaturan" aria-label="Pengaturan"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
   </aside>
   <header id="topbar">
@@ -167,10 +168,9 @@
         <section id="secUmum" class="setSection" data-section="umum" role="tabpanel" aria-labelledby="setTab-umum" hidden>
           <h3>Umum</h3>
           <div class="setScroll">
-            <div class="setGroup" data-group="hidup" data-open="true">
-              <button type="button" class="setLabel setGroupHead" aria-expanded="true" aria-controls="sgBody-hidup"><span class="setGroupChev" aria-hidden="true"></span>Hidup bareng</button>
+            <div class="setGroup" data-group="hidup" data-open="false">
+              <button type="button" class="setLabel setGroupHead" aria-expanded="false" aria-controls="sgBody-hidup"><span class="setGroupChev" aria-hidden="true"></span>Hidup bareng</button>
               <div class="setGroupBody" id="sgBody-hidup"><div class="setGroupInner">
-              <p class="setHelp">Berapa layanan non-pin yang boleh hidup bersamaan. 1 = paling ringan. ∞ = semua hidup (kayak Ferdium, RAM naik per layanan).</p>
               <label class="setRow">
                 <select id="maxAlive" aria-label="Jumlah layanan yang boleh hidup bersamaan">
                   <option value="1">1</option>
@@ -183,10 +183,10 @@
               <p class="setHelp">Menurunkan batas akan langsung menutup layanan yang melebihi batas — termasuk yang sedang memutar audio atau punya draf pesan yang belum terkirim.</p>
             </div></div>
             </div>
-            <div class="setGroup" data-group="zoom" data-open="true">
-              <button type="button" class="setLabel setGroupHead" aria-expanded="true" aria-controls="sgBody-zoom"><span class="setGroupChev" aria-hidden="true"></span>Zoom bawaan</button>
+            <div class="setGroup" data-group="zoom" data-open="false">
+              <button type="button" class="setLabel setGroupHead" aria-expanded="false" aria-controls="sgBody-zoom"><span class="setGroupChev" aria-hidden="true"></span>Zoom bawaan</button>
               <div class="setGroupBody" id="sgBody-zoom"><div class="setGroupInner">
-              <p class="setHelp">Tingkat zoom awal untuk layanan yang belum punya zoom sendiri. Layanan yang zoom-nya sudah diatur lewat kontrol zoom di bar atas tidak berubah.</p>
+              <p class="setHelp">Layanan yang zoom-nya sudah diatur lewat kontrol zoom di bar atas tidak berubah.</p>
               <label class="setRow">
                 <select id="defaultZoomSel" aria-label="Zoom bawaan untuk layanan baru">
                   <option value="0.5">50%</option>
@@ -204,8 +204,8 @@
               </label>
             </div></div>
             </div>
-            <div class="setGroup" data-group="senyap" data-open="true">
-              <button type="button" class="setLabel setGroupHead" aria-expanded="true" aria-controls="sgBody-senyap"><span class="setGroupChev" aria-hidden="true"></span>Mode Senyap</button>
+            <div class="setGroup" data-group="senyap" data-open="false">
+              <button type="button" class="setLabel setGroupHead" aria-expanded="false" aria-controls="sgBody-senyap"><span class="setGroupChev" aria-hidden="true"></span>Mode Senyap</button>
               <div class="setGroupBody" id="sgBody-senyap"><div class="setGroupInner">
               <p class="setHelp" id="muteStatus">Nonaktif</p>
               <div class="setRow muteRow">
@@ -242,7 +242,7 @@
                   <label><input type="checkbox" data-mute-day="0"/> Min</label>
                 </div>
               </div>
-              <p class="muted muteNote">Mode Senyap menenangkan semua layanan: permintaan izin notifikasi dijawab ditolak dan lencana belum-dibaca disembunyikan. Panel notifikasi tetap mencatat semuanya, jadi tidak ada yang hilang. Setelan notifikasi tiap layanan tidak diubah dan kembali berlaku saat Mode Senyap berakhir. Catatan: layanan yang izin notifikasinya sudah terlanjur diberikan — misalnya WhatsApp — bisa tetap memunculkan pemberitahuan Windows sampai layanannya dimuat ulang.</p>
+              <p class="muted muteNote">Catatan: layanan yang izin notifikasinya sudah terlanjur diberikan — misalnya WhatsApp — bisa tetap memunculkan pemberitahuan Windows sampai layanannya dimuat ulang.</p>
             </div></div>
             </div>
           </div>
@@ -250,8 +250,8 @@
         <section id="secKeamanan" class="setSection" data-section="keamanan" role="tabpanel" aria-labelledby="setTab-keamanan" hidden>
           <h3>Keamanan</h3>
           <div class="setScroll">
-            <div class="setGroup" data-group="kunci" data-open="true" id="lockGroup">
-              <button type="button" class="setLabel setGroupHead" aria-expanded="true" aria-controls="sgBody-kunci"><span class="setGroupChev" aria-hidden="true"></span>Kunci Aplikasi</button>
+            <div class="setGroup" data-group="kunci" data-open="false" id="lockGroup">
+              <button type="button" class="setLabel setGroupHead" aria-expanded="false" aria-controls="sgBody-kunci"><span class="setGroupChev" aria-hidden="true"></span>Kunci Aplikasi</button>
               <div class="setGroupBody" id="sgBody-kunci"><div class="setGroupInner">
               <label class="mgSetItem"><span>Kunci aplikasi dengan PIN</span><input type="checkbox" id="lockOnToggle"/></label>
               <div id="lockControls" hidden>
@@ -267,6 +267,12 @@
                     <option value="15">15 menit</option>
                     <option value="30">30 menit</option>
                     <option value="60">60 menit</option>
+                  </select>
+                </label>
+                <label class="mgSetItem"><span>Kunci aktif</span>
+                  <select id="lockTriggerSel" aria-label="Kapan kunci aktif">
+                    <option value="startup">Saat aplikasi dibuka lagi</option>
+                    <option value="idle">Setelah tidak aktif</option>
                   </select>
                 </label>
                 <label class="mgSetItem"><span>Buka dengan Windows Hello</span><input type="checkbox" id="lockHelloToggle"/></label>
@@ -285,7 +291,7 @@
                   <button id="lockFormCancel" class="btnGhost">Batal</button>
                 </div>
               </div>
-              <p class="muted lockNote">Kunci aplikasi menghalangi orang yang menatap layar: saat terkunci, layanan disembunyikan dan pemberitahuan Windows dibisukan, tetapi layanan tetap berjalan di latar. Ini bukan enkripsi — sesi login tiap layanan tersimpan di folder profil di perangkat ini dan tetap bisa dibaca siapa pun yang punya akses ke berkas PC. PIN tidak pernah disimpan: yang tersimpan hanya token acak yang terenkripsi dengan PIN Anda. Bila PIN lupa dan Windows Hello tidak aktif, kunci hanya bisa diatur ulang dengan menghapusnya dari berkas config.json (sesi login tidak hilang).</p>
+              <p class="muted lockNote">Ini bukan enkripsi — sesi login tiap layanan tersimpan di folder profil di perangkat ini dan tetap bisa dibaca siapa pun yang punya akses ke berkas PC. PIN tidak pernah disimpan.</p>
             </div></div>
             </div>
           </div>
@@ -313,7 +319,7 @@
               <div><span>Versi skrip</span><strong id="adblockVersion">-</strong></div>
               <div><span>Terakhir dicek</span><strong id="adblockChecked">-</strong></div>
             </div>
-            <p class="muted">Skrip menyembunyikan slot iklan dan melewati iklan video (skip / fast-forward). Tidak 100%: sebagian iklan YouTube datang dari domain yang sama dengan videonya, dan YouTube aktif mendeteksi adblock — matikan saklar di atas bila YouTube mulai rewel. Perubahan berlaku untuk layanan YouTube yang dibuka setelah ini; yang sedang hidup tidak terpengaruh.</p>
+            <p class="muted">Tidak 100%: sebagian iklan datang dari domain yang sama dengan videonya. Perubahan berlaku untuk layanan YouTube yang dibuka setelah ini.</p>
             <div class="setBtnRow">
               <button id="adblockCheckBtn" class="btnGhost">Periksa update</button>
             </div>
@@ -323,19 +329,18 @@
           <h3>Data &amp; Tentang</h3>
           <div class="setScroll">
             <div class="dataRow"><span>Versi</span><strong id="settingsVersion">Sodium</strong></div>
-            <div class="setGroup" data-group="pembaruan" data-open="true">
-              <button type="button" class="setLabel setGroupHead" aria-expanded="true" aria-controls="sgBody-pembaruan"><span class="setGroupChev" aria-hidden="true"></span>Pembaruan</button>
+            <div class="setGroup" data-group="pembaruan" data-open="false">
+              <button type="button" class="setLabel setGroupHead" aria-expanded="false" aria-controls="sgBody-pembaruan"><span class="setGroupChev" aria-hidden="true"></span>Pembaruan</button>
               <div class="setGroupBody" id="sgBody-pembaruan"><div class="setGroupInner">
-              <p class="setHelp">Periksa apakah ada versi Sodium yang lebih baru. Tombol "Cek update" di bar atas melakukan hal yang sama.</p>
               <div class="setBtnRow">
                 <button id="settingsUpdateBtn" class="btnGhost">Cek pembaruan</button>
               </div>
             </div></div>
             </div>
-            <div class="setGroup" data-group="konfigurasi" data-open="true">
-              <button type="button" class="setLabel setGroupHead" aria-expanded="true" aria-controls="sgBody-konfigurasi"><span class="setGroupChev" aria-hidden="true"></span>Konfigurasi</button>
+            <div class="setGroup" data-group="konfigurasi" data-open="false">
+              <button type="button" class="setLabel setGroupHead" aria-expanded="false" aria-controls="sgBody-konfigurasi"><span class="setGroupChev" aria-hidden="true"></span>Konfigurasi</button>
               <div class="setGroupBody" id="sgBody-konfigurasi"><div class="setGroupInner">
-              <p class="setHelp">Ekspor menyimpan daftar layanan, kelompok, pin, zoom, dan pengaturan ke satu file JSON. Sesi login di tiap layanan tidak ikut — login tersimpan di folder profil masing-masing layanan di perangkat ini.</p>
+              <p class="setHelp">Sesi login di tiap layanan tidak ikut — login tersimpan di folder profil masing-masing layanan di perangkat ini.</p>
               <div class="setBtnRow">
                 <button id="exportBtn" class="btnGhost">Ekspor</button>
                 <button id="importBtn" class="btnGhost">Impor</button>

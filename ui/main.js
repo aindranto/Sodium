@@ -137,7 +137,7 @@ function healDuplicateIds(list) {
 // checkYtAdblock(); the on/off switch (sodium.ytAdblock) and its
 // version metadata (sodium.ytAdblockInfo, no script content) stay
 // in CFG_KEYS as ordinary settings.
-const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.showNames", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.mute", "sodium.lockAuto"];
+const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.showNames", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.mute", "sodium.lockAuto", "sodium.lockTrigger"];
 let cfgRev = parseInt(localStorage.getItem("sodium.cfgRev") || "0", 10) || 0;
 let cfgTimer = null;
 let applyingConfig = false;
@@ -1095,6 +1095,8 @@ function render() {
       const nm = document.createElement("span");
       nm.className = "svcName";
       nm.textContent = s.name;
+      nm.title = s.name;
+      nm.dir = "auto";
       b.appendChild(nm);
     }
     const n = unread.get(s.id);
@@ -2060,10 +2062,12 @@ for (const b of settingsPanel.querySelectorAll(".setNavItem")) {
     paintSettingsSection();
   });
 }
-// Collapsible settings groups (v0.16.11): folded state per group,
-// kept in its own localStorage key — NOT a CFG_KEYS entry, because
-// UI presentation state must never ride config import/export.
-// Default: every group open; a stored entry means folded.
+// Collapsible settings groups (v0.16.11; accordion v0.16.12):
+// folded state per group, kept in its own localStorage key — NOT
+// a CFG_KEYS entry, because UI presentation state must never ride
+// config import/export. Default (v0.16.12): every group closed;
+// only a stored `false` entry means open. Accordion per section:
+// opening one group closes the others in the same section.
 const SET_COLLAPSED_KEY = "sodium.setCollapsed";
 function readSetCollapsed() {
   try {
@@ -2074,7 +2078,7 @@ function readSetCollapsed() {
 function paintSetGroups() {
   const collapsed = readSetCollapsed();
   for (const g of settingsPanel.querySelectorAll(".setGroup[data-group]")) {
-    const open = collapsed[g.dataset.group] !== true;
+    const open = collapsed[g.dataset.group] === false;
     g.dataset.open = open ? "true" : "false";
     const head = g.querySelector(".setGroupHead");
     if (head) head.setAttribute("aria-expanded", open ? "true" : "false");
@@ -2086,10 +2090,20 @@ for (const head of settingsPanel.querySelectorAll(".setGroupHead")) {
     if (!g || !g.dataset.group) return;
     const collapsed = readSetCollapsed();
     const nowOpen = g.dataset.open !== "true";
+    if (nowOpen) {
+      const section = g.closest(".setSection");
+      const siblings = section ? section.querySelectorAll(".setGroup[data-group]") : [];
+      for (const other of siblings) {
+        if (other === g) continue;
+        other.dataset.open = "false";
+        const otherHead = other.querySelector(".setGroupHead");
+        if (otherHead) otherHead.setAttribute("aria-expanded", "false");
+        collapsed[other.dataset.group] = true;
+      }
+    }
     g.dataset.open = nowOpen ? "true" : "false";
     head.setAttribute("aria-expanded", nowOpen ? "true" : "false");
-    if (nowOpen) delete collapsed[g.dataset.group];
-    else collapsed[g.dataset.group] = true;
+    collapsed[g.dataset.group] = !nowOpen;
     try { localStorage.setItem(SET_COLLAPSED_KEY, JSON.stringify(collapsed)); } catch {}
   });
 }
@@ -2127,6 +2141,14 @@ document.addEventListener("keydown", (e) => {
 });
 
 el("settingsBtn").addEventListener("click", () => openSettings());
+// Sidebar lock button (v0.16.12): always visible. With a PIN
+// configured it locks at once; without one it opens Settings at
+// Keamanan and opens the PIN setup form.
+el("lockBtn").addEventListener("click", async () => {
+  if (lockConfigured) { lockApp(); return; }
+  await openSettings("keamanan");
+  openLockForm("setup");
+});
 el("settingsClose").addEventListener("click", async () => {
   const back = settingsReturnEditId;
   settingsReturnEditId = null;
@@ -2973,12 +2995,12 @@ function renderDownloads() {
       const fill = document.createElement("div");
       fill.className = "dlBarFill";
       if (r.status === "downloading" && r.total > 0) {
-        fill.style.width = Math.max(0, Math.min(100, (r.received / r.total) * 100)) + "%";
+        fill.style.transform = "scaleX(" + Math.max(0, Math.min(100, (r.received / r.total) * 100)) / 100 + ")";
       } else if (r.status === "downloading") {
         fill.classList.add("indet");
       } else {
         // Paused / interrupted: the bar freezes where it was.
-        fill.style.width = r.total > 0 ? Math.max(0, Math.min(100, (r.received / r.total) * 100)) + "%" : "0%";
+        fill.style.transform = "scaleX(" + (r.total > 0 ? Math.max(0, Math.min(100, (r.received / r.total) * 100)) / 100 : 0) + ")";
       }
       bar.appendChild(fill);
       const acts = document.createElement("div");
@@ -3529,8 +3551,18 @@ function lockAutoMinutes() {
   const v = parseInt(localStorage.getItem("sodium.lockAuto") || "15", 10);
   return [0, 1, 5, 15, 30, 60].includes(v) ? v : 15;
 }
+// Lock trigger (v0.16.12): when the PIN lock activates —
+// "startup" locks on every app open (the behaviour since
+// v0.15.0), "idle" locks only after the idle delay. Default
+// "startup" so existing PIN users see no silent change.
+function lockTriggerMode() {
+  const v = localStorage.getItem("sodium.lockTrigger") || "startup";
+  return v === "idle" ? "idle" : "startup";
+}
 function pushLockIdle() {
-  invoke("set_lock_idle", { minutes: lockAutoMinutes() }).catch(() => {});
+  // The idle watcher only runs in "idle" mode; in "startup"
+  // mode push 0 (off) so a watcher armed earlier stops firing.
+  invoke("set_lock_idle", { minutes: lockTriggerMode() === "idle" ? lockAutoMinutes() : 0 }).catch(() => {});
 }
 
 async function lockApp() {
@@ -3584,6 +3616,9 @@ async function initLockGate() {
   lockConfigured = !!(st && st.configured);
   lockHelloOn = !!(st && st.hello_on);
   if (!lockConfigured) return;
+  // Lock trigger (v0.16.12): in "idle" mode the app opens
+  // unlocked and only the idle watcher locks it later.
+  if (lockTriggerMode() !== "startup") return;
   appLocked = true;
   invoke("set_app_locked", { locked: true }).catch(() => {});
   lockMuteHold = true;
@@ -3686,6 +3721,17 @@ async function paintLockSettings() {
   el("lockOnToggle").checked = lockConfigured;
   el("lockControls").hidden = !lockConfigured;
   el("lockAutoSel").value = String(lockAutoMinutes());
+  el("lockTriggerSel").value = lockTriggerMode();
+  // Sidebar lock button title follows the PIN state (v0.16.12):
+  // "Kunci aplikasi" locks at once, "Atur kunci aplikasi" opens
+  // the PIN setup. Placed before the early return below so it
+  // updates even when no PIN is configured yet.
+  const lockBtn = el("lockBtn");
+  if (lockBtn) {
+    const t = lockConfigured ? "Kunci aplikasi" : "Atur kunci aplikasi";
+    lockBtn.title = t;
+    lockBtn.setAttribute("aria-label", t);
+  }
   const helloToggle = el("lockHelloToggle");
   helloToggle.checked = lockHelloOn;
   const note = el("lockHelloNote");
@@ -3777,6 +3823,11 @@ el("lockChangeBtn").addEventListener("click", () => openLockForm("change"));
 el("lockNowBtn").addEventListener("click", () => { lockApp(); });
 el("lockAutoSel").addEventListener("change", () => {
   localStorage.setItem("sodium.lockAuto", el("lockAutoSel").value);
+  scheduleConfigSave();
+  pushLockIdle();
+});
+el("lockTriggerSel").addEventListener("change", () => {
+  localStorage.setItem("sodium.lockTrigger", el("lockTriggerSel").value === "idle" ? "idle" : "startup");
   scheduleConfigSave();
   pushLockIdle();
 });
