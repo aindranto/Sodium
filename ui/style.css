@@ -409,9 +409,6 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .updateDot[hidden]{display:none}
 .confirmBody{font-size:13px;color:var(--text-2);line-height:1.55;margin:12px 0 4px}
 .adblockToggleRow{font-size:13px;color:var(--text)}
-.adblockMeta{display:flex;flex-direction:column;gap:6px;margin:14px 0}
-.adblockMeta div{display:flex;justify-content:space-between;font-size:13px}
-.adblockMeta span{color:var(--muted)}
 
 /* First-open permission dialog (v0.8.8): one centred modal, three
    Izinkan/Tolak segmented rows in the edit dialog's pill style. */
@@ -551,6 +548,7 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .setCard{background:var(--chrome);border:1px solid var(--border-strong);border-radius:10px;padding:14px 18px 16px;display:flex;flex-direction:column;gap:14px}
 .setCard .mgSetItem + .mgSetItem{border-top:1px solid var(--border);padding-top:14px}
 .setCard .setRow + .setRow{border-top:1px solid var(--border);padding-top:14px}
+.setCard .setRow{justify-content:space-between}
 .statusPill{align-self:flex-start;font-size:12px;font-weight:600;padding:3px 10px;border-radius:99px;background:var(--raised);border:1px solid var(--border-strong);color:var(--muted)}
 .pinFormBox{background:var(--raised);border:1px solid var(--border-strong);border-radius:10px;padding:12px}
 .setSection .mgSetItem{font-size:13px}
