@@ -207,7 +207,7 @@
             <div class="setGroup" data-group="senyap" data-open="false">
               <button type="button" class="setLabel setGroupHead" aria-expanded="false" aria-controls="sgBody-senyap"><span class="setGroupChev" aria-hidden="true"></span>Mode Senyap</button>
               <div class="setGroupBody" id="sgBody-senyap"><div class="setGroupInner">
-              <p class="setHelp" id="muteStatus">Nonaktif</p>
+              <p class="statusPill" id="muteStatus">Nonaktif</p>
               <div class="setRow muteRow">
                 <select id="muteDurSel" aria-label="Durasi Mode Senyap manual">
                   <option value="30">30 menit</option>
@@ -279,7 +279,7 @@
                 <p class="setHelp" id="lockHelloNote" hidden></p>
                 <p class="setHelp">Lupa PIN? Bila Windows Hello aktif, buka kunci dengan Hello lalu atur PIN baru di sini. Bila tidak, satu-satunya jalan adalah mengatur ulang dari luar aplikasi: tutup Sodium, buka berkas <b>config.json</b> di folder data aplikasi (<b>%APPDATA%\id.sodium.desktop</b>), hapus kunci <b>sodium.lock</b>, lalu buka Sodium lagi — kunci menjadi nonaktif dan sesi login semua layanan tetap utuh, karena sesi tersimpan di folder profil masing-masing, bukan di berkas itu.</p>
               </div>
-              <div id="lockPinForm" hidden>
+              <div id="lockPinForm" class="pinFormBox" hidden>
                 <div class="setRow lockPinRow">
                   <input id="lockOldPin" type="password" inputmode="numeric" autocomplete="off" maxlength="6" placeholder="PIN lama" aria-label="PIN lama" hidden/>
                   <input id="lockNewPin" type="password" inputmode="numeric" autocomplete="off" maxlength="6" placeholder="PIN baru (4–6 digit)" aria-label="PIN baru"/>
@@ -299,6 +299,7 @@
         <section id="secTampilan" class="setSection" data-section="tampilan" role="tabpanel" aria-labelledby="setTab-tampilan" hidden>
           <h3>Tampilan</h3>
           <div class="setScroll">
+            <div class="setCard">
             <div class="mgSettings">
               <label class="mgSetItem"><span>Tampilkan nama di ikon sidebar</span><input type="checkbox" id="showNamesToggle"/></label>
               <label class="mgSetItem"><span>Ukuran ikon</span>
@@ -309,19 +310,20 @@
                 </select>
               </label>
             </div>
+            </div>
           </div>
         </section>
         <section id="secAdblock" class="setSection" data-section="adblock" role="tabpanel" aria-labelledby="setTab-adblock" hidden>
           <h3>Adblock</h3>
           <div class="setScroll">
+            <div class="setCard">
             <label class="mgSetItem adblockToggleRow"><input type="checkbox" id="adblockToggle"/><span>Adblock aktif untuk layanan YouTube</span></label>
-            <div class="adblockMeta">
-              <div><span>Versi skrip</span><strong id="adblockVersion">-</strong></div>
-              <div><span>Terakhir dicek</span><strong id="adblockChecked">-</strong></div>
-            </div>
+            <div class="setRow"><span>Versi skrip</span><strong id="adblockVersion">-</strong></div>
+            <div class="setRow"><span>Terakhir dicek</span><strong id="adblockChecked">-</strong></div>
             <p class="muted">Tidak 100%: sebagian iklan datang dari domain yang sama dengan videonya. Perubahan berlaku untuk layanan YouTube yang dibuka setelah ini.</p>
             <div class="setBtnRow">
               <button id="adblockCheckBtn" class="btnGhost">Periksa update</button>
+            </div>
             </div>
           </div>
         </section>

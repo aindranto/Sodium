@@ -514,9 +514,9 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .setNavItem.sel{background:var(--accent-dim);color:var(--accent)}
 .setNavItem svg{flex:none}
 .settingsContent{flex:1;min-width:0;min-height:0;display:flex}
-.setSection{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column;padding:14px 2px 0 16px}
+.setSection{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column;padding:20px 8px 0 20px}
 .setSection[hidden]{display:none}
-.setSection h3{margin:0 0 10px;font-size:15px;font-weight:600}
+.setSection h3{margin:0 0 10px;font-size:16px;font-weight:600}
 .setSecHead{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px}
 .setSecHead h3{margin:0}
 .setSecHead button{padding:8px 14px;border-radius:8px;border:0;font-weight:600;cursor:pointer}
@@ -527,7 +527,7 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
    title is a real button; its body folds with a grid-rows transition
    (0fr = folded, 1fr = open). The chevron is a CSS border triangle
    (no emoji): it points right when folded, down when open. */
-.setGroupHead{display:flex;align-items:center;gap:8px;width:100%;padding:2px 6px;margin:0 0 4px;border:0;border-radius:8px;background:transparent;color:var(--text);font-family:inherit;text-align:left;cursor:pointer}
+.setGroupHead{display:flex;align-items:center;gap:8px;width:100%;padding:10px 12px;margin:0 0 4px;border:0;border-radius:8px;background:transparent;color:var(--text);font-family:inherit;font-size:14px;text-align:left;cursor:pointer}
 .setGroupHead:hover{background:var(--hover)}
 .setGroupHead:active{background:var(--pressed)}
 .setGroupChev{flex:none;width:0;height:0;border-top:5px solid transparent;border-bottom:5px solid transparent;border-left:6px solid var(--muted);transition:transform .18s ease}
@@ -539,11 +539,21 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
   .setGroupChev,.setGroupBody{transition:none}
 }
 .setHelp{font-size:12px;color:var(--muted);line-height:1.55;margin:4px 0 8px}
-.setRow{display:flex;align-items:center;gap:10px}
+.setRow{display:flex;align-items:center;gap:16px}
 .setBtnRow{display:flex;gap:8px;flex-wrap:wrap;margin-top:4px}
 .setBtnRow button{padding:8px 14px;border-radius:8px;border:0;font-weight:600;cursor:pointer}
 .setBtnRow #importBtn{margin-right:0}
 .setSection .mgSettings{border-bottom:0;margin-bottom:0;padding-top:2px}
+/* v0.16.13: bahasa visual mockup Pengaturan (revisi Gemini).
+   Kartu datar untuk Tampilan/Adblock, pil status Mode Senyap,
+   kotak inset formulir PIN — semua dipetakan ke token asli,
+   tanpa token baru. */
+.setCard{background:var(--chrome);border:1px solid var(--border-strong);border-radius:10px;padding:14px 18px 16px;display:flex;flex-direction:column;gap:14px}
+.setCard .mgSetItem + .mgSetItem{border-top:1px solid var(--border);padding-top:14px}
+.setCard .setRow + .setRow{border-top:1px solid var(--border);padding-top:14px}
+.statusPill{align-self:flex-start;font-size:12px;font-weight:600;padding:3px 10px;border-radius:99px;background:var(--raised);border:1px solid var(--border-strong);color:var(--muted)}
+.pinFormBox{background:var(--raised);border:1px solid var(--border-strong);border-radius:10px;padding:12px}
+.setSection .mgSetItem{font-size:13px}
 .setSection .manageList{margin-bottom:2px}
 .comingSoon{border:1px solid var(--border);border-radius:12px;padding:12px 14px}
 .soonRow{display:flex;flex-direction:column;gap:2px;padding:9px 0 2px;border-top:1px solid var(--border);margin-top:9px}
