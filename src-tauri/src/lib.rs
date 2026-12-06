@@ -284,6 +284,13 @@ struct AppState {
     /// create_service_webview, clear_*_state) must NEVER take
     /// this lock: they run under it.
     lifecycle: Mutex<()>,
+    /// Config-write serialization (S27, v0.17.2): save_config
+    /// (the UI mirror) and write_lock_store (the lock store)
+    /// both write config.json through the same
+    /// config.json.tmp — this lock makes the write-rename
+    /// atomic across the two paths. Held only around file IO,
+    /// never across an .await (both callers are sync).
+    config_lock: Mutex<()>,
     /// Profile generation per service id (v0.16.3): bumped by
     /// create_service_webview BEFORE the profile folder is
     /// (re)created. close_service's background profile-delete
@@ -1682,10 +1689,26 @@ fn files_exist(paths: Vec<String>) -> Vec<bool> {
 /// Cargo.lock as a transitive dependency at 0.11.2).
 #[tauri::command]
 fn file_sha256(path: String) -> Result<String, String> {
-    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+    // R40: stream in 64 KiB chunks instead of reading the whole
+    // file into RAM, and refuse files above 1 GiB before reading.
+    const MAX_HASH_BYTES: u64 = 1024 * 1024 * 1024;
+    let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    if len > MAX_HASH_BYTES {
+        return Err("file terlalu besar untuk di-hash (maks 1 GiB)".to_string());
+    }
     use sha2::Digest;
+    use std::io::Read;
     let mut hasher = sha2::Sha256::new();
-    hasher.update(&bytes);
+    let mut reader = std::io::BufReader::new(file);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
     // sha2 0.11's digest Output does not implement LowerHex,
     // so encode the hex by hand, byte by byte.
     Ok(hasher
@@ -2731,7 +2754,11 @@ async fn close_webview(app: tauri::AppHandle, state: State<'_, AppState>, id: St
 }
 
 #[tauri::command]
-fn set_pinned(app: tauri::AppHandle, state: State<'_, AppState>, id: String, pinned: bool) {
+async fn set_pinned(app: tauri::AppHandle, state: State<'_, AppState>, id: String, pinned: bool) -> Result<(), String> {
+    // S28: async + lifecycle, like the five lifecycle commands —
+    // a sync command runs on the main thread, and evicting from
+    // there while a switch holds the lock would deadlock.
+    let _lifecycle = state.lifecycle.lock().unwrap();
     {
         let mut set = state.pinned.lock().unwrap();
         if pinned {
@@ -2745,13 +2772,19 @@ fn set_pinned(app: tauri::AppHandle, state: State<'_, AppState>, id: String, pin
     if !pinned {
         evict_over_limit(&app, &state);
     }
+    Ok(())
 }
 
 /// Set how many non-pinned services may be alive at once. 0 = unlimited.
 #[tauri::command]
-fn set_max_alive(app: tauri::AppHandle, state: State<'_, AppState>, max: usize) {
+async fn set_max_alive(app: tauri::AppHandle, state: State<'_, AppState>, max: usize) -> Result<(), String> {
+    // S28: async + lifecycle, like the five lifecycle commands —
+    // a sync command runs on the main thread, and evicting from
+    // there while a switch holds the lock would deadlock.
+    let _lifecycle = state.lifecycle.lock().unwrap();
     *state.max_alive.lock().unwrap() = max;
     evict_over_limit(&app, &state);
+    Ok(())
 }
 
 /// Set the page zoom for one service (1.0 = 100%). Stored per service so
@@ -2759,6 +2792,9 @@ fn set_max_alive(app: tauri::AppHandle, state: State<'_, AppState>, max: usize) 
 /// once when that service's webview is already alive.
 #[tauri::command]
 fn set_service_zoom(app: tauri::AppHandle, state: State<'_, AppState>, id: String, scale: f64) {
+    // S29: defence in depth — a wild scale from an import is
+    // clamped here too, like split_set_ratio clamps its ratio.
+    let scale = scale.clamp(0.5, 2.0);
     state.zoom.lock().unwrap().insert(id.clone(), scale);
     if let Some(wv) = app.get_webview(&label_for(&id)) {
         let _ = wv.set_zoom(scale);
@@ -2842,7 +2878,9 @@ fn refresh_tray_menu(app: &tauri::AppHandle, state: &AppState) {
 /// entering while the gate fails simply changes nothing visible.
 #[tauri::command]
 fn split_enter(app: tauri::AppHandle, state: State<'_, AppState>, ratio: f64) {
-    *state.split_ratio.lock().unwrap() = ratio;
+    // R45: clamp like split_set_ratio — the stored value must
+    // stay in range even for direct invokes.
+    *state.split_ratio.lock().unwrap() = ratio.clamp(0.05, 0.95);
     *state.split_mode.lock().unwrap() = true;
     *state.companion_picking.lock().unwrap() = false;
     if let Some(window) = state.main_window.lock().unwrap().clone() {
@@ -2854,7 +2892,11 @@ fn split_enter(app: tauri::AppHandle, state: State<'_, AppState>, ratio: f64) {
 /// (never closed — leaving split must not kill anything), and
 /// the main pane takes the full content area again.
 #[tauri::command]
-fn split_exit(app: tauri::AppHandle, state: State<'_, AppState>) {
+async fn split_exit(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    // S28: async + lifecycle, like the five lifecycle commands —
+    // a sync command runs on the main thread, and evicting from
+    // there while a switch holds the lock would deadlock.
+    let _lifecycle = state.lifecycle.lock().unwrap();
     *state.split_mode.lock().unwrap() = false;
     *state.companion_picking.lock().unwrap() = false;
     if let Some(window) = state.main_window.lock().unwrap().clone() {
@@ -2864,6 +2906,7 @@ fn split_exit(app: tauri::AppHandle, state: State<'_, AppState>) {
     // above the "Hidup bareng" limit — evict back down to it,
     // like set_max_alive and unpin do.
     evict_over_limit(&app, &state);
+    Ok(())
 }
 
 /// Choose (or clear, with None) the split companion. Creating the
@@ -3093,8 +3136,12 @@ fn reload_service(app: tauri::AppHandle, state: State<'_, AppState>) {
 fn reveal_file(path: String) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
+        // S31: path as a separate argument — never interpolated
+        // into one string, so a quote inside the path cannot
+        // split the /select argument (opener-crate pattern).
         std::process::Command::new("explorer")
-            .arg(format!("/select,\"{path}\""))
+            .arg("/select,")
+            .arg(&path)
             .spawn()
             .map_err(|e| e.to_string())?;
         return Ok(());
@@ -3224,6 +3271,9 @@ fn load_config(app: tauri::AppHandle) -> Option<String> {
 /// resurrected.
 #[tauri::command]
 fn save_config(app: tauri::AppHandle, data: String) -> Result<(), String> {
+    // S27: serialize with write_lock_store — both write
+    // config.json through the same .tmp file.
+    let _config_guard = app.state::<AppState>().config_lock.lock().unwrap();
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let data = preserve_lock_key(&dir.join("config.json"), data);
@@ -3332,6 +3382,10 @@ fn read_lock_store(app: &tauri::AppHandle) -> Option<LockStore> {
 }
 
 fn write_lock_store(app: &tauri::AppHandle, store: Option<&LockStore>) -> Result<(), String> {
+    // S27: serialize with save_config — both write config.json
+    // through the same .tmp file. Callers must not hold
+    // config_lock already (write_config_value does not take it).
+    let _config_guard = app.state::<AppState>().config_lock.lock().unwrap();
     let mut cfg = read_config_value(app);
     if !cfg.is_object() {
         cfg = serde_json::json!({});
@@ -3567,6 +3621,11 @@ fn lock_setup(
 ) -> Result<(), String> {
     if !valid_pin(&pin) {
         return Err("PIN harus 4–6 digit angka.".to_string());
+    }
+    // R42: setup must not silently replace an existing PIN —
+    // changing the PIN goes through lock_change (old PIN first).
+    if read_lock_store(&app).is_some() {
+        return Err("PIN sudah diatur — pakai Ganti PIN.".to_string());
     }
     let token = random_token()?;
     let blob = dpapi_protect(&token, Some(pin.as_bytes()))?;
@@ -3951,6 +4010,7 @@ pub fn run() {
             adblock_script: Mutex::new(BUNDLED_YT_ADBLOCK.to_string()),
             adblock_enabled: Mutex::new(true),
             lifecycle: Mutex::new(()),
+            config_lock: Mutex::new(()),
             profile_gen: Mutex::new(HashMap::new()),
             gate_check_worker: std::sync::atomic::AtomicBool::new(false),
             notif_save_worker: std::sync::atomic::AtomicBool::new(false),

@@ -228,6 +228,10 @@ function validateServiceUrl(raw) {
   try { parsed = new URL(url); } catch { return { ok: false, error: "URL tidak valid." }; }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return { ok: false, error: "URL harus diawali http:// atau https://." };
   if (!parsed.hostname) return { ok: false, error: "URL tidak punya host." };
+  // R43: a userinfo URL (https://user:pass@host/) is never a
+  // legitimate service address — reject it here so every path
+  // (add, edit, import) refuses it the same way.
+  if (parsed.username || parsed.password) return { ok: false, error: "URL tidak boleh memakai userinfo." };
   return { ok: true, url, key: parsed.href };
 }
 // A service already using this URL (normalised key), if any —
@@ -870,6 +874,9 @@ async function openPanel(panel) {
   panelSeq++;
   lastFocus = document.activeElement;
   for (const p of allPanels) { p.hidden = true; p.classList.remove("closing"); }
+  // R32: every panel just hid, so both top-bar menus are closed.
+  el("muteBtn").setAttribute("aria-expanded", "false");
+  el("notifBtn").setAttribute("aria-expanded", "false");
   // Only the modal popups (picker / Kelola / right-click menu,
   // class "picker") get the dimmed backdrop.
   el("scrim").hidden = !panel.classList.contains("picker");
@@ -904,6 +911,10 @@ async function closePanels() {
   hideGroupMenu();
   hideInboxMenu();
   hideDlMenu();
+  // R32: the top-bar menus close through here too (Esc, outside
+  // click, toggle-off).
+  el("muteBtn").setAttribute("aria-expanded", "false");
+  el("notifBtn").setAttribute("aria-expanded", "false");
   const open = allPanels.filter(p => !p.hidden);
   const seq = ++panelSeq;
   if (open.length) {
@@ -980,6 +991,8 @@ document.addEventListener("click", (e) => {
   if (path.some(n => n && n.id === "sidebar")) return;
   if (open === confirmPanel && confirmReturnTo) { cancelConfirm(); return; }
   if (open === editPanel && editIsDirty()) { confirmDiscardEdit(); return; }
+  // R34: an outside click on a typed group name asks first.
+  if (open === groupNamePanel && groupNameIsDirty()) { askDiscardGroupName(); return; }
   if (open === settingsPanel && settingsReturnEditId) { closeSettingsOrReturn(); return; }
   if (open === quickPanel) { dismissQuickSwitch(); return; }
   closePanels();
@@ -1446,7 +1459,9 @@ el("ctxSplit").addEventListener("click", async () => {
   // the service simply becomes the main one.
   if (!activeId) { switchTo(s); return; }
   if (!splitOn) await enterSplit(false);
-  if (!splitOn) return; // the gate failed between menu and click
+  // R36: the gate can still fail between menu and click — say
+  // so instead of returning to the service without a word.
+  if (!splitOn) { showToast("Tampilan split tidak tersedia di ukuran jendela ini."); return; } // the gate failed between menu and click
   if (companionId !== s.id) await setCompanion(s);
 });
 el("ctxDisable").addEventListener("click", async () => {
@@ -1820,6 +1835,8 @@ function paintSwatches(container, key) {
     const b = document.createElement("button");
     b.type = "button";
     b.className = "swatch" + (editDraft[key].toLowerCase() === c ? " sel" : "");
+    // R30: the selected swatch must be announced, not just tinted.
+    b.setAttribute("aria-pressed", editDraft[key].toLowerCase() === c ? "true" : "false");
     b.style.background = c;
     b.title = c;
     b.setAttribute("aria-label", "Warna " + c);
@@ -1834,6 +1851,8 @@ function paintGlyphGrid(container, selected, onPick) {
     const b = document.createElement("button");
     b.type = "button";
     b.className = "glyphBtn" + (key === selected ? " sel" : "");
+    // R30: the selected glyph must be announced, not just tinted.
+    b.setAttribute("aria-pressed", key === selected ? "true" : "false");
     b.title = GLYPH_LABELS[key] || key;
     b.setAttribute("aria-label", b.title);
     b.innerHTML = glyphSvg(key, 20, "currentColor");
@@ -1878,6 +1897,8 @@ function paintEditIcon() {
   el("modeImage").hidden = !editDraft.img;
   for (const b of el("editModes").querySelectorAll("button")) {
     b.classList.toggle("sel", b.dataset.mode === editDraft.mode);
+    // R30: the active icon mode must be announced, not just tinted.
+    b.setAttribute("aria-pressed", b.dataset.mode === editDraft.mode ? "true" : "false");
   }
   el("glyphGrid").hidden = editDraft.mode !== "glyph";
   if (editDraft.mode === "glyph") {
@@ -1959,6 +1980,13 @@ el("editAdblockBtn").addEventListener("click", async () => {
 el("editDuplicate").addEventListener("click", async () => {
   const s = services.find(x => x.id === editId);
   if (!s) return;
+  // S24: duplicating throws the draft away, like Batal — ask
+  // first when there is one (confirmDiscardEdit names the
+  // service, as it does for Batal).
+  if (editIsDirty()) {
+    confirmDiscardEdit(async () => { duplicateService(s); await openManage(); });
+    return;
+  }
   editId = null; editDraft = null; editSnapshot = null;
   duplicateService(s);
   await openManage();
@@ -2318,12 +2346,45 @@ settingsPanel.querySelector(".settingsNav").addEventListener("keydown", (e) => {
 // top:44px, so those controls sit outside it and stay
 // reachable. Drawers (inbox/dl, class "drawer") are not modal —
 // the services stay visible beside them — so they are exempt.
+// The focus trap (v0.12.1, T1): Tab inside an open panel must
+// cycle within it.
+// S19 (v0.17.2): a candidate counts only if it is truly
+// visible — a collapsed Settings group keeps its controls
+// focusable in the layout tree (visibility:hidden still has an
+// offsetParent), so check the computed visibility too.
+// S21 (v0.17.2): the floating menus (group menu, download and
+// inbox dropdowns, notifications, silent mode) are not panels,
+// but a Tab keypress while one is open must stay inside it or
+// close it — never escape to the app behind.
+function trapCandidates(root) {
+  return [...root.querySelectorAll("button, input, select, [href], [tabindex]")]
+    .filter(n => {
+      if (n.disabled || n.tabIndex < 0 || n.offsetParent === null) return false;
+      const style = getComputedStyle(n);
+      return style.visibility !== "hidden" && style.display !== "none";
+    });
+}
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Tab") return;
+  // S21: a floating menu open means the tab cycle belongs to it.
+  const menu = [groupMenu, inboxMenu, dlMenu, notifMenu, muteMenu].find(m => !m.hidden);
+  if (menu) {
+    const items = trapCandidates(menu);
+    if (!items.length) return;
+    if (menu.contains(document.activeElement)) {
+      const first = items[0], last = items[items.length - 1];
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    } else {
+      // Focus never entered the menu: Tab moves on and the
+      // menu closes, like an outside click.
+      closePanels();
+    }
+    return;
+  }
   const open = allPanels.find(p => !p.hidden);
   if (!open || !open.classList.contains("picker")) return;
-  const f = [...open.querySelectorAll("button, input, select, [tabindex]")]
-    .filter(n => !n.disabled && n.tabIndex >= 0 && n.offsetParent !== null);
+  const f = trapCandidates(open);
   if (!f.length) return;
   const first = f[0], last = f[f.length - 1];
   if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
@@ -2480,11 +2541,11 @@ function mgGroupHeader(name, empty) {
   const { canUp, canDown } = groupMoveState(name);
   const ren = mgIconButton("edit", "", "Ganti nama kelompok " + name, async () => { await openGroupNamePrompt(name); });
   ren.classList.add("mgGroupRename");
-  const up = mgIconButton("chevUp", "", "Pindah kelompok " + name + " ke atas", () => { moveGroup(name, -1); focusGroupHeadButton(name, "mgGroupUp"); });
+  const up = mgIconButton("chevUp", "", "Pindah kelompok " + name + " ke atas", () => { moveGroup(name, -1); if (!focusGroupHeadButton(name, "mgGroupUp")) focusGroupHeadButton(name, "mgGroupRename"); });
   up.classList.add("mgGroupUp");
   up.disabled = !canUp;
   if (!canUp) up.title = "Kelompok ini sudah paling atas";
-  const down = mgIconButton("chevDown", "", "Pindah kelompok " + name + " ke bawah", () => { moveGroup(name, 1); focusGroupHeadButton(name, "mgGroupDown"); });
+  const down = mgIconButton("chevDown", "", "Pindah kelompok " + name + " ke bawah", () => { moveGroup(name, 1); if (!focusGroupHeadButton(name, "mgGroupDown")) focusGroupHeadButton(name, "mgGroupRename"); });
   down.classList.add("mgGroupDown");
   down.disabled = !canDown;
   if (!canDown) down.title = "Kelompok ini sudah paling bawah";
@@ -2512,10 +2573,13 @@ function focusGroupHeadButton(name, cls) {
   for (const hd of manageList.querySelectorAll(".mgGroupHead")) {
     if (sameGroupName(hd.dataset.group, name)) {
       const b = hd.querySelector("." + cls);
-      if (b) b.focus();
-      return;
+      // S23: a button disabled by the move can never hold
+      // focus — report it so the caller can fall back to Rename.
+      if (b && !b.disabled) { b.focus(); return true; }
+      return false;
     }
   }
+  return false;
 }
 
 function renderManage() {
@@ -2787,8 +2851,9 @@ function openGroupMenu(name, anchor) {
   // The popover grows from the header (same rule as the bell menu).
   const originX = Math.max(0, Math.min(r.left + r.width / 2 - left, 208));
   groupMenu.style.transformOrigin = originX + "px " + (upward ? "100%" : "0px");
-  if (states.canDelete) el("groupMenuRename").focus();
-  else groupMenu.focus();
+  // R33: Rename is always the first action, in a full group
+  // and in an empty one alike — focus it unconditionally.
+  el("groupMenuRename").focus();
 }
 function hideGroupMenu() {
   if (groupMenu.hidden) { groupMenuCtx = null; return; }
@@ -2910,6 +2975,24 @@ async function openGroupNamePrompt(renameOf) {
   el("groupNameInput").focus();
   if (renameOf) el("groupNameInput").select();
 }
+// R34: the group-name prompt is a draft like the edit panel —
+// a name already typed is not thrown away silently.
+function groupNameIsDirty() {
+  const value = el("groupNameInput").value.trim();
+  if (groupNameMode && groupNameMode.rename) {
+    return value !== "" && normalizeGroupName(value) !== canonicalGroup(groupNameMode.rename);
+  }
+  return value !== "";
+}
+function askDiscardGroupName() {
+  openConfirm({
+    title: "Buang nama kelompok?",
+    body: "Nama kelompok yang sudah diketik akan hilang.",
+    okLabel: "Buang",
+    onOk: async () => { groupNameMode = null; closePanels(); await openManage(); },
+    returnTo: groupNamePanel,
+  });
+}
 function saveGroupName() {
   const name = normalizeGroupName(el("groupNameInput").value);
   const err = el("groupNameErr");
@@ -2958,7 +3041,12 @@ function saveGroupName() {
   openManage();
 }
 el("groupNameSave").addEventListener("click", saveGroupName);
-el("groupNameCancel").addEventListener("click", async () => { groupNameMode = null; await openManage(); });
+el("groupNameCancel").addEventListener("click", async () => {
+  // R34: Batal with a typed name asks first, like the edit panel.
+  if (groupNameIsDirty()) { askDiscardGroupName(); return; }
+  groupNameMode = null;
+  await openManage();
+});
 el("groupNameInput").addEventListener("input", () => { upperGroupInput(el("groupNameInput")); el("groupNameErr").hidden = true; });
 el("groupNameInput").addEventListener("keydown", (e) => {
   if (e.key === "Enter") { e.preventDefault(); saveGroupName(); }
@@ -3508,7 +3596,12 @@ function renderDownloads() {
     const acts = document.createElement("div");
     acts.className = "dlActs";
     if ((status === "completed" && !missing) || (status === "failed" && d.path && !missing)) {
-      acts.appendChild(dlIconBtn("folder", "", "Buka folder", () => invoke("reveal_file", { path: d.path }).catch(() => {})));
+      acts.appendChild(dlIconBtn("folder", "", "Buka folder", () => {
+        // S31: same session gate as open_file — only a file this
+        // session actually downloaded may have its folder revealed.
+        if (!sessionDownloadPaths.has(d.path)) { showToast("File ini tidak diunduh di sesi ini — buka lewat File Explorer."); return; }
+        invoke("reveal_file", { path: d.path }).catch(() => {});
+      }));
     }
     acts.appendChild(dlIconBtn("trash", "danger", "Hapus", () => {
       downloads = downloads.filter(x => x !== d);
@@ -3542,6 +3635,10 @@ el("dlMenuBtn").addEventListener("click", () => {
   if (show) {
     dlMenu.hidden = false;
     el("dlMenuBtn").setAttribute("aria-expanded", "true");
+    // S20: the arrow-key handler only works on a focused menu —
+    // put focus on its first item when it opens.
+    const first = dlMenu.querySelector(".popItem:not([disabled])");
+    if (first) first.focus();
   } else {
     hideDlMenu();
   }
@@ -3758,6 +3855,10 @@ el("inboxMenuBtn").addEventListener("click", () => {
   if (show) {
     inboxMenu.hidden = false;
     el("inboxMenuBtn").setAttribute("aria-expanded", "true");
+    // S20: the arrow-key handler only works on a focused menu —
+    // put focus on its first item when it opens.
+    const first = inboxMenu.querySelector(".popItem:not([disabled])");
+    if (first) first.focus();
   } else {
     hideInboxMenu();
   }
@@ -3854,6 +3955,9 @@ el("notifBtn").addEventListener("click", async () => {
   const originX = Math.max(0, Math.min(r.left + r.width / 2 - menuLeft, 208));
   notifMenu.style.transformOrigin = originX + "px 0px";
   await openPanel(notifMenu);
+  // R32: openPanel resets aria-expanded for every panel change,
+  // so set it after the open lands.
+  el("notifBtn").setAttribute("aria-expanded", "true");
 });
 for (const b of notifMenu.querySelectorAll(".popItem")) {
   b.addEventListener("click", async () => {
@@ -3892,6 +3996,9 @@ el("muteBtn").addEventListener("click", async () => {
   const originX = Math.max(0, Math.min(r.left + r.width / 2 - menuLeft, 208));
   muteMenu.style.transformOrigin = originX + "px 0px";
   await openPanel(muteMenu);
+  // R32: openPanel resets aria-expanded for every panel change,
+  // so set it after the open lands.
+  el("muteBtn").setAttribute("aria-expanded", "true");
 });
 for (const b of muteMenu.querySelectorAll("[data-mute-dur]")) {
   b.addEventListener("click", async () => {
@@ -4180,8 +4287,12 @@ async function paintLockSettings() {
   helloToggle.checked = lockHelloOn;
   const note = el("lockHelloNote");
   if (!lockConfigured) {
+    // S22: the reason the toggle is dead must be visible —
+    // "set a PIN first" is the actionable next step, and the
+    // disabled switch itself gets a dimmed look (style.css).
     helloToggle.disabled = true;
-    note.hidden = true;
+    note.hidden = false;
+    note.textContent = "Atur PIN dulu untuk memakai Windows Hello.";
     return;
   }
   let avail = false;
@@ -4454,6 +4565,22 @@ for (const b of permPanel.querySelectorAll("[data-perm-kind]")) {
     paintPermDialog();
   });
 }
+// R31: a radiogroup moves with the arrow keys — Tab enters the
+// group once, arrows move within it (and choose, like a native
+// radio group), following the S11 menu pattern.
+for (const seg of permPanel.querySelectorAll(".permSeg")) {
+  seg.addEventListener("keydown", (e) => {
+    if (e.key !== "ArrowRight" && e.key !== "ArrowLeft" && e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    const btns = [...seg.querySelectorAll("[data-perm-kind]")];
+    const i = btns.indexOf(document.activeElement);
+    if (i === -1) return;
+    const dir = (e.key === "ArrowRight" || e.key === "ArrowDown") ? 1 : -1;
+    const next = btns[(i + dir + btns.length) % btns.length];
+    next.focus();
+    next.click();
+    e.preventDefault();
+  });
+}
 el("permSave").addEventListener("click", async () => {
   savePermChoices();
   await closePanels();
@@ -4465,6 +4592,7 @@ el("permSave").addEventListener("click", async () => {
 // the service webviews); once it lands, the panel offers to run it.
 let appVer = "";
 let updateAssetUrl = "";
+let updateReleaseUrl = ""; // S26: the release page, for "Buka di browser"
 let updateAssetSha256 = ""; // S7: digest GitHub publishes for the setup asset
 let pendingLatest = "";
 let installerVerified = false; // S7: true only after the hash matched
@@ -4484,7 +4612,9 @@ function refreshUpdateButtons() {
   // was downloaded this session AND its hash verified.
   const ready = installerReady() && installerVerified;
   el("updateInstall").hidden = !ready;
-  el("updateDownload").hidden = ready;
+  // S26: with no setup.exe asset there is nothing to download —
+  // hide the button instead of pointing it at a web page.
+  el("updateDownload").hidden = ready || !updateAssetUrl;
 }
 // S7 (v0.17.2): verify the downloaded installer against the
 // digest GitHub published for it. Install stays unavailable
@@ -4555,7 +4685,11 @@ async function checkUpdate(manual) {
     // S7 (v0.17.2): no "first asset" fallback — only a setup
     // installer is accepted. The digest GitHub publishes for
     // the asset is the trust anchor for the Install button.
-    updateAssetUrl = asset ? asset.browser_download_url : rel.html_url;
+    // S26: no fallback to the release page — a Download button
+    // that opens a web page is not a download. The release page
+    // stays reachable through "Buka di browser" (updateReleaseUrl).
+    updateAssetUrl = asset ? asset.browser_download_url : "";
+    updateReleaseUrl = rel.html_url || "";
     updateAssetSha256 = asset && typeof asset.digest === "string"
       ? String(asset.digest).replace(/^sha256:/i, "").toLowerCase() : "";
     pendingLatest = latest;
@@ -4567,6 +4701,9 @@ async function checkUpdate(manual) {
     }
     refreshUpdateButtons();
     if (installerReady()) verifyInstaller();
+    // S26: say plainly when the release carries no setup.exe —
+    // the Download button is hidden, the browser link is the way.
+    if (!asset) updateNote("Rilis ini tidak membawa installer setup.exe — unduh dari halaman rilis lewat \"Buka di browser\".");
     refreshUpdateDot();
     el("updateTitle").textContent = "Sodium v" + latest + " tersedia";
     el("updateBody").textContent = (rel.body || "").trim() || "Catatan rilis tidak tersedia.";
@@ -4592,7 +4729,7 @@ el("updateBtn").addEventListener("click", () => {
 });
 el("updateLater").addEventListener("click", closePanels);
 el("updateBrowser").addEventListener("click", () => {
-  if (updateAssetUrl) invoke("open_external", { url: updateAssetUrl }).catch(() => {});
+  if (updateReleaseUrl) invoke("open_external", { url: updateReleaseUrl }).catch(() => {});
   closePanels();
 });
 el("updateDownload").addEventListener("click", () => {
@@ -4610,6 +4747,11 @@ el("updateDownload").addEventListener("click", () => {
 el("updateInstall").addEventListener("click", async () => {
   if (!installerReady()) { showToast("Installer belum diunduh di sesi ini — unduh lagi."); return; }
   if (!installerVerified) { showToast("Installer belum terverifikasi — tunggu verifikasi hash selesai."); return; }
+  // S30: re-hash at click time — the file may have been replaced
+  // after the earlier verification. The fresh hash, not the
+  // flag, decides whether the installer runs.
+  await verifyInstaller();
+  if (!installerVerified) { showToast("Verifikasi hash gagal — instalasi dibatalkan."); return; }
   try {
     await invoke("run_installer", { path: installerPath });
   } catch {
@@ -4654,7 +4796,21 @@ function ytAdblockVersion() {
 async function pushAdblockToRust() {
   try { await invoke("set_adblock_enabled", { enabled: ytAdblockEnabled }); } catch { /* older Rust */ }
   const script = localStorage.getItem("sodium.ytAdblockScript");
-  if (script) { try { await invoke("set_adblock_script", { script }); } catch { /* older Rust */ } }
+  if (!script) return;
+  // R41: the stored script may predate the hash pin (or have
+  // been edited by hand) — verify it before handing it to Rust.
+  // A mismatch is dropped and the version reset, so the next
+  // check re-downloads; Rust keeps its bundled script meanwhile.
+  try {
+    if ((await sha256Hex(script)) !== ADBLOCK_EXPECTED_SHA256) {
+      localStorage.removeItem("sodium.ytAdblockScript");
+      const info = ytAdblockInfo();
+      info.version = ADBLOCK_BUNDLED_VERSION;
+      saveYtAdblockInfo(info);
+      return;
+    }
+  } catch { return; }
+  try { await invoke("set_adblock_script", { script }); } catch { /* older Rust */ }
 }
 async function checkYtAdblock(manual) {
   try {
@@ -4735,10 +4891,20 @@ window.__TAURI__.event.listen("unread-changed", (e) => {
 // Ctrl+1..9 also arrives from Rust as a global shortcut while the
 // Sodium window is focused (registered on window focus, released on
 // blur), because keydown inside a service webview never reaches this UI.
+// S25 (v0.17.2): one helper for "switch, or open the menu when
+// the service is off" — the sidebar click, the JS shortcut, the
+// palette and the global Rust shortcut all share it, so the
+// S17 rule cannot drift apart again.
+async function switchOrOpenCtx(s) {
+  if (!s) return;
+  if (disabled.has(s.id)) { await openCtx(s); return; }
+  await switchTo(s);
+}
+
 window.__TAURI__.event.listen("shortcut-switch", (e) => {
   if (appLocked) return; // v0.15.0: all global shortcuts are dead while locked
   const s = services[Number(e.payload)];
-  if (s) switchTo(s);
+  if (s) switchOrOpenCtx(s);
 });
 
 // Ctrl+, from Rust (global shortcut while the window is
@@ -5273,7 +5439,9 @@ async function runQuickAction(entry, key) {
     await closePanels();
     if (!activeId) { switchTo(s); return; }
     if (!splitOn) await enterSplit(false);
-    if (!splitOn) return; // the gate failed between render and keypress
+    // R36: same as the menu path — the gate can fail between
+    // render and keypress; say so instead of doing nothing.
+    if (!splitOn) { showToast("Tampilan split tidak tersedia di ukuran jendela ini."); return; } // the gate failed between render and keypress
     if (companionId !== s.id) await setCompanion(s);
   } else if (key === "e") {
     await closePanels();
@@ -5287,8 +5455,7 @@ async function activateQuick(entry) {
   const s = entry.svc;
   await closePanels();
   // Disabled services open their menu instead, like a sidebar click.
-  if (disabled.has(s.id)) { await openCtx(s); return; }
-  switchTo(s);
+  await switchOrOpenCtx(s);
 }
 
 quickSearch.addEventListener("input", () => renderQuickList(quickSearch.value));
@@ -5397,6 +5564,17 @@ function validateImport(snap) {
     if (typeof s.id !== "string" || !/^[a-z0-9-]+$/.test(s.id)) throw new Error("id");
     if (typeof s.name !== "string" || !s.name.trim()) throw new Error("name");
     if (typeof s.url !== "string" || !/^https?:\/\//i.test(s.url)) throw new Error("url");
+    // R43: the import path used to skip the URL validator the
+    // add/edit paths use — a host-less or userinfo URL slipped
+    // through. And s.img rode in unchecked (a file:// or a
+    // tracking pixel would load on every sidebar render).
+    if (!validateServiceUrl(s.url).ok) throw new Error("url");
+    if (s.img !== undefined) {
+      const img = String(s.img);
+      const imgOk = (img.startsWith("data:image/") && img.includes(";base64,") && img.length <= 700 * 1024)
+        || /^https:\/\//i.test(img);
+      if (!imgOk) delete s.img;
+    }
     if (s.color !== undefined && !hex.test(String(s.color))) s.color = "#262a33";
     if (s.iconColor !== undefined && !hex.test(String(s.iconColor))) s.iconColor = "#ffffff";
   }
@@ -5473,9 +5651,31 @@ function validateImport(snap) {
   if (snap.data["sodium.splitRatio"] !== undefined && !(Number.isFinite(splitR) && splitR > 0 && splitR < 1)) {
     delete snap.data["sodium.splitRatio"];
   }
-  if (snap.data["sodium.splitCompanion"] !== undefined
-      && !list.some(s => s.id === String(snap.data["sodium.splitCompanion"]))) {
-    delete snap.data["sodium.splitCompanion"];
+  if (snap.data["sodium.splitCompanion"] !== undefined) {
+    // R38: the companion must exist, not be disabled, and not be
+    // the imported last-active service — otherwise it is dropped
+    // here instead of being cleaned up at the next split entry.
+    const comp = String(snap.data["sodium.splitCompanion"]);
+    let compBad = !list.some(s => s.id === comp);
+    if (!compBad) {
+      try {
+        const dis = JSON.parse(snap.data["sodium.disabled"] || "[]");
+        if (Array.isArray(dis) && dis.includes(comp)) compBad = true;
+      } catch { /* treated as not disabled */ }
+      if (String(snap.data["sodium.lastActive"] || "") === comp) compBad = true;
+    }
+    if (compBad) delete snap.data["sodium.splitCompanion"];
+  }
+  // S29 (v0.17.2): the global zoom and icon size also ride the
+  // import unvalidated — a wild zoom ("999") breaks every
+  // service view, a wild icon size blows up the sidebar.
+  if (snap.data["sodium.zoom"] !== undefined) {
+    const z = parseFloat(snap.data["sodium.zoom"]);
+    if (!ZOOM_STEPS.includes(z)) delete snap.data["sodium.zoom"];
+  }
+  if (snap.data["sodium.iconSize"] !== undefined) {
+    const iz = parseInt(snap.data["sodium.iconSize"], 10);
+    if (![40, 48, 56].includes(iz)) delete snap.data["sodium.iconSize"];
   }
   // S5 (v0.17.2): lock settings never ride an import — the
   // user's own lock stays exactly as it is. Overwrite with
@@ -5513,10 +5713,27 @@ function validateImport(snap) {
           if (d.source !== undefined && !knownSources.has(String(d.source))) return false;
           return true;
         });
-        snap.data["sodium.downloads"] = JSON.stringify(cleanDl);
+        // R38: the download history is capped at 50 like the live
+        // store (saveDownloads) — an import must not grow it
+        // without bound.
+        snap.data["sodium.downloads"] = JSON.stringify(cleanDl.slice(0, 50));
       }
     }
   } catch { snap.data["sodium.downloads"] = "[]"; }
+  // R44: a hand-edited version newer than the bundled script
+  // freezes adblock updates forever (nothing is ever "newer"),
+  // and a lastCheck in the future skips the 24h check — drop
+  // the whole record so the next check starts from the bundle.
+  if (snap.data["sodium.ytAdblockInfo"] !== undefined) {
+    try {
+      const info = JSON.parse(snap.data["sodium.ytAdblockInfo"]);
+      const verOk = info && typeof info.version === "string"
+        && /^\d+\.\d+\.\d+$/.test(info.version)
+        && !versionNewer(info.version, ADBLOCK_BUNDLED_VERSION);
+      const checkOk = !info || typeof info.lastCheck !== "number" || info.lastCheck <= Date.now();
+      if (!verOk || !checkOk) delete snap.data["sodium.ytAdblockInfo"];
+    } catch { delete snap.data["sodium.ytAdblockInfo"]; }
+  }
   return list;
 }
 
@@ -5532,7 +5749,14 @@ function backupCurrentConfig() {
   }
   try {
     localStorage.setItem("sodium.preImportBackup", JSON.stringify({ rev: cfgRev, data, at: Date.now() }));
-  } catch { /* storage full: the import still proceeds */ }
+    return true;
+  } catch {
+    // R35: the caller now knows the backup failed, so the
+    // dialog's promise ("a backup is saved first") is corrected
+    // instead of failing silently. The import itself still
+    // proceeds — it validates first.
+    return false;
+  }
 }
 
 async function importConfig() {
@@ -5572,7 +5796,12 @@ async function importConfig() {
     okLabel: "Impor",
     fromManage: true,
     onOk: async () => {
-      backupCurrentConfig();
+      // R35: a failed pre-import backup must not stay silent —
+      // the import still runs (it validates first), but the
+      // user is told there is no backup to roll back to.
+      if (!backupCurrentConfig()) {
+        showToast("Cadangan konfigurasi gagal disimpan (penyimpanan penuh) — impor tetap lanjut tanpa cadangan.");
+      }
       try { await applyImport(snap); }
       catch { showToast("Impor gagal — konfigurasi lama dipulihkan."); }
     },
@@ -5729,6 +5958,8 @@ window.addEventListener("keydown", async (e) => {
       // edit dialog; Escape on a dirty edit draft asks first.
       if (open === confirmPanel && confirmReturnTo) { await cancelConfirm(); return; }
       if (open === editPanel && editIsDirty()) { confirmDiscardEdit(); return; }
+      // R34: Escape on a typed group name asks first, like edit.
+      if (open === groupNamePanel && groupNameIsDirty()) { askDiscardGroupName(); return; }
       if (open === settingsPanel && settingsReturnEditId) { await closeSettingsOrReturn(); return; }
       if (open === quickPanel) { await dismissQuickSwitch(); return; }
       await closePanels();
@@ -5740,7 +5971,7 @@ window.addEventListener("keydown", async (e) => {
     // S17 (v0.17.2): a disabled service opens its context menu
     // instead of doing nothing silently — the same behaviour
     // the quick palette already has for it.
-    if (s) { if (disabled.has(s.id)) openCtx(s); else switchTo(s); }
+    if (s) switchOrOpenCtx(s);
   }
   // Ctrl+, opens Settings (v0.12.0) — same fallback role as
   // Alt+Space above: inside a service webview the Rust global
@@ -5868,21 +6099,28 @@ async function init() {
     } else {
       const lastId = localStorage.getItem("sodium.lastActive");
       const last = services.find(s => s.id === lastId);
-      if (last && !disabled.has(last.id)) await switchTo(last);
+      let mainRestored = false;
+      if (last && !disabled.has(last.id)) { await switchTo(last); mainRestored = true; }
       else if (lastId) {
         // S18 (v0.17.2): say why the welcome screen is showing
         // instead of the last service.
         el("ramNote").textContent = bootRestoreNote(last, last ? disabled.has(last.id) : false);
       }
       // Split view restore: the mode only comes back when it
-      // was still ON when Sodium was last closed — the
+      // was still ON when Sodium was closed — the
       // persisted sodium.splitOn flag (v0.15.1) decides, not
       // the mere existence of a stored companion (the choice
       // is kept across exits on purpose, so re-entering split
       // restores the same companion). enterSplit additionally
       // checks the gate right now and that the stored
       // companion is still usable next to the restored main.
-      if (localStorage.getItem("sodium.splitOn") === "1") await enterSplit();
+      // R37: split can only come back with a main service — if
+      // the main restore failed, say so instead of silently
+      // leaving the flag set for next boot.
+      if (localStorage.getItem("sodium.splitOn") === "1") {
+        if (mainRestored) await enterSplit();
+        else el("ramNote").textContent += " Tampilan split tidak dipulihkan karena layanan terakhir tidak bisa dibuka.";
+      }
     }
   };
   if (appLocked) deferredRestore = restoreSession;

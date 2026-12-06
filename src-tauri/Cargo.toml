@@ -21,7 +21,8 @@ tauri-plugin-single-instance = "2"
 tauri-plugin-global-shortcut = "2"
 # SHA-256 for the update-installer check (S7, v0.17.2): pinned
 # to the version already in Cargo.lock as a transitive
-# dependency, so the lock file needs no change.
+# dependency. R39: the lock now lists sha2 as a direct
+# dependency of sodium, so --locked builds work.
 sha2 = "=0.11.2"
 
 # Media bridge (v0.10.0): the WebView2 host-message receiver is

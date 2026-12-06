@@ -91,9 +91,9 @@
   </main>
 
   <div id="scrim" hidden></div>
-  <div id="pickerPanel" class="picker" hidden>
+  <div id="pickerPanel" class="picker" role="dialog" aria-modal="true" aria-labelledby="pickerTitle" hidden>
     <div class="pickerHead">
-      <h2>Pilih layanan</h2>
+      <h2 id="pickerTitle">Pilih layanan</h2>
       <input id="pickerSearch" placeholder="Cari layanan…" aria-label="Cari layanan"/>
     </div>
     <div id="pickerGrid" class="pickerGrid"></div>
@@ -387,7 +387,7 @@
     <div id="inboxList" class="drawerList"></div>
   </div>
 
-  <div id="updatePanel" class="picker" hidden>
+  <div id="updatePanel" class="picker" role="dialog" aria-modal="true" aria-labelledby="updateTitle" hidden>
     <div class="pickerHead">
       <h2 id="updateTitle">Update tersedia</h2>
     </div>
@@ -401,9 +401,9 @@
     </div>
   </div>
 
-  <div id="quickPanel" class="picker" hidden>
+  <div id="quickPanel" class="picker" role="dialog" aria-modal="true" aria-labelledby="quickTitle" hidden>
     <div class="pickerHead">
-      <h2>Perintah &amp; layanan</h2>
+      <h2 id="quickTitle">Perintah &amp; layanan</h2>
       <input id="quickSearch" placeholder="Ketik untuk mencari layanan atau perintah…" aria-label="Cari layanan atau perintah" role="combobox" aria-expanded="true" aria-controls="quickList" aria-autocomplete="list"/>
     </div>
     <div id="quickList" role="listbox" aria-label="Daftar perintah dan layanan"></div>
@@ -413,7 +413,7 @@
     </div>
   </div>
 
-  <div id="groupPanel" class="picker" hidden>
+  <div id="groupPanel" class="picker" role="dialog" aria-modal="true" aria-labelledby="groupTitle" hidden>
     <h2 id="groupTitle">Kelompok</h2>
     <p class="muted">Hidupkan semua layanan dalam kelompok ini sekaligus. Batas "Hidup bareng" tetap berlaku seperti biasa.</p>
     <div class="pickerFoot">
@@ -422,9 +422,9 @@
     </div>
   </div>
 
-  <div id="editPanel" class="picker" hidden>
+  <div id="editPanel" class="picker" role="dialog" aria-modal="true" aria-labelledby="editTitle" hidden>
     <div class="pickerHead">
-      <h2>Edit layanan</h2>
+      <h2 id="editTitle">Edit layanan</h2>
       <span id="editPreview" class="tileIcon"></span>
     </div>
     <div class="editScroll">
@@ -494,7 +494,7 @@
     </div>
   </div>
 
-  <div id="confirmPanel" class="picker" hidden>
+  <div id="confirmPanel" class="picker" role="dialog" aria-modal="true" aria-labelledby="confirmTitle" hidden>
     <div class="pickerHead">
       <h2 id="confirmTitle">Hapus layanan</h2>
     </div>
@@ -505,7 +505,7 @@
     </div>
   </div>
 
-  <div id="permPanel" class="picker" hidden>
+  <div id="permPanel" class="picker" role="dialog" aria-modal="true" aria-labelledby="permTitle" hidden>
     <div class="pickerHead">
       <h2 id="permTitle">Izin layanan</h2>
     </div>
@@ -539,9 +539,9 @@
     </div>
   </div>
 
-  <div id="groupNamePanel" class="picker" hidden>
+  <div id="groupNamePanel" class="picker" role="dialog" aria-modal="true" aria-labelledby="groupNameTitle" hidden>
     <div class="pickerHead">
-      <h2>Kelompok baru</h2>
+      <h2 id="groupNameTitle">Kelompok baru</h2>
     </div>
     <label class="groupNameLabel">Nama kelompok
       <input id="groupNameInput" maxlength="30" placeholder="mis. Kerja" aria-label="Nama kelompok baru"/>
