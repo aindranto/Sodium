@@ -5,7 +5,7 @@
 Suka ide Ferdium, tapi capek sama RAM-nya? Sodium adalah pembangunan ulang ide itu dari nol: WhatsApp, Telegram, email, marketplace, sampai AI Studio tinggal dalam satu aplikasi Windows yang kecil — installernya cuma sekitar 2 MB — dan pemakaian RAM-nya dijaga tetap rendah dengan satu aturan sederhana: **kamu yang menentukan berapa layanan boleh hidup bersamaan.**
 
 ### [⬇ Unduh versi terbaru](https://github.com/aindranto/Sodium/releases/latest)
-Versi terbaru: **0.17.0** — lihat [catatan rilis](https://github.com/aindranto/Sodium/releases/latest).
+Versi terbaru: **0.17.1** — lihat [catatan rilis](https://github.com/aindranto/Sodium/releases/latest).
 Website resmi: https://aindranto.github.io/sodium-website/
 
 Untuk Windows 10/11 (memakai WebView2 yang sudah terpasang di Windows).
@@ -23,8 +23,8 @@ Hasil ukur di mesin yang sama (WhatsApp + Google AI Studio aktif): **Ferdium 1.0
 
 ### Semua layananmu, satu tempat
 - **Katalog 31 layanan populer** — tambahkan dengan sekali klik, atau pakai **custom URL** untuk layanan apa pun.
-- **Multi-akun**: duplikat layanan yang sama untuk masuk dengan akun kedua, ketiga, dan seterusnya.
-- **Kelompok layanan** (mis. "Kerja" dan "Pribadi") dengan garis pemisah di sidebar — dan satu kelompok bisa dihidupkan sekaligus. Nama kelompok bisa diganti dan kelompok bisa digeser seblok, lewat tombol pensil dan panah di header kelompok atau menu klik kanan; nama selalu tampil kapital tiap kata.
+- **Multi-akun**: duplikat layanan yang sama untuk masuk dengan akun kedua, ketiga, dan seterusnya. Duplikat disisipkan tepat di bawah layanan sumbernya, jadi kelompok tidak terpecah.
+- **Kelompok layanan** (mis. "KERJA" dan "PRIBADI") dengan garis pemisah yang jelas di sidebar — dan satu kelompok bisa dihidupkan sekaligus. Nama kelompok bisa diganti dan kelompok bisa digeser seblok, lewat tombol pensil dan panah di header kelompok atau menu klik kanan; nama selalu tampil seluruhnya kapital, huruf dikapitalkan langsung saat diketik, dan nama kelompok lama berubah jadi kapital saat aplikasi dibuka.
 
 ### Notifikasi tidak ada yang kelewat
 - **Panel Notifikasi terpusat**: notifikasi dari semua layanan terkumpul dalam satu laci; klik satu notifikasi untuk pindah ke layanannya. Riwayatnya tersimpan walau aplikasi ditutup.
