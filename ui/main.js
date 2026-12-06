@@ -398,6 +398,24 @@ function canonicalGroup(name) {
   const hit = groups.find(g => sameGroupName(g, name));
   return hit || String(name || "").trim();
 }
+// Group names are always stored title-cased (keputusan Agung,
+// 6 Des 2026): whatever the user types, "kerja" becomes
+// "Kerja" and "KERJA" becomes "Kerja". One helper for every
+// entry point, so no path can store a differently-cased name.
+function normalizeGroupName(name) {
+  return String(name || "").trim().replace(/\s+/g, " ").split(" ").map(w => w ? w[0].toUpperCase() + w.slice(1).toLowerCase() : w).join(" ");
+}
+// The groups in display order: non-empty groups in
+// first-appearance order in the services array (canonical
+// spelling), then empty groups in `groups` order. Drives the
+// move up/down menu states and the neighbours a move uses.
+function orderedGroupNames() {
+  const out = [];
+  const push = (name) => { if (name && !out.some(x => sameGroupName(x, name))) out.push(canonicalGroup(name)); };
+  for (const s of services) push(groupOf(s));
+  for (const g of groups) if (groupIsEmpty(g)) push(g);
+  return out;
+}
 function groupIsEmpty(name) {
   return !services.some(s => sameGroupName(groupOf(s), name));
 }
@@ -411,18 +429,25 @@ function loadGroups() {
   if (!Array.isArray(stored)) stored = [];
   groups = [];
   for (const g of stored) {
-    const name = String(g || "").trim();
+    const name = normalizeGroupName(g);
     if (name && !groups.some(x => sameGroupName(x, name))) groups.push(name);
   }
   // Migration / union: every group a service uses joins the list,
   // in first-appearance order, so the list always covers the
-  // derived groups too.
+  // derived groups too. Old lowercase names (stored before the
+  // title-case rule) are normalised here and on the services
+  // themselves, so a reload capitalises them everywhere.
   let changed = JSON.stringify(groups) !== JSON.stringify(stored);
+  let servicesChanged = false;
   for (const s of services) {
     const g = groupOf(s);
-    if (g && !groups.some(x => sameGroupName(x, g))) { groups.push(g); changed = true; }
+    if (!g) continue;
+    const norm = normalizeGroupName(g);
+    if (norm !== g) { s.group = norm; servicesChanged = true; }
+    if (!groups.some(x => sameGroupName(x, norm))) { groups.push(norm); changed = true; }
   }
   if (changed) saveGroups();
+  if (servicesChanged) store.save(services);
 }
 loadGroups();
 
@@ -1851,7 +1876,7 @@ el("editSave").addEventListener("click", async () => {
   const wantPin = el("editPin").checked;
 
   s.name = name;
-  const grp = el("editGroup").value.trim();
+  const grp = normalizeGroupName(el("editGroup").value);
   if (grp) s.group = grp; else delete s.group;
   // A group name typed here joins the persistent group list
   // (v0.8.8), so the group survives even its last service leaving.
@@ -2512,6 +2537,28 @@ function openGroupMenu(name, anchor) {
   const del = el("groupMenuDelete");
   del.setAttribute("aria-disabled", empty ? "false" : "true");
   del.title = empty ? "" : "Hanya kelompok kosong yang bisa dihapus";
+  // Move up/down (v0.17.0): a non-empty group moves among the
+  // non-empty groups (empty ones are skipped — they always
+  // render after the rows); an empty group moves among the
+  // empty groups in the `groups` order.
+  const up = el("groupMenuMoveUp");
+  const down = el("groupMenuMoveDown");
+  let canUp = false, canDown = false;
+  if (empty) {
+    const empties = groups.filter(g => groupIsEmpty(g));
+    const i = empties.findIndex(g => sameGroupName(g, name));
+    canUp = i > 0;
+    canDown = i >= 0 && i < empties.length - 1;
+  } else {
+    const filled = orderedGroupNames().filter(g => !groupIsEmpty(g));
+    const i = filled.findIndex(g => sameGroupName(g, name));
+    canUp = i > 0;
+    canDown = i >= 0 && i < filled.length - 1;
+  }
+  up.setAttribute("aria-disabled", canUp ? "false" : "true");
+  up.title = canUp ? "" : "Kelompok ini sudah paling atas";
+  down.setAttribute("aria-disabled", canDown ? "false" : "true");
+  down.title = canDown ? "" : "Kelompok ini sudah paling bawah";
   groupMenu.hidden = false;
   // Anchor under the header row, clamped inside the window; open
   // upward when the space below is not enough.
@@ -2524,7 +2571,7 @@ function openGroupMenu(name, anchor) {
   // The popover grows from the header (same rule as the bell menu).
   const originX = Math.max(0, Math.min(r.left + r.width / 2 - left, 208));
   groupMenu.style.transformOrigin = originX + "px " + (upward ? "100%" : "0px");
-  if (empty) del.focus();
+  if (empty) el("groupMenuRename").focus();
   else groupMenu.focus();
 }
 function hideGroupMenu() {
@@ -2546,22 +2593,119 @@ el("groupMenuDelete").addEventListener("click", () => {
   renderManage();
 });
 
+// Move a whole group (v0.17.0): a non-empty group moves as one
+// contiguous block of services, past the nearest non-empty
+// group; an empty group swaps its place with the nearest empty
+// neighbour in the `groups` order. Services that were split
+// into two blocks gather into one block at the destination.
+// A live service's webview is not moved — only its order
+// changes, like dragging a single service today.
+function moveGroup(name, dir) {
+  if (groupIsEmpty(name)) {
+    const idx = groups.findIndex(g => sameGroupName(g, name));
+    if (idx < 0) return;
+    // Nearest EMPTY neighbour in the list order — a non-empty
+    // neighbour does not count, empty groups always render
+    // after the rows.
+    let k = idx + dir;
+    while (k >= 0 && k < groups.length && !groupIsEmpty(groups[k])) k += dir;
+    if (k < 0 || k >= groups.length) return;
+    const [it] = groups.splice(idx, 1);
+    groups.splice(k, 0, it);
+    saveGroups();
+  } else {
+    const filled = orderedGroupNames().filter(g => !groupIsEmpty(g));
+    const i = filled.findIndex(g => sameGroupName(g, name));
+    const ni = i + dir;
+    if (i < 0 || ni < 0 || ni >= filled.length) return;
+    const neighbour = filled[ni];
+    const block = services.filter(s => sameGroupName(groupOf(s), name));
+    services = services.filter(s => !sameGroupName(groupOf(s), name));
+    if (dir < 0) {
+      // Insert before the neighbour's first service.
+      const at = services.findIndex(s => sameGroupName(groupOf(s), neighbour));
+      services.splice(at < 0 ? 0 : at, 0, ...block);
+    } else {
+      // Insert after the neighbour's last service.
+      let at = -1;
+      services.forEach((s, idx) => { if (sameGroupName(groupOf(s), neighbour)) at = idx; });
+      services.splice(at + 1, 0, ...block);
+    }
+    store.save(services);
+  }
+  render();
+  renderManage();
+}
+el("groupMenuMoveUp").addEventListener("click", () => {
+  if (!groupMenuCtx) return;
+  if (el("groupMenuMoveUp").getAttribute("aria-disabled") === "true") return;
+  const name = groupMenuCtx.name;
+  hideGroupMenu();
+  moveGroup(name, -1);
+});
+el("groupMenuMoveDown").addEventListener("click", () => {
+  if (!groupMenuCtx) return;
+  if (el("groupMenuMoveDown").getAttribute("aria-disabled") === "true") return;
+  const name = groupMenuCtx.name;
+  hideGroupMenu();
+  moveGroup(name, 1);
+});
+el("groupMenuRename").addEventListener("click", async () => {
+  if (!groupMenuCtx) return;
+  const name = groupMenuCtx.name;
+  hideGroupMenu();
+  await openGroupNamePrompt(name);
+});
+
 // New-group prompt: a small centred modal in the panel system.
 // Saving returns to Kelola, where the group appears at once as a
 // dimmed header + drop slot; cancelling returns there too.
-async function openGroupNamePrompt() {
-  el("groupNameInput").value = "";
+// Rename mode (v0.17.0): the input is prefilled with the old
+// name (text selected, so typing replaces it at once) and the
+// panel title changes; saving renames in place instead.
+let groupNameMode = null; // { rename: string } | null
+async function openGroupNamePrompt(renameOf) {
+  groupNameMode = renameOf ? { rename: renameOf } : null;
+  el("groupNameInput").value = renameOf ? canonicalGroup(renameOf) : "";
   el("groupNameErr").hidden = true;
+  const title = groupNamePanel.querySelector("h2");
+  if (title) title.textContent = renameOf ? "Ganti nama kelompok" : "Kelompok baru";
   await openPanel(groupNamePanel);
   el("groupNameInput").focus();
+  if (renameOf) el("groupNameInput").select();
 }
 function saveGroupName() {
-  const name = el("groupNameInput").value.trim();
+  const name = normalizeGroupName(el("groupNameInput").value);
   const err = el("groupNameErr");
   if (!name) {
     err.textContent = "Nama kelompok wajib diisi.";
     err.hidden = false;
     el("groupNameInput").focus();
+    return;
+  }
+  if (groupNameMode) {
+    // Rename: the old name itself is not a duplicate; any other
+    // group with this name is. A case-only change ("kerja" typed
+    // as "KERJA") normalises to the same name and saves cleanly.
+    const old = groupNameMode.rename;
+    if (groups.some(g => !sameGroupName(g, old) && sameGroupName(g, name))) {
+      err.textContent = "Kelompok \"" + name + "\" sudah ada. Pakai nama lain.";
+      err.hidden = false;
+      el("groupNameInput").focus();
+      return;
+    }
+    // Rename in place: the group's position in the list does
+    // not change, and every service using the old name follows.
+    const i = groups.findIndex(g => sameGroupName(g, old));
+    if (i >= 0) groups[i] = name; else groups.push(name);
+    let servicesChanged = false;
+    for (const s of services) {
+      if (sameGroupName(groupOf(s), old)) { s.group = name; servicesChanged = true; }
+    }
+    groupNameMode = null;
+    saveGroups();
+    if (servicesChanged) store.save(services);
+    openManage();
     return;
   }
   if (groups.some(g => sameGroupName(g, name))) {
@@ -2575,7 +2719,7 @@ function saveGroupName() {
   openManage();
 }
 el("groupNameSave").addEventListener("click", saveGroupName);
-el("groupNameCancel").addEventListener("click", async () => { await openManage(); });
+el("groupNameCancel").addEventListener("click", async () => { groupNameMode = null; await openManage(); });
 el("groupNameInput").addEventListener("input", () => { el("groupNameErr").hidden = true; });
 el("groupNameInput").addEventListener("keydown", (e) => {
   if (e.key === "Enter") { e.preventDefault(); saveGroupName(); }
@@ -4823,6 +4967,18 @@ function validateImport(snap) {
   // ignore it — but strip it here too, so no later code path
   // can ever pick it up from the snapshot.
   delete snap.data["sodium.ytAdblockScript"];
+  // Group names are stored title-cased (v0.17.0): an old export
+  // carrying lowercase names is normalised on import, in the
+  // services and in the group list alike.
+  for (const s of list) {
+    if (s.group) s.group = normalizeGroupName(s.group);
+  }
+  try {
+    const importedGroups = JSON.parse(snap.data["sodium.groups"] || "[]");
+    if (Array.isArray(importedGroups)) {
+      snap.data["sodium.groups"] = JSON.stringify(importedGroups.map(g => normalizeGroupName(g)).filter(Boolean));
+    }
+  } catch { /* leave the group list as the file has it */ }
   // The sanitised list is what applyImport will store.
   snap.data["sodium.services"] = JSON.stringify(list);
   // sodium.maxAlive must be one of the values the settings
