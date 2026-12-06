@@ -42,8 +42,12 @@ img,.svcImg{-webkit-user-drag:none}
 body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--text);overflow:hidden}
 #sidebar{position:fixed;left:0;top:0;bottom:0;width:76px;background:var(--chrome);display:flex;flex-direction:column;align-items:center;padding:10px 0;gap:8px;z-index:10}
 #activePill{position:absolute;left:3px;top:0;width:4px;height:24px;border-radius:2px;background:var(--accent);transition:transform .18s var(--ease-in-out),opacity .15s ease;z-index:11;pointer-events:none}
-#services{display:flex;flex-direction:column;gap:8px;overflow-y:auto;overscroll-behavior:contain;flex:1}
-.svc{width:var(--svc);height:var(--svc);border-radius:14px;border:2px solid transparent;background:var(--raised);color:var(--text);font-size:calc(var(--svc)*.375);font-weight:700;cursor:pointer;position:relative;overflow:hidden;padding:0}
+#servicesWrap{position:relative;flex:1;min-height:0;width:100%;display:flex;flex-direction:column;align-items:center}
+#services{display:flex;flex-direction:column;gap:8px;overflow-y:auto;overscroll-behavior:contain;flex:1;min-height:0}
+.svcFade{position:absolute;left:0;right:0;height:28px;pointer-events:none;z-index:2}
+#svcFadeTop{top:0;background:linear-gradient(var(--chrome),transparent)}
+#svcFadeBottom{bottom:0;background:linear-gradient(transparent,var(--chrome))}
+.svc{width:var(--svc);height:var(--svc);flex:none;border-radius:14px;border:2px solid transparent;background:var(--raised);color:var(--text);font-size:calc(var(--svc)*.375);font-weight:700;cursor:pointer;position:relative;overflow:hidden;padding:0}
 .svc:hover{background:var(--hover)}
 .svc.active{background:var(--hover)}
 .svc .pin{position:absolute;top:3px;left:3px;width:8px;height:8px;border-radius:50%;background:var(--accent);z-index:2}

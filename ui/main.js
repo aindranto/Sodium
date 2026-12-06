@@ -203,6 +203,8 @@ function svcGlyphPx() { return Math.round(iconSize * 26 / 48); }
 applyIconSize();
 
 const nav = document.getElementById("services");
+const svcFadeTop = document.getElementById("svcFadeTop");
+const svcFadeBottom = document.getElementById("svcFadeBottom");
 const { invoke } = window.__TAURI__.core;
 const el = (id) => document.getElementById(id);
 
@@ -1143,6 +1145,11 @@ function updateBadge(id, popped) {
 
 function render() {
   document.body.classList.toggle("showNames", showNames);
+  // Keep the rail's scroll position across the rebuild below:
+  // innerHTML wipes the scroll offset, and without this a user
+  // scrolled to the bottom is yanked back to the top on every
+  // switch, rename or group move.
+  const savedScrollTop = nav.scrollTop;
   nav.innerHTML = "";
   let prevGroup = null;
   for (const s of services) {
@@ -1238,6 +1245,9 @@ function render() {
     nav.appendChild(b);
   }
   popId = null;
+  // Restore the scroll position saved above, before the pill
+  // measures the active tile (its rect depends on the scroll).
+  nav.scrollTop = savedScrollTop;
   positionPill(false);
   refreshNotifBtn();
   refreshSplitBtn();
@@ -1247,6 +1257,7 @@ function render() {
   // not change.
   barRenderedKey = null;
   layoutSplitChrome();
+  updateSvcFades();
 }
 
 // Discord-style active indicator: a small accent pill at the left
@@ -1270,8 +1281,17 @@ function positionPill(instant) {
   }
   pillShown = true;
 }
-nav.addEventListener("scroll", () => positionPill(true));
-window.addEventListener("resize", () => positionPill(true));
+// Sidebar scroll cue (v0.17.3, Opsi B): a fade at the bottom of the
+// rail while more services sit below the fold, and at the top once
+// scrolled down. The fades are pointer-events:none, so tiles stay
+// clickable through them. The 1px slack absorbs sub-pixel rounding.
+function updateSvcFades() {
+  const canScroll = nav.scrollHeight > nav.clientHeight + 1;
+  svcFadeTop.hidden = !canScroll || nav.scrollTop <= 1;
+  svcFadeBottom.hidden = !canScroll || nav.scrollTop + nav.clientHeight >= nav.scrollHeight - 1;
+}
+nav.addEventListener("scroll", () => { positionPill(true); updateSvcFades(); });
+window.addEventListener("resize", () => { positionPill(true); updateSvcFades(); });
 
 // Session usage order for the command palette's "Terakhir
 // dipakai" (v0.16.0): service ids, most recent first, kept
@@ -1290,6 +1310,16 @@ function noteRecentUse(id) {
 // the user has already moved on to (the visible half of the
 // lifecycle race the Rust mutex now prevents at the source).
 let switchSeq = 0;
+
+// Keep the active tile visible in the rail (v0.17.3): switching
+// from the keyboard, the palette or a group to a service below
+// the fold scrolls the rail to it. Instant (behavior "auto"),
+// so reduced-motion stays safe; "nearest" only scrolls when
+// the tile is actually out of view.
+function scrollActiveTileIntoView() {
+  const active = nav.querySelector(".svc.active");
+  if (active) active.scrollIntoView({ block: "nearest", behavior: "auto" });
+}
 
 async function switchTo(s) {
   const mySwitch = ++switchSeq;
@@ -1316,10 +1346,12 @@ async function switchTo(s) {
     noteRecentUse(s.id);
     el("activeName").textContent = s.name;
     render();
+    scrollActiveTileIntoView(); positionPill(true);
     showZoom();
     return;
   }
   activeId = s.id; render();
+  scrollActiveTileIntoView(); positionPill(true);
   localStorage.setItem("sodium.lastActive", s.id); scheduleConfigSave();
   noteRecentUse(s.id);
   el("activeName").textContent = s.name;
