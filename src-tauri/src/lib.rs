@@ -3273,7 +3273,10 @@ fn load_config(app: tauri::AppHandle) -> Option<String> {
 fn save_config(app: tauri::AppHandle, data: String) -> Result<(), String> {
     // S27: serialize with write_lock_store — both write
     // config.json through the same .tmp file.
-    let _config_guard = app.state::<AppState>().config_lock.lock().unwrap();
+    // (E0716 fix: bind the state first so the guard's borrow
+    // outlives the temporary `app.state::<AppState>()`.)
+    let state = app.state::<AppState>();
+    let _config_guard = state.config_lock.lock().unwrap();
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let data = preserve_lock_key(&dir.join("config.json"), data);
@@ -3385,7 +3388,10 @@ fn write_lock_store(app: &tauri::AppHandle, store: Option<&LockStore>) -> Result
     // S27: serialize with save_config — both write config.json
     // through the same .tmp file. Callers must not hold
     // config_lock already (write_config_value does not take it).
-    let _config_guard = app.state::<AppState>().config_lock.lock().unwrap();
+    // (E0716 fix: bind the state first so the guard's borrow
+    // outlives the temporary `app.state::<AppState>()`.)
+    let state = app.state::<AppState>();
+    let _config_guard = state.config_lock.lock().unwrap();
     let mut cfg = read_config_value(app);
     if !cfg.is_object() {
         cfg = serde_json::json!({});
