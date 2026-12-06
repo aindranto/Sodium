@@ -2210,6 +2210,8 @@ el("iconSizeSel").addEventListener("change", () => {
 const MG_ICONS = {
   edit: '<path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/>',
   trash: '<path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/>',
+  chevUp: '<polyline points="18 15 12 9 6 15"/>',
+  chevDown: '<polyline points="6 9 12 15 18 9"/>',
 };
 function mgIconButton(icon, cls, title, onClick) {
   const b = document.createElement("button");
@@ -2276,13 +2278,19 @@ function mgInsertPoint(clientY) {
 // One group header row inside the Kelola list. Non-empty groups
 // get one where their first row appears (mirroring the sidebar's
 // separators); empty groups get a dimmed one above their drop
-// slot. Right-click (or the context-menu key) opens the small
-// group menu — its only item deletes the group, and only for
-// empty groups.
+// slot. The header carries three visible icon buttons — rename,
+// move up, move down (v0.17.0 follow-up: the actions used to live
+// only in the right-click menu, which nothing hinted at). Delete
+// stays in the menu: it is rare and destructive, so one step
+// deeper is right for it. The menu keeps all four items as a
+// second path; the header itself is a plain container, not a
+// focusable button — the buttons are the tab stops.
 function mgGroupHeader(name, empty) {
   const h = document.createElement("div");
   h.className = "mgGroupHead" + (empty ? " empty" : "");
   h.dataset.group = name;
+  h.setAttribute("role", "group");
+  h.setAttribute("aria-label", "Kelompok " + name);
   const nm = document.createElement("span");
   nm.className = "mgGroupName";
   nm.textContent = name;
@@ -2293,11 +2301,22 @@ function mgGroupHeader(name, empty) {
     tag.textContent = "Kosong";
     h.appendChild(tag);
   }
+  const acts = document.createElement("span");
+  acts.className = "mgGroupActs";
+  const { canUp, canDown } = groupMoveState(name);
+  const ren = mgIconButton("edit", "", "Ganti nama kelompok " + name, async () => { await openGroupNamePrompt(name); });
+  ren.classList.add("mgGroupRename");
+  const up = mgIconButton("chevUp", "", "Pindah kelompok " + name + " ke atas", () => { moveGroup(name, -1); focusGroupHeadButton(name, "mgGroupUp"); });
+  up.classList.add("mgGroupUp");
+  up.disabled = !canUp;
+  if (!canUp) up.title = "Kelompok ini sudah paling atas";
+  const down = mgIconButton("chevDown", "", "Pindah kelompok " + name + " ke bawah", () => { moveGroup(name, 1); focusGroupHeadButton(name, "mgGroupDown"); });
+  down.classList.add("mgGroupDown");
+  down.disabled = !canDown;
+  if (!canDown) down.title = "Kelompok ini sudah paling bawah";
+  acts.append(ren, up, down);
+  h.appendChild(acts);
   h.title = "Kelompok " + name;
-  h.tabIndex = 0;
-  h.setAttribute("role", "button");
-  h.setAttribute("aria-haspopup", "menu");
-  h.setAttribute("aria-label", "Kelompok " + name + " — klik kanan atau tombol menu untuk opsi kelompok");
   h.addEventListener("contextmenu", (e) => {
     e.preventDefault();
     openGroupMenu(name, h);
@@ -2309,6 +2328,20 @@ function mgGroupHeader(name, empty) {
     }
   });
   return h;
+}
+
+// After a group moves, the list re-renders and the header is a
+// new element: move focus to the same button on the new header
+// (same pattern as the row grip's keyboard reorder), so repeated
+// moves from the keyboard keep working without re-tabbing.
+function focusGroupHeadButton(name, cls) {
+  for (const hd of manageList.querySelectorAll(".mgGroupHead")) {
+    if (sameGroupName(hd.dataset.group, name)) {
+      const b = hd.querySelector("." + cls);
+      if (b) b.focus();
+      return;
+    }
+  }
 }
 
 function renderManage() {
@@ -2529,6 +2562,21 @@ function askDeleteService(s) {
 // outside click and Escape are intercepted in their global
 // handlers; openPanel / closePanels / renderManage also hide it.
 let groupMenuCtx = null; // { name, anchor }
+// Move availability (v0.17.0): shared by the group menu and the
+// header buttons — one computation, two surfaces. A non-empty
+// group moves among the non-empty groups (empty ones are skipped
+// — they always render after the rows); an empty group moves
+// among the empty groups in the `groups` order.
+function groupMoveState(name) {
+  if (groupIsEmpty(name)) {
+    const empties = groups.filter(g => groupIsEmpty(g));
+    const i = empties.findIndex(g => sameGroupName(g, name));
+    return { canUp: i > 0, canDown: i >= 0 && i < empties.length - 1 };
+  }
+  const filled = orderedGroupNames().filter(g => !groupIsEmpty(g));
+  const i = filled.findIndex(g => sameGroupName(g, name));
+  return { canUp: i > 0, canDown: i >= 0 && i < filled.length - 1 };
+}
 function openGroupMenu(name, anchor) {
   hideGroupMenu();
   const empty = groupIsEmpty(name);
@@ -2537,24 +2585,9 @@ function openGroupMenu(name, anchor) {
   const del = el("groupMenuDelete");
   del.setAttribute("aria-disabled", empty ? "false" : "true");
   del.title = empty ? "" : "Hanya kelompok kosong yang bisa dihapus";
-  // Move up/down (v0.17.0): a non-empty group moves among the
-  // non-empty groups (empty ones are skipped — they always
-  // render after the rows); an empty group moves among the
-  // empty groups in the `groups` order.
+  const { canUp, canDown } = groupMoveState(name);
   const up = el("groupMenuMoveUp");
   const down = el("groupMenuMoveDown");
-  let canUp = false, canDown = false;
-  if (empty) {
-    const empties = groups.filter(g => groupIsEmpty(g));
-    const i = empties.findIndex(g => sameGroupName(g, name));
-    canUp = i > 0;
-    canDown = i >= 0 && i < empties.length - 1;
-  } else {
-    const filled = orderedGroupNames().filter(g => !groupIsEmpty(g));
-    const i = filled.findIndex(g => sameGroupName(g, name));
-    canUp = i > 0;
-    canDown = i >= 0 && i < filled.length - 1;
-  }
   up.setAttribute("aria-disabled", canUp ? "false" : "true");
   up.title = canUp ? "" : "Kelompok ini sudah paling atas";
   down.setAttribute("aria-disabled", canDown ? "false" : "true");

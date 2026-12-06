@@ -438,6 +438,15 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .mgGroupHead.empty{color:var(--faint)}
 .mgGroupName{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .mgGroupTag{font-size:10px;font-weight:600;padding:2px 8px;border-radius:99px;border:1px solid var(--border-strong);color:var(--faint);white-space:nowrap}
+/* Group header actions (v0.17.0 follow-up): rename + move buttons
+   on the header, reusing .mgAct. Dimmed until the header is
+   hovered or focused, always full on coarse pointers; disabled
+   buttons stay dimmed. */
+.mgGroupActs{margin-left:auto;display:flex;gap:2px;flex:none}
+.mgGroupActs .mgAct{width:24px;height:24px;opacity:.45}
+.mgGroupHead:hover .mgGroupActs .mgAct:not([disabled]),.mgGroupHead:focus-within .mgGroupActs .mgAct:not([disabled]){opacity:1}
+.mgGroupActs .mgAct[disabled]{opacity:.3}
+@media (pointer:coarse){.mgGroupActs .mgAct{opacity:1}}
 .mgDropSlot{border:1.5px dashed var(--border-strong);border-radius:12px;min-height:56px;display:flex;align-items:center;justify-content:center;color:var(--faint);font-size:12px;padding:10px 12px;text-align:center}
 .mgDropSlot.dropTarget{border-color:var(--accent);color:var(--accent);background:var(--accent-dim)}
 .mgAddGroup{width:100%;padding:9px;border-radius:10px;border:1px dashed var(--border-dash);background:transparent;color:var(--muted);font:inherit;font-size:13px;font-weight:600;cursor:pointer}
