@@ -5,6 +5,7 @@
 Suka ide Ferdium, tapi capek sama RAM-nya? Sodium adalah pembangunan ulang ide itu dari nol: WhatsApp, Telegram, email, marketplace, sampai AI Studio tinggal dalam satu aplikasi Windows yang kecil — installernya cuma sekitar 2 MB — dan pemakaian RAM-nya dijaga tetap rendah dengan satu aturan sederhana: **kamu yang menentukan berapa layanan boleh hidup bersamaan.**
 
 ### [⬇ Unduh versi terbaru](https://github.com/aindranto/Sodium/releases/latest)
+Versi terbaru: **0.17.0** — lihat [catatan rilis](https://github.com/aindranto/Sodium/releases/latest).
 Website resmi: https://aindranto.github.io/sodium-website/
 
 Untuk Windows 10/11 (memakai WebView2 yang sudah terpasang di Windows).
@@ -23,7 +24,7 @@ Hasil ukur di mesin yang sama (WhatsApp + Google AI Studio aktif): **Ferdium 1.0
 ### Semua layananmu, satu tempat
 - **Katalog 31 layanan populer** — tambahkan dengan sekali klik, atau pakai **custom URL** untuk layanan apa pun.
 - **Multi-akun**: duplikat layanan yang sama untuk masuk dengan akun kedua, ketiga, dan seterusnya.
-- **Kelompok layanan** (mis. "Kerja" dan "Pribadi") dengan garis pemisah di sidebar — dan satu kelompok bisa dihidupkan sekaligus.
+- **Kelompok layanan** (mis. "Kerja" dan "Pribadi") dengan garis pemisah di sidebar — dan satu kelompok bisa dihidupkan sekaligus. Nama kelompok bisa diganti dan kelompok bisa digeser seblok, lewat tombol pensil dan panah di header kelompok atau menu klik kanan; nama selalu tampil kapital tiap kata.
 
 ### Notifikasi tidak ada yang kelewat
 - **Panel Notifikasi terpusat**: notifikasi dari semua layanan terkumpul dalam satu laci; klik satu notifikasi untuk pindah ke layanannya. Riwayatnya tersimpan walau aplikasi ditutup.
@@ -43,11 +44,12 @@ Hasil ukur di mesin yang sama (WhatsApp + Google AI Studio aktif): **Ferdium 1.0
 - Sodium bersembunyi di system tray saat jendela ditutup — layanan dan notifikasi tetap berjalan.
 
 ### Rapi, dan bisa diatur sesukamu
-- **Panel Pengaturan terpadu** (gir di bawah sidebar, atau **Ctrl+,**): layanan, kelompok, tampilan, adblock, sampai ekspor/impor — semua dalam satu panel.
+- **Panel Pengaturan terpadu** (gir di bawah sidebar, atau **Ctrl+,**): layanan, kelompok, tampilan, adblock, sampai ekspor/impor — semua dalam satu panel. Grup Pengaturan bisa dilipat (bawaan tertutup, statusnya diingat), dan pengaturannya memakai saklar.
+- **Kunci aplikasi** dengan PIN dan Windows Hello — tombol gembok di sidebar, dan pilihan kapan kunci aktif (saat aplikasi dibuka lagi atau setelah tidak aktif).
 - Ikon layanan memakai logo brand asli atau glyph bersih **tanpa emoji**, dan bisa kamu atur sendiri: unggah gambar, pilih warna tile, sampai geser **slider hue** untuk mewarnai ulang ikon.
 - **Zoom per layanan** 50%–200%, tersimpan permanen.
 - **Adblock khusus YouTube** untuk menyembunyikan dan melewati iklan.
-- **Ekspor & impor konfigurasi** dalam satu file JSON untuk pindah PC (sesi login tidak ikut berpindah — di PC baru cukup login ulang per layanan).
+- **Ekspor & impor konfigurasi** dalam satu file JSON untuk pindah PC (sesi login tidak ikut berpindah — di PC baru cukup login ulang per layanan). Impor yang gagal tidak merusak konfigurasi yang ada, dan cadangan sebelum impor bisa dipulihkan dari Data & Tentang.
 - **Update dari dalam aplikasi**: Sodium memeriksa versi baru secara berkala dan bisa mengunduh serta memasang installernya sendiri, tanpa membuka browser.
 
 ## Tampilan
