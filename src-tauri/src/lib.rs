@@ -3956,7 +3956,7 @@ pub fn run() {
             // supports `add_child`; a config-created window is a
             // WebviewWindow, which cannot host service webviews.
             let mut win_builder = tauri::window::WindowBuilder::new(app, "main")
-                .title("Sodium")
+                .title("Sodium Dev")
                 .inner_size(1280.0, 800.0)
                 .min_inner_size(900.0, 600.0);
             if let Some(saved) = load_window_state(app.handle()) {
