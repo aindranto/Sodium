@@ -430,12 +430,21 @@ function canonicalGroup(name) {
   const hit = groups.find(g => sameGroupName(g, name));
   return hit || String(name || "").trim();
 }
-// Group names are always stored title-cased (keputusan Agung,
-// 6 Des 2026): whatever the user types, "kerja" becomes
-// "Kerja" and "KERJA" becomes "Kerja". One helper for every
-// entry point, so no path can store a differently-cased name.
+// Group names are always stored ALL CAPS (keputusan Agung,
+// 6 Des 2026, dikoreksi 6 Des 14:17): whatever the user types,
+// "muse" becomes "MUSE" and "kerja keras" becomes "KERJA KERAS".
+// Koreksi atas Title Case 6 Des 08:45 (salah tafsir "kapital").
+// One helper for every entry point, so no path can store a
+// differently-cased name.
 function normalizeGroupName(name) {
-  return String(name || "").trim().replace(/\s+/g, " ").split(" ").map(w => w ? w[0].toUpperCase() + w.slice(1).toLowerCase() : w).join(" ");
+  return String(name || "").trim().replace(/\s+/g, " ").toUpperCase();
+}
+// Live uppercasing for a group-name input (v0.17.1): the letter
+// becomes capital as it is typed, caret position preserved.
+function upperGroupInput(input) {
+  const start = input.selectionStart, end = input.selectionEnd;
+  input.value = input.value.toUpperCase();
+  input.setSelectionRange(start, end);
 }
 // The groups in display order: non-empty groups in
 // first-appearance order in the services array (canonical
@@ -1605,7 +1614,8 @@ async function setServiceDisabled(s, off) {
 // next free number in the name ("WhatsApp 2", "WhatsApp 3", ...). No
 // session or cookie is copied, so the copy is a clean sign-in for a
 // different account. Pin and disabled state are per-service and are
-// not inherited: the new id is in neither set.
+// not inherited: the new id is in neither set. The copy is inserted
+// right under the source, so its group stays one block.
 function duplicateService(srcSvc) {
   const base = srcSvc.name.replace(/\s+\d+$/, "");
   let n = 2;
@@ -1616,7 +1626,10 @@ function duplicateService(srcSvc) {
   // (its inherited notif/media values become the dialog's initial
   // choices).
   delete copy.permAsked;
-  services.push(copy);
+  // The copy goes right under the source, so the group stays one
+  // block (v0.17.1: push to the end used to split the group in two).
+  const idx = services.indexOf(srcSvc);
+  services.splice(idx === -1 ? services.length : idx + 1, 0, copy);
   store.save(services);
   pushNotifPolicy(copy);
   pushMediaPolicy(copy);
@@ -1758,6 +1771,7 @@ function paintEditWarn() {
 }
 el("editUrl").addEventListener("input", paintEditWarn);
 el("editName").addEventListener("input", paintEditIcon);
+el("editGroup").addEventListener("input", () => upperGroupInput(el("editGroup")));
 el("editIconText").addEventListener("input", () => {
   if (!editDraft) return;
   editDraft.text = el("editIconText").value;
@@ -2877,7 +2891,7 @@ function saveGroupName() {
 }
 el("groupNameSave").addEventListener("click", saveGroupName);
 el("groupNameCancel").addEventListener("click", async () => { groupNameMode = null; await openManage(); });
-el("groupNameInput").addEventListener("input", () => { el("groupNameErr").hidden = true; });
+el("groupNameInput").addEventListener("input", () => { upperGroupInput(el("groupNameInput")); el("groupNameErr").hidden = true; });
 el("groupNameInput").addEventListener("keydown", (e) => {
   if (e.key === "Enter") { e.preventDefault(); saveGroupName(); }
 });
