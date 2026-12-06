@@ -1686,7 +1686,13 @@ fn file_sha256(path: String) -> Result<String, String> {
     use sha2::Digest;
     let mut hasher = sha2::Sha256::new();
     hasher.update(&bytes);
-    Ok(format!("{:x}", hasher.finalize()))
+    // sha2 0.11's digest Output does not implement LowerHex,
+    // so encode the hex by hand, byte by byte.
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect::<String>())
 }
 
 /// One bounded string field out of a bridge message: anything
