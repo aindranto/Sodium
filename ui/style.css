@@ -243,6 +243,8 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .btnGhost{background:var(--raised);color:var(--text)}
 .btnGhost:hover{background:var(--hover)}
 .btnGhost:active{background:var(--pressed)}
+.btnGhost:disabled{opacity:.45;cursor:default}
+.btnGhost:disabled:hover{background:var(--raised)}
 .btnDanger{background:var(--danger-bg);color:var(--danger-text)}
 .btnDanger:hover{background:var(--danger-bg-hover)}
 .btnDanger:active{background:var(--danger-bg)}

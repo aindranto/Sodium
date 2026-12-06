@@ -2319,6 +2319,36 @@ fn evict_down_to(app: &tauri::AppHandle, state: &AppState, target: usize) {
                 // but a stale op must never outlive its webview.
                 clear_download_state(app, state, &v, id_from_label(&v));
                 state.alive_mru.lock().unwrap().retain(|l| l != &v);
+                // (T7) The victim can be the active service or
+                // the split companion: MRU order does not always
+                // put the active service first
+                // (split_set_companion inserts the companion at
+                // the front; split_swap swaps the panes without
+                // touching MRU), and split_exit leaves both
+                // panes alive above the limit. A destroyed
+                // webview must not stay the active or companion
+                // slot — clear it and tell the UI, mirroring
+                // close_service / close_webview.
+                let victim_id = id_from_label(&v).to_string();
+                let was_active = {
+                    let mut active = state.active.lock().unwrap();
+                    let hit = active.as_deref() == Some(v.as_str());
+                    if hit {
+                        *active = None;
+                    }
+                    hit
+                };
+                let was_companion = {
+                    let mut comp = state.companion.lock().unwrap();
+                    let hit = comp.as_deref() == Some(v.as_str());
+                    if hit {
+                        *comp = None;
+                    }
+                    hit
+                };
+                if was_active || was_companion {
+                    let _ = app.emit_to(UI_LABEL, "service-evicted", victim_id);
+                }
             }
             None => break,
         }

@@ -184,6 +184,38 @@ function hostOf(u) {
   try { return new URL(u).hostname.replace(/^www\./, ""); } catch { return ""; }
 }
 
+// Validate a service URL the user typed (add custom / edit
+// save, T6): a scheme must be present or implied, the URL must
+// parse, the scheme must be http(s), and the host must not be
+// empty. The old code only checked for a non-empty string and
+// blindly prepended "https://" — "htp://contoh.com" became
+// "https://htp://contoh.com" and was stored. Returns { ok, url,
+// key }: url is the stored form (scheme fixed, otherwise as
+// typed), key is the normalised form used for duplicate checks
+// (new URL already lowercases the host).
+function validateServiceUrl(raw) {
+  const v = String(raw || "").trim();
+  if (!v) return { ok: false, error: "URL layanan wajib diisi." };
+  let url = v;
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(url)) url = "https://" + url;
+  let parsed;
+  try { parsed = new URL(url); } catch { return { ok: false, error: "URL tidak valid." }; }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return { ok: false, error: "URL harus diawali http:// atau https://." };
+  if (!parsed.hostname) return { ok: false, error: "URL tidak punya host." };
+  return { ok: true, url, key: parsed.href };
+}
+// A service already using this URL (normalised key), if any —
+// except the service being edited. A duplicate is a warning,
+// not a hard error: a second account on the same service
+// legitimately shares its URL (see duplicateService).
+function serviceUrlInUse(key, exceptId) {
+  for (const s of services) {
+    if (exceptId && s.id === exceptId) continue;
+    try { if (new URL(s.url).href === key) return s; } catch { /* stored URL predates validation */ }
+  }
+  return null;
+}
+
 // A service's group name (free text set in the Kelola panel);
 // "" means ungrouped. Groups only affect sidebar separators,
 // the quick switcher captions and "Mulai kelompok".
@@ -910,6 +942,7 @@ document.addEventListener("click", (e) => {
   if (path.some(n => n && n.id === "sidebar")) return;
   if (open === confirmPanel && confirmReturnTo) { cancelConfirm(); return; }
   if (open === editPanel && editIsDirty()) { confirmDiscardEdit(); return; }
+  if (open === settingsPanel && settingsReturnEditId) { closeSettingsOrReturn(); return; }
   if (open === quickPanel) { dismissQuickSwitch(); return; }
   closePanels();
 });
@@ -1443,14 +1476,32 @@ el("cName").addEventListener("input", () => { el("customErr").hidden = true; });
 el("cUrl").addEventListener("input", () => { el("customErr").hidden = true; });
 el("customAdd").addEventListener("click", async () => {
   const name = el("cName").value.trim();
-  let url = el("cUrl").value.trim();
+  const rawUrl = el("cUrl").value.trim();
   // Empty name/URL used to stop silently; say what is missing,
   // inline, and focus the first invalid field.
   const cerr = el("customErr");
   if (!name) { cerr.textContent = "Nama layanan wajib diisi."; cerr.hidden = false; el("cName").focus(); return; }
-  if (!url) { cerr.textContent = "URL layanan wajib diisi."; cerr.hidden = false; el("cUrl").focus(); return; }
+  if (!rawUrl) { cerr.textContent = "URL layanan wajib diisi."; cerr.hidden = false; el("cUrl").focus(); return; }
+  const checked = validateServiceUrl(rawUrl);
+  if (!checked.ok) { cerr.textContent = checked.error; cerr.hidden = false; el("cUrl").focus(); return; }
   cerr.hidden = true;
-  if (!/^https?:\/\//i.test(url)) url = "https://" + url;
+  const url = checked.url;
+  const dup = serviceUrlInUse(checked.key, null);
+  if (dup) {
+    // Same URL, new service: usually a second account (fine),
+    // sometimes a typo (not fine) — ask once, then proceed.
+    openConfirm({
+      title: "URL sudah dipakai",
+      body: "URL ini sudah dipakai layanan \"" + dup.name + "\". Tambah sebagai layanan baru?",
+      okLabel: "Tetap tambah",
+      returnTo: pickerPanel,
+      onOk: async () => { await addCustomService(name, url); },
+    });
+    return;
+  }
+  await addCustomService(name, url);
+});
+async function addCustomService(name, url) {
   const id = mintServiceId(slugPrefix(name) + "-", new Set(services.map(s => s.id)));
   const svc = { id, name, url, icon: name.slice(0, 2) };
   if (customGlyph) svc.glyph = customGlyph;
@@ -1464,7 +1515,7 @@ el("customAdd").addEventListener("click", async () => {
   clearCustomImg();
   markOnboarded();
   await closePanels();
-});
+}
 
 // Favicons for custom services, best effort in order: Google,
 // DuckDuckGo, the site's own /favicon.ico. CORS-readable results
@@ -1655,33 +1706,43 @@ function refreshGroupDatalist() {
   }
 }
 
-async function openEditDialog(s) {
-  editId = s.id;
-  editDraft = {
-    mode: s.img ? "image" : (s.glyph ? "glyph" : (s.brand ? "brand" : "text")),
-    glyph: s.glyph || "bag",
-    text: (s.icon && !/[^\x00-\x7F]/.test(s.icon)) ? s.icon : s.name.slice(0, 2),
-    img: s.img || null,
-    favicon: !!s.favicon,
-    hue: s.hue || 0,
-    color: s.color || "#262a33",
-    iconColor: s.iconColor || "#ffffff",
-  };
-  el("editName").value = s.name;
-  el("editUrl").value = s.url;
-  el("editGroup").value = s.group || "";
-  el("editPin").checked = pinned.has(s.id);
-  el("editDisabled").checked = disabled.has(s.id);
-  el("editNotif").value = notifModeOf(s);
-  el("editMedia").value = mediaModeOf(s);
-  el("editIconMsg").textContent = "";
-  el("editErr").hidden = true;
+async function openEditDialog(s, opts) {
+  // keepDraft (T4): returning from Settings via the Adblock
+  // door reopens the dialog with the unsaved draft intact —
+  // the form fields still hold the user's edits (the panel was
+  // only hidden, never rebuilt) and editDraft/editSnapshot are
+  // untouched. Rebuilding here would silently throw the draft
+  // away; retaking the snapshot would mark the dirty draft
+  // clean, so both are skipped in this mode.
+  const keep = !!(opts && opts.keepDraft && editId === s.id && editDraft && editSnapshot !== null);
+  if (!keep) {
+    editId = s.id;
+    editDraft = {
+      mode: s.img ? "image" : (s.glyph ? "glyph" : (s.brand ? "brand" : "text")),
+      glyph: s.glyph || "bag",
+      text: (s.icon && !/[^\x00-\x7F]/.test(s.icon)) ? s.icon : s.name.slice(0, 2),
+      img: s.img || null,
+      favicon: !!s.favicon,
+      hue: s.hue || 0,
+      color: s.color || "#262a33",
+      iconColor: s.iconColor || "#ffffff",
+    };
+    el("editName").value = s.name;
+    el("editUrl").value = s.url;
+    el("editGroup").value = s.group || "";
+    el("editPin").checked = pinned.has(s.id);
+    el("editDisabled").checked = disabled.has(s.id);
+    el("editNotif").value = notifModeOf(s);
+    el("editMedia").value = mediaModeOf(s);
+    el("editIconMsg").textContent = "";
+    el("editErr").hidden = true;
+  }
   el("editAdblockBtn").hidden = !isYouTubeService(s);
   refreshGroupDatalist();
   paintEditWarn();
   paintEditIcon();
   await openPanel(editPanel);
-  editSnapshot = editFormState();
+  if (!keep) editSnapshot = editFormState();
 }
 
 function paintEditWarn() {
@@ -1853,6 +1914,10 @@ el("editDuplicate").addEventListener("click", async () => {
   await openManage();
 });
 el("editCancel").addEventListener("click", async () => {
+  // The explicit Batal button used to throw the draft away
+  // without asking, while the implicit ways out (Esc, outside
+  // click, switching service) all ask first (T3). Ask here too.
+  if (editIsDirty()) { confirmDiscardEdit(() => openManage()); return; }
   editId = null; editDraft = null; editSnapshot = null;
   await openManage();
 });
@@ -1862,14 +1927,30 @@ el("editSave").addEventListener("click", async () => {
   const s = services.find(x => x.id === editId);
   if (!s || !editDraft) return;
   const name = el("editName").value.trim();
-  let url = el("editUrl").value.trim();
+  const rawUrl = el("editUrl").value.trim();
   // Empty name/URL used to stop silently; say what is missing,
   // inline, and focus the first invalid field.
   const eerr = el("editErr");
   if (!name) { eerr.textContent = "Nama layanan wajib diisi."; eerr.hidden = false; el("editName").focus(); return; }
-  if (!url) { eerr.textContent = "URL layanan wajib diisi."; eerr.hidden = false; el("editUrl").focus(); return; }
+  if (!rawUrl) { eerr.textContent = "URL layanan wajib diisi."; eerr.hidden = false; el("editUrl").focus(); return; }
+  const checked = validateServiceUrl(rawUrl);
+  if (!checked.ok) { eerr.textContent = checked.error; eerr.hidden = false; el("editUrl").focus(); return; }
   eerr.hidden = true;
-  if (!/^https?:\/\//i.test(url)) url = "https://" + url;
+  const url = checked.url;
+  const dup = serviceUrlInUse(checked.key, s.id);
+  if (dup) {
+    openConfirm({
+      title: "URL sudah dipakai",
+      body: "URL ini sudah dipakai layanan \"" + dup.name + "\". Simpan \"" + name + "\" dengan URL yang sama?",
+      okLabel: "Tetap simpan",
+      returnTo: editPanel,
+      onOk: async () => { await saveEditService(s, name, url); },
+    });
+    return;
+  }
+  await saveEditService(s, name, url);
+});
+async function saveEditService(s, name, url) {
   const urlChanged = url !== s.url;
   const wasDisabled = disabled.has(s.id);
   const wantDisabled = el("editDisabled").checked;
@@ -1943,7 +2024,7 @@ el("editSave").addEventListener("click", async () => {
   if (wantDisabled !== wasDisabled) await setServiceDisabled(s, wantDisabled);
   render();
   await openManage();
-});
+}
 
 // ------------------------------------------------------------------
 // Small confirm dialog (used for service deletion from the Kelola
@@ -1981,7 +2062,13 @@ el("confirmOk").addEventListener("click", async () => {
   const back = confirmFromManage;
   confirmAction = null; confirmFromManage = false; confirmReturnTo = null;
   await closePanels();
-  if (f) await f();
+  // A throwing action used to skip the return trip below (T5):
+  // guard it so the user always lands back where the dialog
+  // promised, and say what failed instead of vanishing.
+  if (f) {
+    try { await f(); }
+    catch (err) { showToast("Tindakan gagal: " + (err && err.message ? err.message : String(err || "gagal"))); }
+  }
   if (back) await openManage();
 });
 
@@ -2067,6 +2154,7 @@ function paintSettings() {
   el("settingsVersion").textContent = appVer ? "Sodium v" + appVer : "Sodium";
   paintSettingsSection();
   paintSetGroups();
+  paintRestoreBackupBtn();
 }
 
 function paintSettingsSection() {
@@ -2109,6 +2197,29 @@ function paintSetGroups() {
     if (head) head.setAttribute("aria-expanded", open ? "true" : "false");
   }
 }
+// Open one settings group (and close its siblings in the same
+// section, like a head click does), persisting the state. Used
+// when code opens a form that lives inside a group — the form
+// must be visible, not hidden inside a folded group (T2).
+function openSetGroup(name) {
+  const g = settingsPanel.querySelector('.setGroup[data-group="' + name + '"]');
+  if (!g) return;
+  const collapsed = readSetCollapsed();
+  const section = g.closest(".setSection");
+  const siblings = section ? section.querySelectorAll(".setGroup[data-group]") : [];
+  for (const other of siblings) {
+    if (other === g) continue;
+    other.dataset.open = "false";
+    const otherHead = other.querySelector(".setGroupHead");
+    if (otherHead) otherHead.setAttribute("aria-expanded", "false");
+    collapsed[other.dataset.group] = true;
+  }
+  g.dataset.open = "true";
+  const head = g.querySelector(".setGroupHead");
+  if (head) head.setAttribute("aria-expanded", "true");
+  collapsed[name] = false;
+  try { localStorage.setItem(SET_COLLAPSED_KEY, JSON.stringify(collapsed)); } catch {}
+}
 for (const head of settingsPanel.querySelectorAll(".setGroupHead")) {
   head.addEventListener("click", () => {
     const g = head.closest(".setGroup");
@@ -2149,15 +2260,19 @@ settingsPanel.querySelector(".settingsNav").addEventListener("keydown", (e) => {
   paintSettingsSection();
   tabs[j].focus();
 });
-// Focus trap: while the settings panel is the top layer, Tab
-// cycles inside it. When another panel (edit dialog, confirm)
-// is open instead, the settings panel is hidden and this is
-// inert — the layering rule (only the top layer dismisses /
-// owns focus) falls out of the shared panel machinery.
+// Focus trap (T1): while a modal panel (class "picker") is the
+// top layer, Tab cycles inside it. The old trap lived here and
+// only checked the settings panel, so Tab escaped every other
+// dialog (edit, confirm, group prompt, ...) to the sidebar and
+// topbar behind the scrim — the scrim starts at left:76px,
+// top:44px, so those controls sit outside it and stay
+// reachable. Drawers (inbox/dl, class "drawer") are not modal —
+// the services stay visible beside them — so they are exempt.
 document.addEventListener("keydown", (e) => {
-  if (e.key !== "Tab" || settingsPanel.hidden) return;
-  if (allPanels.some(p => p !== settingsPanel && !p.hidden)) return;
-  const f = [...settingsPanel.querySelectorAll("button, input, select, [tabindex]")]
+  if (e.key !== "Tab") return;
+  const open = allPanels.find(p => !p.hidden);
+  if (!open || !open.classList.contains("picker")) return;
+  const f = [...open.querySelectorAll("button, input, select, [tabindex]")]
     .filter(n => !n.disabled && n.tabIndex >= 0 && n.offsetParent !== null);
   if (!f.length) return;
   const first = f[0], last = f[f.length - 1];
@@ -2174,15 +2289,24 @@ el("lockBtn").addEventListener("click", async () => {
   await openSettings("keamanan");
   openLockForm("setup");
 });
-el("settingsClose").addEventListener("click", async () => {
+// Leaving Settings back to the edit dialog it came from (the
+// Adblock door, T4): reopen the dialog with the unsaved draft
+// intact (keepDraft) instead of rebuilding it from the saved
+// service. The X button, Esc, and outside click all use this
+// same path, so no way out of Settings can silently drop the
+// draft. If the service was deleted while Settings was open,
+// the stashed draft belongs to nothing and is dropped.
+async function closeSettingsOrReturn() {
   const back = settingsReturnEditId;
   settingsReturnEditId = null;
   if (back) {
     const s = services.find(x => x.id === back);
-    if (s) { await openEditDialog(s); return; }
+    if (s) { await openEditDialog(s, { keepDraft: true }); return; }
+    editId = null; editDraft = null; editSnapshot = null;
   }
   await closePanels();
-});
+}
+el("settingsClose").addEventListener("click", async () => { await closeSettingsOrReturn(); });
 el("settingsUpdateBtn").addEventListener("click", () => {
   if (pendingLatest) { openPanel(updatePanel); return; }
   checkUpdate(true);
@@ -2852,6 +2976,15 @@ let downloads = [];
 try { downloads = JSON.parse(localStorage.getItem("sodium.downloads") || "[]"); } catch { downloads = []; }
 let activeDownloads = 0;
 let installerPath = ""; // set when an update installer finishes downloading
+// Paths downloaded in THIS session only (T8): the history
+// drawer also shows entries from previous sessions and from
+// imports, but only a path the app itself saved in this run
+// may be opened or installed from here — an imported entry
+// can otherwise point at any local file. Populated by the
+// download-finished / download-progress handlers below.
+// (Deliberately in-memory: it must not survive a restart,
+// or an imported fake would survive with it.)
+const sessionDownloadPaths = new Set();
 
 // Live downloads by observer id, newest last. A row lives
 // here while it can still change: downloading, paused, or
@@ -2971,6 +3104,26 @@ window.__TAURI__.event.listen("download-started", (e) => {
   pill.hidden = false;
 });
 
+// A service evicted while it was the active service (or the
+// split companion) leaves a blank pane unless the UI clears
+// its own pointers too (T7): Rust cleared its slots and says
+// so here. Mirrors the active-clearing in setServiceDisabled.
+window.__TAURI__.event.listen("service-evicted", async (e) => {
+  const id = String(e.payload || "");
+  if (!id) return;
+  if (companionId === id) await clearCompanion();
+  if (activeId === id) {
+    if (splitOn) await exitSplit();
+    activeId = null;
+    if (localStorage.getItem("sodium.lastActive") === id) localStorage.removeItem("sodium.lastActive");
+    scheduleConfigSave();
+    el("activeName").textContent = "Sodium";
+    el("welcome").style.display = "";
+    showZoom();
+  }
+  render();
+});
+
 window.__TAURI__.event.listen("download-finished", (e) => {
   const [path, sourceId, success] = e.payload || [];
   activeDownloads = Math.max(0, activeDownloads - 1);
@@ -2982,6 +3135,11 @@ window.__TAURI__.event.listen("download-finished", (e) => {
       status: "completed", size: dlFinalSize.get(String(path)) ?? null,
     });
     saveDownloads();
+    // This path really came from the app's own download flow
+    // in this session (T8): it may be opened or installed
+    // from the history drawer. Imported or older entries are
+    // never added here.
+    sessionDownloadPaths.add(String(path));
     if (sourceId === "sodium-update") { installerPath = String(path); refreshUpdateButtons(); }
     showToast("Tersimpan: " + path, path);
     // A running row for this path is done either way; the
@@ -3030,6 +3188,10 @@ window.__TAURI__.event.listen("download-progress", (e) => {
         size: null, reason: p.reason || "",
       });
       saveDownloads();
+      // A real download attempt in this session, even though
+      // it ended early: its (partial) file may still be
+      // opened from the row, like before (T8).
+      if (p.path || prev.path) sessionDownloadPaths.add(String(p.path || prev.path));
     }
   } else {
     runningDownloads.set(p.id, {
@@ -3236,7 +3398,13 @@ function renderDownloads() {
       name.title = "Buka file";
       name.setAttribute("role", "button");
       name.tabIndex = 0;
-      const openIt = () => invoke("open_file", { path: d.path }).catch(() => {});
+      const openIt = () => {
+        // T8: only a file this session actually downloaded may
+        // be opened from here. Older or imported history rows
+        // can point anywhere on disk; open those from Explorer.
+        if (!sessionDownloadPaths.has(d.path)) { showToast("File ini tidak diunduh di sesi ini — buka lewat File Explorer."); return; }
+        invoke("open_file", { path: d.path }).catch(() => {});
+      };
       name.addEventListener("click", openIt);
       name.addEventListener("keydown", (e) => {
         if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openIt(); }
@@ -3933,6 +4101,11 @@ async function paintLockSettings() {
 
 function openLockForm(mode) {
   lockFormMode = mode;
+  // The PIN form lives inside the "kunci" group, which starts
+  // folded (T2): open the group first, or the form unhides
+  // into a hidden container and focus lands on an invisible
+  // input.
+  openSetGroup("kunci");
   el("lockPinForm").hidden = false;
   el("lockFormErr").hidden = true;
   const old = el("lockOldPin"), nw = el("lockNewPin"), nw2 = el("lockNewPin2");
@@ -4163,8 +4336,19 @@ el("permSave").addEventListener("click", async () => {
 let appVer = "";
 let updateAssetUrl = "";
 let pendingLatest = "";
+function installerReady() {
+  // The installer may only run from a file this session
+  // actually downloaded (T8): installerPath can also be
+  // restored from an old history entry, and an imported entry
+  // can point it at any local .exe. A previous session's
+  // installer must be downloaded again — a small price for
+  // closing that hole.
+  return !!installerPath
+    && sessionDownloadPaths.has(installerPath)
+    && downloads.some(d => d.source === "sodium-update" && d.path === installerPath);
+}
 function refreshUpdateButtons() {
-  const ready = !!installerPath;
+  const ready = installerReady();
   el("updateInstall").hidden = !ready;
   el("updateDownload").hidden = ready;
 }
@@ -4253,7 +4437,7 @@ el("updateDownload").addEventListener("click", () => {
   closePanels();
 });
 el("updateInstall").addEventListener("click", async () => {
-  if (!installerPath) return;
+  if (!installerReady()) { showToast("Installer belum diunduh di sesi ini — unduh lagi."); return; }
   try {
     await invoke("run_installer", { path: installerPath });
   } catch {
@@ -4949,6 +5133,41 @@ window.__TAURI__.event.listen("quick-switch", () => { if (!appLocked) openQuickS
 // folders and deliberately do NOT travel with it.
 el("exportBtn").addEventListener("click", exportConfig);
 el("importBtn").addEventListener("click", importConfig);
+// Restore the pre-import backup (T5): backupCurrentConfig
+// writes sodium.preImportBackup on every confirmed import, and
+// until now nothing ever read it back — the dialog's promise
+// of a backup had no path to redeem it. The button lives in
+// Data & Tentang and is only enabled while a backup exists.
+function readPreImportBackup() {
+  try {
+    const b = JSON.parse(localStorage.getItem("sodium.preImportBackup") || "null");
+    if (!b || typeof b !== "object" || !b.data || typeof b.data !== "object") return null;
+    return b;
+  } catch { return null; }
+}
+function paintRestoreBackupBtn() {
+  const b = readPreImportBackup();
+  const btn = el("restoreBackupBtn");
+  btn.disabled = !b;
+  btn.title = b ? "Cadangan dari " + new Date(b.at).toLocaleString("id-ID") : "Belum ada cadangan impor";
+}
+el("restoreBackupBtn").addEventListener("click", () => {
+  const b = readPreImportBackup();
+  if (!b) { showToast("Belum ada cadangan impor."); return; }
+  const when = b.at ? new Date(b.at).toLocaleString("id-ID") : "";
+  openConfirm({
+    title: "Pulihkan cadangan sebelum impor",
+    body: "Mengembalikan konfigurasi ke keadaan sebelum impor terakhir" + (when ? " (" + when + ")" : "") + ". Konfigurasi saat ini akan diganti. Sesi login di tiap layanan tidak berubah. Lanjutkan?",
+    okLabel: "Pulihkan",
+    returnTo: settingsPanel,
+    onOk: async () => {
+      try { await applyImport({ rev: b.rev, data: b.data }); }
+      catch { showToast("Pemulihan cadangan gagal."); return; }
+      await openSettings("data");
+      showToast("Cadangan sebelum impor dipulihkan.");
+    },
+  });
+});
 
 async function exportConfig() {
   const data = {};
@@ -5027,6 +5246,37 @@ function validateImport(snap) {
     const curMax = localStorage.getItem("sodium.maxAlive");
     snap.data["sodium.maxAlive"] = MAX_ALIVE_VALUES.includes(String(curMax)) ? String(curMax) : "1";
   }
+  // Download history rides the import (T8): an imported entry
+  // can point open_file / run_installer at any local file, so
+  // entries must be well-shaped and their source must be one
+  // the file itself knows — a service it carries, the updater,
+  // or blank. Anything else is dropped, never rejected whole:
+  // the coercive style of the colour and maxAlive fields above.
+  // (Path existence cannot be checked here — that is the
+  // session gate at open/install time.)
+  const DL_STATUSES = ["completed", "failed", "cancelled"];
+  try {
+    const rawDl = snap.data["sodium.downloads"];
+    if (rawDl !== undefined) {
+      const parsedDl = JSON.parse(rawDl);
+      if (!Array.isArray(parsedDl)) {
+        snap.data["sodium.downloads"] = "[]";
+      } else {
+        const knownSources = new Set(list.map(s => s.id));
+        knownSources.add("sodium-update");
+        knownSources.add("");
+        const cleanDl = parsedDl.filter(d => {
+          if (!d || typeof d !== "object" || Array.isArray(d)) return false;
+          if (typeof d.name !== "string" || typeof d.path !== "string") return false;
+          if (typeof d.time !== "number") return false;
+          if (d.status !== undefined && !DL_STATUSES.includes(d.status)) return false;
+          if (d.source !== undefined && !knownSources.has(String(d.source))) return false;
+          return true;
+        });
+        snap.data["sodium.downloads"] = JSON.stringify(cleanDl);
+      }
+    }
+  } catch { snap.data["sodium.downloads"] = "[]"; }
   return list;
 }
 
@@ -5081,25 +5331,77 @@ async function importConfig() {
     body: "Impor akan mengganti seluruh konfigurasi Sodium saat ini — daftar layanan, pin, kelompok, zoom, dan pengaturan — dengan isi file ini: " + importedServices.length + " layanan dan " + grpNames.size + " kelompok. Sesi login di tiap layanan tidak berubah. Cadangan konfigurasi saat ini disimpan otomatis sebelum impor. Lanjutkan?",
     okLabel: "Impor",
     fromManage: true,
-    onOk: async () => { backupCurrentConfig(); await applyImport(snap); },
+    onOk: async () => {
+      backupCurrentConfig();
+      try { await applyImport(snap); }
+      catch { showToast("Impor gagal — konfigurasi lama dipulihkan."); }
+    },
   });
 }
 
 async function applyImport(snap) {
   const oldUrls = new Map(services.map(s => [s.id, s.url]));
   const oldPinned = new Set(pinned);
-
+  // Snapshot the current configuration before touching it
+  // (T5): if anything fails mid-way, the stored config rolls
+  // back to this snapshot instead of ending up half-old,
+  // half-new — and the in-memory state is reloaded from it.
+  const prevSnap = snapshotConfigData();
+  const restorePrevConfig = () => restoreConfigSnapshot(prevSnap.data, prevSnap.rev);
   applyingConfig = true;
-  for (const k of CFG_KEYS) {
-    if (k in snap.data) localStorage.setItem(k, snap.data[k]);
-    else localStorage.removeItem(k);
+  try {
+    for (const k of CFG_KEYS) {
+      if (k in snap.data) localStorage.setItem(k, snap.data[k]);
+      else localStorage.removeItem(k);
+    }
+    if (typeof snap.rev === "number") cfgRev = snap.rev;
+    localStorage.setItem("sodium.cfgRev", String(cfgRev));
+    applyingConfig = false;
+    scheduleConfigSave();
+    await reloadImportedState(oldUrls, oldPinned);
+  } catch (err) {
+    applyingConfig = false;
+    // Roll the stored configuration back, re-mirror it, and
+    // reload the in-memory state from it — the app ends up on
+    // the old configuration, not a half-applied mix. Webviews
+    // the failed run already closed stay closed (their
+    // sessions survive in the profile folders; re-clicking the
+    // service recreates them).
+    restorePrevConfig();
+    scheduleConfigSave();
+    try { await reloadImportedState(oldUrls, oldPinned); } catch {}
+    throw err;
   }
-  if (typeof snap.rev === "number") cfgRev = snap.rev;
-  localStorage.setItem("sodium.cfgRev", String(cfgRev));
-  applyingConfig = false;
-  scheduleConfigSave();
+  showToast("Konfigurasi diimpor.");
+}
 
-  // Reload the in-memory state, mirroring applyConfigFromRust().
+// Snapshot / restore of the stored configuration (T5): the
+// rollback pair for applyImport. Kept as named helpers so the
+// logic is testable on its own (see /tmp/test-audit-01700.js).
+function snapshotConfigData() {
+  const data = {};
+  for (const k of CFG_KEYS) {
+    const v = localStorage.getItem(k);
+    if (v !== null) data[k] = v;
+  }
+  return { data, rev: cfgRev };
+}
+function restoreConfigSnapshot(prevData, prevRev) {
+  for (const k of CFG_KEYS) {
+    try {
+      if (k in prevData) localStorage.setItem(k, prevData[k]);
+      else localStorage.removeItem(k);
+    } catch {}
+  }
+  cfgRev = prevRev;
+  try { localStorage.setItem("sodium.cfgRev", String(cfgRev)); } catch {}
+}
+
+// Reload the in-memory state from localStorage after an import
+// (or after a rollback): services, pins, groups, prefs, and the
+// Rust-side settings. Split out of applyImport so a failed
+// import can run it a second time against the restored config.
+async function reloadImportedState(oldUrls, oldPinned) {
   services = store.load();
   if (healDuplicateIds(services) > 0) store.save(services);
   pinned = store.pinned();
@@ -5158,7 +5460,6 @@ async function applyImport(snap) {
 
   render();
   renderManage();
-  showToast("Konfigurasi diimpor.");
 }
 
 // Keyboard: Escape closes the link popup or any open panel;
@@ -5188,6 +5489,7 @@ window.addEventListener("keydown", async (e) => {
       // edit dialog; Escape on a dirty edit draft asks first.
       if (open === confirmPanel && confirmReturnTo) { await cancelConfirm(); return; }
       if (open === editPanel && editIsDirty()) { confirmDiscardEdit(); return; }
+      if (open === settingsPanel && settingsReturnEditId) { await closeSettingsOrReturn(); return; }
       if (open === quickPanel) { await dismissQuickSwitch(); return; }
       await closePanels();
       return;
