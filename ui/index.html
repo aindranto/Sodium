@@ -275,6 +275,7 @@
                     <option value="idle">Setelah tidak aktif</option>
                   </select>
                 </label>
+                <p class="setHelp" id="lockTriggerNote" hidden></p>
                 <label class="mgSetItem"><span>Buka dengan Windows Hello</span><input type="checkbox" id="lockHelloToggle"/><span class="switchVisual" aria-hidden="true"></span></label>
                 <p class="setHelp" id="lockHelloNote" hidden></p>
                 <p class="setHelp">Lupa PIN? Bila Windows Hello aktif, buka kunci dengan Hello lalu atur PIN baru di sini. Bila tidak, satu-satunya jalan adalah mengatur ulang dari luar aplikasi: tutup Sodium, buka berkas <b>config.json</b> di folder data aplikasi (<b>%APPDATA%\id.sodium.desktop</b>), hapus kunci <b>sodium.lock</b>, lalu buka Sodium lagi — kunci menjadi nonaktif dan sesi login semua layanan tetap utuh, karena sesi tersimpan di folder profil masing-masing, bukan di berkas itu.</p>
@@ -391,6 +392,7 @@
       <h2 id="updateTitle">Update tersedia</h2>
     </div>
     <div id="updateBody" class="updateBody"></div>
+    <div id="updateNote" class="setHelp" hidden></div>
     <div class="pickerFoot">
       <button id="updateBrowser" class="btnGhost">Buka di browser</button>
       <button id="updateLater" class="btnGhost">Nanti saja</button>
@@ -466,8 +468,8 @@
         <div id="editLogoPalette" class="swatches"></div>
       </div>
       <div class="editToggles">
-        <label class="mgSetItem"><input type="checkbox" id="editPin"/><span>Pin (tetap hidup buat notif)</span></label>
-        <label class="mgSetItem"><input type="checkbox" id="editDisabled"/><span>Nonaktifkan sementara</span></label>
+        <label class="mgSetItem"><input type="checkbox" id="editPin"/><span class="switchVisual" aria-hidden="true"></span><span>Pin (tetap hidup buat notif)</span></label>
+        <label class="mgSetItem"><input type="checkbox" id="editDisabled"/><span class="switchVisual" aria-hidden="true"></span><span>Nonaktifkan sementara</span></label>
         <label class="mgSetItem"><span>Notifikasi</span>
           <select id="editNotif" aria-label="Izin notifikasi layanan ini">
             <option value="allow">Izinkan</option>

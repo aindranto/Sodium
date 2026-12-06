@@ -54,18 +54,37 @@ const store = {
     try { return JSON.parse(localStorage.getItem("sodium.services")) || structuredClone(DEFAULT_SERVICES); }
     catch { return structuredClone(DEFAULT_SERVICES); }
   },
-  save(list) { localStorage.setItem("sodium.services", JSON.stringify(list)); scheduleConfigSave(); },
+  save(list) { storageSet("sodium.services", JSON.stringify(list)); scheduleConfigSave(); },
   pinned() {
     try { return new Set(JSON.parse(localStorage.getItem("sodium.pinned") || "[]")); }
     catch { return new Set(); }
   },
-  savePinned(set) { localStorage.setItem("sodium.pinned", JSON.stringify([...set])); scheduleConfigSave(); },
+  savePinned(set) { storageSet("sodium.pinned", JSON.stringify([...set])); scheduleConfigSave(); },
   disabled() {
     try { return new Set(JSON.parse(localStorage.getItem("sodium.disabled") || "[]")); }
     catch { return new Set(); }
   },
-  saveDisabled(set) { localStorage.setItem("sodium.disabled", JSON.stringify([...set])); scheduleConfigSave(); },
+  saveDisabled(set) { storageSet("sodium.disabled", JSON.stringify([...set])); scheduleConfigSave(); },
 };
+
+// Storage writes that must not fail silently (S4, v0.17.2):
+// localStorage.setItem throws QuotaExceededError when the
+// profile storage is full, and every caller below used to
+// let it propagate (or swallow it). One helper for all of
+// them: false on failure, plus a throttled toast so a full
+// disk says so instead of losing changes quietly.
+let storageFullWarnedAt = 0;
+function storageSet(key, value) {
+  try { localStorage.setItem(key, value); return true; }
+  catch {
+    const now = Date.now();
+    if (now - storageFullWarnedAt > 10000) {
+      storageFullWarnedAt = now;
+      showToast("Penyimpanan penuh — perubahan tidak tersimpan.");
+    }
+    return false;
+  }
+}
 
 // Service ids (v0.16.6). An id names the webview (service-<id>),
 // the profile folder (profiles/<id>) and every per-service policy
@@ -146,13 +165,20 @@ function scheduleConfigSave() {
   clearTimeout(cfgTimer);
   cfgTimer = setTimeout(() => {
     cfgRev += 1;
-    localStorage.setItem("sodium.cfgRev", String(cfgRev));
+    storageSet("sodium.cfgRev", String(cfgRev));
     const data = {};
     for (const k of CFG_KEYS) {
       const v = localStorage.getItem(k);
       if (v !== null) data[k] = v;
     }
-    invoke("save_config", { data: JSON.stringify({ rev: cfgRev, data }) }).catch(() => {});
+    invoke("save_config", { data: JSON.stringify({ rev: cfgRev, data }) }).catch(() => {
+      // S4: a failed config.json mirror used to vanish silently.
+      const now = Date.now();
+      if (now - storageFullWarnedAt > 10000) {
+        storageFullWarnedAt = now;
+        showToast("Gagal menyimpan config.json — perubahan mungkin hilang.");
+      }
+    });
   }, 250);
 }
 
@@ -368,6 +394,9 @@ function paintMuteChrome(stateFlipped) {
   btn.classList.toggle("on", muteEff.on);
   btn.title = muteEff.on ? "Mode Senyap — " + muteStatusText() : "Mode Senyap";
   el("muteStatus").textContent = muteStatusText();
+  // S9 (v0.17.2): the pill gets its own active variant, so the
+  // state is visible at a glance instead of only in the text.
+  el("muteStatus").classList.toggle("on", muteEff.on);
   if (stateFlipped) {
     // Badges appear/disappear with the state: the inbox
     // badge repaints itself, the sidebar tiles need a render.
@@ -461,7 +490,7 @@ function groupIsEmpty(name) {
   return !services.some(s => sameGroupName(groupOf(s), name));
 }
 function saveGroups() {
-  localStorage.setItem("sodium.groups", JSON.stringify(groups));
+  storageSet("sodium.groups", JSON.stringify(groups));
   scheduleConfigSave();
 }
 function loadGroups() {
@@ -1346,6 +1375,10 @@ function addCatalogService(cat) {
   return instanceCount(cat);
 }
 
+function catalogAddedName(catName, count) {
+  return count > 1 ? catName + " " + count : catName;
+}
+
 function renderPicker() {
   const q = searchInput.value.trim().toLowerCase();
   grid.innerHTML = "";
@@ -1374,6 +1407,9 @@ function renderPicker() {
       const n = addCatalogService(cat);
       badge.textContent = "\u00d7" + n;
       badge.hidden = false;
+      // S16 (v0.17.2): say what was added — the panel stays
+      // open for adding more, but the click is no longer silent.
+      showToast(catalogAddedName(cat.name, n) + " ditambahkan.");
     });
     grid.appendChild(t);
   }
@@ -2715,21 +2751,30 @@ function groupMoveState(name) {
   const i = filled.findIndex(g => sameGroupName(g, name));
   return { canUp: i > 0, canDown: i >= 0 && i < filled.length - 1 };
 }
+// Pure state for the group menu (S14, v0.17.2): which actions
+// are available for this group. openGroupMenu paints from it.
+function groupMenuStates(name) {
+  const { canUp, canDown } = groupMoveState(name);
+  return { canDelete: groupIsEmpty(name), canUp, canDown };
+}
+
 function openGroupMenu(name, anchor) {
   hideGroupMenu();
-  const empty = groupIsEmpty(name);
+  const states = groupMenuStates(name);
   groupMenuCtx = { name, anchor };
   el("groupMenuTitle").textContent = "Kelompok " + name;
   const del = el("groupMenuDelete");
-  del.setAttribute("aria-disabled", empty ? "false" : "true");
-  del.title = empty ? "" : "Hanya kelompok kosong yang bisa dihapus";
-  const { canUp, canDown } = groupMoveState(name);
+  // S14: real `disabled`, like the header buttons — a
+  // keyboard user can no longer focus and press an item
+  // that does nothing.
+  del.disabled = !states.canDelete;
+  del.title = states.canDelete ? "" : "Hanya kelompok kosong yang bisa dihapus";
   const up = el("groupMenuMoveUp");
   const down = el("groupMenuMoveDown");
-  up.setAttribute("aria-disabled", canUp ? "false" : "true");
-  up.title = canUp ? "" : "Kelompok ini sudah paling atas";
-  down.setAttribute("aria-disabled", canDown ? "false" : "true");
-  down.title = canDown ? "" : "Kelompok ini sudah paling bawah";
+  up.disabled = !states.canUp;
+  up.title = states.canUp ? "" : "Kelompok ini sudah paling atas";
+  down.disabled = !states.canDown;
+  down.title = states.canDown ? "" : "Kelompok ini sudah paling bawah";
   groupMenu.hidden = false;
   // Anchor under the header row, clamped inside the window; open
   // upward when the space below is not enough.
@@ -2742,7 +2787,7 @@ function openGroupMenu(name, anchor) {
   // The popover grows from the header (same rule as the bell menu).
   const originX = Math.max(0, Math.min(r.left + r.width / 2 - left, 208));
   groupMenu.style.transformOrigin = originX + "px " + (upward ? "100%" : "0px");
-  if (empty) el("groupMenuRename").focus();
+  if (states.canDelete) el("groupMenuRename").focus();
   else groupMenu.focus();
 }
 function hideGroupMenu() {
@@ -2754,14 +2799,26 @@ function hideGroupMenu() {
 }
 el("groupMenuDelete").addEventListener("click", () => {
   if (!groupMenuCtx) return;
-  if (el("groupMenuDelete").getAttribute("aria-disabled") === "true") return;
+  if (el("groupMenuDelete").disabled) return;
   const name = groupMenuCtx.name;
   hideGroupMenu();
-  // Deleting an empty group only drops its name from the list —
-  // no service references it, so nothing else changes.
-  groups = groups.filter(g => !sameGroupName(g, name));
-  saveGroups();
-  renderManage();
+  // S15 (v0.17.2): deleting a group asks first, like deleting
+  // a service — even an empty group, because the action cannot
+  // be undone and used to happen without a trace.
+  openConfirm({
+    title: "Hapus kelompok",
+    body: "Hapus kelompok \"" + name + "\"? Kelompok ini kosong, jadi tidak ada layanan yang berubah.",
+    okLabel: "Hapus",
+    fromManage: true,
+    onOk: async () => {
+      // Deleting an empty group only drops its name from the list —
+      // no service references it, so nothing else changes.
+      groups = groups.filter(g => !sameGroupName(g, name));
+      saveGroups();
+      renderManage();
+      showToast("Kelompok \"" + name + "\" dihapus.");
+    },
+  });
 });
 
 // Move a whole group (v0.17.0): a non-empty group moves as one
@@ -2803,20 +2860,28 @@ function moveGroup(name, dir) {
       services.splice(at + 1, 0, ...block);
     }
     store.save(services);
+    // S3 (v0.17.2): the move above reorders services, but the
+    // `groups` list kept the old position — the group fell back
+    // to it the moment it became empty. Sync the list to the
+    // new order (empty groups keep their relative order, since
+    // orderedGroupNames appends them in `groups` order).
+    groups = orderedGroupNames();
+    saveGroups();
   }
   render();
   renderManage();
+  showToast("Kelompok \"" + name + "\" dipindahkan.");
 }
 el("groupMenuMoveUp").addEventListener("click", () => {
   if (!groupMenuCtx) return;
-  if (el("groupMenuMoveUp").getAttribute("aria-disabled") === "true") return;
+  if (el("groupMenuMoveUp").disabled) return;
   const name = groupMenuCtx.name;
   hideGroupMenu();
   moveGroup(name, -1);
 });
 el("groupMenuMoveDown").addEventListener("click", () => {
   if (!groupMenuCtx) return;
-  if (el("groupMenuMoveDown").getAttribute("aria-disabled") === "true") return;
+  if (el("groupMenuMoveDown").disabled) return;
   const name = groupMenuCtx.name;
   hideGroupMenu();
   moveGroup(name, 1);
@@ -2876,6 +2941,8 @@ function saveGroupName() {
     groupNameMode = null;
     saveGroups();
     if (servicesChanged) store.save(services);
+    // S15 (v0.17.2): group actions say what happened.
+    showToast("Kelompok diganti namanya menjadi \"" + name + "\".");
     openManage();
     return;
   }
@@ -2887,6 +2954,7 @@ function saveGroupName() {
   }
   groups.push(name);
   saveGroups();
+  showToast("Kelompok \"" + name + "\" dibuat.");
   openManage();
 }
 el("groupNameSave").addEventListener("click", saveGroupName);
@@ -3037,7 +3105,7 @@ function markDlSeen() {
 }
 
 function saveDownloads() {
-  localStorage.setItem("sodium.downloads", JSON.stringify(downloads.slice(0, 50)));
+  storageSet("sodium.downloads", JSON.stringify(downloads.slice(0, 50)));
   scheduleConfigSave();
 }
 
@@ -3154,7 +3222,7 @@ window.__TAURI__.event.listen("download-finished", (e) => {
     // from the history drawer. Imported or older entries are
     // never added here.
     sessionDownloadPaths.add(String(path));
-    if (sourceId === "sodium-update") { installerPath = String(path); refreshUpdateButtons(); }
+    if (sourceId === "sodium-update") { installerPath = String(path); refreshUpdateButtons(); verifyInstaller(); }
     showToast("Tersimpan: " + path, path);
     // A running row for this path is done either way; the
     // observer's own "completed" may land a beat later and
@@ -3846,6 +3914,7 @@ setInterval(evaluateMute, 30000);
 // each change below, so the panel never shows a stale state).
 function paintMuteSettings() {
   el("muteStatus").textContent = muteStatusText();
+  el("muteStatus").classList.toggle("on", muteEff.on);
   el("muteStopBtn").hidden = !muteEff.manual;
   el("muteSchedOn").checked = muteCfg.schedOn;
   el("muteSchedStart").value = muteCfg.schedStart;
@@ -3922,6 +3991,21 @@ function pushLockIdle() {
   // The idle watcher only runs in "idle" mode; in "startup"
   // mode push 0 (off) so a watcher armed earlier stops firing.
   invoke("set_lock_idle", { minutes: lockTriggerMode() === "idle" ? lockAutoMinutes() : 0 }).catch(() => {});
+}
+// Lock note (S12, v0.17.2): the trigger and the duration look
+// independent but can cancel each other out. Pure, so the
+// logic test can cover it.
+function lockNoteText(trigger, minutes) {
+  if (trigger === "idle" && minutes === 0) return "Peringatan: kunci tidak akan pernah aktif — pilih durasi di atas, atau ubah pemicu ke “Saat aplikasi dibuka lagi”.";
+  if (trigger === "startup") return "Catatan: durasi tidak aktif di atas tidak berlaku untuk pemicu ini.";
+  return "";
+}
+function paintLockNote() {
+  const n = el("lockTriggerNote");
+  if (!n) return;
+  const text = lockNoteText(lockTriggerMode(), lockAutoMinutes());
+  n.textContent = text;
+  n.hidden = !text;
 }
 
 async function lockApp() {
@@ -4081,6 +4165,7 @@ async function paintLockSettings() {
   el("lockControls").hidden = !lockConfigured;
   el("lockAutoSel").value = String(lockAutoMinutes());
   el("lockTriggerSel").value = lockTriggerMode();
+  paintLockNote();
   // Sidebar lock button title follows the PIN state (v0.16.12):
   // "Kunci aplikasi" locks at once, "Atur kunci aplikasi" opens
   // the PIN setup. Placed before the early return below so it
@@ -4185,15 +4270,46 @@ el("lockOnToggle").addEventListener("change", () => {
 });
 el("lockChangeBtn").addEventListener("click", () => openLockForm("change"));
 el("lockNowBtn").addEventListener("click", () => { lockApp(); });
+// Arrow-key navigation in every popMenu (S11, v0.17.2): the
+// menus carry role="menu", so ARIA expects Up/Down/Home/End,
+// not just Tab. One delegated listener covers the notif, mute,
+// and group menus alike.
+function nextMenuIndex(items, current, dir) {
+  if (!items.length) return -1;
+  // No item focused yet: Down starts at the first, Up at the last.
+  let i = current < 0 ? (dir > 0 ? -1 : 0) : current;
+  for (let step = 0; step < items.length; step++) {
+    i = (i + dir + items.length) % items.length;
+    if (!items[i].disabled) return i;
+  }
+  return current;
+}
+document.addEventListener("keydown", (e) => {
+  const menu = e.target && e.target.closest ? e.target.closest(".popMenu") : null;
+  if (!menu || menu.hidden) return;
+  const items = [...menu.querySelectorAll(".popItem")].filter(b => !b.disabled && b.offsetParent !== null);
+  if (!items.length) return;
+  const cur = items.indexOf(document.activeElement);
+  let next = -1;
+  if (e.key === "ArrowDown") next = nextMenuIndex(items, cur, 1);
+  else if (e.key === "ArrowUp") next = nextMenuIndex(items, cur, -1);
+  else if (e.key === "Home") next = 0;
+  else if (e.key === "End") next = items.length - 1;
+  else return;
+  if (next >= 0) { e.preventDefault(); items[next].focus(); }
+});
+
 el("lockAutoSel").addEventListener("change", () => {
   localStorage.setItem("sodium.lockAuto", el("lockAutoSel").value);
   scheduleConfigSave();
   pushLockIdle();
+  paintLockNote();
 });
 el("lockTriggerSel").addEventListener("change", () => {
   localStorage.setItem("sodium.lockTrigger", el("lockTriggerSel").value === "idle" ? "idle" : "startup");
   scheduleConfigSave();
   pushLockIdle();
+  paintLockNote();
 });
 el("lockHelloToggle").addEventListener("change", async () => {
   if (el("lockHelloToggle").checked) {
@@ -4349,7 +4465,9 @@ el("permSave").addEventListener("click", async () => {
 // the service webviews); once it lands, the panel offers to run it.
 let appVer = "";
 let updateAssetUrl = "";
+let updateAssetSha256 = ""; // S7: digest GitHub publishes for the setup asset
 let pendingLatest = "";
+let installerVerified = false; // S7: true only after the hash matched
 function installerReady() {
   // The installer may only run from a file this session
   // actually downloaded (T8): installerPath can also be
@@ -4362,9 +4480,42 @@ function installerReady() {
     && downloads.some(d => d.source === "sodium-update" && d.path === installerPath);
 }
 function refreshUpdateButtons() {
-  const ready = installerReady();
+  // S7: the Install button appears only when the installer
+  // was downloaded this session AND its hash verified.
+  const ready = installerReady() && installerVerified;
   el("updateInstall").hidden = !ready;
   el("updateDownload").hidden = ready;
+}
+// S7 (v0.17.2): verify the downloaded installer against the
+// digest GitHub published for it. Install stays unavailable
+// until the hash matches — or if no hash could be obtained.
+function updateNote(text) {
+  const n = el("updateNote");
+  if (!n) return;
+  n.textContent = text;
+  n.hidden = !text;
+}
+async function verifyInstaller() {
+  installerVerified = false;
+  updateNote("");
+  refreshUpdateButtons();
+  if (!installerReady()) return;
+  if (!updateAssetSha256) {
+    updateNote("Hash installer tidak didapat dari GitHub — tombol Instal tidak tersedia.");
+    refreshUpdateButtons();
+    return;
+  }
+  updateNote("Memverifikasi hash installer…");
+  try {
+    const hash = String(await invoke("file_sha256", { path: installerPath })).toLowerCase();
+    installerVerified = hash === updateAssetSha256;
+    updateNote(installerVerified
+      ? "Hash installer cocok (SHA-256) — aman dijalankan."
+      : "Hash installer TIDAK cocok — file ini tidak akan dijalankan. Unduh lagi.");
+  } catch {
+    updateNote("Hash installer tidak bisa dihitung — tombol Instal tidak tersedia.");
+  }
+  refreshUpdateButtons();
 }
 // Persistent dot on the top-bar update button while a newer
 // version is known to exist: it survives the panel being closed
@@ -4400,8 +4551,13 @@ async function checkUpdate(manual) {
       if (manual) showToast("Sodium sudah versi terbaru (v" + appVer + ").");
       return;
     }
-    const asset = (rel.assets || []).find(a => /setup\.exe$/i.test(a.name)) || (rel.assets || [])[0];
+    const asset = (rel.assets || []).find(a => /setup\.exe$/i.test(a.name));
+    // S7 (v0.17.2): no "first asset" fallback — only a setup
+    // installer is accepted. The digest GitHub publishes for
+    // the asset is the trust anchor for the Install button.
     updateAssetUrl = asset ? asset.browser_download_url : rel.html_url;
+    updateAssetSha256 = asset && typeof asset.digest === "string"
+      ? String(asset.digest).replace(/^sha256:/i, "").toLowerCase() : "";
     pendingLatest = latest;
     // An installer for this exact version may already sit in the
     // download history (e.g. downloaded in a previous session).
@@ -4410,6 +4566,7 @@ async function checkUpdate(manual) {
       if (d) installerPath = d.path;
     }
     refreshUpdateButtons();
+    if (installerReady()) verifyInstaller();
     refreshUpdateDot();
     el("updateTitle").textContent = "Sodium v" + latest + " tersedia";
     el("updateBody").textContent = (rel.body || "").trim() || "Catatan rilis tidak tersedia.";
@@ -4452,6 +4609,7 @@ el("updateDownload").addEventListener("click", () => {
 });
 el("updateInstall").addEventListener("click", async () => {
   if (!installerReady()) { showToast("Installer belum diunduh di sesi ini — unduh lagi."); return; }
+  if (!installerVerified) { showToast("Installer belum terverifikasi — tunggu verifikasi hash selesai."); return; }
   try {
     await invoke("run_installer", { path: installerPath });
   } catch {
@@ -4471,6 +4629,18 @@ el("updateInstall").addEventListener("click", async () => {
 const ADBLOCK_BUNDLED_VERSION = "1.0.0";
 const ADBLOCK_MANIFEST_URL = "https://raw.githubusercontent.com/aindranto/Sodium/main/adblock/manifest.json";
 const ADBLOCK_SCRIPT_URL = "https://raw.githubusercontent.com/aindranto/Sodium/main/adblock/youtube.js";
+// S6 (v0.17.2): the expected SHA-256 of the adblock script in
+// the repo (adblock/youtube.js v1.1.0). A downloaded script
+// whose hash does not match is refused, so a compromised repo
+// or a corrupted download cannot inject code into YouTube
+// webviews. Changing the script means shipping a new app
+// release carrying the new hash (see BLUEPRINT §48).
+const ADBLOCK_EXPECTED_SHA256 = "9af071a83286acdb9dcefa929f7fa6d846a917b2b4a13bd81cd8c568df35cb94";
+async function sha256Hex(text) {
+  if (!window.crypto || !crypto.subtle) throw new Error("no subtle crypto");
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, "0")).join("");
+}
 let ytAdblockEnabled = localStorage.getItem("sodium.ytAdblock") !== "0";
 function ytAdblockInfo() {
   try { return JSON.parse(localStorage.getItem("sodium.ytAdblockInfo") || "{}"); } catch { return {}; }
@@ -4500,6 +4670,11 @@ async function checkYtAdblock(manual) {
       if (!sres.ok) throw new Error("http " + sres.status);
       const text = await sres.text();
       if (!text || !text.includes("youtube.com")) throw new Error("bad script");
+      // S6: the download is only trusted when its SHA-256
+      // matches the hash pinned above; anything else is refused
+      // before it is stored or handed to Rust.
+      const hash = await sha256Hex(text);
+      if (hash !== ADBLOCK_EXPECTED_SHA256) throw new Error("bad hash");
       localStorage.setItem("sodium.ytAdblockScript", text); scheduleConfigSave();
       info.version = latest;
       info.source = "Unduhan";
@@ -4510,8 +4685,10 @@ async function checkYtAdblock(manual) {
       saveYtAdblockInfo(info);
       if (manual) showToast("Adblock YouTube sudah versi terbaru (v" + ytAdblockVersion() + ").");
     }
-  } catch {
-    if (manual) showToast("Gagal memeriksa update adblock — periksa koneksi internet.");
+  } catch (err) {
+    if (manual) showToast(String(err && err.message) === "bad hash"
+      ? "Adblock YouTube gagal diperbarui — skrip tidak cocok (hash salah)."
+      : "Gagal memeriksa update adblock — periksa koneksi internet.");
   }
   if (!settingsPanel.hidden && settingsSectionName === "adblock") paintAdblockPanel();
 }
@@ -5260,6 +5437,55 @@ function validateImport(snap) {
     const curMax = localStorage.getItem("sodium.maxAlive");
     snap.data["sodium.maxAlive"] = MAX_ALIVE_VALUES.includes(String(curMax)) ? String(curMax) : "1";
   }
+  // S1 (v0.17.2): the keys below used to ride the import
+  // unvalidated. A wild zoom ("abc" or 999) failed serde in
+  // Rust and the service could not be opened at all; wild
+  // pinned/disabled/split values could do the same elsewhere.
+  // Coercive style, like the colour and maxAlive fields above:
+  // drop what cannot be trusted, keep the rest.
+  const serviceIds = new Set(list.map(s => s.id));
+  try {
+    const rawZoom = snap.data["sodium.zoomByService"];
+    if (rawZoom !== undefined) {
+      const parsedZoom = JSON.parse(rawZoom);
+      if (!parsedZoom || typeof parsedZoom !== "object" || Array.isArray(parsedZoom)) {
+        delete snap.data["sodium.zoomByService"];
+      } else {
+        const cleanZoom = {};
+        for (const [id, v] of Object.entries(parsedZoom)) {
+          if (serviceIds.has(id) && typeof v === "number" && ZOOM_STEPS.includes(v)) cleanZoom[id] = v;
+        }
+        snap.data["sodium.zoomByService"] = JSON.stringify(cleanZoom);
+      }
+    }
+  } catch { delete snap.data["sodium.zoomByService"]; }
+  for (const key of ["sodium.pinned", "sodium.disabled"]) {
+    try {
+      const rawIds = snap.data[key];
+      if (rawIds !== undefined) {
+        const parsed = JSON.parse(rawIds);
+        snap.data[key] = JSON.stringify(
+          Array.isArray(parsed) ? [...new Set(parsed.filter(x => typeof x === "string" && serviceIds.has(x)))] : []);
+      }
+    } catch { snap.data[key] = "[]"; }
+  }
+  const splitR = parseFloat(snap.data["sodium.splitRatio"]);
+  if (snap.data["sodium.splitRatio"] !== undefined && !(Number.isFinite(splitR) && splitR > 0 && splitR < 1)) {
+    delete snap.data["sodium.splitRatio"];
+  }
+  if (snap.data["sodium.splitCompanion"] !== undefined
+      && !list.some(s => s.id === String(snap.data["sodium.splitCompanion"]))) {
+    delete snap.data["sodium.splitCompanion"];
+  }
+  // S5 (v0.17.2): lock settings never ride an import — the
+  // user's own lock stays exactly as it is. Overwrite with
+  // the current values (or drop the keys when no lock is set,
+  // so applyImport leaves them untouched either way).
+  for (const k of ["sodium.lockTrigger", "sodium.lockAuto"]) {
+    const cur = localStorage.getItem(k);
+    if (cur === null) delete snap.data[k];
+    else snap.data[k] = cur;
+  }
   // Download history rides the import (T8): an imported entry
   // can point open_file / run_installer at any local file, so
   // entries must be well-shaped and their source must be one
@@ -5510,7 +5736,11 @@ window.addEventListener("keydown", async (e) => {
     }
   }
   if ((e.ctrlKey || e.metaKey) && /^[1-9]$/.test(e.key)) {
-    const s = services[Number(e.key) - 1]; if (s) switchTo(s);
+    const s = services[Number(e.key) - 1];
+    // S17 (v0.17.2): a disabled service opens its context menu
+    // instead of doing nothing silently — the same behaviour
+    // the quick palette already has for it.
+    if (s) { if (disabled.has(s.id)) openCtx(s); else switchTo(s); }
   }
   // Ctrl+, opens Settings (v0.12.0) — same fallback role as
   // Alt+Space above: inside a service webview the Rust global
@@ -5556,6 +5786,15 @@ showZoom();
 // working copy first; only then are settings pushed to Rust and
 // the last session restored.
 init();
+// Boot-restore note (S18, v0.17.2): when the last service
+// cannot be restored, say why instead of showing a bare
+// welcome screen. Pure, so the logic test can cover it.
+function bootRestoreNote(last, isDisabled) {
+  if (!last) return "Layanan terakhir sudah tidak ada — pilih layanan di sidebar.";
+  if (isDisabled) return "Layanan terakhir (" + last.name + ") nonaktif — pilih layanan di sidebar.";
+  return "";
+}
+
 async function init() {
   await applyConfigFromRust();
 
@@ -5630,6 +5869,11 @@ async function init() {
       const lastId = localStorage.getItem("sodium.lastActive");
       const last = services.find(s => s.id === lastId);
       if (last && !disabled.has(last.id)) await switchTo(last);
+      else if (lastId) {
+        // S18 (v0.17.2): say why the welcome screen is showing
+        // instead of the last service.
+        el("ramNote").textContent = bootRestoreNote(last, last ? disabled.has(last.id) : false);
+      }
       // Split view restore: the mode only comes back when it
       // was still ON when Sodium was last closed — the
       // persisted sodium.splitOn flag (v0.15.1) decides, not

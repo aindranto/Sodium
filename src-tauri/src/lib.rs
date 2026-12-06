@@ -1674,6 +1674,21 @@ fn files_exist(paths: Vec<String>) -> Vec<bool> {
         .collect()
 }
 
+/// SHA-256 of a local file, hex-encoded (S7, v0.17.2): the UI
+/// verifies a downloaded update installer against the digest
+/// GitHub publishes for that asset before the Install button
+/// becomes available. Sync command, no State, no new API
+/// surface beyond std::fs and the sha2 crate (already in
+/// Cargo.lock as a transitive dependency at 0.11.2).
+#[tauri::command]
+fn file_sha256(path: String) -> Result<String, String> {
+    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(&bytes);
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
 /// One bounded string field out of a bridge message: anything
 /// that is not a string is empty, anything longer is cut.
 fn bridge_str(v: &serde_json::Value, key: &str, max: usize) -> String {
@@ -2839,6 +2854,10 @@ fn split_exit(app: tauri::AppHandle, state: State<'_, AppState>) {
     if let Some(window) = state.main_window.lock().unwrap().clone() {
         layout_services(&app, &state, &window);
     }
+    // S2 (v0.17.2): leaving split can leave two webviews alive
+    // above the "Hidup bareng" limit — evict back down to it,
+    // like set_max_alive and unpin do.
+    evict_over_limit(&app, &state);
 }
 
 /// Choose (or clear, with None) the split companion. Creating the
@@ -3158,8 +3177,17 @@ fn open_file(path: String) -> Result<(), String> {
 /// newer one from the repo). Applies to service webviews created
 /// after this call; alive ones keep the script they started with.
 #[tauri::command]
-fn set_adblock_script(state: State<'_, AppState>, script: String) {
+fn set_adblock_script(state: State<'_, AppState>, script: String) -> Result<(), String> {
+    // S6 (v0.17.2): the script is code injected into YouTube
+    // webviews — refuse anything above 128 KB, so a compromised
+    // or corrupted download cannot smuggle a large payload in.
+    // The JS side already checks the SHA-256 of the download
+    // against the hash pinned in main.js; this is the second gate.
+    if script.len() > 128 * 1024 {
+        return Err("adblock script too large".into());
+    }
     *state.adblock_script.lock().unwrap() = script;
+    Ok(())
 }
 
 /// Switch the YouTube adblock on or off (applies at webview
@@ -4037,6 +4065,7 @@ pub fn run() {
             download_resume,
             download_live_ids,
             files_exist,
+            file_sha256,
             load_config,
             save_config,
             export_config,

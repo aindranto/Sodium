@@ -228,15 +228,8 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .fCard p{margin:0;font-size:12.5px;color:var(--muted);line-height:1.55}
 .welcomeHint{margin-top:22px;font-size:12.5px}
 .muted{color:var(--muted);line-height:1.55}
-.panel{position:fixed;left:92px;top:56px;width:320px;background:var(--panel);color:var(--text);border:1px solid var(--border-strong);border-radius:14px;padding:20px;z-index:30;box-shadow:var(--shadow)}
-.panel:not([hidden]){animation:panelInFlat .16s var(--ease-out)}
-@keyframes panelInFlat{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:translateY(0)}}
-.panel h2{margin:0 0 6px;font-weight:600}
-.panel label{display:block;margin:12px 0;font-size:13px;color:var(--muted)}
-.panel input{display:block;width:100%;margin-top:4px;padding:9px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg);color:var(--text)}
 .panelBtns{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
 .panelBtns.col{flex-direction:column;align-items:stretch;justify-content:flex-start}
-.panel button{padding:8px 14px;border-radius:8px;border:0;font-weight:600;cursor:pointer}
 .btnPrimary{background:var(--accent);color:var(--on-accent);font-weight:700}
 .btnPrimary:hover{background:var(--accent-hover)}
 .btnPrimary:active{background:var(--accent-press)}
@@ -368,8 +361,8 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
    so the six sidebar/topbar controls below also darken to --pressed
    on :active — the same pattern .btnGhost:active already uses.
    Scale is kept; the background-color transition above covers it. */
-.svc,.tile,.toolBtn,.btnGhost,.btnPrimary,.btnDanger,.mgAct,.mgFormBtns button,.zoomCtl button,.linkBtns button,.compBtn,#addBtn,#settingsBtn,#lockBtn,.swatch,.glyphBtn,.panel button,.pickerFoot button,.customRow button,.imgRow button,.dlActBtn,.dlIconBtn,.popItem,.qRow,.iconModes button,.permSeg button,.mgAddGroup,.setNavItem,.inboxRow.clickable{transition:background-color .12s ease,color .12s ease,border-color .12s ease,transform .12s ease}
-.svc:active,.tile:active,.toolBtn:active,.compBtn:active,#addBtn:active,#settingsBtn:active,#lockBtn:active,.zoomCtl button:active,.linkBtns button:active,.panel button:active,.pickerFoot button:active,.mgAct:active,.mgFormBtns button:active,.customRow button:active,.glyphBtn:active,.dlActBtn:active,.dlIconBtn:active,.popItem:active,.qRow:active,.iconModes button:active,.permSeg button:active,.mgAddGroup:active,.setNavItem:active,.inboxRow.clickable:active,.swatch:active,.imgRow button:active{transform:scale(.98)}
+.svc,.tile,.toolBtn,.btnGhost,.btnPrimary,.btnDanger,.mgAct,.mgFormBtns button,.zoomCtl button,.linkBtns button,.compBtn,#addBtn,#settingsBtn,#lockBtn,.swatch,.glyphBtn,.pickerFoot button,.customRow button,.imgRow button,.dlActBtn,.dlIconBtn,.popItem,.qRow,.iconModes button,.permSeg button,.mgAddGroup,.setNavItem,.inboxRow.clickable{transition:background-color .12s ease,color .12s ease,border-color .12s ease,transform .12s ease}
+.svc:active,.tile:active,.toolBtn:active,.compBtn:active,#addBtn:active,#settingsBtn:active,#lockBtn:active,.zoomCtl button:active,.linkBtns button:active,.pickerFoot button:active,.mgAct:active,.mgFormBtns button:active,.customRow button:active,.glyphBtn:active,.dlActBtn:active,.dlIconBtn:active,.popItem:active,.qRow:active,.iconModes button:active,.permSeg button:active,.mgAddGroup:active,.setNavItem:active,.inboxRow.clickable:active,.swatch:active,.imgRow button:active{transform:scale(.98)}
 .svc:active,#addBtn:active,#settingsBtn:active,#lockBtn:active,.toolBtn:active,.zoomCtl button:active,.linkBtns button:active{background:var(--pressed)}
 /* Exit states (v0.8.6): closePanels() adds .closing for one short
    beat before [hidden] lands, so dismissal is faster than entry
@@ -379,8 +372,6 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .picker.closing{animation:pickerOut .11s var(--ease-out) forwards}
 #quickPanel.closing{animation:none}
 @keyframes pickerOut{from{opacity:1;transform:translate(-50%,-50%) translateY(0) scale(1)}to{opacity:0;transform:translate(-50%,-50%) translateY(4px) scale(.97)}}
-.panel.closing{animation:panelOut .11s var(--ease-out) forwards}
-@keyframes panelOut{from{opacity:1;transform:translateY(0)}to{opacity:0;transform:translateY(4px)}}
 .popMenu.closing{animation:popOut .11s var(--ease-out) forwards}
 @keyframes popOut{from{opacity:1;transform:scale(1)}to{opacity:0;transform:scale(.96)}}
 .drawer.closing{animation:drawerOut .11s var(--ease-out) forwards}
@@ -453,8 +444,8 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .mgDropSlot.dropTarget{border-color:var(--accent);color:var(--accent);background:var(--accent-dim)}
 .mgAddGroup{width:100%;padding:9px;border-radius:10px;border:1px dashed var(--border-dash);background:transparent;color:var(--muted);font:inherit;font-size:13px;font-weight:600;cursor:pointer}
 .mgAddGroup:hover{background:var(--raised);color:var(--text)}
-.popItem[aria-disabled="true"]{opacity:.45;cursor:default}
-.popItem[aria-disabled="true"]:hover{background:transparent}
+.popItem:disabled{opacity:.45;cursor:default}
+.popItem:disabled:hover{background:transparent}
 
 /* Split view (v0.9.0): the top-bar toggle shows its on state
    like the bell's modes; the divider strip is rendered by this
@@ -561,16 +552,27 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .setCard .setRow + .setRow{border-top:1px solid var(--border);padding-top:14px}
 .setCard .setRow{justify-content:space-between}
 .statusPill{align-self:flex-start;font-size:12px;font-weight:600;padding:3px 10px;border-radius:99px;background:var(--raised);border:1px solid var(--border-strong);color:var(--muted)}
+/* S9 (v0.17.2): the pill's active variant — the state is visible
+   at a glance instead of only in the text. */
+.statusPill.on{background:var(--accent-dim);color:var(--accent)}
 .pinFormBox{background:var(--raised);border:1px solid var(--border-strong);border-radius:10px;padding:12px}
+/* S8 (v0.17.2): PIN inputs get the app's input style (like
+   .mgForm input) instead of the browser default. The dead
+   .panel rules that used to carry the generic input style are
+   gone (see the .panel removal above). */
+.pinFormBox input{padding:8px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg);color:var(--text)}
 /* v0.16.14: saklar ala mockup di panel Pengaturan (koreksi K1, 6 Des:
    Agung suka saklar Gemini). Checkbox native dipertahankan di balik
    visual saklar, jadi wiring .checked di main.js tidak berubah. */
-.setSection .mgSetItem input[type="checkbox"]{position:absolute;width:1px;height:1px;opacity:0;margin:0}
-.setSection .switchVisual{position:relative;width:40px;height:22px;flex:none;border-radius:99px;border:1px solid var(--border-strong);background:var(--raised);transition:background 160ms var(--ease-out),border-color 160ms var(--ease-out)}
-.setSection .switchVisual::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:var(--muted);transition:transform 160ms var(--ease-out),background 160ms var(--ease-out)}
-.setSection .mgSetItem input[type="checkbox"]:checked ~ .switchVisual{background:var(--accent);border-color:var(--accent)}
-.setSection .mgSetItem input[type="checkbox"]:checked ~ .switchVisual::after{transform:translateX(18px);background:var(--on-accent)}
-.setSection .mgSetItem input[type="checkbox"]:focus-visible ~ .switchVisual{outline:2px solid var(--accent);outline-offset:2px}
+/* S10 (v0.17.2): the same switch pattern in the Edit dialog —
+   the selectors below cover .setSection (Settings) and
+   .editToggles (Edit dialog) alike. */
+.setSection .mgSetItem input[type="checkbox"],.editToggles .mgSetItem input[type="checkbox"]{position:absolute;width:1px;height:1px;opacity:0;margin:0}
+.setSection .switchVisual,.editToggles .switchVisual{position:relative;width:40px;height:22px;flex:none;border-radius:99px;border:1px solid var(--border-strong);background:var(--raised);transition:background 160ms var(--ease-out),border-color 160ms var(--ease-out)}
+.setSection .switchVisual::after,.editToggles .switchVisual::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:var(--muted);transition:transform 160ms var(--ease-out),background 160ms var(--ease-out)}
+.setSection .mgSetItem input[type="checkbox"]:checked ~ .switchVisual,.editToggles .mgSetItem input[type="checkbox"]:checked ~ .switchVisual{background:var(--accent);border-color:var(--accent)}
+.setSection .mgSetItem input[type="checkbox"]:checked ~ .switchVisual::after,.editToggles .mgSetItem input[type="checkbox"]:checked ~ .switchVisual::after{transform:translateX(18px);background:var(--on-accent)}
+.setSection .mgSetItem input[type="checkbox"]:focus-visible ~ .switchVisual,.editToggles .mgSetItem input[type="checkbox"]:focus-visible ~ .switchVisual{outline:2px solid var(--accent);outline-offset:2px}
 .setSection .mgSetItem{font-size:13px}
 .setSection .manageList{margin-bottom:2px}
 .comingSoon{border:1px solid var(--border);border-radius:12px;padding:12px 14px}
@@ -596,7 +598,7 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .lockCard{display:flex;flex-direction:column;align-items:center;gap:12px;width:min(320px,calc(100vw - 48px));max-height:calc(100vh - 48px);overflow-y:auto;overscroll-behavior:contain;padding:24px 0;text-align:center}
 .lockCard .naTile{margin:0}
 .lockCard h1{font-size:20px;margin:0}
-#lockPin{width:200px;padding:10px 14px;font-size:18px;text-align:center;letter-spacing:6px}
+#lockPin{width:200px;padding:10px 14px;font-size:18px;text-align:center;letter-spacing:6px;border:1px solid var(--border-strong);border-radius:8px;background:var(--bg);color:var(--text)}
 #lockPin.shake{animation:shakeX .3s ease}
 @keyframes shakeX{0%,100%{transform:translateX(0)}25%{transform:translateX(-7px)}50%{transform:translateX(6px)}75%{transform:translateX(-3px)}}
 .lockMsg{font-size:12.5px;color:var(--danger-text);line-height:1.5;margin:0;min-height:0}
