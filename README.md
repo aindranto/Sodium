@@ -5,7 +5,7 @@
 Suka ide Ferdium, tapi capek sama RAM-nya? Sodium adalah pembangunan ulang ide itu dari nol: WhatsApp, Telegram, email, marketplace, sampai AI Studio tinggal dalam satu aplikasi Windows yang kecil — installernya cuma sekitar 2 MB — dan pemakaian RAM-nya dijaga tetap rendah dengan satu aturan sederhana: **kamu yang menentukan berapa layanan boleh hidup bersamaan.**
 
 ### [⬇ Unduh versi terbaru](https://github.com/aindranto/Sodium/releases/latest)
-Versi terbaru: **0.17.2** — lihat [catatan rilis](https://github.com/aindranto/Sodium/releases/latest).
+Versi terbaru: **0.17.3** — lihat [catatan rilis](https://github.com/aindranto/Sodium/releases/latest).
 Website resmi: https://aindranto.github.io/sodium-website/
 
 Untuk Windows 10/11 (memakai WebView2 yang sudah terpasang di Windows).
