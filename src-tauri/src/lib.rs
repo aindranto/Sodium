@@ -508,6 +508,60 @@ fn drawer_width(window: &tauri::Window) -> f64 {
         .max(0.0)
 }
 
+/// A logical inner size below this is not a real window: it is
+/// the transient size Windows reports while a window is being
+/// minimized, restored, or moved between monitors (v0.18.0 —
+/// the shrunken-webview bug: a layout pass applied at such a
+/// size froze the service at the 100x100 service_bounds floor
+/// and the UI at a postage stamp, until the next healthy
+/// Resized repaired it). A healthy Sodium window is never
+/// below its 900x600 minimum, so 200 is far below any real
+/// size and far above the transient ones.
+const MIN_HEALTHY_SIZE: f64 = 200.0;
+
+/// True while the window cannot be laid out: minimized, or
+/// reporting a degenerate inner size. Callers skip the layout
+/// pass whole and wait for the next healthy size instead of
+/// applying a bogus one.
+fn layout_is_degenerate(window: &tauri::Window) -> bool {
+    if window.is_minimized().unwrap_or(false) {
+        return true;
+    }
+    let size = logical_inner_size(window);
+    size.width < MIN_HEALTHY_SIZE || size.height < MIN_HEALTHY_SIZE
+}
+
+/// The one layout pass for the whole window (v0.18.0): the UI
+/// webview to the full window, the link popup to its bounds,
+/// and the service webviews through layout_services. Skipped
+/// whole while the size is degenerate (see
+/// layout_is_degenerate). Runs on Resized and on focus regain,
+/// so a restore that first reports a tiny size and only later
+/// the real one can no longer strand the webviews small.
+fn apply_window_layout(app: &tauri::AppHandle, window: &tauri::Window) {
+    if layout_is_degenerate(window) {
+        return;
+    }
+    let (ui_pos, ui_size) = full_bounds(window);
+    if let Some(wv) = app.get_webview(UI_LABEL) {
+        let _ = wv.set_position(ui_pos);
+        let _ = wv.set_size(ui_size);
+    }
+    if let Some(wv) = app.get_webview(POPUP_LABEL) {
+        let (ppos, psize) = popup_bounds(window);
+        let _ = wv.set_position(ppos);
+        let _ = wv.set_size(psize);
+    }
+    // Service webviews follow the one layout pass:
+    // the active service (and a split companion) get
+    // their new bounds, parked ones just track the
+    // new full size so they are already correct when
+    // activated.
+    let state = app.state::<AppState>();
+    layout_services(app, &state, window);
+    schedule_gate_check(app);
+}
+
 /// The one layout pass for service webviews: who sits where.
 /// Single mode: the active service fills the content area. Split
 /// mode (on + gate passing): the active service is the main
@@ -528,6 +582,15 @@ fn drawer_width(window: &tauri::Window) -> f64 {
 /// is shown, but positions are still updated so the restore is
 /// exact.
 fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Window) {
+    // v0.18.0: never lay out at a degenerate size — this
+    // function is also reached from refresh_split_gate (the
+    // gate flips when a window shrinks) and from switches,
+    // so the guard lives here as well as in
+    // apply_window_layout. A skipped pass keeps the last
+    // good bounds until a healthy size arrives.
+    if layout_is_degenerate(window) {
+        return;
+    }
     let (cpos, csize) = service_bounds(window);
     let active = state.active.lock().unwrap().clone();
     let companion = state.companion.lock().unwrap().clone();
@@ -762,9 +825,10 @@ fn make_download_handler(
 }
 
 /// Global shortcuts owned by Sodium: Ctrl+1..9 (switch service),
-/// Alt+Space (quick switcher), Ctrl+, (settings panel, v0.12.0)
-/// and Alt+Shift+L (lock the app, v0.15.0 — the Rambox pattern).
-/// They are registered only while the
+/// Ctrl+Tab / Ctrl+Shift+Tab (step through services in sidebar
+/// order, v0.18.0), Alt+Space (quick switcher), Ctrl+, (settings
+/// panel, v0.12.0) and Alt+Shift+L (lock the app, v0.15.0 — the
+/// Rambox pattern). They are registered only while the
 /// Sodium window is focused (and released on blur, so other apps keep
 /// their keys): keydown events inside a service webview never reach
 /// Sodium's own UI, so without this the shortcuts would be dead
@@ -787,6 +851,14 @@ fn focus_shortcuts() -> Vec<tauri_plugin_global_shortcut::Shortcut> {
     .collect();
     list.push(Shortcut::new(Some(Modifiers::ALT), Code::Space));
     list.push(Shortcut::new(Some(Modifiers::CONTROL), Code::Comma));
+    // Ctrl+Tab steps forward, Ctrl+Shift+Tab steps back through
+    // the services in sidebar order (v0.18.0 — the order set in
+    // Settings, not most-recently-used; Agung, 8 Des 2026).
+    list.push(Shortcut::new(Some(Modifiers::CONTROL), Code::Tab));
+    list.push(Shortcut::new(
+        Some(Modifiers::CONTROL | Modifiers::SHIFT),
+        Code::Tab,
+    ));
     list.push(Shortcut::new(
         Some(Modifiers::ALT | Modifiers::SHIFT),
         Code::KeyL,
@@ -2147,11 +2219,16 @@ fn make_tray_menu(
         lock_configured,
         None::<&str>,
     )?;
+    // "Bebaskan RAM" (v0.18.0): forwarded to the UI as an event,
+    // exactly like tray-mute — the UI owns the action and its
+    // toast (see the "free-ram" event).
+    let free_ram_item = MenuItem::with_id(app, "tray-free-ram", "Bebaskan RAM", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "tray-quit", "Keluar", true, None::<&str>)?;
     MenuBuilder::new(app)
         .item(&open_item)
         .item(&mute_item)
         .item(&lock_item)
+        .item(&free_ram_item)
         .separator()
         .item(&quit_item)
         .build()
@@ -2180,6 +2257,11 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
             // owns the lock screen; see the "lock-app" event.
             "tray-lock" => {
                 let _ = app.emit_to(UI_LABEL, "lock-app", ());
+            }
+            // "Bebaskan RAM" (v0.18.0): forwarded to the UI,
+            // which runs free_ram and shows the toast.
+            "tray-free-ram" => {
+                let _ = app.emit_to(UI_LABEL, "free-ram", ());
             }
             "tray-quit" => begin_graceful_shutdown(app),
             _ => {}
@@ -2725,19 +2807,18 @@ async fn close_service(app: tauri::AppHandle, state: State<'_, AppState>, id: St
 /// profile folder (session survives). Used by config import, where
 /// a removed or re-URLed service must stop running without losing
 /// the login it may need again if the config is re-imported.
-#[tauri::command]
-async fn close_webview(app: tauri::AppHandle, state: State<'_, AppState>, id: String) -> Result<(), String> {
-    // Lifecycle serialization (v0.16.3): see AppState.lifecycle.
-    let _lifecycle = state.lifecycle.lock().unwrap();
-    let label = label_for(&id);
+/// Shared with free_ram below; the caller holds the lifecycle
+/// lock (v0.16.3), so this helper takes none.
+fn destroy_webview(app: &tauri::AppHandle, state: &AppState, id: &str) {
+    let label = label_for(id);
     if let Some(wv) = app.get_webview(&label) {
         let _ = wv.close();
     }
-    let _ = app.emit_to(UI_LABEL, "unread-changed", (id.clone(), 0usize));
-    clear_bridge_state(&state, &id);
+    let _ = app.emit_to(UI_LABEL, "unread-changed", (id.to_string(), 0usize));
+    clear_bridge_state(state, id);
     // Same download-observer cleanup as close_service
     // (v0.14.0): the webview is gone, its downloads with it.
-    clear_download_state(&app, &state, &label, &id);
+    clear_download_state(app, state, &label, id);
     state.alive_mru.lock().unwrap().retain(|l| l != &label);
     let mut active = state.active.lock().unwrap();
     if active.as_deref() == Some(label.as_str()) {
@@ -2750,7 +2831,66 @@ async fn close_webview(app: tauri::AppHandle, state: State<'_, AppState>, id: St
     if comp.as_deref() == Some(label.as_str()) {
         *comp = None;
     }
+}
+
+#[tauri::command]
+async fn close_webview(app: tauri::AppHandle, state: State<'_, AppState>, id: String) -> Result<(), String> {
+    // Lifecycle serialization (v0.16.3): see AppState.lifecycle.
+    let _lifecycle = state.lifecycle.lock().unwrap();
+    destroy_webview(&app, &state, &id);
     Ok(())
+}
+
+/// "Bebaskan RAM" (v0.18.0): destroy every alive service webview
+/// except the active one, pinned ones, the split companion, and
+/// services with a download in flight. The exemptions reuse the
+/// eviction machine's own sets (split_protected_labels +
+/// dl_ops), so the two paths cannot drift apart; the active
+/// service is the one extra exemption, because eviction may
+/// take it (see T7 in evict_down_to) while freeing RAM must
+/// never blank the screen. Sessions survive: destroy_webview
+/// keeps the profile folder, so a closed service re-opens in
+/// 1-3 s when picked again. Returns how many were closed, so
+/// the UI toast can say the honest number.
+#[tauri::command]
+async fn free_ram(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<usize, String> {
+    // S28: async + lifecycle, like the five lifecycle commands —
+    // a sync command runs on the main thread, and evicting from
+    // there while a switch holds the lock would deadlock.
+    let _lifecycle = state.lifecycle.lock().unwrap();
+    let victims: Vec<String> = {
+        let alive = state.alive_mru.lock().unwrap().clone();
+        let pinned = state.pinned.lock().unwrap();
+        // While split view is on, its two panes are exempt
+        // exactly like pinned services (see evict_down_to).
+        let protected = split_protected_labels(&state);
+        // Services with a download in flight (v0.14.0) are
+        // exempt the same way: a DownloadOperation dies
+        // with its webview, so closing its source would
+        // silently kill the download mid-flight.
+        let downloading: HashSet<String> = state
+            .dl_ops
+            .lock()
+            .unwrap()
+            .values()
+            .map(|e| label_for(&e.source))
+            .collect();
+        let active = state.active.lock().unwrap().clone();
+        alive
+            .into_iter()
+            .filter(|l| {
+                Some(l.as_str()) != active.as_deref()
+                    && !pinned.contains(id_from_label(l))
+                    && !protected.contains(l)
+                    && !downloading.contains(l)
+            })
+            .collect()
+    };
+    let count = victims.len();
+    for label in &victims {
+        destroy_webview(&app, &state, id_from_label(label));
+    }
+    Ok(count)
 }
 
 #[tauri::command]
@@ -4002,6 +4142,16 @@ pub fn run() {
                                 let _ = wv.set_focus();
                             }
                             let _ = app.emit_to(UI_LABEL, "lock-app", ());
+                        } else if shortcut.key == Code::Tab
+                            && shortcut.mods == Modifiers::CONTROL
+                        {
+                            // Ctrl+Tab: next service in sidebar order.
+                            let _ = app.emit_to(UI_LABEL, "shortcut-cycle", 1i32);
+                        } else if shortcut.key == Code::Tab
+                            && shortcut.mods == (Modifiers::CONTROL | Modifiers::SHIFT)
+                        {
+                            // Ctrl+Shift+Tab: previous service in sidebar order.
+                            let _ = app.emit_to(UI_LABEL, "shortcut-cycle", -1i32);
                         } else if let Some(idx) = shortcut_index(shortcut.key) {
                             let _ = app.emit_to(UI_LABEL, "shortcut-switch", idx);
                         }
@@ -4110,6 +4260,7 @@ pub fn run() {
             set_drawer_open,
             close_service,
             close_webview,
+            free_ram,
             set_pinned,
             set_max_alive,
             set_service_zoom,
@@ -4173,6 +4324,16 @@ pub fn run() {
                             .app_handle()
                             .global_shortcut()
                             .register_multiple(focus_shortcuts());
+                        // v0.18.0: re-run the layout pass on focus
+                        // regain (alt-tab back, tray restore,
+                        // restore from minimize). A restore first
+                        // reports a tiny size and only later the
+                        // real one; the degenerate pass is skipped
+                        // inside apply_window_layout, and this
+                        // pass restores the full bounds once the
+                        // size is healthy again. Layout is
+                        // idempotent, so the extra call is cheap.
+                        apply_window_layout(&window.app_handle(), window);
                     }
                     WindowEvent::Focused(false) => {
                         let _ = window
@@ -4197,25 +4358,7 @@ pub fn run() {
                 }
             }
             if let WindowEvent::Resized(_) = event {
-                let app = window.app_handle();
-                let (ui_pos, ui_size) = full_bounds(window);
-                if let Some(wv) = app.get_webview(UI_LABEL) {
-                    let _ = wv.set_position(ui_pos);
-                    let _ = wv.set_size(ui_size);
-                }
-                if let Some(wv) = app.get_webview(POPUP_LABEL) {
-                    let (ppos, psize) = popup_bounds(window);
-                    let _ = wv.set_position(ppos);
-                    let _ = wv.set_size(psize);
-                }
-                // Service webviews follow the one layout pass:
-                // the active service (and a split companion) get
-                // their new bounds, parked ones just track the
-                // new full size so they are already correct when
-                // activated.
-                let state = app.state::<AppState>();
-                layout_services(&app, &state, window);
-                schedule_gate_check(&app);
+                apply_window_layout(&window.app_handle(), window);
             }
             // Moving between monitors can flip the split gate
             // either way; recheck it (debounced inside
