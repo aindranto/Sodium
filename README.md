@@ -5,7 +5,7 @@
 Suka ide Ferdium, tapi capek sama RAM-nya? Sodium adalah pembangunan ulang ide itu dari nol: WhatsApp, Telegram, email, marketplace, sampai AI Studio tinggal dalam satu aplikasi Windows yang kecil — installernya cuma sekitar 2 MB — dan pemakaian RAM-nya dijaga tetap rendah dengan satu aturan sederhana: **kamu yang menentukan berapa layanan boleh hidup bersamaan.**
 
 ### [⬇ Unduh versi terbaru](https://github.com/aindranto/Sodium/releases/latest)
-Versi terbaru: **0.17.3** — lihat [catatan rilis](https://github.com/aindranto/Sodium/releases/latest).
+Versi terbaru: **0.18.0** — lihat [catatan rilis](https://github.com/aindranto/Sodium/releases/latest).
 Website resmi: https://aindranto.github.io/sodium-website/
 
 Untuk Windows 10/11 (memakai WebView2 yang sudah terpasang di Windows).
@@ -15,7 +15,7 @@ Untuk Windows 10/11 (memakai WebView2 yang sudah terpasang di Windows).
 Aplikasi sejenis yang berbasis Electron menggendong Chromium-nya sendiri: ratusan MB hanya untuk cangkangnya, ditambah RAM untuk setiap layanan yang terbuka. Sodium berbeda di dua hal:
 
 - **Dibangun dengan Tauri 2 + WebView2 bawaan Windows.** Tidak ada Chromium yang dibundel, makanya installernya cuma ±2 MB dan cangkang aplikasinya hanya memakai puluhan MB RAM.
-- **"Hidup bareng" — batas layanan aktif yang kamu atur sendiri** (1 / 2 / 3 / 5 / ∞, bawaan 1). Layanan di luar batas ditutup *beneran*, bukan disembunyikan. Daftarkan 15 layanan pun, RAM yang terpakai sebatas jumlah yang kamu izinkan hidup. Layanan yang ditutup dibuka lagi dalam 1–3 detik dengan sesi login tetap utuh, dan layanan favorit bisa di-**pin** supaya selalu hidup.
+- **"Hidup bareng" — batas layanan aktif yang kamu atur sendiri** (1 / 2 / 3 / 5 / ∞, bawaan 1). Layanan di luar batas ditutup *beneran*, bukan disembunyikan. Daftarkan 15 layanan pun, RAM yang terpakai sebatas jumlah yang kamu izinkan hidup. Layanan yang ditutup dibuka lagi dalam 1–3 detik dengan sesi login tetap utuh, dan layanan favorit bisa di-**pin** supaya selalu hidup. Bila RAM sudah menumpuk, satu ketukan **Bebaskan RAM** (menu tray atau Pengaturan > Umum) menutup semua layanan kecuali yang aktif, yang di-pin, yang sedang mengunduh, dan pasangan split.
 
 Hasil ukur di mesin yang sama (WhatsApp + Google AI Studio aktif): **Ferdium 1.022 MB vs Sodium ±860 MB** — dan selisihnya membesar seiring banyaknya layanan yang kamu daftarkan, karena di Sodium layanan yang tidak aktif tidak makan RAM sama sekali.
 
@@ -39,7 +39,7 @@ Hasil ukur di mesin yang sama (WhatsApp + Google AI Studio aktif): **Ferdium 1.0
 
 ### Kerja cepat
 - **Split view**: dua layanan berdampingan dalam satu jendela (untuk layar lebar).
-- **Quick Switcher** — tekan **Alt+Space**, ketik nama layanan, Enter. Atau pindah langsung dengan **Ctrl+1..9**.
+- **Quick Switcher** — tekan **Alt+Space**, ketik nama layanan, Enter. Atau pindah langsung dengan **Ctrl+1..9**, atau ke layanan sebelum/berikutnya sesuai urutan sidebar dengan **Ctrl+Tab** / **Ctrl+Shift+Tab**.
 - Tarik & letakkan file langsung ke halaman layanan, sama seperti di browser.
 - Sodium bersembunyi di system tray saat jendela ditutup — layanan dan notifikasi tetap berjalan.
 
