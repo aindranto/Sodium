@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Sodium",
-  "version": "0.17.3",
-  "identifier": "id.sodium.desktop",
+  "productName": "Sodium Dev",
+  "version": "0.18.0",
+  "identifier": "id.sodium.dev",
   "build": {
     "frontendDist": "../ui"
   },

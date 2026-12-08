@@ -4048,6 +4048,27 @@ window.__TAURI__.event.listen("mute-toggle", () => {
 });
 setInterval(evaluateMute, 30000);
 
+// "Bebaskan RAM" (v0.18.0): one tap closes every alive service
+// except the active one, pinned ones, the split companion, and
+// services with a download in flight — Rust reuses the eviction
+// exemptions (free_ram), so the two paths cannot drift apart.
+// Sessions survive in the profile folders, so a closed service
+// re-opens in 1-3 s when picked again. The toast says the
+// honest count, or that nothing was alive to close.
+async function freeRam() {
+  if (appLocked) return;
+  try {
+    const n = await invoke("free_ram");
+    showToast(n > 0
+      ? "Bebaskan RAM: " + n + " layanan ditutup, sesi tetap tersimpan."
+      : "Tidak ada layanan lain yang hidup.");
+  } catch { showToast("Bebaskan RAM gagal."); }
+}
+el("freeRamBtn").addEventListener("click", () => { freeRam(); });
+// The tray menu's "Bebaskan RAM" arrives as a "free-ram" event
+// (Rust forwards it, like tray-mute); same path as the button.
+window.__TAURI__.event.listen("free-ram", () => { freeRam(); });
+
 // Pengaturan → Umum: sync every Mode Senyap control from the
 // stored model (called on panel paint, on resync, and after
 // each change below, so the panel never shows a stale state).
@@ -4937,6 +4958,28 @@ window.__TAURI__.event.listen("shortcut-switch", (e) => {
   if (appLocked) return; // v0.15.0: all global shortcuts are dead while locked
   const s = services[Number(e.payload)];
   if (s) switchOrOpenCtx(s);
+});
+
+// Ctrl+Tab / Ctrl+Shift+Tab from Rust (global shortcut while the
+// window is focused, v0.18.0): step through the services in
+// sidebar order — the order set in Settings — NOT the
+// most-recently-used order (Agung, 8 Des 2026). Wraps around
+// (last to first, first to last); disabled services are skipped,
+// and a service not yet alive opens when reached, like a
+// sidebar click. Known trade-off (from the 7 Dec research):
+// the global shortcut takes Ctrl+Tab from service pages that
+// use it themselves; WhatsApp and Sheets do not.
+function cycleStep(n, cur, dir) {
+  return ((cur + dir) % n + n) % n;
+}
+window.__TAURI__.event.listen("shortcut-cycle", (e) => {
+  if (appLocked) return; // v0.15.0: all global shortcuts are dead while locked
+  const dir = Number(e.payload) >= 0 ? 1 : -1;
+  const enabled = services.filter(s => !disabled.has(s.id));
+  if (enabled.length < 2) return;
+  let idx = enabled.findIndex(s => s.id === activeId);
+  if (idx < 0) idx = dir > 0 ? -1 : 0;
+  switchOrOpenCtx(enabled[cycleStep(enabled.length, idx, dir)]);
 });
 
 // Ctrl+, from Rust (global shortcut while the window is
