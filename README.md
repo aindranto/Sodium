@@ -5,7 +5,7 @@
 Suka ide Ferdium, tapi capek sama RAM-nya? Sodium adalah pembangunan ulang ide itu dari nol: WhatsApp, Telegram, email, marketplace, sampai AI Studio tinggal dalam satu aplikasi Windows yang kecil — installernya cuma sekitar 2 MB — dan pemakaian RAM-nya dijaga tetap rendah dengan satu aturan sederhana: **kamu yang menentukan berapa layanan boleh hidup bersamaan.**
 
 ### [⬇ Unduh versi terbaru](https://github.com/aindranto/Sodium/releases/latest)
-Versi terbaru: **0.18.0** — lihat [catatan rilis](https://github.com/aindranto/Sodium/releases/latest).
+Versi terbaru: **0.19.0** — lihat [catatan rilis](https://github.com/aindranto/Sodium/releases/latest).
 Website resmi: https://aindranto.github.io/sodium-website/
 
 Untuk Windows 10/11 (memakai WebView2 yang sudah terpasang di Windows).
@@ -45,6 +45,7 @@ Hasil ukur di mesin yang sama (WhatsApp + Google AI Studio aktif): **Ferdium 1.0
 
 ### Rapi, dan bisa diatur sesukamu
 - **Panel Pengaturan terpadu** (gir di bawah sidebar, atau **Ctrl+,**): layanan, kelompok, tampilan, adblock, sampai ekspor/impor — semua dalam satu panel. Grup Pengaturan bisa dilipat (bawaan tertutup, statusnya diingat), dan pengaturannya memakai saklar.
+- **Dua tema**: Obsidian Na bawaan, atau Glass dengan chrome blur — pilih di Pengaturan > Tampilan.
 - **Kunci aplikasi** dengan PIN dan Windows Hello — tombol gembok di sidebar, dan pilihan kapan kunci aktif (saat aplikasi dibuka lagi atau setelah tidak aktif).
 - Ikon layanan memakai logo brand asli atau glyph bersih **tanpa emoji**, dan bisa kamu atur sendiri: unggah gambar, pilih warna tile, sampai geser **slider hue** untuk mewarnai ulang ikon.
 - **Zoom per layanan** 50%–200%, tersimpan permanen.
