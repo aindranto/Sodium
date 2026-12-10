@@ -202,7 +202,7 @@ function applyIconSize() {
 function svcGlyphPx() { return Math.round(iconSize * 26 / 48); }
 applyIconSize();
 
-// Tema tampilan (v0.19.0): Obsidian Na (bawaan, opak) atau Glass
+// Tema tampilan (v0.18.1): Obsidian Na (bawaan, opak) atau Glass
 // (chrome blur, CSS saja). Nilai liar dari impor/config lama
 // jatuh ke obsidian, jadi tampilan lama tidak pernah rusak.
 let theme = localStorage.getItem("sodium.theme") || "obsidian";
