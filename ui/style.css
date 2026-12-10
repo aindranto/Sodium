@@ -30,6 +30,28 @@
   --ease-in-out:cubic-bezier(0.77,0,0.175,1);
   /* geometry: service tile / small tile */
   --svc:48px; --svc-sm:28px}
+/* Tema Glass (v0.19.0, Level 1 — CSS saja, tanpa ubah Rust,
+   tanpa jendela transparan, tanpa restart): menimpa permukaan
+   opak Obsidian dengan rgba semi transparan dan memberi blur
+   pada chrome + panel mengambang. Tanpa atribut data-theme,
+   atau data-theme="obsidian", CSS di atas berlaku persis
+   seperti sebelumnya. Aksen, badge, dan token lain tidak
+   disentuh. Konten layanan tidak ikut berubah. */
+:root[data-theme="glass"]{
+  --bg:rgba(14,15,18,.88); --chrome:rgba(21,23,28,.72);
+  --panel:rgba(23,25,31,.78); --raised:rgba(31,33,39,.62);
+  --hover:rgba(38,40,47,.72); --pressed:rgba(26,28,33,.8);
+  --border:rgba(255,255,255,.09); --border-strong:rgba(255,255,255,.16);
+  --border-dash:rgba(255,255,255,.22)}
+:root[data-theme="glass"] #sidebar,
+:root[data-theme="glass"] #topbar,
+:root[data-theme="glass"] #linkBar,
+:root[data-theme="glass"] #companionBar,
+:root[data-theme="glass"] #splitPicker,
+:root[data-theme="glass"] .picker,
+:root[data-theme="glass"] .drawer,
+:root[data-theme="glass"] .popMenu,
+:root[data-theme="glass"] #toast{backdrop-filter:blur(20px) saturate(1.4);-webkit-backdrop-filter:blur(20px) saturate(1.4)}
 *{box-sizing:border-box}
 /* Text selection is off across the app UI (5 Des 2026): Sodium is a
    desktop app, not a web page, so labels, buttons and panel text must

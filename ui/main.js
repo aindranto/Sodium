@@ -156,7 +156,7 @@ function healDuplicateIds(list) {
 // checkYtAdblock(); the on/off switch (sodium.ytAdblock) and its
 // version metadata (sodium.ytAdblockInfo, no script content) stay
 // in CFG_KEYS as ordinary settings.
-const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.showNames", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.mute", "sodium.lockAuto", "sodium.lockTrigger"];
+const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.showNames", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.mute", "sodium.lockAuto", "sodium.lockTrigger", "sodium.theme"];
 let cfgRev = parseInt(localStorage.getItem("sodium.cfgRev") || "0", 10) || 0;
 let cfgTimer = null;
 let applyingConfig = false;
@@ -201,6 +201,16 @@ function applyIconSize() {
 }
 function svcGlyphPx() { return Math.round(iconSize * 26 / 48); }
 applyIconSize();
+
+// Tema tampilan (v0.19.0): Obsidian Na (bawaan, opak) atau Glass
+// (chrome blur, CSS saja). Nilai liar dari impor/config lama
+// jatuh ke obsidian, jadi tampilan lama tidak pernah rusak.
+let theme = localStorage.getItem("sodium.theme") || "obsidian";
+if (theme !== "glass") theme = "obsidian";
+function applyTheme() {
+  document.documentElement.setAttribute("data-theme", theme);
+}
+applyTheme();
 
 const nav = document.getElementById("services");
 const svcFadeTop = document.getElementById("svcFadeTop");
@@ -2473,6 +2483,11 @@ el("iconSizeSel").addEventListener("change", () => {
   applyIconSize();
   render();
 });
+el("themeSel").addEventListener("change", () => {
+  theme = el("themeSel").value === "glass" ? "glass" : "obsidian";
+  localStorage.setItem("sodium.theme", theme); scheduleConfigSave();
+  applyTheme();
+});
 
 const MG_ICONS = {
   edit: '<path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/>',
@@ -2618,6 +2633,7 @@ function renderManage() {
   hideGroupMenu();
   el("showNamesToggle").checked = showNames;
   el("iconSizeSel").value = String(iconSize);
+  el("themeSel").value = theme;
   refreshGroupDatalist();
   manageList.innerHTML = "";
   let prevGroup = null;
@@ -5752,6 +5768,9 @@ function validateImport(snap) {
     const iz = parseInt(snap.data["sodium.iconSize"], 10);
     if (![40, 48, 56].includes(iz)) delete snap.data["sodium.iconSize"];
   }
+  if (snap.data["sodium.theme"] !== undefined) {
+    if (!["obsidian", "glass"].includes(snap.data["sodium.theme"])) delete snap.data["sodium.theme"];
+  }
   // S5 (v0.17.2): lock settings never ride an import — the
   // user's own lock stays exactly as it is. Overwrite with
   // the current values (or drop the keys when no lock is set,
@@ -5955,10 +5974,14 @@ async function reloadImportedState(oldUrls, oldPinned) {
   showNames = localStorage.getItem("sodium.showNames") === "1";
   iconSize = parseInt(localStorage.getItem("sodium.iconSize") || "48", 10) || 48;
   applyIconSize();
+  theme = localStorage.getItem("sodium.theme") || "obsidian";
+  if (theme !== "glass") theme = "obsidian";
+  applyTheme();
   try { zoomByService = JSON.parse(localStorage.getItem("sodium.zoomByService") || "{}"); } catch { zoomByService = {}; }
   try { downloads = JSON.parse(localStorage.getItem("sodium.downloads") || "[]"); } catch { downloads = []; }
   renderDlBtn();
   el("showNamesToggle").checked = showNames;
+  el("themeSel").value = theme;
   el("maxAlive").value = localStorage.getItem("sodium.maxAlive") || "1";
 
   // Push the restored settings into Rust. The maxAlive value
@@ -6249,7 +6272,11 @@ async function applyConfigFromRust() {
     showNames = localStorage.getItem("sodium.showNames") === "1";
     iconSize = parseInt(localStorage.getItem("sodium.iconSize") || "48", 10) || 48;
     applyIconSize();
+    theme = localStorage.getItem("sodium.theme") || "obsidian";
+    if (theme !== "glass") theme = "obsidian";
+    applyTheme();
     try { zoomByService = JSON.parse(localStorage.getItem("sodium.zoomByService") || "{}"); } catch { zoomByService = {}; }
     el("showNamesToggle").checked = showNames;
+    el("themeSel").value = theme;
   } catch { applyingConfig = false; }
 }
