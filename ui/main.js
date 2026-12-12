@@ -246,6 +246,17 @@ function validateServiceUrl(raw) {
   if (parsed.username || parsed.password) return { ok: false, error: "URL tidak boleh memakai userinfo." };
   return { ok: true, url, key: parsed.href };
 }
+// Peringatan HTTP (v0.18.2): URL http:// tetap diizinkan (dasbor
+// lokal jalan di HTTP polos), tapi lalu lintasnya tidak terenkripsi —
+// form tambah custom memperingatkan inline dan meminta konfirmasi
+// sekali lagi sebelum simpan. URL tanpa skema dihitung sebagai
+// https://, persis seperti validateServiceUrl.
+function isInsecureUrl(raw) {
+  let v = String(raw || "").trim();
+  if (!v) return false;
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(v)) v = "https://" + v;
+  try { return new URL(v).protocol === "http:"; } catch { return false; }
+}
 // A service already using this URL (normalised key), if any —
 // except the service being edited. A duplicate is a warning,
 // not a hard error: a second account on the same service
@@ -1575,7 +1586,7 @@ el("cIconFile").addEventListener("change", async (e) => {
   } catch { /* unreadable file: keep the glyph / initials icon */ }
 });
 el("cName").addEventListener("input", () => { el("customErr").hidden = true; });
-el("cUrl").addEventListener("input", () => { el("customErr").hidden = true; });
+el("cUrl").addEventListener("input", () => { el("customErr").hidden = true; el("customHttpWarn").hidden = !isInsecureUrl(el("cUrl").value); });
 el("customAdd").addEventListener("click", async () => {
   const name = el("cName").value.trim();
   const rawUrl = el("cUrl").value.trim();
@@ -1588,20 +1599,37 @@ el("customAdd").addEventListener("click", async () => {
   if (!checked.ok) { cerr.textContent = checked.error; cerr.hidden = false; el("cUrl").focus(); return; }
   cerr.hidden = true;
   const url = checked.url;
-  const dup = serviceUrlInUse(checked.key, null);
-  if (dup) {
-    // Same URL, new service: usually a second account (fine),
-    // sometimes a typo (not fine) — ask once, then proceed.
+  // Simpan (dipakai jalur langsung dan jalur konfirmasi HTTP):
+  // duplikat tetap ditanya sekali, seperti sebelumnya.
+  const save = async () => {
+    const dup = serviceUrlInUse(checked.key, null);
+    if (dup) {
+      // Same URL, new service: usually a second account (fine),
+      // sometimes a typo (not fine) — ask once, then proceed.
+      openConfirm({
+        title: "URL sudah dipakai",
+        body: "URL ini sudah dipakai layanan \"" + dup.name + "\". Tambah sebagai layanan baru?",
+        okLabel: "Tetap tambah",
+        returnTo: pickerPanel,
+        onOk: async () => { await addCustomService(name, url); },
+      });
+      return;
+    }
+    await addCustomService(name, url);
+  };
+  // Peringatan HTTP (v0.18.2): URL http:// (termasuk localhost)
+  // tetap diizinkan, tapi minta konfirmasi sekali lagi sebelum simpan.
+  if (isInsecureUrl(url)) {
     openConfirm({
-      title: "URL sudah dipakai",
-      body: "URL ini sudah dipakai layanan \"" + dup.name + "\". Tambah sebagai layanan baru?",
+      title: "Koneksi tidak aman",
+      body: "Layanan ini memakai http://, bukan https:// — data yang dikirim bisa disadap di jaringan. Lanjutkan hanya bila kamu percaya jaringan ini.",
       okLabel: "Tetap tambah",
       returnTo: pickerPanel,
-      onOk: async () => { await addCustomService(name, url); },
+      onOk: save,
     });
     return;
   }
-  await addCustomService(name, url);
+  await save();
 });
 async function addCustomService(name, url) {
   const id = mintServiceId(slugPrefix(name) + "-", new Set(services.map(s => s.id)));
@@ -1612,6 +1640,7 @@ async function addCustomService(name, url) {
   if (!customImg) fetchFaviconFor(svc);
   store.save(services); render();
   el("cName").value = ""; el("cUrl").value = "";
+  el("customHttpWarn").hidden = true;
   customGlyph = null;
   paintCustomGlyphs();
   clearCustomImg();
