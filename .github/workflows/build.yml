@@ -16,6 +16,8 @@ jobs:
         with: { node-version: 22 }
       - uses: dtolnay/rust-toolchain@stable
       - run: npm install
+      - name: Run Rust unit tests
+      run: cargo test --manifest-path src-tauri/Cargo.toml
       - name: Generate app icon (512x512 "Na" tile)
         shell: powershell
         run: |
