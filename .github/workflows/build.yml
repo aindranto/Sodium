@@ -49,9 +49,9 @@ jobs:
           }
           if (!(Test-Path "src-tauri/icons/icon.ico")) { throw "icon.ico not found in src-tauri/icons after generation" }
           Get-ChildItem "src-tauri/icons" | Select-Object Name
-- name: Run Rust unit tests
-  run: cargo test --manifest-path src-tauri/Cargo.toml
-- uses: tauri-apps/tauri-action@v0
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+      - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
