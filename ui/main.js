@@ -3139,7 +3139,11 @@ const linkBar = el("linkBar");
 let linkPopupOpen = false;
 let currentLink = "";
 window.__TAURI__.event.listen("link-clicked", async (e) => {
-  const url = String(e.payload || "");
+  // Payload is [sourceId, url] since v0.18.2 (a plain string stays
+  // readable for anything still emitting the old shape).
+  const pair = Array.isArray(e.payload) ? e.payload : [null, e.payload];
+  const source = typeof pair[0] === "string" && pair[0] ? pair[0] : null;
+  const url = String(pair[1] || "");
   if (!url) return;
   currentLink = url;
   el("linkUrlText").textContent = url;
@@ -3147,7 +3151,7 @@ window.__TAURI__.event.listen("link-clicked", async (e) => {
   el("linkCopy").textContent = "Salin link";
   linkBar.hidden = false;
   linkPopupOpen = true;
-  try { await invoke("open_link_popup", { url }); }
+  try { await invoke("open_link_popup", { url, source }); }
   catch { /* popup failed to open; the bar still offers copy / external */ }
 });
 async function closeLinkPopup() {
