@@ -532,12 +532,13 @@ fn layout_is_degenerate(window: &tauri::Window) -> bool {
 }
 
 /// The one layout pass for the whole window (v0.18.0): the UI
-/// webview to the full window, the link popup to its bounds,
-/// and the service webviews through layout_services. Skipped
-/// whole while the size is degenerate (see
-/// layout_is_degenerate). Runs on Resized and on focus regain,
-/// so a restore that first reports a tiny size and only later
-/// the real one can no longer strand the webviews small.
+/// webview to the full window, and the service webviews — plus
+/// the link popup, which shares their drawer-aware bounds —
+/// through layout_services. Skipped whole while the size is
+/// degenerate (see layout_is_degenerate). Runs on Resized and
+/// on focus regain, so a restore that first reports a tiny size
+/// and only later the real one can no longer strand the
+/// webviews small.
 fn apply_window_layout(app: &tauri::AppHandle, window: &tauri::Window) {
     if layout_is_degenerate(window) {
         return;
@@ -546,11 +547,6 @@ fn apply_window_layout(app: &tauri::AppHandle, window: &tauri::Window) {
     if let Some(wv) = app.get_webview(UI_LABEL) {
         let _ = wv.set_position(ui_pos);
         let _ = wv.set_size(ui_size);
-    }
-    if let Some(wv) = app.get_webview(POPUP_LABEL) {
-        let (ppos, psize) = popup_bounds(window);
-        let _ = wv.set_position(ppos);
-        let _ = wv.set_size(psize);
     }
     // Service webviews follow the one layout pass:
     // the active service (and a split companion) get
@@ -580,7 +576,12 @@ fn apply_window_layout(app: &tauri::AppHandle, window: &tauri::Window) {
 /// Everything else is parked off-screen at full content size. While a UI panel or the link
 /// popup owns the screen (services_hidden / link_open) nothing
 /// is shown, but positions are still updated so the restore is
-/// exact.
+/// exact. The link popup itself is sized here too (v0.18.2):
+/// it is a native webview above the UI webview, so while a
+/// drawer is open it shrinks by the drawer's width like the
+/// active service, or it would cover the drawer. Only its
+/// bounds are set here — never hidden or shown; link_open
+/// owns its visibility.
 fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Window) {
     // v0.18.0: never lay out at a degenerate size — this
     // function is also reached from refresh_split_gate (the
@@ -598,6 +599,14 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
     let picking = *state.companion_picking.lock().unwrap();
     let drawer = *state.drawer_open.lock().unwrap();
     let blocked = *state.services_hidden.lock().unwrap() || *state.link_open.lock().unwrap();
+    // The link popup is sized here, in the same pass the drawer
+    // toggle reaches through set_drawer_open (v0.18.2): bounds
+    // only, never hidden or shown.
+    if let Some(wv) = app.get_webview(POPUP_LABEL) {
+        let (ppos, psize) = popup_bounds(window, drawer);
+        let _ = wv.set_position(ppos);
+        let _ = wv.set_size(psize);
+    }
     let avail = csize.width - DIVIDER_W;
     let main_w = avail * clamp_split_ratio(*state.split_ratio.lock().unwrap(), csize.width);
     for wv in app.webviews().values() {
@@ -944,11 +953,18 @@ fn save_window_state(app: &tauri::AppHandle, window: &tauri::Window) {
 
 /// Bounds for the link popup: floating over the content area with a
 /// margin on every side, below the top bar and the UI's link bar.
-fn popup_bounds(window: &tauri::Window) -> (LogicalPosition<f64>, LogicalSize<f64>) {
+/// While a right-side drawer is open (v0.18.2) the popup shrinks by
+/// the drawer's width, like the active service (v0.11.1): the popup
+/// is a native webview above the UI webview, so at full width it
+/// would cover the drawer. Position, height, and margins unchanged.
+fn popup_bounds(window: &tauri::Window, drawer_open: bool) -> (LogicalPosition<f64>, LogicalSize<f64>) {
     let size = logical_inner_size(window);
     let x = SIDEBAR_W + 24.0;
     let y = TOPBAR_H + LINKBAR_H + 16.0;
-    let w = (size.width - x - 24.0).max(200.0);
+    let mut w = (size.width - x - 24.0).max(200.0);
+    if drawer_open {
+        w = (w - drawer_width(window)).max(200.0);
+    }
     let h = (size.height - y - 24.0).max(200.0);
     (LogicalPosition::new(x, y), LogicalSize::new(w, h))
 }
@@ -989,6 +1005,7 @@ fn create_service_webview(
     let app_for_perm = app.clone();
     let id_for_title = id.to_string();
     let id_for_perm = id.to_string();
+    let id_for_links = id.to_string();
     let mut builder = WebviewBuilder::new(&label, WebviewUrl::External(parsed.clone()))
         .data_directory(data_dir)
         // Tauri's own drop handler replaces WebView2's on Windows,
@@ -996,7 +1013,7 @@ fn create_service_webview(
         // files in WhatsApp). Disabling it lets the page handle drops.
         .disable_drag_drop_handler()
         .on_new_window(move |u, _features| {
-            let _ = app_for_links.emit_to(UI_LABEL, "link-clicked", u.to_string());
+            let _ = app_for_links.emit_to(UI_LABEL, "link-clicked", (id_for_links.clone(), u.to_string()));
             NewWindowResponse::Deny
         })
         .on_download(make_download_handler(
@@ -2543,6 +2560,7 @@ async fn open_link_popup(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     url: String,
+    source: Option<String>,
 ) -> Result<(), String> {
     if !valid_url(&url) {
         return Err("invalid url".into());
@@ -2577,24 +2595,40 @@ async fn open_link_popup(
     }
     if let Some(wv) = app.get_webview(POPUP_LABEL) {
         let _ = wv.navigate(parsed);
-        let (pos, size) = popup_bounds(&window);
+        let (pos, size) = popup_bounds(&window, *state.drawer_open.lock().unwrap());
         let _ = wv.set_position(pos);
         let _ = wv.set_size(size);
         let _ = wv.show();
     } else {
+        // The popup shares the profile of the service the link
+        // came from (v0.18.2): its own empty profile asked for a
+        // fresh login on every site. A source that is not a live
+        // service (a link clicked inside the popup itself) falls
+        // back to the active service; with no active service the
+        // popup keeps its own folder.
+        let profile_id = source
+            .filter(|s| app.get_webview(&label_for(s)).is_some())
+            .or_else(|| {
+                state
+                    .active
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .map(|label| id_from_label(&label).to_string())
+            });
         let data_dir = app
             .path()
             .app_data_dir()
             .map_err(|e| e.to_string())?
             .join("profiles")
-            .join("link-popup");
+            .join(profile_id.as_deref().unwrap_or("link-popup"));
         std::fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
         let app_for_links = app.clone();
         let builder = WebviewBuilder::new(POPUP_LABEL, WebviewUrl::External(parsed))
             .data_directory(data_dir)
             .disable_drag_drop_handler()
             .on_new_window(move |u, _features| {
-                let _ = app_for_links.emit_to(UI_LABEL, "link-clicked", u.to_string());
+                let _ = app_for_links.emit_to(UI_LABEL, "link-clicked", ("link-popup", u.to_string()));
                 NewWindowResponse::Deny
             })
             .on_download(make_download_handler(
@@ -2602,7 +2636,7 @@ async fn open_link_popup(
                 state.download_dir.clone(),
                 "link-popup".to_string(),
             ));
-        let (pos, size) = popup_bounds(&window);
+        let (pos, size) = popup_bounds(&window, *state.drawer_open.lock().unwrap());
         let wv = window
             .add_child(builder, pos, size)
             .map_err(|e| e.to_string())?;
