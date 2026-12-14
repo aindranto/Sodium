@@ -44,6 +44,7 @@
       <span id="appVersion" class="appVersion"></span>
     </div>
   </header>
+  <div id="loadBarMain" class="loadBar" aria-hidden="true" hidden><div class="loadBarFill"></div></div>
   <div id="linkBar" hidden>
     <span id="linkUrlText"></span>
     <div class="linkBtns">
@@ -52,6 +53,7 @@
       <button id="linkClose" title="Tutup popup" aria-label="Tutup popup">✕</button>
     </div>
   </div>
+  <div id="loadBarPopup" class="loadBar" aria-hidden="true" hidden><div class="loadBarFill"></div></div>
 
   <div id="splitDivider" role="separator" aria-orientation="vertical" aria-label="Pembatas panel split — seret, atau fokus lalu pakai tombol panah kiri/kanan untuk mengubah ukuran panel" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" tabindex="0" hidden></div>
 
@@ -63,6 +65,7 @@
       <button id="compClose" class="compBtn" aria-label="Tutup tampilan split">Tutup</button>
     </div>
   </div>
+  <div id="loadBarCompanion" class="loadBar" aria-hidden="true" hidden><div class="loadBarFill"></div></div>
 
   <div id="splitPicker" hidden>
     <h2>Pilih layanan pendamping</h2>
@@ -135,14 +138,16 @@
     </div>
   </div>
 
-  <div id="parkedPanel" class="picker" role="dialog" aria-modal="true" aria-labelledby="parkedTitle" hidden>
-    <div class="pickerHead">
-      <h2 id="parkedTitle">Layanan nonaktif</h2>
+  <div id="parkedPanel" class="picker" role="dialog" aria-modal="true" aria-labelledby="parkedTitle" aria-describedby="parkedHint" hidden>
+    <div class="pickerHead parkedHead">
+      <div class="parkedTitleWrap">
+        <h2 id="parkedTitle">Layanan nonaktif</h2>
+        <p id="parkedHint" class="parkedHint">Pilih layanan untuk mengaktifkan dan membukanya.<br/>Selama nonaktif, pesan baru tidak dihitung.</p>
+      </div>
       <button id="parkedClose" class="toolBtn" title="Tutup" aria-label="Tutup layanan nonaktif"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
     </div>
-    <p class="muted parkedHint">Klik layanan untuk mengaktifkan dan membukanya. Klik kanan untuk pilihan lain. Layanan nonaktif tidak berjalan dan tidak melaporkan pesan belum dibaca.</p>
-    <div id="parkedGrid" class="parkedGrid"></div>
-    <div class="pickerFoot">
+    <div id="parkedGrid" class="parkedGroups"></div>
+    <div class="pickerFoot parkedFoot">
       <button id="parkedDone" class="btnGhost">Tutup</button>
     </div>
   </div>
@@ -314,10 +319,10 @@
                     <option value="60">60 menit</option>
                   </select>
                 </label>
-                <label class="mgSetItem"><span>Kunci aktif</span>
-                  <select id="lockTriggerSel" aria-label="Kapan kunci aktif">
-                    <option value="startup">Saat aplikasi dibuka lagi</option>
-                    <option value="idle">Setelah tidak aktif</option>
+                <label class="mgSetItem"><span>Kunci saat aplikasi dibuka</span>
+                  <select id="lockTriggerSel" aria-label="Kunci saat aplikasi dibuka">
+                    <option value="startup">Ya</option>
+                    <option value="idle">Tidak, cukup autolock</option>
                   </select>
                 </label>
                 <p class="setHelp" id="lockTriggerNote" hidden></p>

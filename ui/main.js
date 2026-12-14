@@ -204,6 +204,35 @@ const navState = new Map();
 // and, for the active service or split companion, the recovery
 // panel. Cleared by "service-recovered" or a manual reload.
 const crashedServices = new Map();
+// Loading-bar state per service id (and "link-popup"), as
+// last reported by Rust's WebView2 navigation watchers
+// (event "load-state", v0.19.1). Rust is the source of
+// truth: the UI never starts a bar from a click, so SPA
+// route changes (WhatsApp chat switches) never light it.
+// phase: starting | content | dom | done | failed | idle.
+// startedMs is Rust's clock (same machine, so Date.now()
+// compares directly) and drives the anti-flicker delay,
+// the minimum hold, and the long-wait pulse. Visual
+// bookkeeping (when the bar actually became visible, its
+// timers) lives in loadVisual, keyed the same way.
+const loadState = new Map();
+const loadVisual = new Map();
+const LOAD_SHOW_DELAY_MS = 140;
+const LOAD_MIN_HOLD_MS = 260;
+const LOAD_PULSE_AFTER_MS = 10000;
+const LOAD_STAGE = {
+  starting: [0.18, 0.42],
+  content: [0.58, 0.72],
+  dom: [0.82, 0.90],
+};
+function loadStageTarget(phase) {
+  const st = LOAD_STAGE[phase];
+  return st ? st[0] : 0;
+}
+function loadStageCeiling(phase) {
+  const st = LOAD_STAGE[phase];
+  return st ? st[1] : 0;
+}
 let showNames = localStorage.getItem("sodium.showNames") === "1";
 // Sidebar icon size (40/48/56 px button): a CSS variable the
 // stylesheet reads, so low-resolution screens can shrink the icons.
@@ -682,7 +711,7 @@ function layoutSplitChrome() {
   const div = el("splitDivider");
   const picker = el("splitPicker");
   const bar = el("companionBar");
-  if (!splitOn) { div.hidden = true; picker.hidden = true; bar.hidden = true; return; }
+  if (!splitOn) { div.hidden = true; picker.hidden = true; bar.hidden = true; paintLoadBars(); return; }
   const mainW = splitMainW();
   div.hidden = false;
   div.style.left = (76 + mainW) + "px";
@@ -990,6 +1019,7 @@ async function openPanel(panel) {
   await syncDrawerStrip();
   await invoke("set_services_visible", { visible: false });
   panel.hidden = false;
+  paintLoadBars();
   const f = panel.querySelector("input:not([type='file']), button:not([disabled])");
   if (f) f.focus();
 }
@@ -1033,6 +1063,7 @@ async function closePanels() {
   // no matter which close path ran — the lock screen owns the
   // window until unlockApp restores them.
   if (!appLocked) await invoke("set_services_visible", { visible: true });
+  paintLoadBars();
   if (lastFocus && document.contains(lastFocus) && !lastFocus.closest("[hidden]")) lastFocus.focus();
 }
 
@@ -1074,6 +1105,7 @@ async function syncDrawerStrip() {
   }
   layoutSplitChrome();
   paintCrashPanel();
+  paintLoadBars();
 }
 // Show a drawer state. `animate` is false for content swaps
 // (notifications <-> downloads over the pin) and for panels
@@ -1546,6 +1578,7 @@ function render() {
   updateSvcFades();
   paintParkedBtn();
   if (!parkedPanel.hidden) renderParkedGrid();
+  paintLoadBars();
 }
 
 // Parked disabled services (v0.19.0): one button at the foot
@@ -1562,6 +1595,21 @@ function paintParkedBtn() {
   btn.title = "Layanan nonaktif (" + n + ")";
   btn.setAttribute("aria-label", "Buka layanan nonaktif, " + n + " layanan");
 }
+// Parked sections keep the stored service order. A new
+// section starts whenever the group changes, so interleaved
+// groups stay where the user put them instead of being sorted
+// for display. Pure apart from groupOf, so the logic test can
+// cover the sectioning.
+function parkedSections(parked) {
+  const sections = [];
+  for (const s of parked) {
+    const g = groupOf(s);
+    const last = sections[sections.length - 1];
+    if (!last || last.group !== g) sections.push({ group: g, services: [s] });
+    else last.services.push(s);
+  }
+  return sections;
+}
 function renderParkedGrid() {
   const grid = el("parkedGrid");
   grid.innerHTML = "";
@@ -1573,71 +1621,88 @@ function renderParkedGrid() {
     grid.appendChild(d);
     return;
   }
-  let lastGroup = undefined;
-  for (const s of parked) {
-    const g = groupOf(s);
-    if (g !== lastGroup) {
-      lastGroup = g;
-      if (g) {
-        const h = document.createElement("div");
-        h.className = "parkedGroupHead";
-        h.textContent = g;
-        grid.appendChild(h);
+  const hasNamedGroup = parked.some(s => groupOf(s));
+  for (const section of parkedSections(parked)) {
+    const wrap = document.createElement("section");
+    wrap.className = "parkedSection";
+    // "LAINNYA" only labels the ungrouped run of a mixed
+    // panel; an all-ungrouped panel needs no heading at all.
+    if (section.group || hasNamedGroup) {
+      const h = document.createElement("h3");
+      h.className = "parkedGroupHead";
+      h.textContent = section.group || "Lainnya";
+      h.dir = "auto";
+      wrap.appendChild(h);
+    }
+    const list = document.createElement("ul");
+    list.className = "parkedGrid";
+    for (const s of section.services) {
+      const card = document.createElement("li");
+      card.className = "parkedCard";
+      const t = document.createElement("button");
+      t.type = "button";
+      t.className = "parkedMain";
+      t.title = "Aktifkan dan buka " + s.name;
+      t.setAttribute("aria-label", t.title);
+      const ic = document.createElement("span");
+      ic.className = "parkedIcon";
+      ic.setAttribute("aria-hidden", "true");
+      if (s.img) {
+        const im = document.createElement("img");
+        im.className = "parkedIconImg";
+        im.src = s.img; im.alt = "";
+        const f = imgFilter(s); if (f) im.style.filter = f;
+        im.onerror = () => { im.replaceWith(iconVisual(s, 20)); if (s.color) ic.style.background = s.color; };
+        ic.appendChild(im);
+      } else {
+        ic.appendChild(iconVisual(s, 20));
+        if (s.color) ic.style.background = s.color;
       }
-    }
-    const t = document.createElement("button");
-    t.type = "button";
-    t.className = "tile parkedTile";
-    t.title = "Aktifkan dan buka " + s.name;
-    t.setAttribute("aria-label", t.title);
-    const ic = document.createElement("span");
-    ic.className = "tileIcon";
-    if (s.img) {
-      const im = document.createElement("img");
-      im.src = s.img; im.alt = "";
-      const f = imgFilter(s); if (f) im.style.filter = f;
-      im.onerror = () => { im.replaceWith(iconVisual(s, 28)); if (s.color) ic.style.background = s.color; };
-      ic.appendChild(im);
-    } else {
-      ic.appendChild(iconVisual(s, 28));
-      if (s.color) ic.style.background = s.color;
-    }
-    const nm = document.createElement("span");
-    nm.className = "tileName";
-    nm.textContent = s.name;
-    nm.dir = "auto";
-    t.append(ic, nm);
-    if (g) {
-      const gn = document.createElement("span");
-      gn.className = "parkedGroupName";
-      gn.textContent = g;
-      t.appendChild(gn);
-    }
-    // No unread badge and no pin dot here: a parked service
-    // is not running, and its pin only matters again once it
-    // is back on the rail.
-    t.addEventListener("click", async () => {
-      await setServiceDisabled(s, false);
-      await closePanels();
-      switchTo(s);
-    });
-    t.addEventListener("contextmenu", async (e) => {
-      e.preventDefault();
-      await openCtx(s, true);
-    });
-    t.addEventListener("keydown", async (e) => {
-      if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
+      const nm = document.createElement("span");
+      nm.className = "parkedName";
+      nm.textContent = s.name;
+      nm.title = s.name;
+      nm.dir = "auto";
+      const on = document.createElement("span");
+      on.className = "parkedActivate";
+      on.textContent = "Aktifkan";
+      // No unread badge and no pin dot here: a parked service
+      // is not running, and its pin only matters again once it
+      // is back on the rail.
+      t.append(ic, nm, on);
+      t.addEventListener("click", async () => {
+        await setServiceDisabled(s, false);
+        await closePanels();
+        switchTo(s);
+      });
+      const more = document.createElement("button");
+      more.type = "button";
+      more.className = "parkedMore";
+      more.textContent = "⋯";
+      more.title = "Pilihan lain untuk " + s.name;
+      more.setAttribute("aria-label", more.title);
+      more.addEventListener("click", async () => {
+        await openCtx(s, true);
+      });
+      const openMenu = async (e) => {
         e.preventDefault();
         await openCtx(s, true);
-      }
-    });
-    grid.appendChild(t);
+      };
+      card.addEventListener("contextmenu", openMenu);
+      t.addEventListener("keydown", async (e) => {
+        if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) await openMenu(e);
+      });
+      card.append(t, more);
+      list.appendChild(card);
+    }
+    wrap.appendChild(list);
+    grid.appendChild(wrap);
   }
 }
 async function openParked() {
   renderParkedGrid();
   await openPanel(parkedPanel);
-  const first = parkedPanel.querySelector(".parkedTile") || el("parkedDone");
+  const first = parkedPanel.querySelector(".parkedMain") || el("parkedDone");
   if (first) first.focus();
 }
 el("parkedBtn").addEventListener("click", openParked);
@@ -3598,6 +3663,7 @@ window.__TAURI__.event.listen("link-clicked", async (e) => {
   el("linkCopy").textContent = "Salin link";
   linkBar.hidden = false;
   linkPopupOpen = true;
+  paintLoadBars();
   try { await invoke("open_link_popup", { url, source }); }
   catch { /* popup failed to open; the bar still offers copy / external */ }
 });
@@ -3605,6 +3671,7 @@ async function closeLinkPopup() {
   if (!linkPopupOpen) return;
   linkPopupOpen = false;
   linkBar.hidden = true;
+  paintLoadBars();
   await invoke("close_link_popup");
 }
 el("linkClose").addEventListener("click", closeLinkPopup);
@@ -3811,6 +3878,7 @@ window.__TAURI__.event.listen("service-evicted", async (e) => {
   const id = String(e.payload || "");
   if (!id) return;
   navState.delete(id);
+  loadState.delete(id);
   if (companionId === id) await clearCompanion();
   if (activeId === id) {
     if (splitOn) await exitSplit();
@@ -4542,6 +4610,159 @@ window.__TAURI__.event.listen("nav-state", (e) => {
   if (id === activeId) paintNavButtons();
 });
 
+// Loading bars (v0.19.1): one 3px accent segment per visible
+// pane, on the bottom edge of the chrome that owns the pane
+// (topbar for the main pane, companion header for split,
+// link bar for the popup) because HTML cannot float over a
+// native service webview. Stage targets map to real
+// WebView2 events (NavigationStarting / ContentLoading /
+// DOMContentLoaded / NavigationCompleted); the fill creeps
+// slowly toward each stage ceiling and never goes backward
+// inside one navigation. No percentage is ever shown.
+function loadVisualFor(id) {
+  let v = loadVisual.get(id);
+  if (!v) {
+    v = { shownAt: 0, scale: 0, timers: [], finishing: false, navKey: "" };
+    loadVisual.set(id, v);
+  }
+  return v;
+}
+function clearLoadTimers(v) {
+  for (const t of v.timers) clearTimeout(t);
+  v.timers = [];
+}
+function loadNavKey(st) {
+  return st ? String(st.incarnation) + ":" + String(st.startedMs) + ":" +
+    (st.navigationId == null ? "" : String(st.navigationId)) : "";
+}
+function paintLoadSegment(seg, id, left, width, visible) {
+  const fill = seg.firstElementChild;
+  const st = id ? loadState.get(id) : null;
+  const v = id ? loadVisualFor(id) : null;
+  const now = Date.now();
+  const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const active = !!(st && (st.phase === "starting" || st.phase === "content" || st.phase === "dom"));
+  const terminal = !!(st && (st.phase === "done" || st.phase === "failed"));
+  if (!visible || !id || !st || (!active && !terminal) || width <= 0) {
+    seg.hidden = true;
+    seg.classList.remove("waiting", "fading", "creeping");
+    return;
+  }
+  seg.style.left = left + "px";
+  seg.style.width = width + "px";
+  const key = loadNavKey(st);
+  if (v.navKey !== key && active) {
+    // A new navigation: reset the visual, but only once the
+    // anti-flicker delay below decides it is worth showing.
+    clearLoadTimers(v);
+    v.navKey = key;
+    v.shownAt = 0;
+    v.scale = 0;
+    v.finishing = false;
+  }
+  if (active) {
+    const elapsed = now - st.startedMs;
+    if (!v.shownAt && elapsed < LOAD_SHOW_DELAY_MS) {
+      seg.hidden = true;
+      if (!v.timers.length) {
+        v.timers.push(setTimeout(paintLoadBars, LOAD_SHOW_DELAY_MS - elapsed + 5));
+      }
+      return;
+    }
+    if (!v.shownAt) v.shownAt = now;
+    seg.hidden = false;
+    seg.classList.remove("fading");
+    seg.classList.toggle("waiting", !reduced && elapsed >= LOAD_PULSE_AFTER_MS);
+    if (!reduced && elapsed < LOAD_PULSE_AFTER_MS && !v.timers.length) {
+      v.timers.push(setTimeout(paintLoadBars, LOAD_PULSE_AFTER_MS - elapsed + 5));
+    }
+    const target = Math.max(v.scale, loadStageTarget(st.phase));
+    v.scale = target;
+    if (reduced) {
+      seg.classList.remove("creeping");
+      fill.style.transform = "scaleX(" + target + ")";
+    } else {
+      // Jump to the stage target first, then creep toward
+      // the stage ceiling over 2.5s on the next frame.
+      seg.classList.remove("creeping");
+      fill.style.transform = "scaleX(" + target + ")";
+      const ceiling = Math.max(target, loadStageCeiling(st.phase));
+      requestAnimationFrame(() => {
+        if (loadNavKey(loadState.get(id)) !== key) return;
+        seg.classList.add("creeping");
+        fill.style.transform = "scaleX(" + ceiling + ")";
+        v.scale = ceiling;
+      });
+    }
+    return;
+  }
+  // Terminal (done or failed; the colour stays accent either
+  // way): fill to full, hold the minimum, then fade. A
+  // navigation that finished inside the anti-flicker delay
+  // never appears at all.
+  if (!v.shownAt) { seg.hidden = true; return; }
+  if (v.finishing) return;
+  v.finishing = true;
+  seg.hidden = false;
+  seg.classList.remove("waiting", "creeping");
+  fill.style.transform = "scaleX(1)";
+  v.scale = 1;
+  const hold = Math.max(0, LOAD_MIN_HOLD_MS - (now - v.shownAt));
+  const fullMs = reduced ? 0 : 160;
+  v.timers.push(setTimeout(() => {
+    seg.classList.add("fading");
+    v.timers.push(setTimeout(() => {
+      seg.hidden = true;
+      seg.classList.remove("fading");
+      v.shownAt = 0;
+      v.scale = 0;
+      v.finishing = false;
+      v.navKey = "";
+      fill.style.transform = "scaleX(0)";
+    }, reduced ? 0 : 120));
+  }, hold + fullMs));
+}
+function paintLoadBars() {
+  const modalOpen = allPanels.some(p => !p.hidden);
+  const popupOpen = !el("linkBar").hidden;
+  const blocked = modalOpen || appLocked;
+  const contentW = Math.max(0, window.innerWidth - 76 - drawerWidthPx());
+  let mainW = contentW;
+  let compLeft = 0;
+  let compW = 0;
+  if (splitOn && splitGateOk) {
+    mainW = splitMainW();
+    compLeft = 76 + mainW + SPLIT_DIVIDER_W;
+    compW = Math.max(0, contentW - mainW - SPLIT_DIVIDER_W);
+  }
+  paintLoadSegment(el("loadBarMain"), activeId, 76, mainW,
+    !blocked && !popupOpen && !!activeId && !crashedServices.has(activeId));
+  paintLoadSegment(el("loadBarCompanion"), companionId, compLeft, compW,
+    !blocked && !popupOpen && splitOn && splitGateOk && !!companionId &&
+    !splitPicking && !crashedServices.has(companionId));
+  const popupW = Math.max(0, window.innerWidth - 100 - 24 - drawerWidthPx());
+  paintLoadSegment(el("loadBarPopup"), "link-popup", 100, popupW,
+    !blocked && popupOpen);
+}
+window.__TAURI__.event.listen("load-state", (e) => {
+  const p = e.payload || {};
+  const id = String(p.id || "");
+  if (!id) return;
+  if (p.phase === "idle") {
+    loadState.delete(id);
+    const v = loadVisual.get(id);
+    if (v) { clearLoadTimers(v); loadVisual.delete(id); }
+  } else {
+    loadState.set(id, {
+      phase: String(p.phase || "idle"),
+      navigationId: p.navigation_id == null ? null : p.navigation_id,
+      startedMs: Number(p.started_ms || Date.now()),
+      incarnation: p.incarnation || 0,
+    });
+  }
+  paintLoadBars();
+});
+
 // Crash recovery panel (v0.18.3). Rust parks the crashed native
 // webview, so this HTML panel is what the user sees in its pane:
 // the full content area for the active service, the right pane
@@ -4608,7 +4829,7 @@ el("crashWait").addEventListener("click", () => {
   render();
   invoke("service_wait_recovery", { id }).catch(() => {});
 });
-window.addEventListener("resize", () => paintCrashPanel());
+window.addEventListener("resize", () => { paintCrashPanel(); paintLoadBars(); });
 // Pin suspension at narrow widths (v0.19.0): crossing 1100px
 // either way repaints the drawer and re-syncs the strip, so
 // the panel hides when the window gets narrow and returns by
@@ -4810,25 +5031,31 @@ function lockAutoMinutes() {
   const v = parseInt(localStorage.getItem("sodium.lockAuto") || "15", 10);
   return [0, 1, 5, 15, 30, 60].includes(v) ? v : 15;
 }
-// Lock trigger (v0.16.12): when the PIN lock activates —
-// "startup" locks on every app open (the behaviour since
-// v0.15.0), "idle" locks only after the idle delay. Default
-// "startup" so existing PIN users see no silent change.
+// Lock trigger (v0.16.12, corrected in v0.19.1): the stored
+// value only decides whether the PIN lock appears when the
+// app opens — "startup" locks on every app open (the
+// behaviour since v0.15.0), "idle" opens without the lock.
+// The idle autolock below is independent and can run in
+// either mode, as it did before v0.16.12. Default "startup"
+// so existing PIN users see no silent change at open.
 function lockTriggerMode() {
   const v = localStorage.getItem("sodium.lockTrigger") || "startup";
   return v === "idle" ? "idle" : "startup";
 }
 function pushLockIdle() {
-  // The idle watcher only runs in "idle" mode; in "startup"
-  // mode push 0 (off) so a watcher armed earlier stops firing.
-  invoke("set_lock_idle", { minutes: lockTriggerMode() === "idle" ? lockAutoMinutes() : 0 }).catch(() => {});
+  // The idle watcher always follows the chosen duration. The
+  // startup choice must not cancel it: a duration the user
+  // set is a lock they asked for.
+  invoke("set_lock_idle", { minutes: lockAutoMinutes() }).catch(() => {});
 }
-// Lock note (S12, v0.17.2): the trigger and the duration look
-// independent but can cancel each other out. Pure, so the
-// logic test can cover it.
+// Lock note (S12, v0.17.2; wording corrected in v0.19.1): the
+// two settings can run together, and the one combination
+// that never locks at all still gets a warning. Pure, so the
+// logic test can cover every combination.
 function lockNoteText(trigger, minutes) {
-  if (trigger === "idle" && minutes === 0) return "Peringatan: kunci tidak akan pernah aktif — pilih durasi di atas, atau ubah pemicu ke “Saat aplikasi dibuka lagi”.";
-  if (trigger === "startup") return "Catatan: durasi tidak aktif di atas tidak berlaku untuk pemicu ini.";
+  if (trigger === "idle" && minutes === 0) return "Peringatan: kunci tidak akan pernah aktif. Pilih durasi kunci otomatis di atas, atau aktifkan kunci saat aplikasi dibuka.";
+  if (trigger === "startup" && minutes === 0) return "Aplikasi terkunci saat dibuka. Kunci otomatis tidak aktif karena durasinya Nonaktif.";
+  if (trigger === "startup") return "Keduanya aktif: aplikasi terkunci saat dibuka dan terkunci lagi setelah " + minutes + " menit tidak aktif.";
   return "";
 }
 function paintLockNote() {
@@ -4867,6 +5094,7 @@ async function lockApp() {
   el("lockForgotText").hidden = true;
   el("lockHelloBtn").hidden = !lockHelloOn;
   el("lockScreen").hidden = false;
+  paintLoadBars();
   await invoke("set_services_visible", { visible: false }).catch(() => {});
   el("lockPin").focus();
 }
@@ -4891,6 +5119,7 @@ async function unlockApp() {
   drawerLocked = false;
   paintDrawer();
   await syncDrawerStrip();
+  paintLoadBars();
   inboxBecameVisible();
 }
 
@@ -4905,8 +5134,8 @@ async function initLockGate() {
   lockConfigured = !!(st && st.configured);
   lockHelloOn = !!(st && st.hello_on);
   if (!lockConfigured) return;
-  // Lock trigger (v0.16.12): in "idle" mode the app opens
-  // unlocked and only the idle watcher locks it later.
+  // Startup lock choice: "idle" opens without the lock; the
+  // independent idle watcher above still follows its duration.
   if (lockTriggerMode() !== "startup") return;
   appLocked = true;
   drawerLocked = true; // a pinned panel waits behind the lock
