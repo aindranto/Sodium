@@ -48,6 +48,7 @@
 :root[data-theme="glass"] #linkBar,
 :root[data-theme="glass"] #companionBar,
 :root[data-theme="glass"] #splitPicker,
+:root[data-theme="glass"] #crashPanel,
 :root[data-theme="glass"] .picker,
 :root[data-theme="glass"] .drawer,
 :root[data-theme="glass"] .popMenu,
@@ -75,6 +76,7 @@ body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--
 .svc .pin{position:absolute;top:3px;left:3px;width:8px;height:8px;border-radius:50%;background:var(--accent);z-index:2}
 .svc .badge{position:absolute;top:1px;right:1px;min-width:17px;height:17px;border-radius:9px;background:var(--badge);color:#fff;font-size:10px;font-weight:700;font-variant-numeric:tabular-nums;display:flex;align-items:center;justify-content:center;padding:0 4px;z-index:2;transition:transform .15s var(--ease-out)}
 .svc .badge.pop{transform:scale(1.25)}
+.svc .crashMark{position:absolute;bottom:3px;left:50%;transform:translateX(-50%);width:8px;height:8px;border-radius:50%;background:var(--badge);z-index:2}
 .svcImg{width:100%;height:100%;object-fit:cover;display:block}
 .svc.disabled{filter:grayscale(1);opacity:.4}
 .svc.disabled:hover{background:var(--raised)}
@@ -92,6 +94,10 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .mgSettings{display:flex;flex-wrap:wrap;gap:8px 24px;padding:12px 0;border-bottom:1px solid var(--border);margin-bottom:12px}
 .mgSetItem{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted);cursor:pointer}
 .mgSetItem select{background:var(--raised);color:var(--text);border:1px solid var(--border-strong);border-radius:8px;padding:4px 6px;font-size:12px}
+.mgFilterRow{display:flex;align-items:center;gap:10px;margin:0 0 10px}
+#manageFilter{flex:0 1 280px;padding:9px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg);color:var(--text)}
+.mgFilterCount{font-size:12px;color:var(--muted);white-space:nowrap}
+.mgEmpty{font-size:13px;color:var(--muted);padding:14px 4px}
 .manageList{overflow-y:auto;overscroll-behavior:contain;margin:0 0 16px;flex:1;min-height:0;display:flex;flex-direction:column;gap:8px;padding-right:4px}
 .mgRow{display:grid;grid-template-columns:20px 36px 1fr auto auto;gap:12px;align-items:center;background:var(--raised);border:1px solid var(--border-strong);border-radius:12px;padding:10px 12px}
 .mgRow.off{opacity:.6}
@@ -100,6 +106,7 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .mgRow.dropBelow{box-shadow:0 2px 0 0 var(--accent)}
 .mgGrip{display:flex;align-items:center;justify-content:center;color:var(--faint);cursor:grab;touch-action:none}
 .mgGrip:active{cursor:grabbing}
+.mgGrip.off{opacity:.3;cursor:default}
 #manageList.dragging{user-select:none}
 #manageList.dragging .mgGrip{cursor:grabbing}
 .mgAct.danger:hover{background:var(--danger-bg);color:var(--danger-text)}
@@ -128,7 +135,7 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .mgFormBtns button{padding:7px 12px;border-radius:8px;border:0;font-weight:600;cursor:pointer;font-size:12px}
 #topbar{position:fixed;left:76px;top:0;right:0;height:44px;background:var(--chrome);border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:flex-start;gap:12px;padding:0 14px;z-index:9}
 .topLeft{display:flex;align-items:center;gap:8px;min-width:0}
-.topLeft #reloadBtn{flex:none}
+.topLeft #backBtn,.topLeft #fwdBtn,.topLeft #reloadBtn,.topLeft #copyUrlBtn{flex:none}
 #activeName{font-weight:600;font-size:14px;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .naTile{width:56px;height:56px;border-radius:14px;background:var(--accent);color:var(--on-accent);font-size:26px;font-weight:800;display:flex;align-items:center;justify-content:center;margin:0 0 16px}
 ::-webkit-scrollbar{width:10px;height:10px}
@@ -139,6 +146,13 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .zoomCtl button{background:var(--raised);color:var(--text);border:1px solid var(--border-strong);border-radius:8px;min-width:30px;height:28px;font-weight:600;cursor:pointer}
 .zoomCtl button:hover{background:var(--hover)}
 #zoomLabel{min-width:54px;font-size:12px;font-variant-numeric:tabular-nums}
+#crashPanel{position:fixed;left:76px;right:0;top:44px;bottom:0;z-index:7;background:var(--bg);display:flex;align-items:center;justify-content:center;padding:24px;overflow-y:auto}
+#crashPanel[hidden]{display:none}
+.crashCard{max-width:420px;text-align:center}
+.crashCard h2{margin:0 0 10px;font-size:20px}
+.crashCard p{margin:0 0 20px;font-size:13px;line-height:1.55;color:var(--muted)}
+.crashBtns{display:flex;gap:10px;justify-content:center;flex-wrap:wrap}
+.crashBtns button{padding:9px 16px;border-radius:8px;border:0;font-weight:600;cursor:pointer;font-size:13px}
 #linkBar{position:fixed;left:76px;right:0;top:44px;height:40px;background:var(--panel);border-bottom:1px solid var(--border-strong);display:flex;align-items:center;gap:12px;padding:0 12px;z-index:9}
 #linkBar[hidden]{display:none}
 #linkUrlText{flex:1;font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -151,6 +165,12 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .toolBtn{display:flex;align-items:center;justify-content:center;min-width:30px;height:30px;padding:0 6px;background:transparent;border:1px solid transparent;border-radius:8px;color:var(--muted);cursor:pointer}
 .toolBtn:hover{background:var(--raised);color:var(--text)}
 .toolBtn.wide{font-size:12px;padding:0 10px}
+.toolBtn:disabled{opacity:.35;cursor:default}
+.toolBtn:disabled:hover{background:transparent;color:var(--muted)}
+/* Narrow windows (v0.18.3): the copy-address button is the first
+   topbar casualty, then the version label; back/forward never hide. */
+@media (max-width:1100px){#copyUrlBtn{display:none}}
+@media (max-width:1000px){.appVersion{display:none}}
 .topLeft #notifBtn{flex:none}
 #notifBtn[hidden]{display:none}
 #notifBtn.notifDim{opacity:.55}

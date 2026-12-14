@@ -20,10 +20,13 @@
   </aside>
   <header id="topbar">
     <div class="topLeft">
+      <button id="backBtn" class="toolBtn" title="Kembali" aria-label="Kembali ke halaman sebelumnya" disabled><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5"/><path d="m12 19-7-7 7-7"/></svg></button>
+      <button id="fwdBtn" class="toolBtn" title="Maju" aria-label="Maju ke halaman berikutnya" disabled><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></button>
       <button id="reloadBtn" class="toolBtn" title="Muat ulang layanan aktif" aria-label="Muat ulang layanan aktif"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66"/><path d="M20 3v4h-4"/></svg></button>
       <button id="notifBtn" class="toolBtn" title="Notifikasi" aria-label="Pengaturan notifikasi layanan aktif" aria-haspopup="menu" hidden></button>
       <button id="splitBtn" class="toolBtn" title="Tampilan split" aria-label="Aktifkan atau matikan tampilan split" aria-pressed="false" hidden><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M12 5v14"/></svg></button>
       <div id="activeName">Sodium</div>
+      <button id="copyUrlBtn" class="toolBtn" title="Salin alamat halaman" aria-label="Salin alamat halaman yang sedang terbuka" disabled><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
     </div>
     <div id="toast" role="status" aria-live="polite" hidden></div>
     <div class="topTools">
@@ -66,6 +69,17 @@
     <div id="splitGrid" class="pickerGrid"></div>
     <div id="splitPickerFoot" class="pickerFoot" hidden>
       <button id="splitPickCancel" class="btnGhost">Batal</button>
+    </div>
+  </div>
+
+  <div id="crashPanel" hidden>
+    <div class="crashCard">
+      <h2 id="crashTitle">Layanan berhenti</h2>
+      <p id="crashText"></p>
+      <div class="crashBtns">
+        <button id="crashWait" class="btnGhost" hidden>Tunggu</button>
+        <button id="crashReload" class="btnPrimary">Muat ulang layanan</button>
+      </div>
     </div>
   </div>
 
@@ -167,6 +181,10 @@
           <div class="setSecHead">
             <h3>Layanan</h3>
             <button id="manageAdd" class="btnPrimary">Tambah layanan</button>
+          </div>
+          <div class="mgFilterRow">
+            <input id="manageFilter" placeholder="Saring layanan…" aria-label="Saring daftar layanan"/>
+            <span id="manageFilterCount" class="mgFilterCount" aria-live="polite"></span>
           </div>
           <div id="manageList" class="manageList"></div>
         </section>

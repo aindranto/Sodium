@@ -191,6 +191,19 @@ const unread = new Map();
 let pinned = store.pinned();
 let disabled = store.disabled();
 let activeId = null;
+// Navigation state per service id (v0.18.3): { back, fwd, url }
+// as last reported by Rust's HistoryChanged/SourceChanged
+// watchers (event "nav-state"). The topbar buttons paint only
+// from the active service's entry, so a late event from a
+// background service can never repaint another service's
+// buttons. Entries die with their webview (service-evicted).
+const navState = new Map();
+// Services whose webview process failed and whose one automatic
+// recovery is spent (v0.18.3): id -> "crashed" | "unresponsive".
+// Rust parks the native webview; the UI shows the rail marker
+// and, for the active service or split companion, the recovery
+// panel. Cleared by "service-recovered" or a manual reload.
+const crashedServices = new Map();
 let showNames = localStorage.getItem("sodium.showNames") === "1";
 // Sidebar icon size (40/48/56 px button): a CSS variable the
 // stylesheet reads, so low-resolution screens can shrink the icons.
@@ -939,6 +952,7 @@ async function closePanels() {
   el("muteBtn").setAttribute("aria-expanded", "false");
   el("notifBtn").setAttribute("aria-expanded", "false");
   const open = allPanels.filter(p => !p.hidden);
+  if (open.includes(settingsPanel)) el("manageFilter").value = "";
   const seq = ++panelSeq;
   if (open.length) {
     for (const p of open) p.classList.add("closing");
@@ -1208,7 +1222,7 @@ function render() {
     const b = document.createElement("button");
     b.className = "svc" + (s.id === activeId ? " active" : "") + (disabled.has(s.id) ? " disabled" : "");
     b.dataset.svc = s.id;
-    b.title = s.name + (pinned.has(s.id) ? " (pinned - tetap hidup)" : "") + (disabled.has(s.id) ? " (nonaktif, klik untuk mengaktifkan lagi)" : "");
+    b.title = s.name + (pinned.has(s.id) ? " (pinned - tetap hidup)" : "") + (disabled.has(s.id) ? " (nonaktif, klik untuk mengaktifkan lagi)" : "") + (crashedServices.has(s.id) ? " (berhenti, klik untuk memulihkan)" : "");
     b.setAttribute("aria-label", b.title);
     if (s.img) {
       const im = document.createElement("img");
@@ -1235,6 +1249,9 @@ function render() {
       nm.title = s.name;
       nm.dir = "auto";
       b.appendChild(nm);
+    }
+    if (crashedServices.has(s.id)) {
+      const cm = document.createElement("span"); cm.className = "crashMark"; b.appendChild(cm);
     }
     const n = unread.get(s.id);
     if (n && !disabled.has(s.id) && !muteOnNow()) {
@@ -1272,6 +1289,8 @@ function render() {
   positionPill(false);
   refreshNotifBtn();
   refreshSplitBtn();
+  paintNavButtons();
+  paintCrashPanel();
   if (splitOn && !companionId) renderSplitPicker();
   // Force the companion strip to repaint below: a rename or
   // icon edit must reach it even though the companion id did
@@ -1369,6 +1388,7 @@ async function switchTo(s) {
     render();
     scrollActiveTileIntoView(); positionPill(true);
     showZoom();
+    invoke("service_nav_state", { id: s.id }).catch(() => {});
     return;
   }
   activeId = s.id; render();
@@ -1384,6 +1404,7 @@ async function switchTo(s) {
     await invoke("set_service_zoom", { id: s.id, scale: zoomFor(s.id) });
     await invoke("switch_service", { id: s.id, url: s.url });
     showZoom();
+    invoke("service_nav_state", { id: s.id }).catch(() => {});
     const alive = await invoke("alive_services");
     el("ramNote").textContent = "";
     el("ramNote").classList.remove("error");
@@ -2501,6 +2522,15 @@ el("defaultZoomSel").addEventListener("change", () => {
 });
 
 el("manageAdd").addEventListener("click", openPicker);
+el("manageFilter").addEventListener("input", () => renderManage());
+el("manageFilter").addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && el("manageFilter").value) {
+    e.preventDefault();
+    e.stopPropagation();
+    el("manageFilter").value = "";
+    renderManage();
+  }
+});
 el("showNamesToggle").addEventListener("change", () => {
   showNames = el("showNamesToggle").checked;
   localStorage.setItem("sodium.showNames", showNames ? "1" : "0"); scheduleConfigSave();
@@ -2596,7 +2626,7 @@ function mgInsertPoint(clientY) {
 // deeper is right for it. The menu keeps all four items as a
 // second path; the header itself is a plain container, not a
 // focusable button — the buttons are the tab stops.
-function mgGroupHeader(name, empty) {
+function mgGroupHeader(name, empty, filtering) {
   const h = document.createElement("div");
   h.className = "mgGroupHead" + (empty ? " empty" : "");
   h.dataset.group = name;
@@ -2619,12 +2649,14 @@ function mgGroupHeader(name, empty) {
   ren.classList.add("mgGroupRename");
   const up = mgIconButton("chevUp", "", "Pindah kelompok " + name + " ke atas", () => { moveGroup(name, -1); if (!focusGroupHeadButton(name, "mgGroupUp")) focusGroupHeadButton(name, "mgGroupRename"); });
   up.classList.add("mgGroupUp");
-  up.disabled = !canUp;
-  if (!canUp) up.title = "Kelompok ini sudah paling atas";
+  up.disabled = !canUp || !!filtering;
+  if (filtering) up.title = "Urutan hanya bisa diubah tanpa saringan";
+  else if (!canUp) up.title = "Kelompok ini sudah paling atas";
   const down = mgIconButton("chevDown", "", "Pindah kelompok " + name + " ke bawah", () => { moveGroup(name, 1); if (!focusGroupHeadButton(name, "mgGroupDown")) focusGroupHeadButton(name, "mgGroupRename"); });
   down.classList.add("mgGroupDown");
-  down.disabled = !canDown;
-  if (!canDown) down.title = "Kelompok ini sudah paling bawah";
+  down.disabled = !canDown || !!filtering;
+  if (filtering) down.title = "Urutan hanya bisa diubah tanpa saringan";
+  else if (!canDown) down.title = "Kelompok ini sudah paling bawah";
   acts.append(ren, up, down);
   h.appendChild(acts);
   h.title = "Kelompok " + name;
@@ -2658,21 +2690,45 @@ function focusGroupHeadButton(name, cls) {
   return false;
 }
 
+// Manage-list filter predicate (v0.18.3): case-insensitive match
+// on the service name, its URL, or its group name. A group-name
+// match shows the whole group — typing a group name means looking
+// for its contents. q arrives trimmed and lowercased; an empty q
+// matches everything.
+function manageFilterMatch(s, q) {
+  if (!q) return true;
+  if (s.name.toLowerCase().includes(q)) return true;
+  if (s.url.toLowerCase().includes(q)) return true;
+  const g = groupOf(s);
+  return !!g && g.toLowerCase().includes(q);
+}
+
 function renderManage() {
   hideGroupMenu();
   el("showNamesToggle").checked = showNames;
   el("iconSizeSel").value = String(iconSize);
   el("themeSel").value = theme;
   refreshGroupDatalist();
+  // Filter state lives in the input itself (outside the list, so
+  // re-renders after edit/delete keep both the text and the
+  // focus). It is session-only: never stored, cleared when
+  // Settings closes (closePanels).
+  const filterInput = el("manageFilter");
+  const q = filterInput.value.trim().toLowerCase();
+  const filtering = q.length > 0;
+  let shown = 0;
   manageList.innerHTML = "";
   let prevGroup = null;
   services.forEach((s, idx) => {
-    // Group header: the first row of a named group is preceded
-    // by its header, like the sidebar's separators. Empty groups
-    // render after the rows (below).
+    if (!manageFilterMatch(s, q)) return;
+    shown += 1;
+    // Group header: the first VISIBLE row of a named group is
+    // preceded by its header, like the sidebar's separators, so
+    // a filtered-out group never leaves an orphan header. Empty
+    // groups render after the rows (below).
     const g = groupOf(s);
     if (g && g !== prevGroup) {
-      manageList.appendChild(mgGroupHeader(canonicalGroup(g), false));
+      manageList.appendChild(mgGroupHeader(canonicalGroup(g), false, filtering));
     }
     prevGroup = g;
     const row = document.createElement("div");
@@ -2684,13 +2740,14 @@ function renderManage() {
     // ArrowDown swap the service with its neighbour (focus follows
     // the row to its new position).
     const grip = document.createElement("span");
-    grip.className = "mgGrip";
-    grip.title = "Seret untuk mengubah urutan";
+    grip.className = "mgGrip" + (filtering ? " off" : "");
+    grip.title = filtering ? "Urutan hanya bisa diubah tanpa saringan" : "Seret untuk mengubah urutan";
     grip.setAttribute("aria-label", "Ubah urutan " + s.name + " (seret, atau fokus lalu tekan panah atas/bawah)");
-    grip.tabIndex = 0;
+    grip.tabIndex = filtering ? -1 : 0;
     grip.setAttribute("role", "button");
     grip.innerHTML = '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><circle cx="9" cy="6" r="1.7"/><circle cx="15" cy="6" r="1.7"/><circle cx="9" cy="12" r="1.7"/><circle cx="15" cy="12" r="1.7"/><circle cx="9" cy="18" r="1.7"/><circle cx="15" cy="18" r="1.7"/></svg>';
     grip.addEventListener("keydown", (e) => {
+      if (filtering) return;
       if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
       e.preventDefault();
       const j = idx + (e.key === "ArrowUp" ? -1 : 1);
@@ -2704,7 +2761,7 @@ function renderManage() {
       if (g2) g2.focus();
     });
     grip.addEventListener("pointerdown", (e) => {
-      if (e.button !== 0 || mgDrag) return;
+      if (filtering || e.button !== 0 || mgDrag) return;
       e.preventDefault();
       mgDrag = {
         from: idx,
@@ -2838,10 +2895,21 @@ function renderManage() {
     row.append(grip, ic, info, slot, acts);
     manageList.appendChild(row);
   });
+  el("manageFilterCount").textContent = filtering
+    ? shown + " dari " + services.length + " layanan"
+    : "";
+  if (filtering && shown === 0) {
+    const empty = document.createElement("div");
+    empty.className = "mgEmpty";
+    empty.textContent = "Tidak ada layanan yang cocok dengan saringan.";
+    manageList.appendChild(empty);
+  }
   // Empty groups (v0.8.8): dimmed header + dashed drop slot, in
   // the persistent list's order. Dropping a service row on a slot
   // assigns it to that group (see the drag handlers above).
-  for (const name of groups) {
+  // Neither they nor the new-group button are filter results, so
+  // both hide while a filter is active.
+  for (const name of filtering ? [] : groups) {
     if (!groupIsEmpty(name)) continue;
     manageList.appendChild(mgGroupHeader(name, true));
     const slotEl = document.createElement("div");
@@ -2850,12 +2918,14 @@ function renderManage() {
     slotEl.textContent = "Seret layanan ke sini";
     manageList.appendChild(slotEl);
   }
-  const addGroup = document.createElement("button");
-  addGroup.type = "button";
-  addGroup.className = "mgAddGroup";
-  addGroup.textContent = "+ Kelompok baru";
-  addGroup.addEventListener("click", openGroupNamePrompt);
-  manageList.appendChild(addGroup);
+  if (!filtering) {
+    const addGroup = document.createElement("button");
+    addGroup.type = "button";
+    addGroup.className = "mgAddGroup";
+    addGroup.textContent = "+ Kelompok baru";
+    addGroup.addEventListener("click", openGroupNamePrompt);
+    manageList.appendChild(addGroup);
+  }
 }
 
 function askDeleteService(s) {
@@ -3362,6 +3432,7 @@ window.__TAURI__.event.listen("download-started", (e) => {
 window.__TAURI__.event.listen("service-evicted", async (e) => {
   const id = String(e.payload || "");
   if (!id) return;
+  navState.delete(id);
   if (companionId === id) await clearCompanion();
   if (activeId === id) {
     if (splitOn) await exitSplit();
@@ -4009,6 +4080,128 @@ invoke("notifications_list").then((list) => {
 // active service in its shrunken rect (v0.11.1).
 invoke("set_drawer_open", { open: false }).catch(() => {});
 el("reloadBtn").addEventListener("click", () => { invoke("reload_service").catch(() => {}); });
+
+// Back / forward / copy-address (v0.18.3). The buttons paint
+// only from the active service's navState entry — Rust's
+// HistoryChanged/SourceChanged watchers are the source of truth,
+// so a disabled button is honestly disabled, never a guess.
+// While the link popup is open all three disable: they would
+// otherwise aim at the service behind the popup, and the popup
+// bar already has its own copy-link.
+function paintNavButtons() {
+  const popupOpen = !el("linkBar").hidden;
+  const st = activeId ? navState.get(activeId) : null;
+  el("backBtn").disabled = popupOpen || !st || !st.back;
+  el("fwdBtn").disabled = popupOpen || !st || !st.fwd;
+  el("copyUrlBtn").disabled = popupOpen || !activeId;
+}
+el("backBtn").addEventListener("click", () => { invoke("service_go_back").catch(() => {}); });
+el("fwdBtn").addEventListener("click", () => { invoke("service_go_forward").catch(() => {}); });
+el("copyUrlBtn").addEventListener("click", async () => {
+  if (!activeId) return;
+  const st = navState.get(activeId);
+  let url = st && st.url ? st.url : "";
+  if (!url) {
+    // No watcher report yet (fresh webview): ask Rust for the
+    // webview's current URL instead of copying a stale guess.
+    try { url = (await invoke("service_current_url", { id: activeId })) || ""; } catch { url = ""; }
+  }
+  if (!url) { showToast("Alamat belum tersedia."); return; }
+  try { await navigator.clipboard.writeText(url); }
+  catch {
+    const ta = document.createElement("textarea");
+    ta.value = url;
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand("copy"); } catch { /* clipboard unavailable */ }
+    ta.remove();
+  }
+  showToast("Alamat tersalin.");
+});
+window.__TAURI__.event.listen("nav-state", (e) => {
+  const [id, back, fwd, url] = e.payload || [];
+  if (!id) return;
+  navState.set(id, { back: !!back, fwd: !!fwd, url: String(url || "") });
+  if (id === activeId) paintNavButtons();
+});
+
+// Crash recovery panel (v0.18.3). Rust parks the crashed native
+// webview, so this HTML panel is what the user sees in its pane:
+// the full content area for the active service, the right pane
+// (below the companion strip) for a crashed split companion. A
+// background crash never interrupts: it only gets the rail
+// marker until the service is opened.
+let crashPanelId = null;
+let crashPanelRole = "";
+function paintCrashPanel() {
+  const panel = el("crashPanel");
+  let id = null;
+  let role = "";
+  if (activeId && crashedServices.has(activeId)) { id = activeId; role = "active"; }
+  else if (splitOn && splitGateOk && companionId && crashedServices.has(companionId)) { id = companionId; role = "companion"; }
+  crashPanelId = id;
+  crashPanelRole = role;
+  if (!id) { panel.hidden = true; return; }
+  const svc = services.find(s => s.id === id);
+  const name = svc ? svc.name : "Layanan ini";
+  const kind = crashedServices.get(id);
+  el("crashTitle").textContent = kind === "unresponsive" ? "Layanan tidak merespons" : "Layanan berhenti";
+  el("crashText").textContent = kind === "unresponsive"
+    ? name + " tidak merespons. Tunggu sebentar, atau muat ulang layanan. Sesi login tetap tersimpan."
+    : name + " berhenti tiba-tiba dan pemulihan otomatisnya tidak berhasil. Sesi login tetap tersimpan, muat ulang untuk melanjutkan.";
+  el("crashWait").hidden = kind !== "unresponsive";
+  // Geometry mirrors layout_services in Rust: content starts
+  // after the 76px rail and 44px topbar; a drawer pushes the
+  // single-mode service (and this panel) by its width; split
+  // panes share the width at splitRatio with a 6px divider.
+  const W = window.innerWidth, H = window.innerHeight;
+  let left = 76, top = 44, width = W - 76, height = H - 44;
+  if (splitOn && splitGateOk) {
+    const avail = width - 6;
+    let mainW = avail * splitRatio;
+    mainW = Math.max(400, Math.min(avail - 400, mainW));
+    if (role === "companion") { left = 76 + mainW + 6; width = avail - mainW; top = 44 + 32; height = H - 44 - 32; }
+    else width = mainW;
+  } else if (document.querySelector(".drawer:not([hidden])")) {
+    width -= Math.min(380, W - 108);
+  }
+  panel.style.left = left + "px";
+  panel.style.top = top + "px";
+  panel.style.width = Math.max(0, width) + "px";
+  panel.style.height = Math.max(0, height) + "px";
+  panel.style.right = "auto";
+  panel.style.bottom = "auto";
+  panel.hidden = false;
+}
+el("crashReload").addEventListener("click", () => {
+  const id = crashPanelId;
+  if (!id) return;
+  const role = crashPanelRole;
+  // Optimistic: the panel and marker go now; if the reload
+  // crashes again, Rust re-marks and the panel returns.
+  crashedServices.delete(id);
+  render();
+  invoke("reload_service_id", { id, role }).catch(() => {});
+});
+el("crashWait").addEventListener("click", () => {
+  const id = crashPanelId;
+  if (!id) return;
+  crashedServices.delete(id);
+  render();
+  invoke("service_wait_recovery", { id }).catch(() => {});
+});
+window.addEventListener("resize", () => paintCrashPanel());
+window.__TAURI__.event.listen("service-crashed", (e) => {
+  const [id, kind] = e.payload || [];
+  if (!id) return;
+  crashedServices.set(id, kind === "unresponsive" ? "unresponsive" : "crashed");
+  render();
+});
+window.__TAURI__.event.listen("service-recovered", (e) => {
+  const id = String(e.payload || "");
+  if (!id) return;
+  if (crashedServices.delete(id)) render();
+});
 
 // Bell button (v0.8.5): toggles the notification menu for the
 // active service. The menu is a panel like the others — opening

@@ -301,6 +301,32 @@ struct AppState {
     /// to a live new incarnation whose session must not be
     /// deleted under it.
     profile_gen: Mutex<HashMap<String, u64>>,
+    /// Labels of service webviews whose crash/nav watchers
+    /// (ProcessFailed + HistoryChanged + SourceChanged,
+    /// v0.18.3) are registered or claimed — the same
+    /// exactly-once claim discipline as bridge_attached.
+    /// Cleared with the rest of the per-webview state in
+    /// clear_crash_state, so a re-created webview is watched
+    /// again.
+    watchers_attached: Mutex<HashSet<String>>,
+    /// Labels of services currently marked crashed (v0.18.3):
+    /// their one automatic recovery is spent (or the renderer
+    /// is unresponsive), so layout_services parks the native
+    /// webview and the UI shows its recovery panel / rail
+    /// marker instead. The UI learns through "service-crashed"
+    /// and "service-recovered".
+    crashed: Mutex<HashSet<String>>,
+    /// Per-service crash bookkeeping by id (v0.18.3): the
+    /// one-automatic-recovery budget and the unresponsive
+    /// event counter. See CrashState.
+    crash_state: Mutex<HashMap<String, CrashState>>,
+    /// Last URL each service webview was created with, by id
+    /// (v0.18.3). Browser-process crash recovery and the
+    /// manual reload recreate the webview from this without
+    /// a UI round trip; the profile folder is the same, so
+    /// the session survives. Removed only when the service
+    /// itself is deleted (close_service).
+    service_urls: Mutex<HashMap<String, String>>,
 }
 
 /// The YouTube adblock script bundled with the app: the fallback
@@ -326,6 +352,58 @@ const BRIDGE_SCRIPT: &str = include_str!("../../bridge/bridge.js");
 struct BridgeContact {
     count: u64,
     last_ms: u64,
+}
+
+/// Per-service crash bookkeeping (v0.18.3). The budget is one
+/// automatic recovery: a second failure while it is spent
+/// marks the service crashed and hands over to the recovery
+/// panel instead of reload-looping a broken page. The budget
+/// refills after the page proves itself alive again (bridge
+/// hello) and a quiet minute has passed since the recovery,
+/// or at once on a manual reload.
+#[derive(Clone, Default)]
+struct CrashState {
+    auto_used: bool,
+    last_recovery_ms: u64,
+    unresponsive_count: u32,
+    last_unresponsive_ms: u64,
+    unresponsive_marked: bool,
+}
+
+/// What a ProcessFailed kind asks Sodium to do (v0.18.3),
+/// following Microsoft's per-kind guidance: a dead main-frame
+/// renderer reloads, a dead browser process forces a webview
+/// re-creation (Reload cannot help a closed webview), an
+/// unresponsive renderer earns the user a wait/reload choice,
+/// and supporting-process exits are WebView2's own business
+/// (it recreates them) — recorded nowhere, no UI.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CrashAction {
+    Reload,
+    Recreate,
+    Unresponsive,
+    Ignore,
+}
+
+/// Map a COREWEBVIEW2_PROCESS_FAILED_KIND value to its action.
+/// The integers are the locked binding's constants
+/// (webview2-com-sys 0.39.1): 0 browser, 1 render, 2 render
+/// unresponsive, 3 frame render, 4 utility, 5 sandbox helper,
+/// 6 GPU, 7/8 PPAPI, 9 unknown.
+fn crash_action(kind: i32) -> CrashAction {
+    match kind {
+        0 => CrashAction::Recreate,
+        1 => CrashAction::Reload,
+        2 => CrashAction::Unresponsive,
+        _ => CrashAction::Ignore,
+    }
+}
+
+/// Unresponsive events repeat every few seconds while the
+/// renderer hangs; the choice panel appears from the second
+/// event, so a single long script does not flash it.
+fn unresponsive_should_mark(count: u32) -> bool {
+    count >= 2
 }
 
 /// One live WebView2 download operation, wrapped so it can
@@ -599,6 +677,10 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
     let picking = *state.companion_picking.lock().unwrap();
     let drawer = *state.drawer_open.lock().unwrap();
     let blocked = *state.services_hidden.lock().unwrap() || *state.link_open.lock().unwrap();
+    // Crashed services (v0.18.3) park like inactive ones,
+    // whatever slot they hold: the UI's recovery panel owns
+    // their pane until a reload succeeds.
+    let crashed = state.crashed.lock().unwrap().clone();
     // The link popup is sized here, in the same pass the drawer
     // toggle reaches through set_drawer_open (v0.18.2): bounds
     // only, never hidden or shown.
@@ -614,7 +696,7 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
         if !label.starts_with("service-") {
             continue;
         }
-        if Some(label) == active.as_deref() {
+        if Some(label) == active.as_deref() && !crashed.contains(label) {
             if split {
                 let _ = wv.set_position(cpos);
                 let _ = wv.set_size(LogicalSize::new(main_w, csize.height));
@@ -636,7 +718,7 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
             } else {
                 let _ = wv.show();
             }
-        } else if split && !picking && !drawer && Some(label) == companion.as_deref() {
+        } else if split && !picking && !drawer && Some(label) == companion.as_deref() && !crashed.contains(label) {
             // Below the UI's companion header strip (v0.9.1):
             // the strip owns the top COMPANION_STRIP_H px of
             // the right pane, so the webview starts lower and
@@ -1106,6 +1188,16 @@ fn create_service_webview(
         .add_child(builder, pos, size)
         .map_err(|e| e.to_string())?;
     attach_bridge(app, &wv, id);
+    // Crash/nav watchers (v0.18.3): ProcessFailed recovery and
+    // the history/source reports behind the topbar buttons.
+    // The creation URL is remembered first, so a browser-
+    // process crash can recreate this webview as-is.
+    state
+        .service_urls
+        .lock()
+        .unwrap()
+        .insert(id.to_string(), url.to_string());
+    attach_service_watchers(app, &wv, id);
     // Download observer (v0.14.0): progress for this
     // webview's downloads, through the same with_webview
     // channel as the bridge — see attach_download_observer
@@ -1377,6 +1469,357 @@ fn attach_download_observer(app: &tauri::AppHandle, wv: &tauri::Webview, source:
 /// start/finish behaviour it had before v0.14.0.
 #[cfg(not(target_os = "windows"))]
 fn attach_download_observer(_app: &tauri::AppHandle, _wv: &tauri::Webview, _source: &str) {}
+
+/// Drop one webview's crash/nav watcher state (v0.18.3): the
+/// registration claim, the crashed mark, and the budget record
+/// go with the webview, so a re-created webview is watched
+/// again and starts with a full recovery budget. The UI hears
+/// "service-recovered" when a marked service disappears this
+/// way (eviction, Bebaskan RAM, disable), so its rail marker
+/// and recovery panel never outlive the webview.
+fn clear_crash_state(app: &tauri::AppHandle, state: &AppState, id: &str) {
+    let label = label_for(id);
+    state.watchers_attached.lock().unwrap().remove(&label);
+    let was_crashed = state.crashed.lock().unwrap().remove(&label);
+    state.crash_state.lock().unwrap().remove(id);
+    if was_crashed {
+        let _ = app.emit_to(UI_LABEL, "service-recovered", id.to_string());
+    }
+}
+
+/// Run one layout pass if the main window exists yet.
+fn layout_now(app: &tauri::AppHandle, state: &AppState) {
+    if let Some(window) = state.main_window.lock().unwrap().clone() {
+        layout_services(app, state, &window);
+    }
+}
+
+/// Mark a service crashed: layout parks its native webview and
+/// the UI shows the recovery panel (active/companion) or the
+/// rail marker (background). No toast either way — a
+/// background crash waits quietly, per Agung's decision.
+fn mark_crashed(app: &tauri::AppHandle, state: &AppState, id: &str, kind: &str) {
+    state.crashed.lock().unwrap().insert(label_for(id));
+    let _ = app.emit_to(UI_LABEL, "service-crashed", (id.to_string(), kind.to_string()));
+    layout_now(app, state);
+}
+
+/// Read the honest navigation state off a CoreWebView2 and
+/// report it to the UI (v0.18.3): CanGoBack / CanGoForward /
+/// Source are WebView2's own truth, including single-page-app
+/// navigations Source follows. A failed read reports nothing —
+/// the buttons keep their last honest state instead of
+/// flickering to a guessed one.
+#[cfg(target_os = "windows")]
+fn emit_nav_state(
+    app: &tauri::AppHandle,
+    id: &str,
+    core: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
+) {
+    use webview2_com::take_pwstr;
+    use windows::core::{BOOL, PWSTR};
+    let mut back = BOOL::default();
+    let mut fwd = BOOL::default();
+    let mut raw = PWSTR::null();
+    let ok = unsafe { core.CanGoBack(&mut back) }.is_ok()
+        && unsafe { core.CanGoForward(&mut fwd) }.is_ok()
+        && unsafe { core.Source(&mut raw) }.is_ok();
+    if !ok {
+        return;
+    }
+    let url = take_pwstr(raw);
+    let _ = app.emit_to(
+        UI_LABEL,
+        "nav-state",
+        (id.to_string(), back.as_bool(), fwd.as_bool(), url),
+    );
+}
+
+/// Attach the crash/nav watchers (v0.18.3) to one service
+/// webview: ProcessFailed for recovery, HistoryChanged and
+/// SourceChanged for the topbar buttons. Same exactly-once
+/// claim discipline as the bridge (v0.14.1): the label is
+/// claimed before the with_webview closure is queued and the
+/// claim is released if any registration fails, so a later
+/// creation retries instead of staying unwatched. The popup
+/// is deliberately not watched — it can be closed and
+/// reopened from the same link.
+#[cfg(target_os = "windows")]
+fn attach_service_watchers(app: &tauri::AppHandle, wv: &tauri::Webview, id: &str) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2, COREWEBVIEW2_PROCESS_FAILED_KIND,
+    };
+    use webview2_com::{
+        HistoryChangedEventHandler, ProcessFailedEventHandler, SourceChangedEventHandler,
+    };
+
+    let label = label_for(id);
+    {
+        let state = app.state::<AppState>();
+        if !state.watchers_attached.lock().unwrap().insert(label.clone()) {
+            return;
+        }
+    }
+    let app = app.clone();
+    let id = id.to_string();
+    let _ = wv.with_webview(move |platform| {
+        let release = |app: &tauri::AppHandle| {
+            let state = app.state::<AppState>();
+            state.watchers_attached.lock().unwrap().remove(&label);
+        };
+        let controller = platform.controller();
+        let core: ICoreWebView2 = match unsafe { controller.CoreWebView2() } {
+            Ok(c) => c,
+            Err(_) => {
+                release(&app);
+                return;
+            }
+        };
+        let mut ok = true;
+        // ProcessFailed: read the kind, then hand over to
+        // handle_process_failed, which schedules any real
+        // work after this callback — Microsoft's sample warns
+        // against heavy work or message loops in here.
+        {
+            let handler_app = app.clone();
+            let handler_id = id.clone();
+            let handler = ProcessFailedEventHandler::create(Box::new(move |_sender, args| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                if unsafe { args.ProcessFailedKind(&mut kind) }.is_ok() {
+                    handle_process_failed(&handler_app, &handler_id, kind.0);
+                }
+                Ok(())
+            }));
+            let mut token = Default::default();
+            if unsafe { core.add_ProcessFailed(&handler, &mut token) }.is_err() {
+                ok = false;
+            }
+        }
+        // HistoryChanged + SourceChanged: both just re-read
+        // and re-report the navigation state.
+        {
+            let handler_app = app.clone();
+            let handler_id = id.clone();
+            let handler = HistoryChangedEventHandler::create(Box::new(move |sender, _args| {
+                if let Some(core) = sender {
+                    emit_nav_state(&handler_app, &handler_id, &core);
+                }
+                Ok(())
+            }));
+            let mut token = Default::default();
+            if unsafe { core.add_HistoryChanged(&handler, &mut token) }.is_err() {
+                ok = false;
+            }
+        }
+        {
+            let handler_app = app.clone();
+            let handler_id = id.clone();
+            let handler = SourceChangedEventHandler::create(Box::new(move |sender, _args| {
+                if let Some(core) = sender {
+                    emit_nav_state(&handler_app, &handler_id, &core);
+                }
+                Ok(())
+            }));
+            let mut token = Default::default();
+            if unsafe { core.add_SourceChanged(&handler, &mut token) }.is_err() {
+                ok = false;
+            }
+        }
+        if !ok {
+            release(&app);
+        }
+    });
+}
+
+#[cfg(not(target_os = "windows"))]
+fn attach_service_watchers(_app: &tauri::AppHandle, _wv: &tauri::Webview, _id: &str) {}
+
+/// Recreate one service's webview in place (v0.18.3): same id,
+/// same creation URL, same profile folder, so the login
+/// session survives a browser-process crash. The active /
+/// companion slots and the MRU position destroy_webview
+/// clears are restored around the recreation, so layout and
+/// the next eviction see the service exactly where it was.
+/// Caller holds the lifecycle lock.
+fn recreate_service_webview(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    id: &str,
+) -> Result<(), String> {
+    let label = label_for(id);
+    let url = state
+        .service_urls
+        .lock()
+        .unwrap()
+        .get(id)
+        .cloned()
+        .ok_or("service url unknown")?;
+    let was_active = state.active.lock().unwrap().as_deref() == Some(label.as_str());
+    let was_companion = state.companion.lock().unwrap().as_deref() == Some(label.as_str());
+    let mru_index = state
+        .alive_mru
+        .lock()
+        .unwrap()
+        .iter()
+        .position(|l| l == &label);
+    destroy_webview(app, state, id);
+    let window = state
+        .main_window
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or("main window missing")?;
+    let result = create_service_webview(app, state, &window, id, &url);
+    if was_active {
+        *state.active.lock().unwrap() = Some(label.clone());
+    }
+    if was_companion {
+        *state.companion.lock().unwrap() = Some(label.clone());
+    }
+    if result.is_ok() {
+        if let Some(wv) = app.get_webview(&label) {
+            let z = state.zoom.lock().unwrap().get(id).copied().unwrap_or(1.0);
+            let _ = wv.set_zoom(z);
+        }
+        ensure_bridge_attached(app, state, id);
+        let mut mru = state.alive_mru.lock().unwrap();
+        mru.retain(|l| l != &label);
+        let at = mru_index.unwrap_or(0).min(mru.len());
+        mru.insert(at, label.clone());
+    }
+    layout_services(app, state, &window);
+    result
+}
+
+/// One ProcessFailed report, routed by kind (v0.18.3). Runs
+/// inside the COM callback, so it only does bookkeeping and
+/// spawns the recovery thread — the reload / recreation
+/// happens after the callback returns, never inside it. A
+/// report for a webview the user already destroyed (disable,
+/// delete, Bebaskan RAM racing the event) is dropped: the
+/// label is no longer alive.
+fn handle_process_failed(app: &tauri::AppHandle, id: &str, kind: i32) {
+    let action = crash_action(kind);
+    if action == CrashAction::Ignore {
+        return;
+    }
+    let state = app.state::<AppState>();
+    let label = label_for(id);
+    if !state.alive_mru.lock().unwrap().contains(&label) {
+        return;
+    }
+    if action == CrashAction::Unresponsive {
+        let (mark_now, last_ms) = {
+            let mut map = state.crash_state.lock().unwrap();
+            let entry = map.entry(id.to_string()).or_default();
+            entry.unresponsive_count += 1;
+            entry.last_unresponsive_ms = unix_ms();
+            let mark = unresponsive_should_mark(entry.unresponsive_count)
+                && !entry.unresponsive_marked;
+            if mark {
+                entry.unresponsive_marked = true;
+            }
+            (mark, entry.last_unresponsive_ms)
+        };
+        if mark_now {
+            mark_crashed(app, &state, id, "unresponsive");
+            // If the renderer recovers on its own, the repeat
+            // events stop; after a quiet spell the panel takes
+            // itself away instead of waiting for a click.
+            let app2 = app.clone();
+            let id2 = id.to_string();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(12));
+                let state = app2.state::<AppState>();
+                let clear = {
+                    let mut map = state.crash_state.lock().unwrap();
+                    match map.get_mut(&id2) {
+                        Some(entry)
+                            if entry.unresponsive_marked
+                                && entry.last_unresponsive_ms == last_ms =>
+                        {
+                            entry.unresponsive_marked = false;
+                            entry.unresponsive_count = 0;
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if clear {
+                    state.crashed.lock().unwrap().remove(&label_for(&id2));
+                    let _ = app2.emit_to(UI_LABEL, "service-recovered", id2.clone());
+                    layout_now(&app2, &state);
+                }
+            });
+        }
+        return;
+    }
+    // Reload / Recreate spend the one automatic recovery.
+    let allowed = {
+        let mut map = state.crash_state.lock().unwrap();
+        let entry = map.entry(id.to_string()).or_default();
+        if entry.auto_used {
+            false
+        } else {
+            entry.auto_used = true;
+            entry.last_recovery_ms = unix_ms();
+            true
+        }
+    };
+    if !allowed {
+        mark_crashed(app, &state, id, "crashed");
+        return;
+    }
+    let app2 = app.clone();
+    let id2 = id.to_string();
+    std::thread::spawn(move || {
+        // Let the failed process finish dying before touching
+        // the webview again.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let state = app2.state::<AppState>();
+        let label = label_for(&id2);
+        if !state.alive_mru.lock().unwrap().contains(&label) {
+            return;
+        }
+        match action {
+            CrashAction::Reload => {
+                let ok = app2
+                    .get_webview(&label)
+                    .map(|wv| wv.reload().is_ok())
+                    .unwrap_or(false);
+                if !ok {
+                    mark_crashed(&app2, &state, &id2, "crashed");
+                }
+            }
+            CrashAction::Recreate => {
+                // Same serialization as the lifecycle
+                // commands: this thread blocks on webview
+                // creation exactly like an async command does,
+                // never on the main thread the callback ran on.
+                let _lifecycle = state.lifecycle.lock().unwrap();
+                if !state.alive_mru.lock().unwrap().contains(&label) {
+                    return;
+                }
+                let result = recreate_service_webview(&app2, &state, &id2);
+                // destroy_webview inside the recreation cleared
+                // the budget record; the spent budget stands.
+                {
+                    let mut map = state.crash_state.lock().unwrap();
+                    let entry = map.entry(id2.clone()).or_default();
+                    entry.auto_used = true;
+                    entry.last_recovery_ms = unix_ms();
+                }
+                if result.is_err() {
+                    mark_crashed(&app2, &state, &id2, "crashed");
+                }
+            }
+            _ => {}
+        }
+    });
+}
 
 /// Register one freshly started download with the observer
 /// (v0.14.0): mint its id, store the live operation for the
@@ -1938,8 +2381,35 @@ fn handle_bridge_message(app: &tauri::AppHandle, id: &str, text: &str) {
             // alive in this page — it posts one at script
             // start and one on DOMContentLoaded. The raw
             // contact was already counted in the handler
-            // closure; there is nothing else to do with it
-            // until the v0.11.0 panel surfaces liveness.
+            // closure. Since v0.18.3 it also settles crash
+            // bookkeeping: a hello shortly after an automatic
+            // recovery proves the reload worked, so a crash
+            // mark from a second failure clears; the recovery
+            // budget itself refills only after a quiet minute,
+            // so a crash-reload-crash loop cannot refill it.
+            let now = unix_ms();
+            let (clear_mark, refill) = {
+                let mut map = state.crash_state.lock().unwrap();
+                match map.get_mut(id) {
+                    Some(entry) => {
+                        let clear = entry.last_recovery_ms > 0
+                            && now.saturating_sub(entry.last_recovery_ms) > 5_000;
+                        let refill = entry.last_recovery_ms > 0
+                            && now.saturating_sub(entry.last_recovery_ms) > 60_000;
+                        if refill {
+                            entry.auto_used = false;
+                            entry.unresponsive_count = 0;
+                        }
+                        (clear, refill)
+                    }
+                    None => (false, false),
+                }
+            };
+            let _ = refill;
+            if clear_mark && state.crashed.lock().unwrap().remove(&label_for(id)) {
+                let _ = app.emit_to(UI_LABEL, "service-recovered", id.to_string());
+                layout_now(app, &state);
+            }
         }
         Some("pagepointer") => {
             // Outside-click signal for the right-side
@@ -2758,6 +3228,11 @@ async fn close_service(app: tauri::AppHandle, state: State<'_, AppState>, id: St
     // leaving Batal / Jeda / Lanjut aimed at a dead object.
     // The UI is told about each dropped entry (v0.16.1).
     clear_download_state(&app, &state, &label, &id);
+    clear_crash_state(&app, &state, &id);
+    // The remembered creation URL dies with the service
+    // itself (v0.18.3) — destroy_webview keeps it, because
+    // crash recovery recreates from it.
+    state.service_urls.lock().unwrap().remove(&id);
     state.alive_mru.lock().unwrap().retain(|l| l != &label);
     let mut active = state.active.lock().unwrap();
     if active.as_deref() == Some(label.as_str()) {
@@ -2853,6 +3328,10 @@ fn destroy_webview(app: &tauri::AppHandle, state: &AppState, id: &str) {
     // Same download-observer cleanup as close_service
     // (v0.14.0): the webview is gone, its downloads with it.
     clear_download_state(app, state, &label, id);
+    // Crash/nav watcher state dies with the webview too
+    // (v0.18.3); a marked service reports recovered so the
+    // UI marker and panel clear with it.
+    clear_crash_state(app, state, id);
     state.alive_mru.lock().unwrap().retain(|l| l != &label);
     let mut active = state.active.lock().unwrap();
     if active.as_deref() == Some(label.as_str()) {
@@ -3300,6 +3779,184 @@ fn reload_service(app: tauri::AppHandle, state: State<'_, AppState>) {
             let _ = wv.reload();
         }
     }
+}
+
+/// History back on the active service (v0.18.3), one level
+/// below Tauri: CanGoBack/GoBack exist only on the
+/// CoreWebView2. The button's disabled state comes from the
+/// watchers' nav-state reports, so this never fires blind.
+#[tauri::command]
+fn service_go_back(app: tauri::AppHandle, state: State<'_, AppState>) {
+    #[cfg(target_os = "windows")]
+    {
+        let active = state.active.lock().unwrap().clone();
+        if let Some(label) = active {
+            if let Some(wv) = app.get_webview(&label) {
+                let _ = wv.with_webview(|platform| {
+                    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
+                    if let Ok(core) = unsafe { platform.controller().CoreWebView2() } {
+                        let core: ICoreWebView2 = core;
+                        let _ = unsafe { core.GoBack() };
+                    }
+                });
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, state);
+    }
+}
+
+/// History forward on the active service (v0.18.3), the twin
+/// of service_go_back.
+#[tauri::command]
+fn service_go_forward(app: tauri::AppHandle, state: State<'_, AppState>) {
+    #[cfg(target_os = "windows")]
+    {
+        let active = state.active.lock().unwrap().clone();
+        if let Some(label) = active {
+            if let Some(wv) = app.get_webview(&label) {
+                let _ = wv.with_webview(|platform| {
+                    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
+                    if let Ok(core) = unsafe { platform.controller().CoreWebView2() } {
+                        let core: ICoreWebView2 = core;
+                        let _ = unsafe { core.GoForward() };
+                    }
+                });
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, state);
+    }
+}
+
+/// Ask for one service's fresh navigation state (v0.18.3):
+/// the UI calls this after switching, because the page may
+/// have moved while the service was parked. The answer rides
+/// the same "nav-state" event the watchers emit; a missing
+/// webview answers honestly disabled.
+#[tauri::command]
+fn service_nav_state(app: tauri::AppHandle, id: String) {
+    #[cfg(target_os = "windows")]
+    {
+        let label = label_for(&id);
+        match app.get_webview(&label) {
+            Some(wv) => {
+                let app2 = app.clone();
+                let id2 = id.clone();
+                let _ = wv.with_webview(move |platform| {
+                    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
+                    match unsafe { platform.controller().CoreWebView2() } {
+                        Ok(core) => {
+                            let core: ICoreWebView2 = core;
+                            emit_nav_state(&app2, &id2, &core);
+                        }
+                        Err(_) => {
+                            let _ = app2.emit_to(
+                                UI_LABEL,
+                                "nav-state",
+                                (id2.clone(), false, false, String::new()),
+                            );
+                        }
+                    }
+                });
+            }
+            None => {
+                let _ = app.emit_to(
+                    UI_LABEL,
+                    "nav-state",
+                    (id.clone(), false, false, String::new()),
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = app.emit_to(UI_LABEL, "nav-state", (id, false, false, String::new()));
+    }
+}
+
+/// The webview's current URL (v0.18.3), the copy-address
+/// fallback before any watcher report has landed.
+#[tauri::command]
+fn service_current_url(app: tauri::AppHandle, id: String) -> Option<String> {
+    app.get_webview(&label_for(&id))
+        .and_then(|wv| wv.url().ok())
+        .map(|u| u.to_string())
+}
+
+/// Manual recovery from the crash panel (v0.18.3): reload
+/// the service, recreating its webview from the remembered
+/// URL when the browser process took it down entirely. The
+/// automatic-recovery budget refills in full — the user
+/// asked, so the next crash earns its one automatic try
+/// again. `role` is the UI's current truth ("active" /
+/// "companion") for restoring the slot a recreation clears.
+#[tauri::command]
+async fn reload_service_id(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    role: String,
+) -> Result<(), String> {
+    let _lifecycle = state.lifecycle.lock().unwrap();
+    if !valid_id(&id) {
+        return Err("invalid service id".into());
+    }
+    let label = label_for(&id);
+    {
+        let mut map = state.crash_state.lock().unwrap();
+        let entry = map.entry(id.clone()).or_default();
+        entry.auto_used = false;
+        entry.unresponsive_count = 0;
+        entry.unresponsive_marked = false;
+        entry.last_recovery_ms = unix_ms();
+    }
+    let was_crashed = state.crashed.lock().unwrap().remove(&label);
+    if let Some(wv) = app.get_webview(&label) {
+        let _ = wv.reload();
+    } else {
+        recreate_service_webview(&app, &state, &id)?;
+        // The recreation restored the slots it captured; the
+        // UI's role wins when they disagree (the user may
+        // have switched panes while the panel was up).
+        if role == "active" {
+            *state.active.lock().unwrap() = Some(label.clone());
+        } else if role == "companion" {
+            *state.companion.lock().unwrap() = Some(label.clone());
+        }
+        let mut mru = state.alive_mru.lock().unwrap();
+        if !mru.contains(&label) {
+            mru.insert(0, label.clone());
+        }
+    }
+    if was_crashed {
+        let _ = app.emit_to(UI_LABEL, "service-recovered", id.clone());
+    }
+    layout_now(&app, &state);
+    Ok(())
+}
+
+/// "Tunggu" on the unresponsive panel (v0.18.3): the user
+/// chooses to wait, so the mark clears and the page comes
+/// back exactly as it was. If it is still hung, the repeat
+/// ProcessFailed events re-mark it on their own.
+#[tauri::command]
+fn service_wait_recovery(app: tauri::AppHandle, state: State<'_, AppState>, id: String) {
+    {
+        let mut map = state.crash_state.lock().unwrap();
+        if let Some(entry) = map.get_mut(&id) {
+            entry.unresponsive_marked = false;
+            entry.unresponsive_count = 0;
+        }
+    }
+    if state.crashed.lock().unwrap().remove(&label_for(&id)) {
+        let _ = app.emit_to(UI_LABEL, "service-recovered", id.clone());
+    }
+    layout_now(&app, &state);
 }
 
 /// Show a downloaded file selected in the file manager
@@ -4315,6 +4972,12 @@ pub fn run() {
             run_installer,
             alive_services,
             reload_service,
+            service_go_back,
+            service_go_forward,
+            service_nav_state,
+            service_current_url,
+            reload_service_id,
+            service_wait_recovery,
             reveal_file,
             open_file,
             download_cancel,
@@ -4428,7 +5091,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_unread, valid_id, valid_url};
+    use super::{crash_action, parse_unread, unresponsive_should_mark, valid_id, valid_url, CrashAction};
 
     #[test]
     fn unread_from_titles() {
@@ -4451,6 +5114,32 @@ mod tests {
         assert!(!valid_id("wa\\1"));
         assert!(!valid_id("WA"));
         assert!(!valid_id(&"x".repeat(65)));
+    }
+
+    #[test]
+    fn crash_kinds_map_to_recovery_actions() {
+        // COREWEBVIEW2_PROCESS_FAILED_KIND values, locked
+        // binding webview2-com-sys 0.39.1.
+        assert_eq!(crash_action(0), CrashAction::Recreate); // browser
+        assert_eq!(crash_action(1), CrashAction::Reload); // render
+        assert_eq!(crash_action(2), CrashAction::Unresponsive);
+        assert_eq!(crash_action(3), CrashAction::Ignore); // frame render
+        assert_eq!(crash_action(4), CrashAction::Ignore); // utility
+        assert_eq!(crash_action(5), CrashAction::Ignore); // sandbox helper
+        assert_eq!(crash_action(6), CrashAction::Ignore); // GPU
+        assert_eq!(crash_action(7), CrashAction::Ignore); // PPAPI plugin
+        assert_eq!(crash_action(8), CrashAction::Ignore); // PPAPI broker
+        assert_eq!(crash_action(9), CrashAction::Ignore); // unknown
+        assert_eq!(crash_action(-1), CrashAction::Ignore);
+        assert_eq!(crash_action(99), CrashAction::Ignore);
+    }
+
+    #[test]
+    fn unresponsive_marks_from_second_event() {
+        assert!(!unresponsive_should_mark(0));
+        assert!(!unresponsive_should_mark(1));
+        assert!(unresponsive_should_mark(2));
+        assert!(unresponsive_should_mark(5));
     }
 
     #[test]
