@@ -78,9 +78,11 @@ body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--
 .svc .badge.pop{transform:scale(1.25)}
 .svc .crashMark{position:absolute;bottom:3px;left:50%;transform:translateX(-50%);width:8px;height:8px;border-radius:50%;background:var(--badge);z-index:2}
 .svcImg{width:100%;height:100%;object-fit:cover;display:block}
-.svc.disabled{filter:grayscale(1);opacity:.4}
-.svc.disabled:hover{background:var(--raised)}
 #addBtn{width:44px;height:44px;border-radius:14px;border:1px dashed var(--border-dash);background:transparent;color:var(--muted);font-size:22px;cursor:pointer}
+#parkedBtn{position:relative;width:44px;height:44px;flex:none;border-radius:14px;border:1px solid var(--border-strong);background:var(--raised);color:var(--muted);cursor:pointer;display:flex;align-items:center;justify-content:center}
+#parkedBtn[hidden]{display:none}
+#parkedBtn:hover{background:var(--hover);color:var(--text)}
+.parkedCount{position:absolute;top:-4px;right:-4px;min-width:18px;height:18px;border-radius:9px;background:var(--raised);border:1px solid var(--border-strong);color:var(--text);font-size:10px;font-weight:700;font-variant-numeric:tabular-nums;display:flex;align-items:center;justify-content:center;padding:0 4px;pointer-events:none}
 #settingsBtn{width:44px;height:44px;border-radius:14px;border:1px solid var(--border-strong);background:var(--raised);color:var(--muted);cursor:pointer;display:flex;align-items:center;justify-content:center}
 #settingsBtn:hover{background:var(--hover);color:var(--text)}
 #lockBtn{width:44px;height:44px;border-radius:14px;border:1px solid var(--border-strong);background:var(--raised);color:var(--muted);cursor:pointer;display:flex;align-items:center;justify-content:center}
@@ -155,6 +157,8 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .crashBtns button{padding:9px 16px;border-radius:8px;border:0;font-weight:600;cursor:pointer;font-size:13px}
 #linkBar{position:fixed;left:76px;right:0;top:44px;height:40px;background:var(--panel);border-bottom:1px solid var(--border-strong);display:flex;align-items:center;gap:12px;padding:0 12px;z-index:9}
 #linkBar[hidden]{display:none}
+body.drawerOccupied #linkBar{right:min(380px,calc(100vw - 108px))}
+body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
 #linkUrlText{flex:1;font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .linkBtns{display:flex;gap:6px}
 .linkBtns button{background:var(--raised);color:var(--text);border:1px solid var(--border-strong);border-radius:8px;padding:5px 10px;font-size:12px;font-weight:600;cursor:pointer}
@@ -226,20 +230,22 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .inboxBadge.pop{transform:scale(1.25)}
 .inboxBadge[hidden]{display:none}
 /* Notification drawer (v0.11.1): a right-side drawer under
-   the top bar, NOT a centred modal. In single mode Rust
-   shrinks the active service by the same width (the drawer
-   pushes it); in split mode it overlays the right pane. The
-   width formula is mirrored in Rust (drawer_width, shared
-   with the downloads drawer since v0.14.0) —
-   keep the two in step. The header stays fixed; only the
-   list scrolls. */
+   the top bar, NOT a centred modal. Rust shrinks the active
+   service by the same width (the drawer pushes it); in split
+   mode both panes share the remaining width (v0.19.0), so a
+   pinned drawer never parks the companion. The width formula
+   is mirrored in Rust (drawer_width, shared with the
+   downloads drawer since v0.14.0) — keep the two in step.
+   The header stays fixed; only the list scrolls. */
 .drawer{position:fixed;top:44px;right:0;bottom:0;width:min(380px,calc(100vw - 108px));background:var(--panel);color:var(--text);border-left:1px solid var(--border-strong);z-index:30;display:flex;flex-direction:column;box-shadow:var(--shadow)}
 .drawer[hidden]{display:none}
 .drawer:not([hidden]){animation:drawerIn .18s var(--ease-out)}
+.drawer.noDrawerAnim:not([hidden]){animation:none}
+#inboxPinBtn.on{background:var(--accent-dim);color:var(--accent)}
 @keyframes drawerIn{from{opacity:0;transform:translateX(14px)}to{opacity:1;transform:translateX(0)}}
 .drawerHead{position:relative;display:flex;align-items:center;gap:6px;padding:12px 10px 12px 16px;border-bottom:1px solid var(--border);flex:none}
 .drawerHead h2{margin:0;font-size:16px;font-weight:600;flex:1;min-width:0}
-#inboxMenu{position:absolute;top:calc(100% + 4px);right:8px;transform-origin:top right}
+#inboxMenu,#dlMenu{position:absolute;top:calc(100% + 4px);right:8px;transform-origin:top right}
 .drawerList{overflow-y:auto;overscroll-behavior:contain;flex:1;min-height:0;display:flex;flex-direction:column;gap:8px;padding:12px}
 .inboxGroupHead{font-size:12px;font-weight:700;color:var(--text-2);padding:6px 2px 0}
 .inboxGroupHead:first-child{padding-top:0}
@@ -320,6 +326,22 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .tileIcon{width:48px;height:48px;border-radius:12px;display:flex;align-items:center;justify-content:center;font-size:24px;font-weight:700}
 .tileName{font-size:12px;font-weight:600;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
 .tileBadge{position:absolute;top:6px;right:6px;font-size:10px;background:var(--bg);color:var(--muted);padding:2px 6px;border-radius:99px}
+/* Parked disabled services (v0.19.0): a modal grid, because an
+   HTML panel cannot float over a native service webview. The
+   grid scrolls internally and packs at the top; group heads
+   span the full row. Tiles are dimmed like disabled rail tiles
+   used to be, but names stay readable and no unread badge is
+   ever drawn for a service that is not running. */
+#parkedPanel{width:min(680px,calc(100vw - 108px))}
+.parkedHint{font-size:12.5px;margin:10px 0 0}
+.parkedGrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(108px,1fr));gap:10px;overflow-y:auto;overscroll-behavior:contain;margin:16px 0 0;padding-right:4px;flex:1;min-height:0;align-content:start}
+.parkedGroupHead{grid-column:1/-1;font-size:12px;font-weight:700;color:var(--text-2);padding:6px 2px 0}
+.parkedGroupHead:first-child{padding-top:0}
+.parkedTile{opacity:.72}
+.parkedTile:hover,.parkedTile:focus-visible{opacity:1}
+.parkedTile .tileIcon{filter:grayscale(1)}
+.parkedGroupName{font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+.parkedEmpty{grid-column:1/-1;color:var(--muted);font-size:13px;line-height:1.55;padding:18px 4px}
 .pickerCustom{border-top:1px solid var(--border-strong);padding-top:12px}
 .pickerCustom h3{margin:0 0 8px;font-size:13px;color:var(--muted)}
 .customRow{display:flex;gap:8px;flex-wrap:wrap}
@@ -407,9 +429,9 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
    so the six sidebar/topbar controls below also darken to --pressed
    on :active — the same pattern .btnGhost:active already uses.
    Scale is kept; the background-color transition above covers it. */
-.svc,.tile,.toolBtn,.btnGhost,.btnPrimary,.btnDanger,.mgAct,.mgFormBtns button,.zoomCtl button,.linkBtns button,.compBtn,#addBtn,#settingsBtn,#lockBtn,.swatch,.glyphBtn,.pickerFoot button,.customRow button,.imgRow button,.dlActBtn,.dlIconBtn,.popItem,.qRow,.iconModes button,.permSeg button,.mgAddGroup,.setNavItem,.inboxRow.clickable{transition:background-color .12s ease,color .12s ease,border-color .12s ease,transform .12s ease}
-.svc:active,.tile:active,.toolBtn:active,.compBtn:active,#addBtn:active,#settingsBtn:active,#lockBtn:active,.zoomCtl button:active,.linkBtns button:active,.pickerFoot button:active,.mgAct:active,.mgFormBtns button:active,.customRow button:active,.glyphBtn:active,.dlActBtn:active,.dlIconBtn:active,.popItem:active,.qRow:active,.iconModes button:active,.permSeg button:active,.mgAddGroup:active,.setNavItem:active,.inboxRow.clickable:active,.swatch:active,.imgRow button:active{transform:scale(.98)}
-.svc:active,#addBtn:active,#settingsBtn:active,#lockBtn:active,.toolBtn:active,.zoomCtl button:active,.linkBtns button:active{background:var(--pressed)}
+.svc,.tile,.toolBtn,.btnGhost,.btnPrimary,.btnDanger,.mgAct,.mgFormBtns button,.zoomCtl button,.linkBtns button,.compBtn,#addBtn,#parkedBtn,#settingsBtn,#lockBtn,.swatch,.glyphBtn,.pickerFoot button,.customRow button,.imgRow button,.dlActBtn,.dlIconBtn,.popItem,.qRow,.iconModes button,.permSeg button,.mgAddGroup,.setNavItem,.inboxRow.clickable{transition:background-color .12s ease,color .12s ease,border-color .12s ease,transform .12s ease}
+.svc:active,.tile:active,.toolBtn:active,.compBtn:active,#addBtn:active,#parkedBtn:active,#settingsBtn:active,#lockBtn:active,.zoomCtl button:active,.linkBtns button:active,.pickerFoot button:active,.mgAct:active,.mgFormBtns button:active,.customRow button:active,.glyphBtn:active,.dlActBtn:active,.dlIconBtn:active,.popItem:active,.qRow:active,.iconModes button:active,.permSeg button:active,.mgAddGroup:active,.setNavItem:active,.inboxRow.clickable:active,.swatch:active,.imgRow button:active{transform:scale(.98)}
+.svc:active,#addBtn:active,#parkedBtn:active,#settingsBtn:active,#lockBtn:active,.toolBtn:active,.zoomCtl button:active,.linkBtns button:active{background:var(--pressed)}
 /* Exit states (v0.8.6): closePanels() adds .closing for one short
    beat before [hidden] lands, so dismissal is faster than entry
    (110ms vs 160-180ms) instead of an instant vanish. These rules

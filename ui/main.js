@@ -156,7 +156,7 @@ function healDuplicateIds(list) {
 // checkYtAdblock(); the on/off switch (sodium.ytAdblock) and its
 // version metadata (sodium.ytAdblockInfo, no script content) stay
 // in CFG_KEYS as ordinary settings.
-const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.showNames", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.mute", "sodium.lockAuto", "sodium.lockTrigger", "sodium.theme"];
+const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.showNames", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.inboxPinned", "sodium.mute", "sodium.lockAuto", "sodium.lockTrigger", "sodium.theme"];
 let cfgRev = parseInt(localStorage.getItem("sodium.cfgRev") || "0", 10) || 0;
 let cfgTimer = null;
 let applyingConfig = false;
@@ -595,6 +595,46 @@ let splitPicking = false;
 // the companion actually changed; render() clears it so
 // renames and icon edits repaint too.
 let barRenderedKey = null;
+// Drawer state machine (v0.19.0). The notification and
+// downloads drawers used to be ordinary exclusive panels;
+// pinning the notification panel breaks that assumption, so
+// the drawer now has its own small state machine, separate
+// from the modal panels (see the panel machinery below):
+//   closed            no drawer
+//   inbox             temporary notification drawer
+//   inboxPinned       pinned notification panel
+//   downloads         temporary downloads drawer
+//   downloadsOverPin  downloads swapped over the pinned panel
+// inboxPinnedPref is the persisted preference
+// (sodium.inboxPinned, in CFG_KEYS so it survives export /
+// import); drawerState is what is on screen right now. The
+// two differ while the pin is suspended: below a 1100px
+// window (an HTML panel cannot float over a native service
+// webview, and pushing the service that narrow helps nobody),
+// under a modal panel, or while the app is locked. Declared
+// here, before the split geometry that reads the strip.
+const INBOX_PIN_MIN_W = 1100;
+let inboxPinnedPref = localStorage.getItem("sodium.inboxPinned") === "1";
+let drawerState = "closed";
+let drawerReturn = null; // "inbox" | "inboxPinned": confirm return
+let drawerHiddenByModal = false;
+let drawerClosing = false; // exit beat running, strip still taken
+let drawerLocked = false; // mirrors appLocked for the strip test
+let drawerBootReady = false;
+// Whether the drawer strip is physically taken right now:
+// a drawer state is showing and nothing suspends it. This is
+// the one question the split geometry, the crash panel and
+// the Rust drawer flag all ask.
+function drawerStripOccupied() {
+  return (drawerState !== "closed" || drawerClosing) && !drawerHiddenByModal &&
+    !drawerLocked &&
+    !(inboxPinnedPref && window.innerWidth < INBOX_PIN_MIN_W);
+}
+function drawerWidthPx() {
+  return drawerStripOccupied()
+    ? Math.min(380, Math.max(0, window.innerWidth - 108))
+    : 0;
+}
 function reloadSplitPrefs() {
   const r = parseFloat(localStorage.getItem("sodium.splitRatio") || "0.5");
   splitRatio = Number.isFinite(r) && r > 0 && r < 1 ? r : 0.5;
@@ -617,9 +657,12 @@ function saveSplitPrefs() {
   scheduleConfigSave();
 }
 // The main pane's width in logical px for the current window,
-// clamped exactly like the Rust layout clamps it.
+// clamped exactly like the Rust layout clamps it. An occupied
+// drawer strip (v0.19.0) comes off the content width first,
+// mirroring split_pane_widths in lib.rs, so both panes shrink
+// beside a pinned panel instead of the companion parking.
 function splitMainW() {
-  const avail = Math.max(0, window.innerWidth - 76 - SPLIT_DIVIDER_W);
+  const avail = Math.max(0, window.innerWidth - 76 - drawerWidthPx() - SPLIT_DIVIDER_W);
   if (avail <= 0) return 0;
   const minMain = Math.min(SPLIT_MIN_PANE, avail / 2);
   return Math.min(Math.max(avail * splitRatio, minMain), avail - minMain);
@@ -643,9 +686,14 @@ function layoutSplitChrome() {
   const mainW = splitMainW();
   div.hidden = false;
   div.style.left = (76 + mainW) + "px";
-  const avail = Math.max(1, window.innerWidth - 76 - SPLIT_DIVIDER_W);
+  const avail = Math.max(1, window.innerWidth - 76 - drawerWidthPx() - SPLIT_DIVIDER_W);
   div.setAttribute("aria-valuenow", String(Math.round(mainW / avail * 100)));
   const rightLeft = 76 + mainW + SPLIT_DIVIDER_W;
+  // The companion strip and picker end where the drawer strip
+  // begins (v0.19.0); their CSS right:0 would otherwise slide
+  // the Ganti/Tutup buttons under a pinned panel.
+  bar.style.right = drawerWidthPx() + "px";
+  picker.style.right = drawerWidthPx() + "px";
   if (companionId && !splitPicking) {
     // Companion on display: its header strip owns the top of
     // the right pane (Rust shrinks the webview by the same
@@ -882,7 +930,14 @@ const groupNamePanel = el("groupNamePanel");
 // hidden by hand (see openGroupMenu), so the panel machinery
 // never tears Kelola down underneath it.
 const groupMenu = el("groupMenu");
-const allPanels = [pickerPanel, ctxPanel, editPanel, confirmPanel, settingsPanel, dlPanel, inboxPanel, updatePanel, quickPanel, groupPanel, notifMenu, muteMenu, permPanel, groupNamePanel];
+const parkedPanel = el("parkedPanel");
+// Modal panels only (v0.19.0): the two drawers left this list
+// when the notification panel learned to pin — a pinned panel
+// coexists with the services and is suspended under modals
+// instead of being closed by them. The drawer state machine
+// below owns dlPanel / inboxPanel; openPanel / closePanels
+// own everything in this list.
+const allPanels = [pickerPanel, ctxPanel, editPanel, confirmPanel, settingsPanel, updatePanel, quickPanel, groupPanel, notifMenu, muteMenu, permPanel, groupNamePanel, parkedPanel];
 let ctxService = null;
 
 let lastFocus = null;
@@ -916,25 +971,24 @@ async function openPanel(panel) {
   // Only the modal popups (picker / Kelola / right-click menu,
   // class "picker") get the dimmed backdrop.
   el("scrim").hidden = !panel.classList.contains("picker");
-  if (panel === inboxPanel || panel === dlPanel) {
-    // A right-side drawer (v0.11.1 notifications; v0.14.0
-    // downloads) does NOT hide the services: Rust shrinks
-    // the active service by the drawer width (push), or
-    // parks the split companion (overlay). One shared Rust
-    // flag (set_drawer_open) serves both drawers — the
-    // panel machinery never shows two at once.
-    drawerOpen = true;
-    await invoke("set_drawer_open", { open: true }).catch(() => {});
-  } else {
-    // Any other panel taking over ends the drawer's push:
-    // restore the service rect first, so the Rust flag can
-    // never outlive the drawer.
-    if (drawerOpen) {
-      drawerOpen = false;
-      await invoke("set_drawer_open", { open: false }).catch(() => {});
-    }
-    await invoke("set_services_visible", { visible: false });
+  // A modal suspends the drawer (v0.19.0): a temporary drawer
+  // ends here as it always did, but a pinned notification
+  // panel only hides and comes back when the modal closes.
+  // Downloads over the pin collapse back to the pin first, so
+  // what returns is the notifications, not the downloads.
+  // The one exception is a confirm dialog opened FROM the
+  // drawer (clear-all notifications): drawerReturn remembers
+  // the drawer state to hand back on cancel.
+  if (drawerState === "downloadsOverPin") drawerState = "inboxPinned";
+  if (drawerState === "inboxPinned" || drawerReturn) {
+    drawerHiddenByModal = true;
+    paintDrawer();
+  } else if (drawerState !== "closed") {
+    drawerState = "closed";
+    paintDrawer();
   }
+  await syncDrawerStrip();
+  await invoke("set_services_visible", { visible: false });
   panel.hidden = false;
   const f = panel.querySelector("input:not([type='file']), button:not([disabled])");
   if (f) f.focus();
@@ -962,19 +1016,183 @@ async function closePanels() {
     for (const p of open) { p.hidden = true; p.classList.remove("closing"); }
   }
   el("scrim").hidden = true;
-  // Restore the service rect a drawer pushed (v0.11.1) —
-  // after the exit beat, so the shrinking service cannot
-  // cover the drawer while it slides out. When no drawer
-  // was open this is skipped entirely.
-  if (drawerOpen) {
-    drawerOpen = false;
-    await invoke("set_drawer_open", { open: false }).catch(() => {});
+  // The modal is gone: a suspended pinned panel (or a drawer
+  // a confirm dialog promised to return to) comes back
+  // (v0.19.0). drawerReturn only ever names a drawer state;
+  // the confirm paths clear it when they take another route.
+  const wasSuspended = drawerHiddenByModal;
+  if (drawerReturn && drawerState === "closed") {
+    drawerState = drawerReturn;
+    drawerReturn = null;
   }
+  drawerHiddenByModal = false;
+  paintDrawer();
+  await syncDrawerStrip();
+  if (wasSuspended) inboxBecameVisible();
   // While the app is locked (v0.15.0) the services stay hidden
   // no matter which close path ran — the lock screen owns the
   // window until unlockApp restores them.
   if (!appLocked) await invoke("set_services_visible", { visible: true });
-  if (lastFocus && document.contains(lastFocus)) lastFocus.focus();
+  if (lastFocus && document.contains(lastFocus) && !lastFocus.closest("[hidden]")) lastFocus.focus();
+}
+
+// ------------------------------------------------------------------
+// Drawer state machine (v0.19.0): the notification panel can
+// pin open beside the services; downloads stay temporary and
+// swap over the pin. States and suspension rules are declared
+// with the split geometry above. Every transition funnels
+// through paintDrawer + syncDrawerStrip, so the HTML panel,
+// the Rust drawer flag, the split chrome and the crash panel
+// can never disagree about whether the strip is taken.
+let drawerSeq = 0;
+let drawerStripSent = false;
+function drawerVisible() {
+  return drawerStripOccupied();
+}
+function paintDrawer() {
+  const vis = drawerVisible();
+  const showInbox = vis && (drawerState === "inbox" || drawerState === "inboxPinned");
+  const showDl = vis && (drawerState === "downloads" || drawerState === "downloadsOverPin");
+  if (!showInbox) hideInboxMenu();
+  if (!showDl) hideDlMenu();
+  inboxPanel.hidden = !showInbox;
+  dlPanel.hidden = !showDl;
+  const pinBtn = el("inboxPinBtn");
+  pinBtn.classList.toggle("on", inboxPinnedPref);
+  pinBtn.setAttribute("aria-pressed", inboxPinnedPref ? "true" : "false");
+  pinBtn.title = inboxPinnedPref ? "Lepas pin panel notifikasi" : "Pin panel notifikasi";
+  pinBtn.setAttribute("aria-label", pinBtn.title);
+  el("inboxBtn").setAttribute("aria-expanded", showInbox ? "true" : "false");
+  el("dlBtn").setAttribute("aria-expanded", showDl ? "true" : "false");
+}
+async function syncDrawerStrip() {
+  const occupied = drawerStripOccupied();
+  document.body.classList.toggle("drawerOccupied", occupied);
+  if (occupied !== drawerStripSent) {
+    drawerStripSent = occupied;
+    await invoke("set_drawer_open", { open: occupied }).catch(() => {});
+  }
+  layoutSplitChrome();
+  paintCrashPanel();
+}
+// Show a drawer state. `animate` is false for content swaps
+// (notifications <-> downloads over the pin) and for panels
+// returning from suspension, so the slide-in never replays
+// when only the content changed. Focus moves only when the
+// user explicitly opened or pinned (opts.focus).
+// The inbox just became visible after being swapped away or
+// suspended: entries that arrived meanwhile are unread, so
+// snapshot them for their dots, then move the watermark —
+// visible means read, exactly as opening the drawer always
+// meant. Defined here, used by every return path.
+function inboxBecameVisible() {
+  if (!drawerVisible()) return;
+  if (drawerState !== "inbox" && drawerState !== "inboxPinned") return;
+  inboxUnreadSnapshot = new Set(inboxItems.filter(x => x.at_ms > inboxSeenAt));
+  renderInbox();
+  if (inboxItems.length) inboxSeenAt = Math.max(inboxSeenAt, inboxItems[0].at_ms);
+  saveInboxSeenAt();
+  renderInboxBadge(false);
+}
+async function showDrawer(state, opts) {
+  // No lock guard here: boot and import set the state while
+  // locked and paintDrawer keeps it behind the lock screen;
+  // the user-facing openers are unreachable while locked.
+  const prevState = drawerState;
+  drawerSeq++;
+  drawerClosing = false;
+  inboxPanel.classList.remove("closing");
+  dlPanel.classList.remove("closing");
+  const swap = drawerStripOccupied();
+  drawerState = state;
+  // A modal already up (import landing under Settings, the
+  // first-run picker at boot) keeps the drawer suspended
+  // until it closes; showDrawer never lifts a modal.
+  drawerHiddenByModal = allPanels.some(p => !p.hidden);
+  const panel = (state === "downloads" || state === "downloadsOverPin") ? dlPanel : inboxPanel;
+  panel.classList.toggle("noDrawerAnim", swap || !!(opts && opts.noAnim));
+  paintDrawer();
+  await syncDrawerStrip();
+  if (prevState === "downloadsOverPin" && state === "inboxPinned") inboxBecameVisible();
+  if (opts && opts.focus) {
+    const f = el(panel === dlPanel ? "dlMenuBtn" : "inboxMenuBtn");
+    if (f) f.focus();
+  }
+}
+// Close the drawer for good (temporary drawer dismissed, or
+// the pin released through inboxBtn / the X button). The exit
+// beat keeps the strip taken until the panel has slid out, so
+// the expanding service cannot cover it mid-slide — the same
+// order the old panel machinery used.
+async function closeDrawer() {
+  hideInboxMenu();
+  hideDlMenu();
+  if (drawerState === "closed" && !drawerClosing) { paintDrawer(); return; }
+  const panel = !inboxPanel.hidden ? inboxPanel : (!dlPanel.hidden ? dlPanel : null);
+  const seq = ++drawerSeq;
+  drawerState = "closed";
+  drawerReturn = null;
+  if (panel) {
+    drawerClosing = true;
+    panel.classList.add("closing");
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    await new Promise(r => setTimeout(r, reduced ? 0 : 115));
+    if (seq !== drawerSeq) return; // reopened mid-beat
+    panel.hidden = true;
+    panel.classList.remove("closing");
+    drawerClosing = false;
+  }
+  paintDrawer();
+  await syncDrawerStrip();
+}
+// Persist the pin preference (sodium.inboxPinned rides
+// CFG_KEYS, so it survives the config mirror, export and
+// import; only the exact value "1" means pinned).
+function saveInboxPinnedPref() {
+  if (inboxPinnedPref) localStorage.setItem("sodium.inboxPinned", "1");
+  else localStorage.removeItem("sodium.inboxPinned");
+  scheduleConfigSave();
+}
+// Re-read the preference after the config mirror or an import
+// replaced localStorage, and put the drawer where the new
+// preference says — without stealing focus. Called once boot
+// restore finished, and after an import's modal has closed.
+async function applyInboxPinnedPref() {
+  inboxPinnedPref = localStorage.getItem("sodium.inboxPinned") === "1";
+  if (!drawerBootReady) { paintDrawer(); return; }
+  if (inboxPinnedPref) {
+    if (drawerState === "closed" || drawerState === "inbox" || drawerState === "downloads") {
+      inboxUnreadSnapshot = new Set(inboxItems.filter(x => x.at_ms > inboxSeenAt));
+      renderInbox();
+      await showDrawer("inboxPinned", { noAnim: true });
+      if (drawerVisible() && inboxItems.length) {
+        inboxSeenAt = Math.max(inboxSeenAt, inboxItems[0].at_ms);
+        saveInboxSeenAt();
+        renderInboxBadge(false);
+      }
+    } else {
+      paintDrawer();
+      await syncDrawerStrip();
+    }
+  } else if (drawerState === "inboxPinned" || drawerState === "downloadsOverPin") {
+    await closeDrawer();
+  } else {
+    paintDrawer();
+    await syncDrawerStrip();
+  }
+}
+// An outside press (UI click outside the drawer, or a press on
+// the service page reported through page-pointer): downloads
+// over the pin fall back to the pinned notifications, a
+// temporary drawer closes, the pinned panel itself ignores
+// it. Sidebar presses are judged by the caller: they are
+// switch commands, but they still collapse downloads-over-pin.
+function drawerOutsidePress() {
+  if (drawerState === "downloadsOverPin") {
+    showDrawer("inboxPinned", { noAnim: true });
+  } else if (drawerState === "inbox" || drawerState === "downloads") {
+    closeDrawer();
+  }
 }
 
 // Dismissing the quick switcher WITHOUT choosing (Escape /
@@ -1022,17 +1240,34 @@ document.addEventListener("click", (e) => {
   // fire until the drop lands (review point, v0.12.0).
   if (mgDrag) return;
   const open = allPanels.find(p => !p.hidden);
-  if (!open) return;
-  // Use composedPath: a handler may detach e.target mid-click.
-  if (path.includes(open)) return;
-  if (path.some(n => n && n.id === "sidebar")) return;
-  if (open === confirmPanel && confirmReturnTo) { cancelConfirm(); return; }
-  if (open === editPanel && editIsDirty()) { confirmDiscardEdit(); return; }
-  // R34: an outside click on a typed group name asks first.
-  if (open === groupNamePanel && groupNameIsDirty()) { askDiscardGroupName(); return; }
-  if (open === settingsPanel && settingsReturnEditId) { closeSettingsOrReturn(); return; }
-  if (open === quickPanel) { dismissQuickSwitch(); return; }
-  closePanels();
+  if (open) {
+    // Use composedPath: a handler may detach e.target mid-click.
+    if (path.includes(open)) return;
+    if (path.some(n => n && n.id === "sidebar")) return;
+    if (open === confirmPanel && confirmReturnTo) { cancelConfirm(); return; }
+    if (open === editPanel && editIsDirty()) { confirmDiscardEdit(); return; }
+    // R34: an outside click on a typed group name asks first.
+    if (open === groupNamePanel && groupNameIsDirty()) { askDiscardGroupName(); return; }
+    if (open === settingsPanel && settingsReturnEditId) { closeSettingsOrReturn(); return; }
+    if (open === quickPanel) { dismissQuickSwitch(); return; }
+    closePanels();
+    return;
+  }
+  // No modal: judge the drawer (v0.19.0). Clicks inside the
+  // drawer (download actions included) and on its two top-bar
+  // toggle buttons are the drawer's own business. A sidebar
+  // click is a switch command: it collapses downloads-over-pin
+  // back to the pin but never dismisses the pin itself, and a
+  // temporary drawer is left to switchTo. Anything else is an
+  // outside press.
+  if (drawerState === "closed") return;
+  if (path.includes(inboxPanel) || path.includes(dlPanel)) return;
+  if (path.includes(el("inboxBtn")) || path.includes(el("dlBtn"))) return;
+  if (path.some(n => n && n.id === "sidebar")) {
+    if (drawerState === "downloadsOverPin") showDrawer("inboxPinned", { noAnim: true });
+    return;
+  }
+  drawerOutsidePress();
 });
 
 // Read a user-picked icon image (.jpg/.jpeg/.png/.ico) and return a data
@@ -1121,8 +1356,10 @@ function isYouTubeService(s) {
 
 // The right-click menu is a panel like the others: opening it
 // hides the service webviews; it shows as a centred modal.
-async function openCtx(s) {
+let ctxFromParked = false;
+async function openCtx(s, fromParked) {
   ctxService = s;
+  ctxFromParked = !!fromParked;
   el("ctxTitle").textContent = s.name;
   el("ctxPin").textContent = pinned.has(s.id) ? "Unpin" : "Pin (tetap hidup buat notif)";
   el("ctxDisable").textContent = disabled.has(s.id) ? "Aktifkan lagi" : "Nonaktifkan (matikan total sementara)";
@@ -1152,19 +1389,32 @@ function popBadge(bd) {
   bd._popTimer = setTimeout(() => bd.classList.remove("pop"), 180);
 }
 
+// The two service lists (v0.19.0): the main rail holds every
+// enabled service in stored order; disabled services park in
+// the grid behind the button at the rail's foot. The stored
+// array order never changes for display, and Ctrl+Tab /
+// Ctrl+1..9 follow the rail list.
+function railServices() {
+  return services.filter(s => !disabled.has(s.id));
+}
+function parkedServices() {
+  return services.filter(s => disabled.has(s.id));
+}
+
 // Local badge update for one service tile (v0.8.6): an unread
 // change touches only that tile's badge instead of re-rendering
-// the whole sidebar. Falls back to a full render if the tile is
-// not in the DOM (cannot happen in practice: counts only arrive
-// for services, and every service renders a tile).
+// the whole sidebar. A parked disabled service has no tile
+// and never shows unread (v0.19.0), so its count is dropped
+// here instead of forcing a render.
 function updateBadge(id, popped) {
+  if (disabled.has(id)) return;
   const btn = nav.querySelector('.svc[data-svc="' + id + '"]');
   if (!btn) { render(); return; }
   let bd = btn.querySelector(".badge");
   // Mode Senyap (v0.13.0): hidden while silence is effective
   // (the count in the unread map is untouched).
   const n = muteOnNow() ? 0 : (unread.get(id) || 0);
-  if (!n || disabled.has(id)) {
+  if (!n) {
     if (bd) bd.remove();
     return;
   }
@@ -1187,7 +1437,11 @@ function render() {
   const savedScrollTop = nav.scrollTop;
   nav.innerHTML = "";
   let prevGroup = null;
-  for (const s of services) {
+  // Only enabled services ride the rail (v0.19.0); disabled
+  // ones park behind the foot button. Separators are computed
+  // from the visible neighbours, so a group whose members all
+  // parked leaves no orphan hairline behind.
+  for (const s of railServices()) {
     // Group separator: a hairline between two neighbours whose
     // groups differ (when at least one of them is grouped). The
     // divider that introduces a named group carries the group:
@@ -1220,9 +1474,9 @@ function render() {
     }
     prevGroup = g;
     const b = document.createElement("button");
-    b.className = "svc" + (s.id === activeId ? " active" : "") + (disabled.has(s.id) ? " disabled" : "");
+    b.className = "svc" + (s.id === activeId ? " active" : "");
     b.dataset.svc = s.id;
-    b.title = s.name + (pinned.has(s.id) ? " (pinned - tetap hidup)" : "") + (disabled.has(s.id) ? " (nonaktif, klik untuk mengaktifkan lagi)" : "") + (crashedServices.has(s.id) ? " (berhenti, klik untuk memulihkan)" : "");
+    b.title = s.name + (pinned.has(s.id) ? " (pinned - tetap hidup)" : "") + (crashedServices.has(s.id) ? " (berhenti, klik untuk memulihkan)" : "");
     b.setAttribute("aria-label", b.title);
     if (s.img) {
       const im = document.createElement("img");
@@ -1254,22 +1508,14 @@ function render() {
       const cm = document.createElement("span"); cm.className = "crashMark"; b.appendChild(cm);
     }
     const n = unread.get(s.id);
-    if (n && !disabled.has(s.id) && !muteOnNow()) {
+    if (n && !muteOnNow()) {
       const bd = document.createElement("span");
       bd.className = "badge";
       bd.textContent = n > 99 ? "99+" : String(n);
       b.appendChild(bd);
       if (s.id === popId) popBadge(bd);
     }
-    b.addEventListener("click", async (e) => {
-      if (disabled.has(s.id)) {
-        // Disabled services cannot be opened; a click opens the menu
-        // where "Aktifkan lagi" lives, so the way back is one click away.
-        await openCtx(s);
-        return;
-      }
-      switchTo(s);
-    });
+    b.addEventListener("click", () => switchTo(s));
     b.addEventListener("contextmenu", async (e) => {
       e.preventDefault();
       await openCtx(s);
@@ -1298,7 +1544,105 @@ function render() {
   barRenderedKey = null;
   layoutSplitChrome();
   updateSvcFades();
+  paintParkedBtn();
+  if (!parkedPanel.hidden) renderParkedGrid();
 }
+
+// Parked disabled services (v0.19.0): one button at the foot
+// of the rail, above Tambah, opens a modal grid of every
+// disabled service — modal because an HTML panel cannot float
+// over a native service webview. The button only exists while
+// something is parked; the grid still answers honestly if it
+// empties while open (activation, deletion, import).
+function paintParkedBtn() {
+  const btn = el("parkedBtn");
+  const n = parkedServices().length;
+  btn.hidden = n === 0;
+  el("parkedCount").textContent = n > 99 ? "99+" : String(n);
+  btn.title = "Layanan nonaktif (" + n + ")";
+  btn.setAttribute("aria-label", "Buka layanan nonaktif, " + n + " layanan");
+}
+function renderParkedGrid() {
+  const grid = el("parkedGrid");
+  grid.innerHTML = "";
+  const parked = parkedServices();
+  if (!parked.length) {
+    const d = document.createElement("div");
+    d.className = "parkedEmpty";
+    d.textContent = "Tidak ada layanan nonaktif. Semua layanan tampil di sidebar. Nonaktifkan layanan dari klik kanan ikonnya atau dari Pengaturan, nanti ikonnya parkir di sini.";
+    grid.appendChild(d);
+    return;
+  }
+  let lastGroup = undefined;
+  for (const s of parked) {
+    const g = groupOf(s);
+    if (g !== lastGroup) {
+      lastGroup = g;
+      if (g) {
+        const h = document.createElement("div");
+        h.className = "parkedGroupHead";
+        h.textContent = g;
+        grid.appendChild(h);
+      }
+    }
+    const t = document.createElement("button");
+    t.type = "button";
+    t.className = "tile parkedTile";
+    t.title = "Aktifkan dan buka " + s.name;
+    t.setAttribute("aria-label", t.title);
+    const ic = document.createElement("span");
+    ic.className = "tileIcon";
+    if (s.img) {
+      const im = document.createElement("img");
+      im.src = s.img; im.alt = "";
+      const f = imgFilter(s); if (f) im.style.filter = f;
+      im.onerror = () => { im.replaceWith(iconVisual(s, 28)); if (s.color) ic.style.background = s.color; };
+      ic.appendChild(im);
+    } else {
+      ic.appendChild(iconVisual(s, 28));
+      if (s.color) ic.style.background = s.color;
+    }
+    const nm = document.createElement("span");
+    nm.className = "tileName";
+    nm.textContent = s.name;
+    nm.dir = "auto";
+    t.append(ic, nm);
+    if (g) {
+      const gn = document.createElement("span");
+      gn.className = "parkedGroupName";
+      gn.textContent = g;
+      t.appendChild(gn);
+    }
+    // No unread badge and no pin dot here: a parked service
+    // is not running, and its pin only matters again once it
+    // is back on the rail.
+    t.addEventListener("click", async () => {
+      await setServiceDisabled(s, false);
+      await closePanels();
+      switchTo(s);
+    });
+    t.addEventListener("contextmenu", async (e) => {
+      e.preventDefault();
+      await openCtx(s, true);
+    });
+    t.addEventListener("keydown", async (e) => {
+      if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
+        e.preventDefault();
+        await openCtx(s, true);
+      }
+    });
+    grid.appendChild(t);
+  }
+}
+async function openParked() {
+  renderParkedGrid();
+  await openPanel(parkedPanel);
+  const first = parkedPanel.querySelector(".parkedTile") || el("parkedDone");
+  if (first) first.focus();
+}
+el("parkedBtn").addEventListener("click", openParked);
+el("parkedClose").addEventListener("click", closePanels);
+el("parkedDone").addEventListener("click", closePanels);
 
 // Discord-style active indicator: a small accent pill at the left
 // edge of the rail that slides to the active service icon.
@@ -1369,6 +1713,12 @@ async function switchTo(s) {
   // asks first instead of being discarded silently.
   if (editIsDirty()) { confirmDiscardEdit(() => switchTo(s)); return; }
   if (allPanels.some(p => !p.hidden)) await closePanels();
+  // Drawer on a switch (v0.19.0): a temporary drawer closes
+  // as it always did; downloads over the pin collapse back to
+  // the pinned notifications; the pinned panel itself stays
+  // put across switches, Ctrl+Tab included.
+  if (drawerState === "inbox" || drawerState === "downloads") await closeDrawer();
+  else if (drawerState === "downloadsOverPin") await showDrawer("inboxPinned", { noAnim: true });
   // Split view: "switching" to the service that is currently
   // the companion swaps the two panes instead of switching —
   // the companion becomes the main service and the main becomes
@@ -1523,6 +1873,9 @@ async function openPicker() {
 el("ctxPin").addEventListener("click", async () => {
   if (!ctxService) return;
   togglePin(ctxService);
+  // From the parked grid (v0.19.0), simple toggles hand the
+  // user back to the grid they came from.
+  if (ctxFromParked && parkedServices().length) { await openParked(); return; }
   await closePanels();
 });
 el("ctxSplit").addEventListener("click", async () => {
@@ -1541,6 +1894,7 @@ el("ctxSplit").addEventListener("click", async () => {
 el("ctxDisable").addEventListener("click", async () => {
   if (!ctxService) return;
   await setServiceDisabled(ctxService, !disabled.has(ctxService.id));
+  if (ctxFromParked && parkedServices().length) { await openParked(); return; }
   await closePanels();
 });
 el("ctxManage").addEventListener("click", async () => {
@@ -1740,6 +2094,7 @@ async function setServiceDisabled(s, off) {
     if (splitOn && companionId === id) await clearCompanion();
     else if (splitOn && activeId === id) await exitSplit();
     disabled.add(id);
+    crashedServices.delete(id);
     await invoke("close_webview", { id });
     if (activeId === id) {
       activeId = null;
@@ -1793,6 +2148,7 @@ async function deleteService(id) {
   store.save(services);
   if (pinned.has(id)) { pinned.delete(id); store.savePinned(pinned); invoke("set_pinned", { id, pinned: false }); }
   if (disabled.has(id)) { disabled.delete(id); store.saveDisabled(disabled); }
+  crashedServices.delete(id);
   if (activeId === id) {
     activeId = null;
     el("activeName").textContent = "Sodium";
@@ -2212,10 +2568,25 @@ function openConfirm({ title, body, okLabel, onOk, fromManage, returnTo }) {
   confirmAction = onOk || null;
   confirmFromManage = !!fromManage;
   confirmReturnTo = returnTo || null;
+  // A confirm opened from the notification drawer (v0.19.0)
+  // suspends the drawer instead of closing it: remember the
+  // exact drawer state so cancelling hands it back, pinned
+  // or temporary alike.
+  if (returnTo === inboxPanel &&
+      (drawerState === "inbox" || drawerState === "inboxPinned")) {
+    drawerReturn = drawerState;
+  }
   openPanel(confirmPanel);
 }
 async function cancelConfirm() {
   confirmAction = null;
+  if (confirmReturnTo === inboxPanel) {
+    // Back to the drawer: closePanels restores drawerReturn.
+    confirmReturnTo = null;
+    confirmFromManage = false;
+    await closePanels();
+    return;
+  }
   if (confirmReturnTo) {
     const p = confirmReturnTo;
     confirmReturnTo = null;
@@ -2231,6 +2602,8 @@ el("confirmOk").addEventListener("click", async () => {
   const f = confirmAction;
   const back = confirmFromManage;
   confirmAction = null; confirmFromManage = false; confirmReturnTo = null;
+  drawerReturn = null; // the action decides where we land
+  if (drawerState === "inbox" || drawerState === "downloads") drawerState = "closed";
   await closePanels();
   // A throwing action used to skip the return trip below (T5):
   // guard it so the user always lands back where the dialog
@@ -2467,6 +2840,10 @@ document.addEventListener("keydown", (e) => {
       const first = items[0], last = items[items.length - 1];
       if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
       else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    } else if (menu === inboxMenu) {
+      hideInboxMenu();
+    } else if (menu === dlMenu) {
+      hideDlMenu();
     } else {
       // Focus never entered the menu: Tab moves on and the
       // menu closes, like an outside click.
@@ -3275,7 +3652,8 @@ function showToast(text, title) {
 // Downloads drawer (v0.14.0): the old centred .picker
 // history panel became a right-side .drawer on the
 // notification drawer's machinery (push in single mode,
-// overlay in split, outside clicks close it the same way),
+// both panes shrink in split since v0.19.0, outside clicks
+// close it the same way),
 // and the rows are live now. Rust's download observer
 // (attach_download_observer) subscribes to each WebView2
 // DownloadOperation and streams "download-progress" —
@@ -3775,13 +4153,21 @@ function openDownloads() {
   renderDownloads();
   refreshDlExistence();
   reconcileRunningDownloads();
-  openPanel(dlPanel);
+  // Downloads stay temporary (v0.19.0): over a pinned
+  // notification panel they swap the drawer content at the
+  // same width, and any outside press swaps back.
+  showDrawer(inboxPinnedPref && drawerState !== "closed" ? "downloadsOverPin" : "downloads",
+    { focus: true });
 }
 el("dlBtn").addEventListener("click", () => {
-  if (!dlPanel.hidden) { closePanels(); return; }
+  if (drawerState === "downloads") { closeDrawer(); return; }
+  if (drawerState === "downloadsOverPin") { showDrawer("inboxPinned", { noAnim: true }); return; }
   openDownloads();
 });
-el("dlClose").addEventListener("click", closePanels);
+el("dlClose").addEventListener("click", () => {
+  if (drawerState === "downloadsOverPin") showDrawer("inboxPinned", { noAnim: true });
+  else closeDrawer();
+});
 el("dlMenuBtn").addEventListener("click", () => {
   const show = dlMenu.hidden;
   if (show) {
@@ -3823,17 +4209,16 @@ el("dlClearDone").addEventListener("click", () => {
 // toasts are unaffected either way).
 //
 // v0.11.1 shape (the approved research package): the drawer
-// PUSHES the active service in single mode and overlays the
-// right pane in split mode — Rust owns that geometry through
-// Rust owns that geometry through set_drawer_open, driven from the shared panel machinery
-// (openPanel / closePanels) so every open/close path restores
-// the service rect. Unread entries keep a per-item dot for
+// PUSHES the active service aside, in split mode both panes
+// shrink beside it (v0.19.0) — Rust owns that
+// geometry through set_drawer_open, driven from the drawer
+// state machine so every transition restores the service
+// rect. Unread entries keep a per-item dot for
 // the whole open session: the set is snapshotted BEFORE the
 // watermark moves (inboxUnreadSnapshot), so the badge can
 // clear immediately while the dots stay until the next open.
 let inboxItems = [];
 let inboxSeenAt = parseInt(localStorage.getItem("sodium.notifSeenAt") || "0", 10) || 0;
-let drawerOpen = false;
 let inboxUnreadSnapshot = new Set();
 
 function hideInboxMenu() {
@@ -3989,19 +4374,48 @@ async function openInbox() {
   // is open are never in the snapshot, so they get no dot.
   inboxUnreadSnapshot = new Set(inboxItems.filter(x => x.at_ms > inboxSeenAt));
   renderInbox();
-  await openPanel(inboxPanel);
+  await showDrawer(inboxPinnedPref ? "inboxPinned" : "inbox", { focus: true });
   // Opening the drawer reads everything in it: the watermark
-  // moves to the newest entry and the badge clears.
-  if (inboxItems.length) inboxSeenAt = Math.max(inboxSeenAt, inboxItems[0].at_ms);
+  // moves to the newest entry and the badge clears. A pin
+  // suspended by a narrow window shows nothing, so it reads
+  // nothing either (v0.19.0) — the badge stays honest until
+  // the panel is actually on screen.
+  if (drawerVisible() && inboxItems.length) inboxSeenAt = Math.max(inboxSeenAt, inboxItems[0].at_ms);
   saveInboxSeenAt();
   renderInboxBadge(false);
 }
 
 el("inboxBtn").addEventListener("click", () => {
-  if (!inboxPanel.hidden) { closePanels(); return; }
+  // While pinned, the opener button releases the pin and
+  // closes the panel (v0.19.0) — the agreed way out, next to
+  // the X button. A temporary drawer just toggles.
+  if (drawerState === "inboxPinned" || drawerState === "downloadsOverPin") {
+    inboxPinnedPref = false;
+    saveInboxPinnedPref();
+    closeDrawer();
+    return;
+  }
+  if (drawerState === "inbox") { closeDrawer(); return; }
   openInbox();
 });
-el("inboxClose").addEventListener("click", closePanels);
+el("inboxClose").addEventListener("click", () => {
+  if (inboxPinnedPref) { inboxPinnedPref = false; saveInboxPinnedPref(); }
+  closeDrawer();
+});
+// The pin button itself only toggles the preference: pinning
+// keeps the panel where it is; unpinning leaves it open as a
+// temporary drawer that the next outside press dismisses.
+el("inboxPinBtn").addEventListener("click", async () => {
+  inboxPinnedPref = !inboxPinnedPref;
+  saveInboxPinnedPref();
+  if (inboxPinnedPref) {
+    await showDrawer("inboxPinned", { noAnim: true });
+  } else if (drawerState === "inboxPinned") {
+    await showDrawer("inbox", { noAnim: true });
+  } else {
+    paintDrawer();
+  }
+});
 el("inboxMenuBtn").addEventListener("click", () => {
   const show = inboxMenu.hidden;
   if (show) {
@@ -4059,25 +4473,28 @@ window.__TAURI__.event.listen("notif-added", (e) => {
   renderInboxBadge(true);
 });
 
-// A pointerdown on a service page while a drawer is open
-// (v0.12.2; any drawer since v0.14.0): the bridge reports
-// the press, Rust gates it on the drawer flag (the page
-// itself never learns the drawer state) and forwards it
-// here. Closing goes through closePanels — the same path
-// as the drawer's X button and Escape — so the service
-// rect the drawer pushed is restored by
-// set_drawer_open(false) exactly as usual.
+// A pointerdown on a service page while the drawer strip is
+// taken (v0.12.2; any drawer since v0.14.0): the bridge
+// reports the press, Rust gates it on the drawer flag (the
+// page itself never learns the drawer state) and forwards it
+// here. It is an outside press (v0.19.0): downloads over the
+// pin fall back to the pinned notifications, a temporary
+// drawer closes, and the pinned panel itself ignores it.
 window.__TAURI__.event.listen("page-pointer", () => {
-  if (drawerOpen) closePanels();
+  drawerOutsidePress();
 });
 
 invoke("notifications_list").then((list) => {
   inboxItems = Array.isArray(list) ? list : [];
   renderInboxBadge(false);
+  // A pinned panel may already be up before the list lands.
+  if (!inboxPanel.hidden) inboxBecameVisible();
 }).catch(() => {});
-// A fresh UI always starts with the drawers closed: reset
+// A fresh UI always starts with the drawer strip free: reset
 // the Rust flag so a UI reload mid-drawer cannot strand the
-// active service in its shrunken rect (v0.11.1).
+// active service in its shrunken rect (v0.11.1). A pinned
+// panel reopens from the preference once boot restore
+// finishes (applyInboxPinnedPref), not from here.
 invoke("set_drawer_open", { open: false }).catch(() => {});
 el("reloadBtn").addEventListener("click", () => { invoke("reload_service").catch(() => {}); });
 
@@ -4151,19 +4568,20 @@ function paintCrashPanel() {
     : name + " berhenti tiba-tiba dan pemulihan otomatisnya tidak berhasil. Sesi login tetap tersimpan, muat ulang untuk melanjutkan.";
   el("crashWait").hidden = kind !== "unresponsive";
   // Geometry mirrors layout_services in Rust: content starts
-  // after the 76px rail and 44px topbar; a drawer pushes the
-  // single-mode service (and this panel) by its width; split
-  // panes share the width at splitRatio with a 6px divider.
+  // after the 76px rail and 44px topbar; an occupied drawer
+  // strip pushes the single-mode service (and this panel) by
+  // its width, and in split mode both panes share what the
+  // drawer leaves (v0.19.0) at splitRatio with a 6px divider.
   const W = window.innerWidth, H = window.innerHeight;
   let left = 76, top = 44, width = W - 76, height = H - 44;
   if (splitOn && splitGateOk) {
-    const avail = width - 6;
+    const avail = width - drawerWidthPx() - 6;
     let mainW = avail * splitRatio;
     mainW = Math.max(400, Math.min(avail - 400, mainW));
     if (role === "companion") { left = 76 + mainW + 6; width = avail - mainW; top = 44 + 32; height = H - 44 - 32; }
     else width = mainW;
-  } else if (document.querySelector(".drawer:not([hidden])")) {
-    width -= Math.min(380, W - 108);
+  } else {
+    width -= drawerWidthPx();
   }
   panel.style.left = left + "px";
   panel.style.top = top + "px";
@@ -4191,6 +4609,17 @@ el("crashWait").addEventListener("click", () => {
   invoke("service_wait_recovery", { id }).catch(() => {});
 });
 window.addEventListener("resize", () => paintCrashPanel());
+// Pin suspension at narrow widths (v0.19.0): crossing 1100px
+// either way repaints the drawer and re-syncs the strip, so
+// the panel hides when the window gets narrow and returns by
+// itself when there is room again. The preference is never
+// touched by a resize.
+window.addEventListener("resize", () => {
+  const wasOccupied = drawerStripSent;
+  paintDrawer();
+  syncDrawerStrip();
+  if (drawerVisible() && !wasOccupied) inboxBecameVisible();
+});
 window.__TAURI__.event.listen("service-crashed", (e) => {
   const [id, kind] = e.payload || [];
   if (!id) return;
@@ -4413,6 +4842,15 @@ function paintLockNote() {
 async function lockApp() {
   if (!lockConfigured || appLocked) return;
   appLocked = true;
+  // The drawer hides for the lock (v0.19.0): a temporary
+  // drawer ends, downloads over the pin collapse back to it,
+  // and the pinned panel itself waits behind the lock screen
+  // with its preference untouched.
+  drawerLocked = true;
+  if (drawerState === "inbox" || drawerState === "downloads") drawerState = "closed";
+  if (drawerState === "downloadsOverPin") drawerState = "inboxPinned";
+  paintDrawer();
+  syncDrawerStrip();
   invoke("set_app_locked", { locked: true }).catch(() => {});
   // A leftover wrong-PIN pause from a previous lock cycle
   // must not greet the new one.
@@ -4448,6 +4886,12 @@ async function unlockApp() {
     deferredRestore = null;
     await f();
   }
+  // The pinned panel returns after unlock (v0.19.0), once any
+  // deferred boot restore has had its say.
+  drawerLocked = false;
+  paintDrawer();
+  await syncDrawerStrip();
+  inboxBecameVisible();
 }
 
 // The boot gate: asked BEFORE the pinned services start and
@@ -4465,6 +4909,7 @@ async function initLockGate() {
   // unlocked and only the idle watcher locks it later.
   if (lockTriggerMode() !== "startup") return;
   appLocked = true;
+  drawerLocked = true; // a pinned panel waits behind the lock
   invoke("set_app_locked", { locked: true }).catch(() => {});
   lockMuteHold = true;
   evaluateMute();
@@ -4771,7 +5216,7 @@ splitDivider.addEventListener("dblclick", async () => {
 splitDivider.addEventListener("keydown", async (e) => {
   if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
   e.preventDefault();
-  const avail = Math.max(1, window.innerWidth - 76 - SPLIT_DIVIDER_W);
+  const avail = Math.max(1, window.innerWidth - 76 - drawerWidthPx() - SPLIT_DIVIDER_W);
   const cur = splitMainW() / avail;
   const next = Math.min(0.95, Math.max(0.05, cur + (e.key === "ArrowRight" ? 0.02 : -0.02)));
   splitRatio = next;
@@ -5198,7 +5643,10 @@ async function switchOrOpenCtx(s) {
 
 window.__TAURI__.event.listen("shortcut-switch", (e) => {
   if (appLocked) return; // v0.15.0: all global shortcuts are dead while locked
-  const s = services[Number(e.payload)];
+  // Ctrl+1..9 follows the main rail (v0.19.0), parked
+  // disabled services hold no number — same list the JS
+  // fallback shortcut uses.
+  const s = railServices()[Number(e.payload)];
   if (s) switchOrOpenCtx(s);
 });
 
@@ -5964,6 +6412,13 @@ function validateImport(snap) {
       }
     } catch { snap.data[key] = "[]"; }
   }
+  // The pinned notification panel (v0.19.0): only the exact
+  // value "1" pins; anything else in the file is dropped, so
+  // a hand-edited value can never pin by accident.
+  if (snap.data["sodium.inboxPinned"] !== undefined
+      && snap.data["sodium.inboxPinned"] !== "1") {
+    delete snap.data["sodium.inboxPinned"];
+  }
   const splitR = parseFloat(snap.data["sodium.splitRatio"]);
   if (snap.data["sodium.splitRatio"] !== undefined && !(Number.isFinite(splitR) && splitR > 0 && splitR < 1)) {
     delete snap.data["sodium.splitRatio"];
@@ -6249,10 +6704,36 @@ async function reloadImportedState(oldUrls, oldPinned) {
     invoke("split_set_companion", { id: null, url: null }).catch(() => {});
   }
   if (activeGone && splitOn) await exitSplit();
+  // A service the import disabled must not stay alive behind
+  // its parked icon (v0.19.0): close its webview (profile
+  // kept), clear crash state, and hand the screen back to the
+  // welcome view if it was the active one.
+  for (const s of services) {
+    if (!disabled.has(s.id)) continue;
+    crashedServices.delete(s.id);
+    await invoke("close_webview", { id: s.id }).catch(() => {});
+    if (activeId === s.id) {
+      activeId = null;
+      el("activeName").textContent = "Sodium";
+      el("welcome").style.display = "";
+      showZoom();
+      if (splitOn) await exitSplit();
+    }
+    if (companionId === s.id) {
+      companionId = null;
+      splitPicking = false;
+      saveSplitPrefs();
+      invoke("split_set_companion", { id: null, url: null }).catch(() => {});
+    }
+  }
   layoutSplitChrome();
 
   render();
   renderManage();
+  // The pinned notification panel follows the imported
+  // preference (v0.19.0); a modal still up keeps it suspended
+  // until it closes.
+  await applyInboxPinnedPref();
 }
 
 // Keyboard: Escape closes the link popup or any open panel;
@@ -6274,6 +6755,8 @@ window.addEventListener("keydown", async (e) => {
     // that is parked behind the picker (v0.9.1).
     if (splitPicking) { await cancelSplitPick(); return; }
     if (!groupMenu.hidden) { hideGroupMenu(); return; }
+    if (!inboxMenu.hidden) { hideInboxMenu(); return; }
+    if (!dlMenu.hidden) { hideDlMenu(); return; }
     if (linkPopupOpen) { await closeLinkPopup(); return; }
     const open = allPanels.find(p => !p.hidden);
     if (open) {
@@ -6289,12 +6772,19 @@ window.addEventListener("keydown", async (e) => {
       await closePanels();
       return;
     }
+    // No modal: Escape is an outside press for the drawer
+    // (v0.19.0) — downloads over the pin fall back to the
+    // pinned notifications, a temporary drawer closes, and
+    // the pinned panel itself ignores Escape.
+    if (drawerState !== "closed" && drawerState !== "inboxPinned") {
+      drawerOutsidePress();
+      return;
+    }
   }
   if ((e.ctrlKey || e.metaKey) && /^[1-9]$/.test(e.key)) {
-    const s = services[Number(e.key) - 1];
-    // S17 (v0.17.2): a disabled service opens its context menu
-    // instead of doing nothing silently — the same behaviour
-    // the quick palette already has for it.
+    // Ctrl+1..9 follows the main rail (v0.19.0): parked
+    // disabled services are not on it, so they hold no number.
+    const s = railServices()[Number(e.key) - 1];
     if (s) switchOrOpenCtx(s);
   }
   // Ctrl+, opens Settings (v0.12.0) — same fallback role as
@@ -6346,7 +6836,7 @@ init();
 // welcome screen. Pure, so the logic test can cover it.
 function bootRestoreNote(last, isDisabled) {
   if (!last) return "Layanan terakhir sudah tidak ada — pilih layanan di sidebar.";
-  if (isDisabled) return "Layanan terakhir (" + last.name + ") nonaktif — pilih layanan di sidebar.";
+  if (isDisabled) return "Layanan terakhir (" + last.name + ") nonaktif dan parkir di tombol layanan nonaktif di bawah sidebar.";
   return "";
 }
 
@@ -6449,6 +6939,13 @@ async function init() {
   };
   if (appLocked) deferredRestore = restoreSession;
   else await restoreSession();
+  // A pinned notification panel reopens now (v0.19.0): config
+  // is loaded and the last session restored, so it never
+  // flashes over the welcome screen or steals focus. Behind
+  // the lock or the first-run picker it stays suspended and
+  // returns when they close.
+  drawerBootReady = true;
+  await applyInboxPinnedPref();
   scheduleAutoUpdateChecks();
   scheduleYtAdblockCheck();
 }

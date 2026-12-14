@@ -196,19 +196,19 @@ struct AppState {
     /// it so a resize or split change mid-panel cannot flash the
     /// services back over the panel.
     services_hidden: Mutex<bool>,
-    /// Whether a right-side drawer is open (v0.11.1 as
-    /// inbox_open; generalized in v0.14.0 when the downloads
-    /// drawer joined the notification drawer). In single mode
-    /// the layout shrinks the active service by the drawer's
-    /// width, so the drawer PUSHES the service instead of
-    /// covering it; in split mode the layout parks the
-    /// companion instead, so the drawer overlays the right pane
-    /// without touching the pane geometry. Set only through
-    /// set_drawer_open; the UI calls it on every drawer open /
-    /// close path (the shared panel machinery included) and
-    /// once with `false` at startup, so the flag cannot outlive
-    /// a drawer — a UI reload resets it. One flag for both
-    /// drawers: the panel machinery never shows two at once.
+    /// Whether the right-side drawer strip is occupied
+    /// (v0.11.1 as inbox_open; generalized in v0.14.0 when the
+    /// downloads drawer joined the notification drawer; the
+    /// pinned notification panel joined in v0.19.0). The layout
+    /// shrinks the active service by the drawer's width, so the
+    /// drawer PUSHES the service instead of covering it; in
+    /// split mode both panes share the width that remains, so
+    /// a pinned drawer never parks the companion. Set only
+    /// through set_drawer_open; the UI's drawer state machine
+    /// calls it whenever the strip is taken or freed, and once
+    /// with `false` at startup, so the flag cannot outlive a
+    /// drawer — a UI reload resets it. One flag for both
+    /// drawers: the UI never shows two at once.
     drawer_open: Mutex<bool>,
     /// True while a divider drag session is polling the cursor.
     split_dragging: std::sync::atomic::AtomicBool,
@@ -571,6 +571,20 @@ fn clamp_split_ratio(ratio: f64, content_w: f64) -> f64 {
     main / avail
 }
 
+/// Pane widths for split view when a right-side drawer may be
+/// occupying its strip (v0.19.0): the drawer width comes off
+/// the content width BEFORE the ratio is applied and clamped,
+/// so both panes shrink and the companion stays visible beside
+/// a pinned notification panel instead of being parked under
+/// it. Pure, so the geometry is unit-tested below; the UI
+/// mirrors it in splitMainW().
+fn split_pane_widths(content_w: f64, drawer_w: f64, ratio: f64) -> (f64, f64) {
+    let split_w = (content_w - drawer_w).max(0.0);
+    let avail = (split_w - DIVIDER_W).max(0.0);
+    let main_w = avail * clamp_split_ratio(ratio, split_w);
+    (main_w, (avail - main_w).max(0.0))
+}
+
 /// Width of a right-side drawer (v0.11.1 for the
 /// notification drawer; shared with the downloads drawer
 /// since v0.14.0): mirrors the CSS `min(380px, 100vw -
@@ -646,11 +660,12 @@ fn apply_window_layout(app: &tauri::AppHandle, window: &tauri::Window) {
 /// the UI's companion header strip (v0.9.1, COMPANION_STRIP_H);
 /// while the UI is re-picking a companion (companion_picking)
 /// the current one is parked like any inactive service.
-/// While a right-side drawer is open (v0.11.1, drawer_open)
-/// the single-mode active service shrinks by the drawer's
-/// width (the drawer pushes it), and in split mode the
-/// companion is parked like a re-pick, so the drawer overlays
-/// the right pane with the pane geometry untouched.
+/// While the right-side drawer strip is occupied (v0.11.1,
+/// drawer_open) the single-mode active service shrinks by the
+/// drawer's width (the drawer pushes it); in split mode the
+/// drawer width comes off the content width before the ratio
+/// is applied (v0.19.0), so both panes shrink and the
+/// companion stays visible beside a pinned drawer.
 /// Everything else is parked off-screen at full content size. While a UI panel or the link
 /// popup owns the screen (services_hidden / link_open) nothing
 /// is shown, but positions are still updated so the restore is
@@ -689,8 +704,12 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
         let _ = wv.set_position(ppos);
         let _ = wv.set_size(psize);
     }
-    let avail = csize.width - DIVIDER_W;
-    let main_w = avail * clamp_split_ratio(*state.split_ratio.lock().unwrap(), csize.width);
+    let drawer_w = if drawer { drawer_width(window) } else { 0.0 };
+    let (main_w, companion_w) = split_pane_widths(
+        csize.width,
+        if split { drawer_w } else { 0.0 },
+        *state.split_ratio.lock().unwrap(),
+    );
     for wv in app.webviews().values() {
         let label = wv.label();
         if !label.starts_with("service-") {
@@ -706,7 +725,7 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
                 // exactly the drawer's CSS width.
                 let _ = wv.set_position(cpos);
                 let _ = wv.set_size(LogicalSize::new(
-                    (csize.width - drawer_width(window)).max(0.0),
+                    (csize.width - drawer_w).max(0.0),
                     csize.height,
                 ));
             } else {
@@ -718,7 +737,7 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
             } else {
                 let _ = wv.show();
             }
-        } else if split && !picking && !drawer && Some(label) == companion.as_deref() && !crashed.contains(label) {
+        } else if split && !picking && Some(label) == companion.as_deref() && !crashed.contains(label) {
             // Below the UI's companion header strip (v0.9.1):
             // the strip owns the top COMPANION_STRIP_H px of
             // the right pane, so the webview starts lower and
@@ -729,7 +748,7 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
                 cpos.y + COMPANION_STRIP_H,
             ));
             let _ = wv.set_size(LogicalSize::new(
-                avail - main_w,
+                companion_w,
                 (csize.height - COMPANION_STRIP_H).max(100.0),
             ));
             if blocked {
@@ -3007,17 +3026,17 @@ fn set_services_visible(app: tauri::AppHandle, state: State<'_, AppState>, visib
     }
 }
 
-/// Open or close a right-side drawer (v0.11.1 as
+/// Take or free the right-side drawer strip (v0.11.1 as
 /// set_inbox_open for the notification drawer; generalized
-/// to set_drawer_open in v0.14.0 for the downloads drawer).
-/// Unlike the modal panels, a drawer does NOT hide the
-/// services: the flag is all the layout pass needs — in
-/// single mode it shrinks the active service by the drawer
-/// width (push), in split mode it parks the companion so
-/// the drawer overlays the right pane. The UI calls this on
-/// every drawer open / close path (the shared panel
-/// machinery routes through it) and once with `false` at
-/// startup, so the flag can never outlive a drawer.
+/// to set_drawer_open in v0.14.0 for the downloads drawer;
+/// the pinned notification panel shares the strip since
+/// v0.19.0). Unlike the modal panels, a drawer does NOT hide
+/// the services: the flag is all the layout pass needs — it
+/// shrinks the active service by the drawer width (push),
+/// and in split mode both panes share what remains. The UI's
+/// drawer state machine calls this whenever the strip is
+/// taken or freed, and once with `false` at startup, so the
+/// flag can never outlive a drawer.
 #[tauri::command]
 fn set_drawer_open(app: tauri::AppHandle, state: State<'_, AppState>, open: bool) {
     *state.drawer_open.lock().unwrap() = open;
@@ -3745,7 +3764,18 @@ fn split_drag_start(app: tauri::AppHandle, state: State<'_, AppState>) {
                 continue;
             }
             let size = logical_inner_size(&window);
-            let content_w = size.width - SIDEBAR_W;
+            // A drawer occupying the right strip (v0.19.0)
+            // comes off the split content width here exactly
+            // as in layout_services, or dragging beside a
+            // pinned panel would store a ratio measured
+            // against the full width and the panes would jump
+            // when the drawer closed.
+            let drawer_w = if *state.drawer_open.lock().unwrap() {
+                drawer_width(&window)
+            } else {
+                0.0
+            };
+            let content_w = size.width - SIDEBAR_W - drawer_w;
             if content_w <= DIVIDER_W + 2.0 {
                 continue;
             }
@@ -5097,7 +5127,10 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{crash_action, parse_unread, unresponsive_should_mark, valid_id, valid_url, CrashAction};
+    use super::{
+        clamp_split_ratio, crash_action, parse_unread, split_pane_widths,
+        unresponsive_should_mark, valid_id, valid_url, CrashAction,
+    };
 
     #[test]
     fn unread_from_titles() {
@@ -5146,6 +5179,24 @@ mod tests {
         assert!(!unresponsive_should_mark(1));
         assert!(unresponsive_should_mark(2));
         assert!(unresponsive_should_mark(5));
+    }
+
+    #[test]
+    fn split_panes_share_width_left_by_drawer() {
+        // Split gate minimum: 1600px window, 1524px content,
+        // 380px drawer. Both panes keep the 400px minimum
+        // against the reduced width, and the parts sum back
+        // to the content width.
+        assert_eq!(split_pane_widths(1524.0, 380.0, 0.5), (569.0, 569.0));
+        assert_eq!(split_pane_widths(1524.0, 380.0, 0.95), (738.0, 400.0));
+        assert_eq!(split_pane_widths(1524.0, 380.0, 0.05), (400.0, 738.0));
+        // No drawer: geometry is exactly what it was before.
+        assert_eq!(split_pane_widths(1524.0, 0.0, 0.5), (759.0, 759.0));
+        // Too narrow for two minimum panes: halve, never
+        // negative; a drawer wider than the content: zeros.
+        assert_eq!(split_pane_widths(606.0, 0.0, 0.9), (300.0, 300.0));
+        assert_eq!(split_pane_widths(300.0, 380.0, 0.5), (0.0, 0.0));
+        assert_eq!(clamp_split_ratio(0.5, 6.0), 0.5);
     }
 
     #[test]
