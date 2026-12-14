@@ -2931,6 +2931,12 @@ fn evict_down_to(app: &tauri::AppHandle, state: &AppState, target: usize) {
                 // service, so this is belt-and-braces today —
                 // but a stale op must never outlive its webview.
                 clear_download_state(app, state, &v, id_from_label(&v));
+                // And its crash/nav watcher state (v0.18.3):
+                // eviction duplicates destroy_webview's cleanup
+                // instead of calling it, so the clear lives here
+                // too — a crashed victim must not keep its rail
+                // marker or recovery panel after eviction.
+                clear_crash_state(app, state, id_from_label(&v));
                 state.alive_mru.lock().unwrap().retain(|l| l != &v);
                 // (T7) The victim can be the active service or
                 // the split companion: MRU order does not always
