@@ -6463,7 +6463,11 @@ mod tests {
         // Download replacing the navigation: candidate at
         // 700ms with no ContentLoading closes as Done.
         let mut st = LoadState::initial(1, "https://example.com/file.zip", 0);
-        assert!(load_transition(
+        // The initial navigation finally observed: its id is
+        // adopted into the pre-add_child state without
+        // restarting the clock, and nothing visible changed,
+        // so there is nothing new to report to the UI.
+        assert!(!load_transition(
             &mut st,
             &LoadEvent::Starting {
                 navigation_id: 9,
@@ -6472,6 +6476,9 @@ mod tests {
             },
             0
         ));
+        assert_eq!(st.phase, LoadPhase::Starting);
+        assert_eq!(st.navigation_id, Some(9));
+        assert_eq!(st.started_ms, 0);
         assert!(load_transition(
             &mut st,
             &LoadEvent::Download {
