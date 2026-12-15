@@ -155,11 +155,18 @@
           ? ", balasan tidak ditemukan, tidak yakin"
           : (d.done ? ", balasan ditandai selesai" : ", balasan belum ditandai selesai")) +
         ", keyakinan " + (d.confidence || "tidak diketahui") +
-        ", penanda " + (d.selector || "tidak ada");
+        ", penanda " + (d.selector || "tidak ada") +
+        (d.suspectTruncated ? ", DUGAAN TERPOTONG: " + (d.suspectReason || "") : "");
       $("extract-text").value = d.text || "";
-      addLog(d.found ? "info" : "gagal",
+      addLog(!d.found || d.suspectTruncated ? "gagal" : "info",
         p.panel + " balasan ditarik",
-        d.found ? d.text.length + " karakter, selesai: " + (d.done ? "ya" : "belum")
+        d.found ? d.text.length + " karakter, keyakinan " +
+                  (d.confidence || "tidak diketahui") +
+                  ", selesai: " + (d.done ? "ya" : "belum") +
+                  (d.suspectTruncated
+                    ? ", DUGAAN TERPOTONG: " + (d.suspectReason || "") +
+                      ". Ekspor diagnostik dan kirim ke Vega."
+                    : "")
                 : "tidak ada blok pesan yang dikenali");
     } else if (p.kind === "send-result") {
       addLog(d.ok ? "info" : "gagal", p.panel + " kirim: " + d.stage,
@@ -220,7 +227,7 @@
         (state[p].status === "siap" || state[p].status === "selesai");
     });
   }
-  async function waitDone(panel, timeoutMs, label) {
+  async function waitDone(panel, timeoutMs, label, textBeforeSend) {
     var started = Date.now();
     var lastText = "";
     var stable = 0;
@@ -238,7 +245,18 @@
         if (ex && ex.found && ex.text) {
           if (ex.text === lastText) {
             stable++;
-            if (stable >= 2) return ex;
+            if (stable >= 2) {
+              if (ex.suspectTruncated) {
+                throw new Error(label + " hasil " + panel +
+                  " diduga terpotong (" + (ex.suspectReason || ex.confidence) +
+                  "), " + ex.text.length + " karakter. Berhenti, ekspor diagnostik.");
+              }
+              if (textBeforeSend && ex.text === textBeforeSend) {
+                throw new Error(label + " hasil " + panel +
+                  " sama persis dengan tarikan sebelum kirim, diduga basi atau terpotong. Berhenti, ekspor diagnostik.");
+              }
+              return ex;
+            }
           } else {
             lastText = ex.text;
             stable = 0;
@@ -253,6 +271,8 @@
     throw new Error(label + " melewati batas waktu");
   }
   async function sendAndWait(panel, text, timeoutMs, label) {
+    var before = state[panel].lastExtract;
+    var textBeforeSend = before && before.text ? before.text : "";
     await sendTo(panel, text, false);
     var started = Date.now();
     while (!state[panel].sendVerified && Date.now() - started < 20000) {
@@ -262,7 +282,7 @@
     if (!state[panel].sendVerified || !state[panel].sendVerified.ok) {
       throw new Error(label + " pesan tidak terbukti terkirim, berhenti tanpa kirim ulang");
     }
-    return waitDone(panel, timeoutMs, label);
+    return waitDone(panel, timeoutMs, label, textBeforeSend);
   }
 
   $("btn-stop").addEventListener("click", function () {
@@ -324,7 +344,7 @@
         "Tugas asal dari Agung:\n" + task;
       var memberReply = await sendAndWait("kru-2", memberPrompt, timeoutMs, "Langkah member.");
       $("relay-result").value = "Hasil kru-2:\n\n" + memberReply.text;
-      addLog("lolos", "hasil member tertarik", memberReply.text.length + " karakter");
+      addLog("lolos", "hasil member tertarik", memberReply.text.length + " karakter, keyakinan " + (memberReply.confidence || "tidak diketahui"));
       if ($("relay-summary").checked && !relay.stop) {
         $("relay-state").textContent = "Koordinator kru-1 merangkum hasil member.";
         var summaryPrompt =
@@ -332,7 +352,7 @@
           "Tanda selesai: " + member.selesai + "\n\nHasil kru-2:\n" + memberReply.text;
         var summary = await sendAndWait("kru-1", summaryPrompt, timeoutMs, "Langkah rangkuman.");
         $("relay-result").value += "\n\nRangkuman koordinator:\n\n" + summary.text;
-        addLog("lolos", "rangkuman koordinator tertarik", summary.text.length + " karakter");
+        addLog("lolos", "rangkuman koordinator tertarik", summary.text.length + " karakter, keyakinan " + (summary.confidence || "tidak diketahui"));
       }
       $("relay-state").textContent = "Estafet selesai. Periksa rencana, hasil, dan catatan sebelum menilai lolos.";
       addLog("lolos", "estafet satu langkah selesai", "");

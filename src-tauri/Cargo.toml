@@ -1,6 +1,6 @@
 [package]
 name = "kru-uji"
-version = "0.1.1"
+version = "0.1.2"
 description = "Kru Uji Dev - alat uji orkestrasi kru Muse (spike)"
 authors = ["Agung Indra Oktoverianto"]
 edition = "2021"

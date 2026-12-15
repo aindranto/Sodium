@@ -2,6 +2,20 @@
 
 Alat uji, bukan aplikasi final. Login sendiri di tiap panel.
 
+## Perbaikan 0.1.2, sesudah uji kedua 15 Desember 2026 malam
+
+Uji 0.1.1 membuktikan kirim ke kru-1 dan kru-2 lolos berulang dan estafet satu langkah selesai ujung ke ujung. Tetapi hasil member yang tertarik hanya 147 karakter, sepotong paragraf pembuka, padahal tugasnya meminta naskah lengkap. Koordinator sendiri menilai tanda selesai belum terpenuhi karena hasil yang diterimanya tidak lengkap. Penyebabnya: penarik cadangan memilih satu blok teks, bukan wadah pesan utuh.
+
+Di 0.1.2 penarik balasan berjangkar pada tombol copy response terakhir, yang hanya ada pada pesan asisten, lalu naik ke wadah tertinggi yang masih memuat tepat satu pesan. Berhenti sebelum wadah yang ikut memuat pesan sebelumnya, kolom ketik, atau panel samping. Hasil tarikan kini menyebut keyakinan dan panjangnya, dan bila diduga terpotong atau sama persis dengan tarikan sebelum kirim, estafet berhenti dan melapor, bukan diam-diam menganggapnya utuh. Status selesai kini dibedakan dari siap: chat yang sudah ada penanda pesannya dan tidak ada penanda bekerja tampil selesai, chat kosong tampil siap.
+
+Langkah uji ulang 0.1.2:
+
+1. Pasang Kru Uji Dev 0.1.2 di atas yang lama, tanpa mencopot. Identifier dan folder data sama, login kedua panel harus tetap. Bila diminta login lagi, berhenti dan catat.
+2. Panel samping tertutup, termasuk panel daftar tugas.
+3. Ulangi estafet dengan tugas contoh yang sama seperti uji kedua. Periksa hasil member di catatan dan di kotak hasil: apakah kini naskah utuh, bandingkan dengan tampilan panel kru-2. Catat keyakinan dan panjang karakter yang tertulis di log.
+4. Periksa status sesudah selesai: harus tampil selesai, bukan siap.
+5. Ekspor catatan. Bila hasil masih terpotong atau log menyebut dugaan terpotong, klik Diagnostik di panel itu, ekspor lagi, dan kirim kedua berkasnya ke Vega supaya penanda asli ditentukan dari data struktur DOM.
+
 ## Perbaikan 0.1.1, sesudah uji pertama 15 Desember 2026 malam
 
 Pada uji pertama, pesan "test" ke kru-2 masuk kolom ketik tetapi tidak terkirim. Yang terbuka malah panel tugas "Kirim ulang 60 order format baru", karena aplikasi salah memilih tombol: kata kirim pada kartu tugas itu dikira tombol kirim, padahal tombol kirim asli adalah ikon panah atas biru di kanan kolom ketik.
