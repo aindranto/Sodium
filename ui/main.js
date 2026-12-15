@@ -151,7 +151,10 @@
         p.panel + ", peran terbaca " + (d.role || "tidak diketahui") +
         ", jumlah pesan terbaca " + d.messageCount +
         ", status " + (STATUS_LABEL[d.status] || d.status) +
-        (d.done ? ", balasan ditandai selesai" : ", balasan belum ditandai selesai") +
+        (!d.found
+          ? ", balasan tidak ditemukan, tidak yakin"
+          : (d.done ? ", balasan ditandai selesai" : ", balasan belum ditandai selesai")) +
+        ", keyakinan " + (d.confidence || "tidak diketahui") +
         ", penanda " + (d.selector || "tidak ada");
       $("extract-text").value = d.text || "";
       addLog(d.found ? "info" : "gagal",
@@ -176,7 +179,8 @@
       addLog("info", p.panel + " diagnostik penanda",
         "status " + d.status + ". Penanda: " + JSON.stringify(d.markers) +
         " Label tombol: " + (d.buttonLabels || []).join(" | ") +
-        " Kandidat tombol kirim: " + JSON.stringify(d.sendCandidates || null));
+        " Kandidat tombol kirim: " + JSON.stringify(d.sendCandidates || null) +
+        " Struktur DOM: " + JSON.stringify(d.domStructure || null));
     }
   });
 

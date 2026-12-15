@@ -234,11 +234,41 @@
     }
     return s;
   }
+  function fallbackBlock(composer) {
+    // Conservative fallback when no message marker matches, which
+    // is what Agung's first test found on the real muse.ai DOM:
+    // zero blocks for every selector tried. A candidate must sit
+    // in the chat column above the composer, aligned with it, so
+    // side panels and task lists are excluded by geometry. When
+    // in doubt this returns null: empty and unsure beats pulling
+    // the wrong panel. Confidence is always reported as low.
+    if (!composer) return null;
+    var cr = rectOf(composer);
+    var els = document.querySelectorAll("div, section, article, li, p, pre");
+    var best = null;
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i];
+      if (!visible(el) || el.contains(composer) || composer.contains(el)) continue;
+      if (el.closest && el.closest("aside, nav, header, footer")) continue;
+      var r = rectOf(el);
+      if (r.bottom > cr.top + 10) continue;
+      if (r.left < cr.left - 40 || r.left > cr.left + 120) continue;
+      if (r.width < 200 || r.width > cr.width + 240) continue;
+      var t = textOf(el);
+      if (t.length < 20 || t.length > 30000) continue;
+      if (!best || r.bottom > best.r.bottom + 8 ||
+          (Math.abs(r.bottom - best.r.bottom) <= 8 && t.length < best.t.length)) {
+        best = { el: el, r: r, t: t };
+      }
+    }
+    return best;
+  }
   function extractLast() {
     var msgs = messageBlocks();
     var blocks = msgs.blocks;
     var chosen = null;
     var role = "";
+    var confidence = "tidak-ditemukan";
     for (var i = blocks.length - 1; i >= 0; i--) {
       var r = (blocks[i].getAttribute("data-message-author-role") || "").toLowerCase();
       if (r === "assistant") { chosen = blocks[i]; role = r; break; }
@@ -247,6 +277,17 @@
       chosen = blocks[blocks.length - 1];
       role = (chosen.getAttribute("data-message-author-role") || "tidak-diketahui").toLowerCase();
     }
+    var text = chosen ? textOf(chosen).slice(0, 30000) : "";
+    if (chosen) confidence = "penanda";
+    if (!chosen) {
+      var fb = fallbackBlock(findComposer());
+      if (fb) {
+        chosen = fb.el;
+        role = "tidak-diketahui";
+        text = fb.t.slice(0, 30000);
+        confidence = "cadangan-rendah";
+      }
+    }
     var s = scan();
     return {
       found: !!chosen,
@@ -254,8 +295,11 @@
       selector: msgs.selector,
       messageCount: blocks.length,
       status: s.status,
-      done: s.status === "selesai" || s.status === "siap",
-      text: chosen ? textOf(chosen).slice(0, 30000) : ""
+      confidence: confidence,
+      // Never claim done when nothing was found. Agung's test
+      // showed zero messages labelled done, which is wrong.
+      done: !!chosen && (s.status === "selesai" || s.status === "siap"),
+      text: text
     };
   }
   function setComposerText(composer, text) {
@@ -443,6 +487,71 @@
     }
     report("new-chat", { ok: false, via: "tombol-tidak-ditemukan" });
   }
+  function domStructure() {
+    // Structure-only snapshot Agung can safely share: attribute
+    // names, role values, frequent class tokens, and a shallow
+    // skeleton of the main scroll container with text lengths.
+    // No text content is included anywhere.
+    var dataAttrs = {}, roles = {}, classes = {};
+    var all = document.querySelectorAll("*");
+    var limit = Math.min(all.length, 6000);
+    for (var i = 0; i < limit; i++) {
+      var el = all[i];
+      for (var j = 0; j < el.attributes.length; j++) {
+        var name = el.attributes[j].name;
+        if (name.indexOf("data-") === 0) dataAttrs[name] = (dataAttrs[name] || 0) + 1;
+      }
+      var role = el.getAttribute && el.getAttribute("role");
+      if (role) roles[role] = (roles[role] || 0) + 1;
+      if (typeof el.className === "string" && el.className) {
+        var toks = el.className.split(/\s+/);
+        for (var k = 0; k < toks.length; k++) {
+          var tok = toks[k];
+          if (tok && tok.length <= 60) classes[tok] = (classes[tok] || 0) + 1;
+        }
+      }
+    }
+    function topCounts(obj, n) {
+      return Object.keys(obj).map(function (key) { return [key, obj[key]]; })
+        .sort(function (a, b) { return b[1] - a[1]; }).slice(0, n)
+        .map(function (pair) { return pair[0] + " x" + pair[1]; });
+    }
+    var scroller = null, bestArea = 0;
+    for (var m = 0; m < limit; m++) {
+      var cand = all[m];
+      if (cand.scrollHeight > cand.clientHeight + 100 && cand.clientHeight > 200) {
+        var area = cand.clientWidth * cand.clientHeight;
+        if (area > bestArea) { bestArea = area; scroller = cand; }
+      }
+    }
+    function skeleton(el, depth) {
+      if (!el || depth > 3) return null;
+      var node = {
+        tag: el.tagName.toLowerCase(),
+        cls: typeof el.className === "string" ? el.className.slice(0, 120) : "",
+        role: el.getAttribute ? (el.getAttribute("role") || "") : "",
+        children: el.children.length,
+        textLength: textOf(el).length,
+        width: Math.round(rectOf(el).width),
+        height: Math.round(rectOf(el).height)
+      };
+      if (depth < 3) {
+        node.kids = [];
+        for (var c = 0; c < Math.min(el.children.length, 30); c++) {
+          node.kids.push(skeleton(el.children[c], depth + 1));
+        }
+      }
+      return node;
+    }
+    return {
+      elementCount: all.length,
+      scanned: limit,
+      dataAttributes: topCounts(dataAttrs, 60),
+      roles: topCounts(roles, 40),
+      classTokens: topCounts(classes, 60),
+      scroller: scroller ? skeleton(scroller, 0) : null
+    };
+  }
   function diagnostics() {
     var s = scan();
     var labels = buttons().map(labelOf)
@@ -452,7 +561,8 @@
     report("diagnostics", {
       status: s.status, reason: s.reason, markers: s.markers,
       buttonLabels: labels,
-      sendCandidates: composer ? candidateDiagnostics(composer) : null
+      sendCandidates: composer ? candidateDiagnostics(composer) : null,
+      domStructure: domStructure()
     });
   }
 

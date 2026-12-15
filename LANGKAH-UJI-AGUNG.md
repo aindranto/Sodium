@@ -18,6 +18,18 @@ Langkah sebelum uji ulang:
 4. Ulangi butir 2 saja dulu: kirim pesan uji ke kru-2, lalu ke kru-1. Perhatikan apakah pesan benar-benar terkirim dan catatan menyebut pesan terbukti muncul.
 5. Bila catatan menyebut tombol-kirim-tidak-yakin, klik Diagnostik pada panel itu, ekspor catatan, dan kirim berkasnya ke Vega. Jangan menekan kirim manual dulu sebelum catatannya tersimpan, supaya keadaan kolomnya tidak berubah.
 
+Temuan uji berikutnya: Tarik balasan terakhir kosong di kru-1 maupun kru-2. Jumlah pesan terbaca 0 dan penanda tidak ada, jadi penanda pesan yang ditebak aplikasi tidak cocok dengan halaman Muse asli. Tampilan yang menyebut balasan selesai padahal tidak ada yang ditemukan juga salah, dan sudah diperbaiki di 0.1.1: keadaan itu sekarang tampil sebagai tidak ditemukan, tidak yakin. Diagnostik di 0.1.1 ditambah struktur DOM tanpa isi teks, supaya penanda pesan bisa ditentukan dari ekspor Agung, bukan tebakan.
+
+Temuan ketiga: estafet dicoba dengan tugas contoh "buat plan dracin baru". Perintah koordinator berhasil terkirim ke kru-1 oleh aplikasi saat panel samping tertutup, dan koordinator membalas JSON valid persis bentuk yang diminta, peran dan tugas member jelas. Estafet macet sesudah itu karena penarik balasan tidak menemukan blok pesan, jadi kotak rencana tetap kosong. Satu sampel JSON yang valid belum membuktikan koordinator selalu patuh format. Status siap saat chat sudah berisi pesan juga masih salah, dan baru bisa dibedakan dengan benar sesudah penanda pesan ketemu.
+
+Urutan uji ulang sesudah memasang 0.1.1:
+
+1. Panel samping tertutup, termasuk panel daftar tugas "Today".
+2. Butir 2, kirim pesan uji ke kru-2 lalu kru-1.
+3. Klik Diagnostik di kedua panel, ekspor catatan, kirim berkasnya ke Vega. Ini sebelum menilai butir 3, karena penanda pesan ditentukan dari berkas itu.
+4. Butir 3, tarik balasan terakhir di kedua panel. Catat keyakinan yang tampil: penanda, cadangan-rendah, atau tidak ditemukan.
+5. Baru estafet diulang, tugas contoh yang sama boleh dipakai lagi.
+
 ## Persiapan
 
 1. Pasang atau jalankan exe Kru Uji Dev.
