@@ -1,6 +1,6 @@
 {
   "name": "kru-uji-dev",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Kru Uji Dev - alat uji orkestrasi kru Muse (spike)",
   "scripts": {

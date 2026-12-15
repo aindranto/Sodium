@@ -73,6 +73,78 @@
     }
     return false;
   }
+  // PURE-SEND-PICK-BEGIN
+  // Pure candidate scoring for the composer send button. No DOM
+  // access here: the caller passes plain descriptors so this logic
+  // is unit-tested outside the page (tests/sendpick.test.cjs).
+  // Lesson from Agung's first test (15 Dec 2026): scanning every
+  // button on the page matched the word "kirim" inside a task
+  // card titled "Kirim ulang 60 order..." and clicked the card,
+  // while the real send button is an icon with no text at the
+  // right edge of the composer. So: candidates must live in the
+  // composer scope or right beside it, long button text is
+  // rejected outright, and send/kirim words count only from
+  // aria-label/title, never from long inner text.
+  var PICK_APPROVE = ["approve", "allow", "setujui", "izinkan", "accept"];
+  function pickHasWord(label, words) {
+    for (var i = 0; i < words.length; i++) {
+      if (label.indexOf(words[i]) !== -1) return true;
+    }
+    return false;
+  }
+  function pickSendCandidate(candidates, cr) {
+    var verdicts = [];
+    var tier1 = [], tier2 = [], tier3 = [];
+    for (var i = 0; i < candidates.length; i++) {
+      var c = candidates[i];
+      var r = c.rect;
+      var aria = (c.ariaLabel || "").trim().toLowerCase();
+      var title = (c.title || "").trim().toLowerCase();
+      var text = (c.text || "").trim();
+      var centerY = r.top + r.height / 2;
+      var vertNear = centerY >= cr.top - 10 && centerY <= cr.bottom + 10;
+      var rightSide = r.left >= cr.left + cr.width * 0.4 &&
+        r.right >= cr.right - 160 && r.right <= cr.right + 120;
+      var geoNear = vertNear && rightSide;
+      var why = "";
+      if (c.disabled) why = "nonaktif";
+      else if (pickHasWord(aria + " " + title, PICK_APPROVE) ||
+               (text.length <= 30 && pickHasWord(text.toLowerCase(), PICK_APPROVE)))
+        why = "tombol persetujuan, tidak pernah diklik";
+      else if (text.length > 24) why = "teks tombol panjang, bukan tombol kirim";
+      else if (!c.inScope && !geoNear) why = "di luar lingkungan kolom ketik";
+      else if (!vertNear) why = "tidak sejajar vertikal dengan kolom ketik";
+      else if (!rightSide) why = "bukan di sisi kanan kolom ketik";
+      if (why) { verdicts.push({ index: c.index, verdict: "tolak: " + why }); continue; }
+      var named = aria || title;
+      var sendNamed = named.length <= 24 &&
+        (named === "send" || named === "kirim" ||
+         named.indexOf("send ") === 0 || named.indexOf("kirim ") === 0);
+      if (sendNamed) { tier1.push(c); verdicts.push({ index: c.index, verdict: "kandidat label kirim" }); }
+      else if (c.type === "submit") { tier2.push(c); verdicts.push({ index: c.index, verdict: "kandidat submit" }); }
+      else if (text.length <= 2 && r.width >= 20 && r.width <= 72 &&
+               r.height >= 20 && r.height <= 72) {
+        tier3.push(c); verdicts.push({ index: c.index, verdict: "kandidat ikon tepi kanan" });
+      } else verdicts.push({ index: c.index, verdict: "tolak: bukan ikon dan tanpa label kirim" });
+    }
+    function rightmost(list) {
+      var best = null;
+      for (var j = 0; j < list.length; j++) {
+        if (!best || list[j].rect.right > best.rect.right + 4) best = list[j];
+        else if (Math.abs(list[j].rect.right - best.rect.right) <= 4) {
+          var dyNew = Math.abs((list[j].rect.top + list[j].rect.height / 2) - (cr.top + cr.height / 2));
+          var dyBest = Math.abs((best.rect.top + best.rect.height / 2) - (cr.top + cr.height / 2));
+          if (dyNew < dyBest - 4) best = list[j];
+        }
+      }
+      return best;
+    }
+    var chosen = rightmost(tier1) || rightmost(tier2) || rightmost(tier3);
+    if (!chosen) return { index: -1, tier: 0, reason: "tidak ada kandidat meyakinkan di sekitar kolom ketik", verdicts: verdicts };
+    var tier = tier1.indexOf(chosen) !== -1 ? 1 : (tier2.indexOf(chosen) !== -1 ? 2 : 3);
+    return { index: chosen.index, tier: tier, reason: "kandidat tingkat " + tier, verdicts: verdicts };
+  }
+  // PURE-SEND-PICK-END
   function bodyTextSample() {
     // Bounded sample for keyword markers only. Never reported raw.
     var t = document.body ? document.body.innerText || "" : "";
@@ -108,7 +180,7 @@
         : false,
       buttonCount: btns.length,
       hasStopButton: labels.some(function (l) { return hasWord(l, STOP_WORDS); }),
-      hasSendButton: labels.some(function (l) { return hasWord(l, SEND_WORDS); }),
+      hasSendButton: composer ? pickSendCandidate(sendCandidates(composer).list, rectOf(composer)).index !== -1 : false,
       hasApproveButton: labels.some(function (l) { return hasWord(l, APPROVE_WORDS); }),
       hasPasswordInput: !!document.querySelector("input[type='password']"),
       ariaBusy: !!document.querySelector("[aria-busy='true']"),
@@ -203,23 +275,88 @@
     composer.dispatchEvent(new InputEvent("input", { bubbles: true, data: text }));
     return ok && textOf(composer).indexOf(text.slice(0, 40)) !== -1;
   }
+  function rectOf(el) {
+    var r = el.getBoundingClientRect();
+    return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
+  }
+  function composerScope(composer) {
+    // Nearest ancestor that still hugs the composer. Climbing stops
+    // as soon as an ancestor grows far beyond the composer, so a
+    // page-wide form or layout wrapper never becomes the scope.
+    var cr = rectOf(composer);
+    var scope = composer.parentElement;
+    var el = composer.parentElement;
+    for (var i = 0; i < 8 && el; i++) {
+      var r = rectOf(el);
+      if (r.height > cr.height + 140 || r.width > cr.width + 320) break;
+      scope = el;
+      el = el.parentElement;
+    }
+    return scope;
+  }
+  function sendCandidates(composer) {
+    var scope = composerScope(composer);
+    var cr = rectOf(composer);
+    var list = [];
+    var els = [];
+    var all = buttons();
+    for (var i = 0; i < all.length; i++) {
+      var el = all[i];
+      if (el === composer) continue;
+      var r = rectOf(el);
+      var inScope = !!(scope && scope.contains(el));
+      var nearBox = r.right >= cr.left - 40 && r.left <= cr.right + 200 &&
+        r.bottom >= cr.top - 80 && r.top <= cr.bottom + 80;
+      if (!inScope && !nearBox) continue;
+      els.push(el);
+      list.push({
+        index: list.length,
+        ariaLabel: el.getAttribute("aria-label") || "",
+        title: el.getAttribute("title") || "",
+        text: textOf(el).slice(0, 200),
+        disabled: !!el.disabled || el.getAttribute("aria-disabled") === "true",
+        type: (el.getAttribute("type") || "").toLowerCase(),
+        inScope: inScope,
+        rect: r
+      });
+    }
+    return { list: list, els: els, scopeTag: scope ? scope.tagName.toLowerCase() : "" };
+  }
+  function candidateDiagnostics(composer) {
+    var built = sendCandidates(composer);
+    var cr = rectOf(composer);
+    var picked = pickSendCandidate(built.list, cr);
+    var verdictByIndex = {};
+    picked.verdicts.forEach(function (v) { verdictByIndex[v.index] = v.verdict; });
+    return {
+      scopeTag: built.scopeTag,
+      composerRect: { width: Math.round(cr.width), height: Math.round(cr.height) },
+      pickedIndex: picked.index,
+      pickedTier: picked.tier,
+      candidates: built.list.map(function (c) {
+        return {
+          index: c.index,
+          ariaLabel: c.ariaLabel.slice(0, 60),
+          title: c.title.slice(0, 60),
+          text: c.text.slice(0, 40),
+          textLength: c.text.length,
+          disabled: c.disabled,
+          type: c.type,
+          inScope: c.inScope,
+          width: Math.round(c.rect.width),
+          height: Math.round(c.rect.height),
+          dxFromComposerRight: Math.round(c.rect.right - cr.right),
+          dyFromComposerCenter: Math.round((c.rect.top + c.rect.height / 2) - (cr.top + cr.height / 2)),
+          verdict: verdictByIndex[c.index] || ""
+        };
+      })
+    };
+  }
   function findSendButton(composer) {
-    var btns = buttons();
-    var i, label;
-    for (i = 0; i < btns.length; i++) {
-      label = labelOf(btns[i]);
-      if (hasWord(label, APPROVE_WORDS)) continue;
-      if (hasWord(label, SEND_WORDS) && !btns[i].disabled) return btns[i];
-    }
-    // Fallback: an enabled submit button near the composer.
-    var form = composer.closest ? composer.closest("form") : null;
-    if (form) {
-      var subs = form.querySelectorAll("button[type='submit'], input[type='submit']");
-      for (i = 0; i < subs.length; i++) {
-        if (visible(subs[i]) && !subs[i].disabled) return subs[i];
-      }
-    }
-    return null;
+    var built = sendCandidates(composer);
+    var picked = pickSendCandidate(built.list, rectOf(composer));
+    if (picked.index === -1) return { button: null, picked: picked, built: built };
+    return { button: built.els[picked.index], picked: picked, built: built };
   }
   function sendMessage(cmd) {
     var text = String(cmd.text || "");
@@ -249,18 +386,22 @@
       report("send-result", { ok: true, stage: "draft-terisi", path: location.pathname });
       return;
     }
-    var btn = findSendButton(composer);
-    if (!btn) {
-      // Last resort many chat UIs accept: Enter in the composer.
-      composer.dispatchEvent(new KeyboardEvent("keydown", {
-        key: "Enter", code: "Enter", bubbles: true, cancelable: true
-      }));
-      report("send-result", { ok: false, stage: "tombol-kirim-tidak-ditemukan-enter-dicoba" });
-      verifySent(text);
+    var found = findSendButton(composer);
+    if (!found.button) {
+      // Never click anything else and never try Enter blindly.
+      // The draft stays in the composer; Agung decides.
+      report("send-result", {
+        ok: false, stage: "tombol-kirim-tidak-yakin",
+        reason: found.picked.reason,
+        sendCandidates: candidateDiagnostics(composer)
+      });
       return;
     }
-    btn.click();
-    report("send-result", { ok: true, stage: "tombol-kirim-diklik", path: location.pathname });
+    found.button.click();
+    report("send-result", {
+      ok: true, stage: "tombol-kirim-diklik", path: location.pathname,
+      pickedTier: found.picked.tier
+    });
     verifySent(text);
   }
   function verifySent(text) {
@@ -292,8 +433,8 @@
     var btns = buttons();
     for (var i = 0; i < btns.length; i++) {
       var label = labelOf(btns[i]);
-      if (label.indexOf("new chat") !== -1 || label.indexOf("chat baru") !== -1 ||
-          label.indexOf("percakapan baru") !== -1) {
+      if (label.length <= 40 && (label.indexOf("new chat") !== -1 || label.indexOf("chat baru") !== -1 ||
+          label.indexOf("percakapan baru") !== -1)) {
         btns[i].click();
         report("new-chat", { ok: true, via: "tombol" });
         setTimeout(function () { reportScan(true); }, 800);
@@ -307,9 +448,11 @@
     var labels = buttons().map(labelOf)
       .filter(function (l) { return l && l.length <= 60; })
       .slice(0, 60);
+    var composer = findComposer();
     report("diagnostics", {
       status: s.status, reason: s.reason, markers: s.markers,
-      buttonLabels: labels
+      buttonLabels: labels,
+      sendCandidates: composer ? candidateDiagnostics(composer) : null
     });
   }
 

@@ -1,0 +1,69 @@
+# Langkah Uji Kru Uji Dev untuk Agung
+
+Alat uji, bukan aplikasi final. Login sendiri di tiap panel.
+
+## Perbaikan 0.1.1, sesudah uji pertama 15 Desember 2026 malam
+
+Pada uji pertama, pesan "test" ke kru-2 masuk kolom ketik tetapi tidak terkirim. Yang terbuka malah panel tugas "Kirim ulang 60 order format baru", karena aplikasi salah memilih tombol: kata kirim pada kartu tugas itu dikira tombol kirim, padahal tombol kirim asli adalah ikon panah atas biru di kanan kolom ketik.
+
+Di 0.1.1 pemilihan tombol kirim dibatasi hanya di lingkungan kolom ketik. Kartu dan baris daftar berteks panjang ditolak, dan bila tidak ada kandidat yang meyakinkan aplikasi tidak mengklik apa pun dan melapor tombol-kirim-tidak-yakin beserta diagnostik kandidat di sekitar kolom.
+
+Langkah sebelum uji ulang:
+
+1. Tutup panel tugas yang terlanjur terbuka di kru-2, lewat tombol silang di kanan atas panel itu.
+2. Draft "test" di kolom ketik kru-2 boleh dihapus, boleh dibiarkan. Bila dibiarkan, isi pesan uji berikutnya akan menggantikannya.
+3. Pasang Kru Uji Dev 0.1.1 di atas yang lama, tanpa mencopot yang lama. Identifier dan folder datanya sama, jadi profil dan login kedua panel harus tetap ada. Bila sesudah memasang panel meminta login lagi, berhenti dan catat, jangan login ulang dulu.
+4. Ulangi butir 2 saja dulu: kirim pesan uji ke kru-2, lalu ke kru-1. Perhatikan apakah pesan benar-benar terkirim dan catatan menyebut pesan terbukti muncul.
+5. Bila catatan menyebut tombol-kirim-tidak-yakin, klik Diagnostik pada panel itu, ekspor catatan, dan kirim berkasnya ke Vega. Jangan menekan kirim manual dulu sebelum catatannya tersimpan, supaya keadaan kolomnya tidak berubah.
+
+## Persiapan
+
+1. Pasang atau jalankan exe Kru Uji Dev.
+2. Klik Mulai panel pada kru-1 dan kru-2. Proxy kosongkan dulu.
+3. Login akun pertama di panel kiri, akun kedua di panel kanan.
+4. Tunggu status kedua panel menjadi siap atau selesai. Bila status tidak yakin, klik Diagnostik pada panel itu dan simpan catatannya lewat Ekspor catatan.
+
+## Butir 1, status
+
+1. Amati status sebelum login, sesudah login, saat balasan berjalan, dan sesudah selesai.
+2. Ulangi dengan pesan pendek dan pesan yang balasannya panjang.
+3. Bila kartu approval muncul, pastikan status berubah menjadi butuh approval dan estafet berhenti. Tangani sendiri di panel.
+4. Catat lolos atau gagal di bagian Catatan hasil uji.
+
+## Butir 2, kirim pesan
+
+1. Pilih panel tujuan, tulis pesan uji aman, klik Kirim lewat aplikasi.
+2. Pastikan pesan muncul di akun dan chat yang benar, dan catatan menyebut pesan terbukti muncul.
+3. Ulangi bergantian ke panel lain.
+4. Catat hasilnya.
+
+## Butir 3, tarik balasan
+
+1. Sesudah balasan selesai, klik Tarik dari panel yang bersangkutan.
+2. Bandingkan teks hasil tarikan dengan yang tampil, termasuk daftar dan blok kode bila ada.
+3. Catat hasilnya.
+
+## Butir 4, estafet
+
+1. Pastikan kedua panel berstatus siap atau selesai. Buka chat baru di kedua panel bila ingin konteks bersih.
+2. Tulis tugas contoh kecil dan aman.
+3. Klik Mulai estafet. Koordinator kru-1 membagi tugas, aplikasi memeriksa rencana, member kru-2 bekerja, koordinator merangkum bila kotak rangkuman dicentang.
+4. Tombol Berhenti selalu ada di kanan atas kolom kendali.
+5. Periksa rencana, hasil, dan catatan. Ekspor catatan sesudah selesai.
+6. Catat hasilnya.
+
+## Butir 5, RAM
+
+Spike ini hanya dua panel, jadi angka 3, 5, dan 10 panel belum bisa diambil dari alat ini. Catat pemakaian RAM Kru Uji Dev dari Task Manager saat dua panel diam dan saat keduanya bekerja, tulis angkanya di catatan butir 5.
+
+## Butir 6, proxy
+
+1. Nyalakan WARP mode local proxy.
+2. Tutup satu panel, isi proxy socks5://127.0.0.1:40000, mulai lagi panel itu.
+3. Pastikan login dan sesi normal.
+4. Matikan WARP, lalu muat ulang panel lewat tombol Ke muse.ai. Panel harus gagal memuat dan melapor, bukan lanjut diam-diam. Catat apa yang terlihat persisnya.
+5. Catat hasilnya.
+
+## Sesudah uji
+
+Klik Ekspor catatan. Berkas tersimpan di folder Unduhan. Kirim berkas itu ke Vega untuk laporan hasil uji.

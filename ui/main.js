@@ -175,7 +175,8 @@
     } else if (p.kind === "diagnostics") {
       addLog("info", p.panel + " diagnostik penanda",
         "status " + d.status + ". Penanda: " + JSON.stringify(d.markers) +
-        " Label tombol: " + (d.buttonLabels || []).join(" | "));
+        " Label tombol: " + (d.buttonLabels || []).join(" | ") +
+        " Kandidat tombol kirim: " + JSON.stringify(d.sendCandidates || null));
     }
   });
 
