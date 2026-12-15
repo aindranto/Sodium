@@ -8,9 +8,11 @@ Pada uji pertama, pesan "test" ke kru-2 masuk kolom ketik tetapi tidak terkirim.
 
 Di 0.1.1 pemilihan tombol kirim dibatasi hanya di lingkungan kolom ketik. Kartu dan baris daftar berteks panjang ditolak, dan bila tidak ada kandidat yang meyakinkan aplikasi tidak mengklik apa pun dan melapor tombol-kirim-tidak-yakin beserta diagnostik kandidat di sekitar kolom.
 
+Info tambahan dari Agung sesudah laporan pertama: panel daftar tugas "Today" tadi dalam keadaan terbuka, dan sesudah panel itu ditutup pesan "test" bisa terkirim. Belum jelas apakah Agung menekan tombol kirim sendiri atau aplikasi yang mengirimnya sesudah panel ditutup, jadi info ini tidak dihitung sebagai butir 2 lolos. Pelajarannya: panel samping yang terbuka bisa ikut mengganggu pemilihan tombol, jadi uji ulang butir 2 dimulai dengan panel samping tertutup.
+
 Langkah sebelum uji ulang:
 
-1. Tutup panel tugas yang terlanjur terbuka di kru-2, lewat tombol silang di kanan atas panel itu.
+1. Tutup panel tugas yang terlanjur terbuka di kru-2, lewat tombol silang di kanan atas panel itu. Pastikan juga panel daftar tugas "Today" dan panel samping lain dalam keadaan tertutup sebelum uji ulang dimulai.
 2. Draft "test" di kolom ketik kru-2 boleh dihapus, boleh dibiarkan. Bila dibiarkan, isi pesan uji berikutnya akan menggantikannya.
 3. Pasang Kru Uji Dev 0.1.1 di atas yang lama, tanpa mencopot yang lama. Identifier dan folder datanya sama, jadi profil dan login kedua panel harus tetap ada. Bila sesudah memasang panel meminta login lagi, berhenti dan catat, jangan login ulang dulu.
 4. Ulangi butir 2 saja dulu: kirim pesan uji ke kru-2, lalu ke kru-1. Perhatikan apakah pesan benar-benar terkirim dan catatan menyebut pesan terbukti muncul.
