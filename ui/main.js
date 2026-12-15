@@ -650,12 +650,17 @@ let drawerHiddenByModal = false;
 let drawerClosing = false; // exit beat running, strip still taken
 let drawerLocked = false; // mirrors appLocked for the strip test
 let drawerBootReady = false;
-// Whether the drawer strip is physically taken right now:
-// a drawer state is showing and nothing suspends it. This is
-// the one question the split geometry, the crash panel and
-// the Rust drawer flag all ask.
+// Whether the drawer strip is physically taken right now.
+// This is the GEOMETRY question the split chrome, the crash
+// panel, the load bars and the Rust drawer flag all ask, so
+// a modal suspending the pinned panel does NOT free the
+// strip (v0.19.2): the panes park at their final size with
+// the strip still taken, and closing the modal moves them
+// back without a resize. Whether the HTML panel itself is
+// on screen is drawerVisible() below. The lock screen and
+// the narrow-window pin suspension still free the strip.
 function drawerStripOccupied() {
-  return (drawerState !== "closed" || drawerClosing) && !drawerHiddenByModal &&
+  return (drawerState !== "closed" || drawerClosing) &&
     !drawerLocked &&
     !(inboxPinnedPref && window.innerWidth < INBOX_PIN_MIN_W);
 }
@@ -977,6 +982,13 @@ let lastFocus = null;
 // close takes over mid-beat, so the timeout can never hide a panel
 // that was just (re)opened.
 let panelSeq = 0;
+// True while a modal owns the screen (v0.19.2): the drawer
+// strip flag sent to Rust is frozen for the whole modal, so
+// geometry cannot change under the parked panes. A strip
+// change the modal itself caused (a temporary drawer it
+// closed) is synced on close, while the panes are still
+// parked, before they move back.
+let modalOpen = false;
 async function openPanel(panel) {
   // App lock (v0.15.0): while locked, NO panel may open — not
   // Settings, not the drawers, not the update prompt (it is
@@ -1016,8 +1028,12 @@ async function openPanel(panel) {
     drawerState = "closed";
     paintDrawer();
   }
+  modalOpen = true;
   await syncDrawerStrip();
-  await invoke("set_services_visible", { visible: false });
+  // Park the panes shown off-screen at their final size
+  // (v0.19.2), never hide: the old hide/show cycle painted
+  // a black first frame and reflowed the page on close.
+  await invoke("set_services_parked", { parked: true });
   panel.hidden = false;
   paintLoadBars();
   const f = panel.querySelector("input:not([type='file']), button:not([disabled])");
@@ -1056,13 +1072,18 @@ async function closePanels() {
     drawerReturn = null;
   }
   drawerHiddenByModal = false;
+  modalOpen = false;
   paintDrawer();
+  // Sync any strip change the modal caused while the panes
+  // are still parked, so a resize lands off-screen, then
+  // move the panes back (v0.19.2).
   await syncDrawerStrip();
   if (wasSuspended) inboxBecameVisible();
   // While the app is locked (v0.15.0) the services stay hidden
   // no matter which close path ran — the lock screen owns the
-  // window until unlockApp restores them.
-  if (!appLocked) await invoke("set_services_visible", { visible: true });
+  // window until unlockApp restores them, and locking clears
+  // the modal park in Rust, so there is nothing to restore.
+  if (!appLocked) await invoke("set_services_parked", { parked: false });
   paintLoadBars();
   if (lastFocus && document.contains(lastFocus) && !lastFocus.closest("[hidden]")) lastFocus.focus();
 }
@@ -1078,7 +1099,10 @@ async function closePanels() {
 let drawerSeq = 0;
 let drawerStripSent = false;
 function drawerVisible() {
-  return drawerStripOccupied();
+  // The HTML panel on screen: strip taken and not suspended
+  // under a modal (v0.19.2). Watermark and paint logic ask
+  // this; geometry asks drawerStripOccupied().
+  return drawerStripOccupied() && !drawerHiddenByModal;
 }
 function paintDrawer() {
   const vis = drawerVisible();
@@ -1099,7 +1123,10 @@ function paintDrawer() {
 async function syncDrawerStrip() {
   const occupied = drawerStripOccupied();
   document.body.classList.toggle("drawerOccupied", occupied);
-  if (occupied !== drawerStripSent) {
+  // Frozen while a modal owns the screen (v0.19.2): the Rust
+  // flag keeps the pre-modal geometry until closePanels
+  // syncs the final state with the panes still parked.
+  if (!modalOpen && occupied !== drawerStripSent) {
     drawerStripSent = occupied;
     await invoke("set_drawer_open", { open: occupied }).catch(() => {});
   }
@@ -4855,7 +4882,7 @@ window.__TAURI__.event.listen("service-recovered", (e) => {
 
 // Bell button (v0.8.5): toggles the notification menu for the
 // active service. The menu is a panel like the others — opening
-// it hides the service webviews — but anchored under the button
+// it parks the service panes — but anchored under the button
 // and clamped to the viewport; outside clicks, Escape and
 // service switches close it via the shared panel machinery.
 el("notifBtn").addEventListener("click", async () => {

@@ -192,11 +192,24 @@ struct AppState {
     /// move/resize events arms one worker thread, not one thread
     /// per event. Same pattern as notif_save_worker.
     gate_check_worker: std::sync::atomic::AtomicBool,
-    /// True while service webviews are hidden because a UI panel
-    /// is open (see set_services_visible). The layout pass reads
-    /// it so a resize or split change mid-panel cannot flash the
-    /// services back over the panel.
+    /// True while service webviews are hidden because the app
+    /// is locked (see set_services_visible). The layout pass
+    /// reads it so a resize or split change while locked
+    /// cannot flash the services back over the lock screen.
+    /// Modal panels do NOT hide anymore (v0.19.2): they park
+    /// the panes, see services_parked. The link popup keeps
+    /// its own link_open hide.
     services_hidden: Mutex<bool>,
+    /// True while a modal panel owns the screen (v0.19.2,
+    /// see set_services_parked). The panes park off-screen
+    /// still shown at their final size, geometry frozen, so
+    /// closing the modal is a pure move back: no black first
+    /// frame from a hide/show cycle and no page reflow in
+    /// front of the user. Parked background services are not
+    /// touched at all, so their pages keep running exactly
+    /// as park_webview intends. Hide (lock, popup) wins over
+    /// park whenever both are set.
+    services_parked: Mutex<bool>,
     /// Whether the right-side drawer strip is occupied
     /// (v0.11.1 as inbox_open; generalized in v0.14.0 when the
     /// downloads drawer joined the notification drawer; the
@@ -1113,6 +1126,28 @@ impl PaneRect {
     }
 }
 
+/// Whether the modal park is the layout's governing state
+/// (v0.19.2): a modal is up, but neither the lock screen nor
+/// the link popup is hiding the services. Hide always wins
+/// over park, so locking from under a modal, or a popup
+/// opening over one, still hides everything.
+fn modal_park_active(services_hidden: bool, link_open: bool, services_parked: bool) -> bool {
+    services_parked && !services_hidden && !link_open
+}
+
+/// A pane's rect while a modal owns the screen (v0.19.2):
+/// parked off-screen at its OWN final size, never resized.
+/// The companion keeps its narrower rect, so returning from
+/// the modal is a pure move for both panes and neither page
+/// reflows. Outside the modal the rect passes through.
+fn pane_rect_for(rect: PaneRect, park_blocked: bool) -> PaneRect {
+    if park_blocked {
+        PaneRect { x: PARK_POS, y: PARK_POS, w: rect.w, h: rect.h }
+    } else {
+        rect
+    }
+}
+
 /// The main pane's final size for the current mode: split
 /// main width, single mode shrunk by an open drawer, or the
 /// full content area. This is also the PARKED size
@@ -1339,10 +1374,14 @@ fn apply_window_layout(app: &tauri::AppHandle, window: &tauri::Window) {
 /// drawer width comes off the content width before the ratio
 /// is applied (v0.19.0), so both panes shrink and the
 /// companion stays visible beside a pinned drawer.
-/// Everything else is parked off-screen at the main-pane size (v0.19.1). While a UI panel or the link
-/// popup owns the screen (services_hidden / link_open) nothing
-/// is shown, but positions are still updated so the restore is
-/// exact. The link popup itself is sized here too (v0.18.2):
+/// Everything else is parked off-screen at the main-pane size (v0.19.1). While the lock screen or the
+/// link popup owns the screen (services_hidden / link_open)
+/// nothing is shown, but positions are still updated so the
+/// restore is exact. While a modal panel owns the screen
+/// (services_parked, v0.19.2) the panes park off-screen still
+/// shown at their final size and background services stay
+/// parked shown untouched, so the modal closing is a pure
+/// move back with no black frame and no reflow. The link popup itself is sized here too (v0.18.2):
 /// it is a native webview above the UI webview, so while a
 /// drawer is open it shrinks by the drawer's width like the
 /// active service, or it would cover the drawer. Only its
@@ -1364,7 +1403,14 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
     let split = *state.split_mode.lock().unwrap() && *state.gate_ok.lock().unwrap();
     let picking = *state.companion_picking.lock().unwrap();
     let drawer = *state.drawer_open.lock().unwrap();
-    let blocked = *state.services_hidden.lock().unwrap() || *state.link_open.lock().unwrap();
+    let services_hidden = *state.services_hidden.lock().unwrap();
+    let link_open = *state.link_open.lock().unwrap();
+    let blocked = services_hidden || link_open;
+    let park_blocked = modal_park_active(
+        services_hidden,
+        link_open,
+        *state.services_parked.lock().unwrap(),
+    );
     // Crashed services (v0.18.3) park like inactive ones,
     // whatever slot they hold: the UI's recovery panel owns
     // their pane until a reload succeeds.
@@ -1423,8 +1469,9 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
         layout_order(&desired, &parked, &was_visible, &last_rects);
     // Parked size = main-pane size (v0.19.1), so the next
     // switch is a pure move. Parked webviews stay shown
-    // off-screen (see park_webview) unless the UI owns the
-    // screen, in which case they hide like everything else.
+    // off-screen (see park_webview), including under a modal
+    // (v0.19.2); only the lock screen and the link popup
+    // hide them like everything else.
     let park_rect = PaneRect {
         x: PARK_POS,
         y: PARK_POS,
@@ -1455,20 +1502,24 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
     }
     for (label, rect) in &panes {
         if let Some(wv) = webviews.get(label) {
+            // Under a modal the pane parks shown at its own
+            // final size (v0.19.2); the move back on close
+            // changes position only.
+            let rect = pane_rect_for(*rect, park_blocked);
             set_bounds_logical(wv, rect.pos(), rect.size());
             if blocked {
                 let _ = wv.hide();
             } else {
                 let _ = wv.show();
             }
-            applied.insert(label.clone(), *rect);
+            applied.insert(label.clone(), rect);
         }
     }
     for label in &parked_last {
         park(label, true, &mut applied);
     }
     *state.layout_rects.lock().unwrap() = applied;
-    *state.layout_visible.lock().unwrap() = if blocked {
+    *state.layout_visible.lock().unwrap() = if blocked || park_blocked {
         HashSet::new()
     } else {
         desired_labels
@@ -4073,16 +4124,19 @@ fn evict_down_to(app: &tauri::AppHandle, state: &AppState, target: usize) {
     }
 }
 
-/// Hide or show all alive service webviews while a UI panel is
-/// open: native webviews layer above the UI, so they would cover
-/// the panel. Hiding is not destroying; sessions stay alive. When
-/// the panels close, the layout pass restores the arrangement —
-/// the active service (and a split companion) in their panes,
-/// the rest parked off-screen (see park_webview). While the link
-/// popup is open, the services stay hidden behind it.
+/// Hide or show all alive service webviews for the lock
+/// screen: native webviews layer above the UI, so they would
+/// cover it. Hiding is not destroying; sessions stay alive.
+/// Modal panels park the panes instead (set_services_parked,
+/// v0.19.2); locking from under a modal clears that park, so
+/// unlock restores the panes directly. While the link popup
+/// is open, the services stay hidden behind it.
 #[tauri::command]
 fn set_services_visible(app: tauri::AppHandle, state: State<'_, AppState>, visible: bool) {
     *state.services_hidden.lock().unwrap() = !visible;
+    if !visible {
+        *state.services_parked.lock().unwrap() = false;
+    }
     let link_open = *state.link_open.lock().unwrap();
     if !visible || link_open {
         for wv in app.webviews().values() {
@@ -4103,6 +4157,41 @@ fn set_services_visible(app: tauri::AppHandle, state: State<'_, AppState>, visib
     }
     if let Some(wv) = app.get_webview(POPUP_LABEL) {
         let _ = wv.hide();
+    }
+}
+
+/// Park or restore the service panes while a modal panel
+/// owns the screen (v0.19.2). Parking moves the panes
+/// off-screen still shown at their final size and leaves
+/// background services parked shown untouched, replacing
+/// the old hide-everything cycle whose show painted a black
+/// first frame and reflowed the page in front of the user.
+/// The drawer flag is frozen by the UI for the whole modal,
+/// so geometry cannot change under it; a strip change the
+/// modal itself caused is synced while still parked, before
+/// this restore moves the panes back. The link popup keeps
+/// hiding like before: it is hidden while a modal is up and
+/// restored only if it is still open when the modal closes.
+/// The lock screen never parks; it hides (set_services_visible).
+#[tauri::command]
+fn set_services_parked(app: tauri::AppHandle, state: State<'_, AppState>, parked: bool) {
+    *state.services_parked.lock().unwrap() = parked;
+    if parked {
+        if let Some(wv) = app.get_webview(POPUP_LABEL) {
+            let _ = wv.hide();
+        }
+    }
+    if let Some(window) = state.main_window.lock().unwrap().clone() {
+        layout_services(&app, &state, &window);
+    }
+    if !parked {
+        if let Some(wv) = app.get_webview(POPUP_LABEL) {
+            if *state.link_open.lock().unwrap() {
+                let _ = wv.show();
+            } else {
+                let _ = wv.hide();
+            }
+        }
     }
 }
 
@@ -6107,6 +6196,7 @@ pub fn run() {
             focus_active_service,
             start_service_hidden,
             set_services_visible,
+            set_services_parked,
             set_drawer_open,
             close_service,
             close_webview,
@@ -6393,6 +6483,32 @@ mod tests {
         let (_, panes, _) = layout_order(&desired, &[], &was, &last);
         assert_eq!(panes[0].0, "service-a");
         assert_eq!(panes[1].0, "service-b");
+    }
+
+    #[test]
+    fn modal_park_yields_to_lock_and_popup() {
+        // Modal up, nothing hiding: park governs.
+        assert!(modal_park_active(false, false, true));
+        // No modal: never park-blocked.
+        assert!(!modal_park_active(false, false, false));
+        // Lock screen and link popup hide, park or not.
+        assert!(!modal_park_active(true, false, true));
+        assert!(!modal_park_active(false, true, true));
+        assert!(!modal_park_active(true, true, true));
+    }
+
+    #[test]
+    fn modal_park_keeps_pane_size() {
+        // Companion pane under a modal: off-screen, own
+        // final size untouched, so the return is a pure
+        // move and the page never reflows.
+        let companion = PaneRect { x: 651.0, y: 76.0, w: 569.0, h: 768.0 };
+        assert_eq!(
+            pane_rect_for(companion, true),
+            PaneRect { x: PARK_POS, y: PARK_POS, w: 569.0, h: 768.0 }
+        );
+        // Outside the modal the rect passes through.
+        assert_eq!(pane_rect_for(companion, false), companion);
     }
 
     #[test]
