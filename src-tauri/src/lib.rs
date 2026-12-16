@@ -1,5 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tauri::webview::{
     DownloadEvent, NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse,
     WebviewBuilder,
@@ -381,6 +383,32 @@ struct AppState {
     /// the pane that is getting narrower before widening
     /// the other, instead of guessing from roles.
     layout_rects: Mutex<HashMap<String, PaneRect>>,
+    /// Update installer gate (v0.19.3): the one pending
+    /// installer registration, if any. The UI registers the
+    /// expected SHA-256, size, and version when it finds a
+    /// newer release; the path is recorded by Rust itself
+    /// from the sodium-update download handler, never sent
+    /// by the UI. In memory only: closing the app forgets
+    /// the registration and the installer must be
+    /// downloaded again, exactly as before this gate.
+    pending_installer: Mutex<Option<PendingInstaller>>,
+    /// Canonical paths of files this process downloaded
+    /// from a service or the link popup (v0.19.3), newest
+    /// last, capped at 200. open_file and reveal_file
+    /// accept only an exact match against this list, so
+    /// the path argument is a lookup key, not a
+    /// permission. The sodium-update source is never
+    /// recorded here: the update installer may only run
+    /// through the pending_installer gate above.
+    session_downloads: Mutex<VecDeque<PathBuf>>,
+    /// Consecutive failed PIN attempts and the current
+    /// wait deadline (v0.19.3), counted in Rust so a
+    /// lock/unlock cycle cannot reset the schedule the
+    /// way the old UI counter did. In memory only, on
+    /// purpose: restarting the app resets it, and a
+    /// persisted counter would not stop anyone who can
+    /// already edit config.json as this Windows user.
+    lock_attempts: Mutex<LockAttempts>,
 }
 
 /// The YouTube adblock script bundled with the app: the fallback
@@ -1026,10 +1054,459 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// Parse a web URL the strict way (v0.19.3): http/https
+/// only, a real host, and no userinfo. The old prefix check
+/// accepted "https://user@host" and hostless shapes that
+/// only failed later, deeper in webview creation.
+/// tauri::Url is the url crate re-exported by the locked
+/// tauri 2.13.0 (url 2.5.9 in Cargo.lock); it is already
+/// used elsewhere in this file, so this adds no dependency.
+fn parse_web_url(url: &str) -> Option<tauri::Url> {
+    let parsed = tauri::Url::parse(url).ok()?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return None;
+    }
+    if parsed.host_str().is_none() {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    Some(parsed)
+}
+
 /// Only web URLs may be loaded into a service or popup webview.
 fn valid_url(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    lower.starts_with("https://") || lower.starts_with("http://")
+    parse_web_url(url).is_some()
+}
+
+/// Whether a parsed host is loopback, exactly (v0.19.3):
+/// "localhost", any ".localhost" subdomain, IPv4 in
+/// 127.0.0.0/8, or ::1. The input is the host string of a
+/// parsed URL, so it is already lowercased and IP forms
+/// are already normalized by the parser (2130706433 and
+/// 0x7f.1 both arrive as 127.0.0.1). LAN addresses and
+/// intranet names are NOT loopback: traffic to them can
+/// be intercepted on the network, so they still need the
+/// user's http acknowledgement.
+fn is_loopback_host(host: &str) -> bool {
+    // host_str() serializes an IPv6 host WITH its brackets
+    // ("[::1]"), unlike the bare form the checks below
+    // compare against, and a domain may keep its trailing
+    // dot ("localhost."). Normalize both away first, the
+    // same way the UI classifier does.
+    let host = host.to_ascii_lowercase();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(&host);
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return ip.octets()[0] == 127;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+        return ip == std::net::Ipv6Addr::LOCALHOST;
+    }
+    false
+}
+
+/// Whether opening this service URL needs the user's
+/// stored http acknowledgement (v0.19.3): plain http to a
+/// non-loopback host. Https never does, loopback http
+/// never does, and an unparseable URL is valid_url's
+/// problem, not this check's.
+fn url_needs_http_ack(url: &str) -> bool {
+    match parse_web_url(url) {
+        Some(parsed) => {
+            parsed.scheme() == "http"
+                && !parsed.host_str().map(is_loopback_host).unwrap_or(false)
+        }
+        None => false,
+    }
+}
+
+/// The shared gate for the three commands that open a
+/// stored service (switch_service, start_service_hidden,
+/// split_set_companion): the URL must be a valid web URL,
+/// and a non-loopback http URL is refused unless the UI
+/// passes the acknowledgement the user gave for this
+/// service. The refusal starts with HTTP_ACK_REQUIRED so
+/// the UI can tell it apart from other errors and show
+/// the confirmation dialog instead of a plain failure.
+/// The link popup deliberately does not use this gate:
+/// following an http link inside a service is navigation,
+/// not a decision to store a service.
+fn check_service_url(url: &str, http_ack: bool) -> Result<(), String> {
+    if !valid_url(url) {
+        return Err("invalid service url".into());
+    }
+    if !http_ack && url_needs_http_ack(url) {
+        return Err(
+            "HTTP_ACK_REQUIRED: Layanan ini memakai koneksi HTTP yang tidak aman \
+             dan belum disetujui. Setujui dulu untuk membukanya."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Sane size window for a Sodium installer registration
+/// (v0.19.3): the real setup is a few MB, so anything
+/// below 512 KB or above 200 MB is not our installer.
+const INSTALLER_MIN_BYTES: u64 = 512 * 1024;
+const INSTALLER_MAX_BYTES: u64 = 200 * 1024 * 1024;
+
+/// One registered pending update installer (v0.19.3).
+/// sha256 is stored lowercase; path starts empty and is
+/// filled in by Rust's own download handler when the
+/// sodium-update download finishes, never by the UI.
+#[derive(Clone, PartialEq, Eq)]
+struct PendingInstaller {
+    sha256: String,
+    size: u64,
+    version: String,
+    path: Option<PathBuf>,
+}
+
+/// Parse a simple x.y.z version (an optional leading v is
+/// accepted, GitHub tags carry one). Anything else,
+/// including prerelease suffixes, is refused: Sodium
+/// releases are plain triples.
+fn parse_version_triple(version: &str) -> Option<(u64, u64, u64)> {
+    let text = version.trim();
+    let text = text
+        .strip_prefix('v')
+        .or_else(|| text.strip_prefix('V'))
+        .unwrap_or(text);
+    let mut parts = text.split('.');
+    let major = parts.next()?;
+    let minor = parts.next()?;
+    let patch = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let number = |part: &str| -> Option<u64> {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        part.parse::<u64>().ok()
+    };
+    Some((number(major)?, number(minor)?, number(patch)?))
+}
+
+/// Validate the shape of an installer registration
+/// (v0.19.3) before it may enter the pending slot: hash
+/// exactly 64 hex digits, size inside the sane window,
+/// version strictly newer than the running one. The
+/// running version is a parameter so the rules are
+/// unit-tested without depending on the build's version.
+fn validate_installer_registration(
+    sha256: &str,
+    size: u64,
+    version: &str,
+    current_version: &str,
+) -> Result<(), String> {
+    if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(
+            "Hash installer tidak valid. Periksa pembaruan lagi, lalu unduh ulang installernya."
+                .into(),
+        );
+    }
+    if !(INSTALLER_MIN_BYTES..=INSTALLER_MAX_BYTES).contains(&size) {
+        return Err(
+            "Ukuran installer tidak wajar. Periksa pembaruan lagi, lalu unduh ulang installernya."
+                .into(),
+        );
+    }
+    let Some(candidate) = parse_version_triple(version) else {
+        return Err(
+            "Versi installer tidak dikenal. Periksa pembaruan lagi, lalu unduh ulang installernya."
+                .into(),
+        );
+    };
+    let current = parse_version_triple(current_version).unwrap_or((0, 0, 0));
+    if candidate <= current {
+        return Err(
+            "Versi installer tidak lebih baru dari Sodium yang berjalan. \
+             Periksa pembaruan lagi."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// The installer gate's decision (v0.19.3) as data, so
+/// the whole table is unit-tested: only the all-true
+/// combination may spawn.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum InstallerGate {
+    Allow,
+    NotRegistered,
+    NotDownloaded,
+    SizeMismatch,
+    HashMismatch,
+}
+
+fn installer_gate(
+    registered: bool,
+    downloaded: bool,
+    size_ok: bool,
+    hash_ok: bool,
+) -> InstallerGate {
+    if !registered {
+        InstallerGate::NotRegistered
+    } else if !downloaded {
+        InstallerGate::NotDownloaded
+    } else if !size_ok {
+        InstallerGate::SizeMismatch
+    } else if !hash_ok {
+        InstallerGate::HashMismatch
+    } else {
+        InstallerGate::Allow
+    }
+}
+
+/// SHA-256 of a local file, hex-encoded, streamed in
+/// 64 KiB chunks and refusing files above 1 GiB before
+/// reading. This is the body of the retired file_sha256
+/// command (v0.19.3): the hash is now computed only
+/// inside Rust, against the registered pending
+/// installer, never for a free-form path from the UI.
+fn sha256_file(path: &Path) -> Result<String, String> {
+    const MAX_HASH_BYTES: u64 = 1024 * 1024 * 1024;
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    if len > MAX_HASH_BYTES {
+        return Err("file terlalu besar untuk di-hash (maks 1 GiB)".to_string());
+    }
+    use sha2::Digest;
+    use std::io::Read;
+    let mut hasher = sha2::Sha256::new();
+    let mut reader = std::io::BufReader::new(file);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    // sha2 0.11's digest Output does not implement LowerHex,
+    // so encode the hex by hand, byte by byte.
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect::<String>())
+}
+
+/// Record one canonical download path in the session
+/// list (v0.19.3). The sodium-update source is refused
+/// here as a second line of defence, so the update
+/// installer can never become openable through the
+/// downloads drawer even if a caller routes it wrong.
+/// Re-downloading the same path refreshes its position
+/// instead of duplicating it; the list is capped at 200
+/// with the oldest entries dropped.
+fn record_session_download(
+    list: &mut VecDeque<PathBuf>,
+    source: &str,
+    canonical: PathBuf,
+) -> bool {
+    if source == "sodium-update" {
+        return false;
+    }
+    list.retain(|p| p != &canonical);
+    list.push_back(canonical);
+    while list.len() > 200 {
+        list.pop_front();
+    }
+    true
+}
+
+/// Whether a canonical path is in the session download
+/// list. Exact match only: canonicalization has already
+/// settled case and path-shape differences, and a file
+/// the user moved or renamed is a different path that
+/// Sodium cannot prove is the same file.
+fn session_download_allowed(list: &VecDeque<PathBuf>, canonical: &Path) -> bool {
+    list.iter().any(|p| p == canonical)
+}
+
+/// Note a successfully finished download (v0.19.3),
+/// called by the download handler before it tells the
+/// UI, so the UI's next verify/open call already sees
+/// the record. Service and popup downloads enter the
+/// session list in canonical form; a sodium-update
+/// download fills the pending installer's path, and
+/// only when a registration is waiting for it.
+/// Recording is best-effort: a canonicalization or lock
+/// failure means the file cannot be opened from the
+/// panel, never that the download itself failed.
+fn note_download_finished(app: &tauri::AppHandle, source: &str, path: &Path) {
+    let state = app.state::<AppState>();
+    if source == "sodium-update" {
+        if let Ok(mut slot) = state.pending_installer.lock() {
+            if let Some(pending) = slot.as_mut() {
+                pending.path = Some(path.to_path_buf());
+            }
+        }
+        return;
+    }
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        if let Ok(mut list) = state.session_downloads.lock() {
+            record_session_download(&mut list, source, canonical);
+        }
+    }
+}
+
+/// Forget the pending installer's recorded path while
+/// keeping the registration (v0.19.3): a cancelled or
+/// failed update download can be retried without
+/// checking for updates again.
+fn clear_pending_installer_path(app: &tauri::AppHandle) {
+    let state = app.state::<AppState>();
+    if let Ok(mut slot) = state.pending_installer.lock() {
+        if let Some(pending) = slot.as_mut() {
+            pending.path = None;
+        }
+    };
+    // The semicolon above is load-bearing: as the tail
+    // expression, the if-let temporary holding the lock
+    // result would outlive `state` (E0597).
+}
+
+/// Note a download that reached a terminal cancelled or
+/// interrupted state (v0.19.3), from the observer. A
+/// partial file left behind by a service or popup
+/// download enters the session list, so the drawer row
+/// for it can still open what arrived; canonicalization
+/// doubles as the existence check, so a Save As the user
+/// backed out of records nothing. A sodium-update
+/// download instead clears the pending path and keeps
+/// the registration for a retry.
+fn note_download_terminal(app: &tauri::AppHandle, source: &str, path: &str) {
+    if source == "sodium-update" {
+        clear_pending_installer_path(app);
+        return;
+    }
+    if path.is_empty() {
+        return;
+    }
+    let state = app.state::<AppState>();
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        if let Ok(mut list) = state.session_downloads.lock() {
+            record_session_download(&mut list, source, canonical);
+        }
+    }
+}
+
+/// Consecutive PIN failures and the wait deadline
+/// (v0.19.3). The deadline is a monotonic Instant, so
+/// changing the system clock cannot shorten a wait.
+#[derive(Clone, Default)]
+struct LockAttempts {
+    failures: u32,
+    wait_until: Option<Instant>,
+}
+
+impl LockAttempts {
+    /// Whole seconds of wait left at `now`, rounded up so
+    /// the UI countdown never shows 0 while a wait is
+    /// still running.
+    fn wait_secs(&self, now: Instant) -> u64 {
+        match self.wait_until {
+            Some(until) if until > now => {
+                let millis = (until - now).as_millis();
+                ((millis + 999) / 1000) as u64
+            }
+            _ => 0,
+        }
+    }
+
+    /// Count one failure and arm the wait when the
+    /// schedule says so: four failures free, the fifth
+    /// waits 30 seconds, then 60, 120, capped at 300.
+    /// Returns the wait now in force, in seconds.
+    fn record_failure(&mut self, now: Instant) -> u64 {
+        self.failures = self.failures.saturating_add(1);
+        let wait = match self.failures {
+            0..=4 => 0,
+            5 => 30,
+            6 => 60,
+            7 => 120,
+            _ => 300,
+        };
+        if wait > 0 {
+            self.wait_until = now.checked_add(Duration::from_secs(wait));
+        }
+        wait
+    }
+
+    /// A successful unlock, by PIN or Windows Hello,
+    /// clears the schedule completely. Locking again
+    /// does not: that reset was the old UI counter's
+    /// hole.
+    fn reset(&mut self) {
+        self.failures = 0;
+        self.wait_until = None;
+    }
+}
+
+/// What lock_verify answers (v0.19.3): whether the PIN
+/// opened the lock, and how many seconds of wait remain
+/// when it did not. The UI only paints the countdown.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LockVerifyResult {
+    ok: bool,
+    wait_secs: u64,
+}
+
+/// One PIN attempt against the schedule (v0.19.3), as a
+/// pure decision so the transitions are unit-tested.
+/// Without a credential the answer is a plain no and
+/// nothing is counted. During a wait every PIN is
+/// refused, including the correct one, and the PIN is
+/// not even checked: accepting the correct PIN mid-wait
+/// would keep answering right-or-wrong to a guesser.
+/// The check itself is a closure so that refusal is
+/// structural, not a convention.
+fn lock_verify_decision(
+    attempts: &mut LockAttempts,
+    now: Instant,
+    credential_exists: bool,
+    pin_correct: impl FnOnce() -> bool,
+) -> LockVerifyResult {
+    if !credential_exists {
+        return LockVerifyResult {
+            ok: false,
+            wait_secs: 0,
+        };
+    }
+    let waiting = attempts.wait_secs(now);
+    if waiting > 0 {
+        return LockVerifyResult {
+            ok: false,
+            wait_secs: waiting,
+        };
+    }
+    if pin_correct() {
+        attempts.reset();
+        LockVerifyResult {
+            ok: true,
+            wait_secs: 0,
+        }
+    } else {
+        let wait = attempts.record_failure(now);
+        LockVerifyResult {
+            ok: false,
+            wait_secs: wait,
+        }
+    }
 }
 
 fn logical_inner_size(window: &tauri::Window) -> LogicalSize<f64> {
@@ -1671,6 +2148,23 @@ fn make_download_handler(
                 }
             }
             DownloadEvent::Finished { path, success, .. } => {
+                // Record before telling the UI (v0.19.3):
+                // a finished service/popup download enters
+                // the session list open_file checks, a
+                // finished sodium-update download fills
+                // the pending installer's path, and a
+                // failed update download clears that path
+                // while keeping the registration. The
+                // observer separately records partial
+                // files from terminal cancelled/interrupted
+                // service downloads.
+                if success {
+                    if let Some(p) = path.as_ref() {
+                        note_download_finished(&app, &source, p);
+                    }
+                } else if source == "sodium-update" {
+                    clear_pending_installer_path(&app);
+                }
                 let saved = if success {
                     path.as_ref().map(|p| p.to_string_lossy().into_owned())
                 } else {
@@ -3039,6 +3533,42 @@ fn register_download(
             emit_download_progress(&state_app, &id, false);
             return Ok(());
         }
+        // INTERRUPTED (or COMPLETED): why decides what
+        // happens to the entry. Read the reason and the
+        // resumability once, up front, so the terminal
+        // recording below and the bookkeeping after the
+        // emit agree on the same facts.
+        let mut reason = Default::default();
+        let _ = unsafe { op.InterruptReason(&mut reason) };
+        let mut can = BOOL::default();
+        let _ = unsafe { op.CanResume(&mut can) };
+        // Terminal cancelled/interrupted (v0.19.3): the
+        // download will not move again, so a partial file
+        // it left behind is recorded for the drawer (or,
+        // for sodium-update, the pending installer path
+        // is cleared). Paused and resumable-interrupted
+        // downloads are not terminal and record nothing
+        // yet. This runs before the emit, so the row the
+        // UI is about to paint is already openable.
+        let terminal_partial = st != COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED
+            && (reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED
+                || (reason != COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED
+                    && !can.as_bool()));
+        if terminal_partial {
+            let source = {
+                let state = state_app.state::<AppState>();
+                let map = state.dl_ops.lock().unwrap();
+                map.get(&id).map(|e| e.source.clone())
+            };
+            if let Some(source) = source {
+                use webview2_com::take_pwstr;
+                use windows::core::PWSTR;
+                let mut raw_path = PWSTR::null();
+                let _ = unsafe { op.ResultFilePath(&mut raw_path) };
+                let path = take_pwstr(raw_path);
+                note_download_terminal(&state_app, &source, &path);
+            }
+        }
         // Every other state is reported at once (forced past
         // the throttle): the drawer must never sit on a stale
         // "downloading" row.
@@ -3048,9 +3578,6 @@ fn register_download(
             settle_popup_close(&state_app);
             return Ok(());
         }
-        // INTERRUPTED: why decides what happens to the entry.
-        let mut reason = Default::default();
-        let _ = unsafe { op.InterruptReason(&mut reason) };
         if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED {
             // Includes a Save As the user backed out of (wry
             // cancels the operation from its own handler):
@@ -3060,13 +3587,9 @@ fn register_download(
         } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED {
             // Paused: the entry (and its eviction protection)
             // stays — Lanjut calls Resume on this very handle.
-        } else {
-            let mut can = BOOL::default();
-            let _ = unsafe { op.CanResume(&mut can) };
-            if !can.as_bool() {
-                // Dead for good: nothing left to call.
-                remove_dl_op(&state_app, &id);
-            }
+        } else if !can.as_bool() {
+            // Dead for good: nothing left to call.
+            remove_dl_op(&state_app, &id);
         }
         settle_popup_close(&state_app);
         Ok(())
@@ -3363,43 +3886,6 @@ fn files_exist(paths: Vec<String>) -> Vec<bool> {
         .iter()
         .map(|p| std::path::Path::new(p).is_file())
         .collect()
-}
-
-/// SHA-256 of a local file, hex-encoded (S7, v0.17.2): the UI
-/// verifies a downloaded update installer against the digest
-/// GitHub publishes for that asset before the Install button
-/// becomes available. Sync command, no State, no new API
-/// surface beyond std::fs and the sha2 crate (already in
-/// Cargo.lock as a transitive dependency at 0.11.2).
-#[tauri::command]
-fn file_sha256(path: String) -> Result<String, String> {
-    // R40: stream in 64 KiB chunks instead of reading the whole
-    // file into RAM, and refuse files above 1 GiB before reading.
-    const MAX_HASH_BYTES: u64 = 1024 * 1024 * 1024;
-    let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
-    let len = file.metadata().map_err(|e| e.to_string())?.len();
-    if len > MAX_HASH_BYTES {
-        return Err("file terlalu besar untuk di-hash (maks 1 GiB)".to_string());
-    }
-    use sha2::Digest;
-    use std::io::Read;
-    let mut hasher = sha2::Sha256::new();
-    let mut reader = std::io::BufReader::new(file);
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    // sha2 0.11's digest Output does not implement LowerHex,
-    // so encode the hex by hand, byte by byte.
-    Ok(hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{:02x}", b))
-        .collect::<String>())
 }
 
 /// One bounded string field out of a bridge message: anything
@@ -3734,15 +4220,14 @@ async fn start_service_hidden(
     state: State<'_, AppState>,
     id: String,
     url: String,
+    http_ack: bool,
 ) -> Result<(), String> {
     // Lifecycle serialization (v0.16.3): see AppState.lifecycle.
     let _lifecycle = state.lifecycle.lock().unwrap();
     if !valid_id(&id) {
         return Err("invalid service id".into());
     }
-    if !valid_url(&url) {
-        return Err("invalid service url".into());
-    }
+    check_service_url(&url, http_ack)?;
     let label = label_for(&id);
     if app.get_webview(&label).is_some() {
         return Ok(());
@@ -3930,15 +4415,14 @@ async fn switch_service(
     state: State<'_, AppState>,
     id: String,
     url: String,
+    http_ack: bool,
 ) -> Result<(), String> {
     // Lifecycle serialization (v0.16.3): see AppState.lifecycle.
     let _lifecycle = state.lifecycle.lock().unwrap();
     if !valid_id(&id) {
         return Err("invalid service id".into());
     }
-    if !valid_url(&url) {
-        return Err("invalid service url".into());
-    }
+    check_service_url(&url, http_ack)?;
     let label = label_for(&id);
     let window = state
         .main_window
@@ -4420,27 +4904,190 @@ fn open_external(url: String) -> Result<(), String> {
     Ok(())
 }
 
-/// Launch a downloaded Sodium installer, then exit so the installer
-/// can replace the running app. Only existing .exe files are
-/// accepted; the path comes from the app's own download history,
-/// never from free-form input.
+/// Register the update installer the UI found (v0.19.3):
+/// the expected SHA-256, size, and version of the newest
+/// release asset. Rust validates the shape (see
+/// validate_installer_registration) and stores it in the
+/// pending slot, replacing any older registration and
+/// forgetting any path recorded for it. The path itself
+/// is recorded later by Rust's own download handler when
+/// the sodium-update download finishes.
 #[tauri::command]
-fn run_installer(app: tauri::AppHandle, path: String) -> Result<(), String> {
-    let p = std::path::PathBuf::from(&path);
-    let is_exe = p
+fn register_update_installer(
+    state: State<'_, AppState>,
+    sha256: String,
+    size: u64,
+    version: String,
+) -> Result<(), String> {
+    validate_installer_registration(&sha256, size, &version, env!("CARGO_PKG_VERSION"))?;
+    *state.pending_installer.lock().unwrap() = Some(PendingInstaller {
+        sha256: sha256.to_ascii_lowercase(),
+        size,
+        version: version.trim().to_string(),
+        path: None,
+    });
+    Ok(())
+}
+
+/// Forget the pending installer registration entirely
+/// (v0.19.3): the update check found nothing newer, or
+/// the UI is abandoning the update flow.
+#[tauri::command]
+fn clear_update_installer(state: State<'_, AppState>) {
+    *state.pending_installer.lock().unwrap() = None;
+}
+
+/// Status of the pending installer for the update panel
+/// (v0.19.3). This only reports; run_installer checks
+/// everything again itself before spawning, so a stale
+/// or lying status can never launch anything.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VerifyPendingInstaller {
+    registered: bool,
+    downloaded: bool,
+    size_ok: bool,
+    hash_ok: bool,
+    version: Option<String>,
+}
+
+#[tauri::command]
+fn verify_pending_installer(state: State<'_, AppState>) -> VerifyPendingInstaller {
+    let pending = state.pending_installer.lock().unwrap().clone();
+    let Some(pending) = pending else {
+        return VerifyPendingInstaller {
+            registered: false,
+            downloaded: false,
+            size_ok: false,
+            hash_ok: false,
+            version: None,
+        };
+    };
+    let mut downloaded = false;
+    let mut size_ok = false;
+    let mut hash_ok = false;
+    if let Some(path) = pending.path.as_ref() {
+        if let Ok(meta) = std::fs::metadata(path) {
+            if meta.is_file() {
+                downloaded = true;
+                size_ok = meta.len() == pending.size;
+                // Hash only inside the sane installer
+                // window: a swapped-in huge file must not
+                // turn a status check into a long read.
+                // Its hash_ok stays false either way,
+                // because the size already disagrees.
+                if meta.len() <= INSTALLER_MAX_BYTES {
+                    hash_ok = sha256_file(path)
+                        .map(|hash| hash == pending.sha256)
+                        .unwrap_or(false);
+                }
+            }
+        }
+    }
+    VerifyPendingInstaller {
+        registered: true,
+        downloaded,
+        size_ok,
+        hash_ok,
+        version: Some(pending.version),
+    }
+}
+
+/// Clear the pending slot only if it still holds this
+/// exact registration, so a newer registration made in
+/// the meantime is never wiped by an older attempt.
+fn clear_pending_installer_if(state: &AppState, snapshot: &PendingInstaller) {
+    let mut slot = state.pending_installer.lock().unwrap();
+    if slot.as_ref() == Some(snapshot) {
+        *slot = None;
+    }
+}
+
+/// Launch the registered update installer, then exit so
+/// it can replace the running app (v0.19.3). Takes no
+/// path: the file is the one Rust recorded from the
+/// sodium-update download, and it runs only when its
+/// size matches the registration exactly and its
+/// SHA-256, computed here, matches too. A size or hash
+/// failure clears the registration, so the way back is
+/// always the same: check for updates and download
+/// again, or download manually from the release page.
+/// The small window between hashing and spawning is
+/// accepted and recorded in the blueprint; closing it
+/// fully waits for Authenticode signing.
+#[tauri::command]
+fn run_installer(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let pending = state.pending_installer.lock().unwrap().clone();
+    let Some(pending) = pending else {
+        return Err(
+            "Belum ada installer pembaruan yang terdaftar. \
+             Periksa pembaruan lagi, lalu unduh installernya."
+                .into(),
+        );
+    };
+    let Some(path) = pending.path.clone() else {
+        return Err(
+            "Installer pembaruan belum selesai diunduh. Unduh installernya dulu.".into(),
+        );
+    };
+    // Kept from the old command: only a .exe may run.
+    // A renamed download keeps its registration, so
+    // renaming it back or downloading again recovers.
+    let is_exe = path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.eq_ignore_ascii_case("exe"))
         .unwrap_or(false);
-    if !is_exe || !p.is_file() {
-        return Err("installer file not found".into());
+    if !is_exe {
+        return Err(
+            "Berkas installer bukan .exe. Unduh ulang installernya dari panel pembaruan."
+                .into(),
+        );
+    }
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return Err(
+            "Berkas installer tidak ditemukan, mungkin sudah dipindah atau dihapus. \
+             Unduh ulang installernya."
+                .into(),
+        );
+    };
+    if !meta.is_file() {
+        return Err(
+            "Berkas installer tidak ditemukan, mungkin sudah dipindah atau dihapus. \
+             Unduh ulang installernya."
+                .into(),
+        );
+    }
+    let size_ok = meta.len() == pending.size;
+    if !size_ok {
+        clear_pending_installer_if(&state, &pending);
+        return Err(
+            "Ukuran installer tidak cocok dengan data rilis. \
+             Periksa pembaruan lagi, lalu unduh ulang installernya."
+                .into(),
+        );
+    }
+    let hash_ok = sha256_file(&path)
+        .map(|hash| hash == pending.sha256)
+        .unwrap_or(false);
+    if installer_gate(true, true, size_ok, hash_ok) != InstallerGate::Allow {
+        clear_pending_installer_if(&state, &pending);
+        return Err(
+            "Hash installer tidak cocok dengan data rilis, berkasnya mungkin rusak \
+             atau sudah diganti. Periksa pembaruan lagi, lalu unduh ulang installernya."
+                .into(),
+        );
     }
     if let Some(window) = app.get_window("main") {
         save_window_state(&app, &window);
     }
-    std::process::Command::new(&p)
+    // A spawn failure keeps the registration: the file
+    // itself verified, so trying Instal again is a sane
+    // recovery once whatever blocked it is gone.
+    std::process::Command::new(&path)
         .spawn()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("Installer gagal dijalankan: {e}"))?;
+    clear_pending_installer_if(&state, &pending);
     app.exit(0);
     Ok(())
 }
@@ -4809,6 +5456,7 @@ async fn split_set_companion(
     state: State<'_, AppState>,
     id: Option<String>,
     url: Option<String>,
+    http_ack: bool,
 ) -> Result<(), String> {
     // Lifecycle serialization (v0.16.3): see AppState.lifecycle.
     let _lifecycle = state.lifecycle.lock().unwrap();
@@ -4822,9 +5470,7 @@ async fn split_set_companion(
         if !valid_id(&id) {
             return Err("invalid service id".into());
         }
-        if !valid_url(&url) {
-            return Err("invalid service url".into());
-        }
+        check_service_url(&url, http_ack)?;
         let label = label_for(&id);
         if app.get_webview(&label).is_none() {
             create_service_webview(
@@ -5207,12 +5853,46 @@ fn service_wait_recovery(app: tauri::AppHandle, state: State<'_, AppState>, id: 
     layout_now(&app, &state);
 }
 
+/// Resolve a path argument to a file this process
+/// actually downloaded (v0.19.3): canonicalize it, which
+/// also proves it still exists, then require an exact
+/// match in the session download list. Anything else, a
+/// row from an older session, an imported row, a file
+/// the user moved or renamed, is refused with the way
+/// back named. The argument is a lookup key, not a
+/// permission.
+fn recorded_download_path(
+    state: &AppState,
+    path: &str,
+    refusal: &str,
+) -> Result<PathBuf, String> {
+    let canonical = std::fs::canonicalize(path).map_err(|_| refusal.to_string())?;
+    if !canonical.is_file() {
+        return Err(refusal.to_string());
+    }
+    let list = state.session_downloads.lock().unwrap();
+    if session_download_allowed(&list, &canonical) {
+        Ok(canonical)
+    } else {
+        Err(refusal.to_string())
+    }
+}
+
 /// Show a downloaded file selected in the file manager
 /// (Explorer on Windows, Finder on macOS). On Linux there is
 /// no portable "select this file" verb, so the containing
 /// folder is opened with `xdg-open` instead (Fase 0).
+/// Only files downloaded this session qualify (v0.19.3);
+/// canonicalization also gives this command the
+/// existence check it used to lack.
 #[tauri::command]
-fn reveal_file(path: String) -> Result<(), String> {
+fn reveal_file(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let path = recorded_download_path(
+        &state,
+        &path,
+        "Berkas ini tidak tercatat sebagai unduhan sesi ini, atau sudah dipindah. \
+         Tampilkan lewat File Explorer.",
+    )?;
     #[cfg(target_os = "windows")]
     {
         // S31: path as a separate argument — never interpolated
@@ -5236,10 +5916,10 @@ fn reveal_file(path: String) -> Result<(), String> {
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        let target = std::path::Path::new(&path)
+        let target = path
             .parent()
             .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| std::path::PathBuf::from(&path));
+            .unwrap_or_else(|| path.clone());
         std::process::Command::new("xdg-open")
             .arg(target)
             .spawn()
@@ -5252,16 +5932,21 @@ fn reveal_file(path: String) -> Result<(), String> {
 /// (v0.14.0), the Buka file button in the downloads drawer.
 /// ShellExecuteW with the "open" verb is the canonical
 /// Windows route — unlike `cmd /C start` it does not mangle
-/// paths with spaces or quotes. Guarded like run_installer:
-/// the file must exist, and the path only ever comes from
-/// the drawer's own rows (live downloads and Sodium's own
-/// history), never from free-form input.
+/// paths with spaces or quotes. Since v0.19.3 the guard
+/// lives here, not in the UI: only a file this process
+/// downloaded from a service or the popup, recorded in
+/// the session list, may open. The update installer is
+/// never in that list, so this cannot become a side door
+/// around the installer gate.
 #[tauri::command]
-fn open_file(path: String) -> Result<(), String> {
-    let p = std::path::PathBuf::from(&path);
-    if !p.is_file() {
-        return Err("file not found".into());
-    }
+fn open_file(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let path = recorded_download_path(
+        &state,
+        &path,
+        "Berkas ini tidak tercatat sebagai unduhan sesi ini, atau sudah dipindah. \
+         Buka lewat File Explorer.",
+    )?;
+    let path = path.to_string_lossy().into_owned();
     #[cfg(target_os = "windows")]
     {
         use windows::core::{w, PCWSTR};
@@ -5726,14 +6411,34 @@ fn lock_setup(
     Ok(())
 }
 
-/// The lock screen's PIN check: true only when the trial
-/// decryption recovers the token.
+/// The lock screen's PIN check: ok only when the trial
+/// decryption recovers the token, under the attempt
+/// schedule Rust now owns (v0.19.3, see
+/// lock_verify_decision). A malformed PIN counts as a
+/// failure while a credential exists; without one the
+/// answer is a plain no and nothing is counted. The
+/// attempts lock is held across the check so concurrent
+/// calls cannot slip past a wait together.
+/// lock_change, lock_disable, and lock_hello_setup are
+/// deliberately not counted: they sit behind the open
+/// app, and counting them could lock the owner out of
+/// the lock screen over a typo in Settings.
 #[tauri::command]
-fn lock_verify(app: tauri::AppHandle, pin: String) -> bool {
+fn lock_verify(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    pin: String,
+) -> LockVerifyResult {
     let Some(store) = read_lock_store(&app) else {
-        return false;
+        return LockVerifyResult {
+            ok: false,
+            wait_secs: 0,
+        };
     };
-    unlock_token(&store, &pin).is_some()
+    let mut attempts = state.lock_attempts.lock().unwrap();
+    lock_verify_decision(&mut attempts, Instant::now(), true, || {
+        valid_pin(&pin) && unlock_token(&store, &pin).is_some()
+    })
 }
 
 /// Change the PIN (the old one is always required first):
@@ -5934,9 +6639,19 @@ fn lock_hello_verify(app: tauri::AppHandle, state: State<'_, AppState>) -> bool 
     let Some(blob) = b64_decode(&blob_b64) else {
         return false;
     };
-    dpapi_unprotect(&blob, None)
+    let ok = dpapi_unprotect(&blob, None)
         .map(|t| t.len() == 32)
-        .unwrap_or(false)
+        .unwrap_or(false);
+    if ok {
+        // A Hello unlock clears the PIN schedule too
+        // (v0.19.3): Hello stays usable during a PIN wait
+        // as the way back in, and afterwards the PIN is
+        // not still being punished. A failed Hello adds
+        // nothing; the OS limits biometric attempts
+        // itself.
+        state.lock_attempts.lock().unwrap().reset();
+    }
+    ok
 }
 
 /// The UI pushes the auto-lock delay (minutes, 0 = off) at
@@ -6218,6 +6933,9 @@ pub fn run() {
             open_link_popup,
             close_link_popup,
             open_external,
+            register_update_installer,
+            clear_update_installer,
+            verify_pending_installer,
             run_installer,
             alive_services,
             reload_service,
@@ -6234,7 +6952,6 @@ pub fn run() {
             download_resume,
             download_live_ids,
             files_exist,
-            file_sha256,
             load_config,
             save_config,
             export_config,
@@ -6341,12 +7058,19 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        clamp_split_ratio, companion_rect, crash_action, layout_order, load_tick,
-        load_transition, main_pane_size, modal_park_active, pane_rect_for, parse_unread,
-        split_pane_widths, unresponsive_should_mark, valid_id, valid_url, CrashAction,
-        LoadEvent, LoadPhase, LoadState, LogicalPosition, LogicalSize, PaneRect, PARK_POS,
+        check_service_url, clamp_split_ratio, companion_rect, crash_action, installer_gate,
+        is_loopback_host, layout_order, load_tick, load_transition, lock_verify_decision,
+        main_pane_size, modal_park_active, pane_rect_for, parse_unread,
+        record_session_download, session_download_allowed, split_pane_widths,
+        unresponsive_should_mark, valid_id, valid_url, validate_installer_registration,
+        CrashAction, InstallerGate, LoadEvent, LoadPhase, LoadState, LockAttempts,
+        LogicalPosition, LogicalSize, PaneRect, INSTALLER_MAX_BYTES, INSTALLER_MIN_BYTES,
+        PARK_POS,
     };
-    use std::collections::{HashMap, HashSet};
+    use std::cell::Cell;
+    use std::collections::{HashMap, HashSet, VecDeque};
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn unread_from_titles() {
@@ -6650,5 +7374,262 @@ mod tests {
         assert!(!valid_url("javascript:alert(1)"));
         assert!(!valid_url("ftp://example.com"));
         assert!(!valid_url(""));
+        // v0.19.3: parsed host, not a string prefix.
+        // Userinfo and hostless shapes are refused, while
+        // loopback spellings the parser normalizes pass.
+        assert!(!valid_url("https://user:pass@example.com/"));
+        assert!(!valid_url("https://user@example.com/"));
+        assert!(!valid_url("http://:pass@example.com/"));
+        // Note: "https:///path" is not hostless to the
+        // WHATWG parser, it reads host "path", exactly as
+        // the webview would navigate it.
+        assert!(!valid_url("https://?query"));
+        assert!(!valid_url("https://:8080/"));
+        assert!(!valid_url("http://"));
+        assert!(!valid_url("https://example.com:99999/"));
+        assert!(valid_url("http://127.0.0.2:8080/"));
+        assert!(valid_url("http://[::1]:8080/"));
+        assert!(valid_url("http://sub.localhost:8080/"));
+        assert!(valid_url("http://localhost.evil.com/"));
+    }
+
+    #[test]
+    fn installer_gate_only_allows_all_true() {
+        // The whole 16-row table: exactly one combination
+        // may spawn, and the refusal names the first
+        // missing fact in gate order.
+        for registered in [false, true] {
+            for downloaded in [false, true] {
+                for size_ok in [false, true] {
+                    for hash_ok in [false, true] {
+                        let expected = if !registered {
+                            InstallerGate::NotRegistered
+                        } else if !downloaded {
+                            InstallerGate::NotDownloaded
+                        } else if !size_ok {
+                            InstallerGate::SizeMismatch
+                        } else if !hash_ok {
+                            InstallerGate::HashMismatch
+                        } else {
+                            InstallerGate::Allow
+                        };
+                        assert_eq!(
+                            installer_gate(registered, downloaded, size_ok, hash_ok),
+                            expected,
+                            "registered={registered} downloaded={downloaded} \
+                             size_ok={size_ok} hash_ok={hash_ok}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn installer_registration_shape_is_validated() {
+        let hash = "a".repeat(64);
+        let current = "0.19.3";
+        // A well-formed newer registration passes,
+        // including both size bounds and a v-prefixed tag.
+        assert!(validate_installer_registration(&hash, 5_000_000, "0.19.4", current).is_ok());
+        assert!(validate_installer_registration(
+            &hash,
+            INSTALLER_MIN_BYTES,
+            "v0.20.0",
+            current
+        )
+        .is_ok());
+        assert!(validate_installer_registration(
+            &"AB12".repeat(16),
+            INSTALLER_MAX_BYTES,
+            "1.0.0",
+            current
+        )
+        .is_ok());
+        // Hash: wrong length or non-hex is refused.
+        assert!(validate_installer_registration(&"a".repeat(63), 5_000_000, "0.19.4", current).is_err());
+        assert!(validate_installer_registration(&"a".repeat(65), 5_000_000, "0.19.4", current).is_err());
+        assert!(validate_installer_registration(&"g".repeat(64), 5_000_000, "0.19.4", current).is_err());
+        assert!(validate_installer_registration("", 5_000_000, "0.19.4", current).is_err());
+        // Size: outside the sane window is refused.
+        assert!(validate_installer_registration(&hash, INSTALLER_MIN_BYTES - 1, "0.19.4", current).is_err());
+        assert!(validate_installer_registration(&hash, INSTALLER_MAX_BYTES + 1, "0.19.4", current).is_err());
+        assert!(validate_installer_registration(&hash, 0, "0.19.4", current).is_err());
+        // Version: equal, older, and malformed are refused.
+        assert!(validate_installer_registration(&hash, 5_000_000, "0.19.3", current).is_err());
+        assert!(validate_installer_registration(&hash, 5_000_000, "0.19.2", current).is_err());
+        assert!(validate_installer_registration(&hash, 5_000_000, "0.18.9", current).is_err());
+        assert!(validate_installer_registration(&hash, 5_000_000, "0.19", current).is_err());
+        assert!(validate_installer_registration(&hash, 5_000_000, "0.19.4.1", current).is_err());
+        assert!(validate_installer_registration(&hash, 5_000_000, "0.19.x", current).is_err());
+        assert!(validate_installer_registration(&hash, 5_000_000, "", current).is_err());
+    }
+
+    #[test]
+    fn lock_attempts_schedule_wait_and_reset() {
+        let t0 = Instant::now();
+        let mut attempts = LockAttempts::default();
+        // No credential: plain no, nothing counted, even
+        // for a correct-looking PIN.
+        let r = lock_verify_decision(&mut attempts, t0, false, || true);
+        assert!(!r.ok);
+        assert_eq!(r.wait_secs, 0);
+        assert_eq!(attempts.failures, 0);
+        // Four failures are free. A malformed PIN reaches
+        // the decision as pin_correct=false and counts
+        // exactly like a wrong one.
+        for _ in 0..4 {
+            let r = lock_verify_decision(&mut attempts, t0, true, || false);
+            assert!(!r.ok);
+            assert_eq!(r.wait_secs, 0);
+        }
+        // The fifth failure arms a 30 second wait.
+        let r = lock_verify_decision(&mut attempts, t0, true, || false);
+        assert!(!r.ok);
+        assert_eq!(r.wait_secs, 30);
+        // During the wait the correct PIN is refused and
+        // not even checked.
+        let checked = Cell::new(false);
+        let r = lock_verify_decision(&mut attempts, t0 + Duration::from_secs(10), true, || {
+            checked.set(true);
+            true
+        });
+        assert!(!r.ok);
+        assert_eq!(r.wait_secs, 20);
+        assert!(!checked.get());
+        // Locking again is not a reset: only a success
+        // clears the schedule, so the failures and the
+        // wait are still standing here.
+        assert_eq!(attempts.failures, 5);
+        // Escalation after each wait expires: 60, 120,
+        // then capped at 300.
+        let mut now = t0 + Duration::from_secs(30);
+        for expected in [60, 120, 300, 300] {
+            let r = lock_verify_decision(&mut attempts, now, true, || false);
+            assert!(!r.ok);
+            assert_eq!(r.wait_secs, expected);
+            now += Duration::from_secs(expected);
+        }
+        // A success after the wait resets everything: the
+        // next failures start free again.
+        let r = lock_verify_decision(&mut attempts, now, true, || true);
+        assert!(r.ok);
+        assert_eq!(r.wait_secs, 0);
+        assert_eq!(attempts.failures, 0);
+        assert_eq!(attempts.wait_secs(now), 0);
+        let r = lock_verify_decision(&mut attempts, now, true, || false);
+        assert!(!r.ok);
+        assert_eq!(r.wait_secs, 0);
+        // The Hello path resets through the same reset():
+        // after a fresh wait is armed, reset clears it.
+        for _ in 0..4 {
+            lock_verify_decision(&mut attempts, now, true, || false);
+        }
+        assert_eq!(attempts.wait_secs(now), 30);
+        attempts.reset();
+        assert_eq!(attempts.failures, 0);
+        assert_eq!(attempts.wait_secs(now), 0);
+    }
+
+    #[test]
+    fn session_downloads_record_and_match() {
+        let mut list: VecDeque<PathBuf> = VecDeque::new();
+        let file = PathBuf::from("/downloads/laporan.pdf");
+        let popup_file = PathBuf::from("/downloads/foto.png");
+        let installer = PathBuf::from("/downloads/Sodium-Setup.exe");
+        // Service and popup downloads are recorded.
+        assert!(record_session_download(&mut list, "wa", file.clone()));
+        assert!(record_session_download(&mut list, "link-popup", popup_file.clone()));
+        assert!(session_download_allowed(&list, &file));
+        assert!(session_download_allowed(&list, &popup_file));
+        // The update installer never enters the list, so
+        // open_file cannot run it around the gate.
+        assert!(!record_session_download(&mut list, "sodium-update", installer.clone()));
+        assert!(!session_download_allowed(&list, &installer));
+        // Anything outside the list is refused, including
+        // a moved or renamed copy of a recorded file.
+        assert!(!session_download_allowed(
+            &list,
+            &PathBuf::from("/downloads/laporan (1).pdf")
+        ));
+        assert!(!session_download_allowed(
+            &list,
+            &PathBuf::from("/elsewhere/laporan.pdf")
+        ));
+        // Re-recording the same path refreshes it instead
+        // of duplicating it.
+        assert!(record_session_download(&mut list, "wa", file.clone()));
+        assert_eq!(list.len(), 2);
+        assert_eq!(list.back(), Some(&file));
+        // The cap drops the oldest entries.
+        let mut capped: VecDeque<PathBuf> = VecDeque::new();
+        for i in 0..205 {
+            record_session_download(
+                &mut capped,
+                "wa",
+                PathBuf::from(format!("/downloads/file-{i}.bin")),
+            );
+        }
+        assert_eq!(capped.len(), 200);
+        assert!(!session_download_allowed(
+            &capped,
+            &PathBuf::from("/downloads/file-4.bin")
+        ));
+        assert!(session_download_allowed(
+            &capped,
+            &PathBuf::from("/downloads/file-204.bin")
+        ));
+    }
+
+    #[test]
+    fn loopback_classifier_and_http_ack_gate() {
+        // Loopback, exactly as specified.
+        assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("sub.localhost"));
+        assert!(is_loopback_host("deep.sub.localhost"));
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("127.0.0.2"));
+        assert!(is_loopback_host("127.255.0.9"));
+        assert!(is_loopback_host("127.5.6.7"));
+        assert!(is_loopback_host("::1"));
+        // The serialized host_str() form of an IPv6 host
+        // keeps its brackets; that is what the gate feeds in.
+        assert!(is_loopback_host("[::1]"));
+        assert!(is_loopback_host("localhost."));
+        // Lookalikes and LAN hosts are not loopback.
+        assert!(!is_loopback_host("localhost.evil.com"));
+        assert!(!is_loopback_host("evilocalhost"));
+        assert!(!is_loopback_host("notlocalhost.com"));
+        assert!(!is_loopback_host("192.168.1.1"));
+        assert!(!is_loopback_host("10.0.0.5"));
+        assert!(!is_loopback_host("128.0.0.1"));
+        assert!(!is_loopback_host("::2"));
+        assert!(!is_loopback_host("[::2]"));
+        assert!(!is_loopback_host("127.0.0.1.evil.com"));
+        assert!(!is_loopback_host("example.com"));
+        // The gate: https and loopback http open freely,
+        // other http needs the acknowledgement, and the
+        // refusal carries the marker the UI keys on.
+        assert!(check_service_url("https://example.com/", false).is_ok());
+        assert!(check_service_url("http://localhost:8080/", false).is_ok());
+        assert!(check_service_url("http://sub.localhost/", false).is_ok());
+        assert!(check_service_url("http://127.0.0.2/", false).is_ok());
+        assert!(check_service_url("http://[::1]/", false).is_ok());
+        assert!(check_service_url("http://[::1]:8080/dasbor", false).is_ok());
+        assert!(check_service_url("http://127.5.6.7:3000/", false).is_ok());
+        assert!(check_service_url("http://192.168.1.1/", true).is_ok());
+        assert!(check_service_url("http://localhost.evil.com/", true).is_ok());
+        let err = check_service_url("http://192.168.1.1/", false).unwrap_err();
+        assert!(err.starts_with("HTTP_ACK_REQUIRED"), "got: {err}");
+        let err = check_service_url("http://localhost.evil.com/", false).unwrap_err();
+        assert!(err.starts_with("HTTP_ACK_REQUIRED"), "got: {err}");
+        let err = check_service_url("http://127.0.0.1.evil.com/", false).unwrap_err();
+        assert!(err.starts_with("HTTP_ACK_REQUIRED"), "got: {err}");
+        let err = check_service_url("http://[::2]/", false).unwrap_err();
+        assert!(err.starts_with("HTTP_ACK_REQUIRED"), "got: {err}");
+        // An invalid URL is refused as invalid, with or
+        // without an acknowledgement.
+        assert!(check_service_url("file:///etc/passwd", true).is_err());
+        assert!(check_service_url("https://user@example.com/", true).is_err());
     }
 }

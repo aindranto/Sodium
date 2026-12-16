@@ -171,7 +171,7 @@ function scheduleConfigSave() {
       const v = localStorage.getItem(k);
       if (v !== null) data[k] = v;
     }
-    invoke("save_config", { data: JSON.stringify({ rev: cfgRev, data }) }).catch(() => {
+    invoke("save_config", { data: JSON.stringify({ schemaVersion: 1, rev: cfgRev, data }) }).catch(() => {
       // S4: a failed config.json mirror used to vanish silently.
       const now = Date.now();
       if (now - storageFullWarnedAt > 10000) {
@@ -288,16 +288,74 @@ function validateServiceUrl(raw) {
   if (parsed.username || parsed.password) return { ok: false, error: "URL tidak boleh memakai userinfo." };
   return { ok: true, url, key: parsed.href };
 }
-// Peringatan HTTP (v0.18.2): URL http:// tetap diizinkan (dasbor
-// lokal jalan di HTTP polos), tapi lalu lintasnya tidak terenkripsi —
-// form tambah custom memperingatkan inline dan meminta konfirmasi
-// sekali lagi sebelum simpan. URL tanpa skema dihitung sebagai
-// https://, persis seperti validateServiceUrl.
-function isInsecureUrl(raw) {
+// Peringatan HTTP (v0.18.2, diperketat v0.19.3): URL http://
+// non-loopback tetap diizinkan (dasbor lokal jalan di HTTP
+// polos), tapi lalu lintasnya tidak terenkripsi. Pengguna
+// mengakuinya sekali lewat dialog Koneksi tidak aman dan
+// pengakuan itu disimpan di data layanan sebagai httpAck.
+// Rust menegakkannya di perintah buka layanan: tanpa flag
+// httpAck, layanan http non-loopback ditolak dengan sebab
+// HTTP_ACK_REQUIRED. Loopback bebas konfirmasi di mana pun.
+// URL tanpa skema dihitung sebagai https://, persis seperti
+// validateServiceUrl.
+function isLoopbackHost(hostname) {
+  let h = String(hostname || "").toLowerCase();
+  if (h.startsWith("[") && h.endsWith("]")) h = h.slice(1, -1);
+  if (h.endsWith(".")) h = h.slice(0, -1);
+  if (h === "localhost" || h.endsWith(".localhost") || h === "::1") return true;
+  const m = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  return !!m && m.slice(1).every(part => Number(part) <= 255);
+}
+function needsHttpAck(raw) {
   let v = String(raw || "").trim();
   if (!v) return false;
   if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(v)) v = "https://" + v;
-  try { return new URL(v).protocol === "http:"; } catch { return false; }
+  try {
+    const parsed = new URL(v);
+    return parsed.protocol === "http:" && !isLoopbackHost(parsed.hostname);
+  } catch { return false; }
+}
+function isInsecureUrl(raw) { return needsHttpAck(raw); }
+// Flag hanya menyala untuk layanan http non-loopback yang
+// pengakuannya memang tersimpan di data layanan.
+function httpAckFor(s) {
+  return !!(s && s.httpAck === true && needsHttpAck(s.url));
+}
+function isHttpAckRequired(err) {
+  return String(err && err.message ? err.message : err || "").startsWith("HTTP_ACK_REQUIRED");
+}
+// Satu pintu untuk tiga perintah buka layanan (switch_service,
+// start_service_hidden, split_set_companion). Mengembalikan
+// true bila layanan dibuka, false bila pengguna menolak
+// konfirmasi http (layanan tetap tersimpan, tidak dibuka).
+// Penolakan lain dilempar ke pemanggil seperti sebelumnya.
+async function invokeServiceOpen(command, s) {
+  try {
+    await invoke(command, { id: s.id, url: s.url, httpAck: httpAckFor(s) });
+    return true;
+  } catch (err) {
+    if (!isHttpAckRequired(err)) throw err;
+    // Layar terkunci tidak bisa menampilkan dialog. Layanan
+    // tidak dimulai sekarang; konfirmasi muncul saat layanan
+    // dibuka manual sesudah kunci terbuka.
+    if (appLocked) return false;
+    return await new Promise((resolve, reject) => {
+      openConfirm({
+        title: "Koneksi tidak aman",
+        body: "Layanan \"" + s.name + "\" memakai http://, bukan https://, jadi data yang dikirim bisa disadap di jaringan. Sodium sekarang meminta persetujuan ini sekali untuk tiap layanan http karena pembaruan keamanan. Bila kamu menolak, layanan tetap tersimpan tapi tidak dibuka. Lanjutkan hanya bila kamu percaya jaringan ini.",
+        okLabel: "Tetap buka",
+        onOk: async () => {
+          s.httpAck = true;
+          store.save(services);
+          try {
+            await invoke(command, { id: s.id, url: s.url, httpAck: true });
+            resolve(true);
+          } catch (retryErr) { reject(retryErr); }
+        },
+        onCancel: () => resolve(false),
+      });
+    });
+  }
 }
 // A service already using this URL (normalised key), if any —
 // except the service being edited. A duplicate is a warning,
@@ -853,18 +911,20 @@ async function setCompanion(s) {
   splitPicking = false;
   companionId = s.id;
   saveSplitPrefs();
+  let opened = false;
   try {
     await invoke("set_service_zoom", { id: s.id, scale: zoomFor(s.id) });
-    await invoke("split_set_companion", { id: s.id, url: s.url });
+    opened = await invokeServiceOpen("split_set_companion", s);
+    if (!opened) showToast("Layanan \"" + s.name + "\" tidak dibuka karena koneksi http belum disetujui. Layanan tetap tersimpan.");
   } catch { /* pane stays empty; the picker remains available */ }
   layoutSplitChrome();
-  if (!s.permAsked) openPermDialog(s);
+  if (opened && !s.permAsked) openPermDialog(s);
 }
 async function clearCompanion() {
   splitPicking = false;
   companionId = null;
   saveSplitPrefs();
-  try { await invoke("split_set_companion", { id: null, url: null }); } catch { /* already gone */ }
+  try { await invoke("split_set_companion", { id: null, url: null, httpAck: false }); } catch { /* already gone */ }
   layoutSplitChrome();
   if (splitOn) renderSplitPicker();
 }
@@ -995,6 +1055,15 @@ async function openPanel(panel) {
   // deferred until unlock). closePanels stays usable: locking
   // itself closes whatever is open.
   if (appLocked) return;
+  // A confirm dialog with a waiting caller (the http ack
+  // dialog) that another panel takes over counts as refused,
+  // so the caller never waits forever.
+  if (panel !== confirmPanel && !confirmPanel.hidden && confirmCancelAction) {
+    const pendingCancel = confirmCancelAction;
+    confirmCancelAction = null;
+    confirmAction = null;
+    pendingCancel();
+  }
   // The first-open permission dialog saves on ANY way out
   // (v0.8.8): if another panel takes over while it is up, its
   // current choices land first. savePermChoices is defined with
@@ -1041,6 +1110,20 @@ async function openPanel(panel) {
 }
 
 async function closePanels() {
+  // A confirm dialog with a waiting caller (the http ack
+  // dialog) dismissed by a route other than its own buttons
+  // (a service switch, locking the app) counts as refused.
+  // The confirm buttons clear the callback before they call
+  // closePanels themselves, so this only fires for the
+  // implicit routes.
+  if (!confirmPanel.hidden && confirmCancelAction) {
+    const pendingCancel = confirmCancelAction;
+    confirmCancelAction = null;
+    confirmAction = null;
+    confirmReturnTo = null;
+    confirmFromManage = false;
+    pendingCancel();
+  }
   // Same save-on-any-exit rule as openPanel: Escape, outside
   // clicks and service switches all funnel through here.
   savePermChoices();
@@ -1303,7 +1386,7 @@ document.addEventListener("click", (e) => {
     // Use composedPath: a handler may detach e.target mid-click.
     if (path.includes(open)) return;
     if (path.some(n => n && n.id === "sidebar")) return;
-    if (open === confirmPanel && confirmReturnTo) { cancelConfirm(); return; }
+    if (open === confirmPanel && (confirmReturnTo || confirmCancelAction)) { cancelConfirm(); return; }
     if (open === editPanel && editIsDirty()) { confirmDiscardEdit(); return; }
     // R34: an outside click on a typed group name asks first.
     if (open === groupNamePanel && groupNameIsDirty()) { askDiscardGroupName(); return; }
@@ -1844,7 +1927,17 @@ async function switchTo(s) {
     // Push this service's own zoom first: Rust stores it and applies it
     // when the webview is created (or right away if it already exists).
     await invoke("set_service_zoom", { id: s.id, scale: zoomFor(s.id) });
-    await invoke("switch_service", { id: s.id, url: s.url });
+    const opened = await invokeServiceOpen("switch_service", s);
+    if (!opened) {
+      // Http acknowledgement refused: the service stays
+      // stored, it is just not opened.
+      if (mySwitch === switchSeq) {
+        el("welcome").style.display = "";
+        el("ramNote").textContent = "Layanan ini tidak dibuka karena koneksi http belum disetujui. Layanan tetap tersimpan.";
+        el("ramNote").classList.add("error");
+      }
+      return;
+    }
     showZoom();
     invoke("service_nav_state", { id: s.id }).catch(() => {});
     const alive = await invoke("alive_services");
@@ -2066,6 +2159,10 @@ el("customAdd").addEventListener("click", async () => {
   if (!checked.ok) { cerr.textContent = checked.error; cerr.hidden = false; el("cUrl").focus(); return; }
   cerr.hidden = true;
   const url = checked.url;
+  // Konfirmasi HTTP di bawah sekalian menjadi pengakuan yang
+  // disimpan (httpAck), jadi layanan tidak ditanya lagi saat
+  // pertama dibuka. Loopback bebas konfirmasi.
+  const httpAck = isInsecureUrl(url);
   // Simpan (dipakai jalur langsung dan jalur konfirmasi HTTP):
   // duplikat tetap ditanya sekali, seperti sebelumnya.
   const save = async () => {
@@ -2078,18 +2175,18 @@ el("customAdd").addEventListener("click", async () => {
         body: "URL ini sudah dipakai layanan \"" + dup.name + "\". Tambah sebagai layanan baru?",
         okLabel: "Tetap tambah",
         returnTo: pickerPanel,
-        onOk: async () => { await addCustomService(name, url); },
+        onOk: async () => { await addCustomService(name, url, httpAck); },
       });
       return;
     }
-    await addCustomService(name, url);
+    await addCustomService(name, url, httpAck);
   };
-  // Peringatan HTTP (v0.18.2): URL http:// (termasuk localhost)
-  // tetap diizinkan, tapi minta konfirmasi sekali lagi sebelum simpan.
-  if (isInsecureUrl(url)) {
+  // Peringatan HTTP (v0.18.2): URL http:// non-loopback tetap
+  // diizinkan, tapi minta konfirmasi sekali lagi sebelum simpan.
+  if (httpAck) {
     openConfirm({
       title: "Koneksi tidak aman",
-      body: "Layanan ini memakai http://, bukan https:// — data yang dikirim bisa disadap di jaringan. Lanjutkan hanya bila kamu percaya jaringan ini.",
+      body: "Layanan ini memakai http://, bukan https://, jadi data yang dikirim bisa disadap di jaringan. Lanjutkan hanya bila kamu percaya jaringan ini.",
       okLabel: "Tetap tambah",
       returnTo: pickerPanel,
       onOk: save,
@@ -2098,9 +2195,10 @@ el("customAdd").addEventListener("click", async () => {
   }
   await save();
 });
-async function addCustomService(name, url) {
+async function addCustomService(name, url, httpAck) {
   const id = mintServiceId(slugPrefix(name) + "-", new Set(services.map(s => s.id)));
   const svc = { id, name, url, icon: name.slice(0, 2) };
+  if (httpAck) svc.httpAck = true;
   if (customGlyph) svc.glyph = customGlyph;
   if (customImg) svc.img = customImg;
   services.push(svc);
@@ -2556,23 +2654,50 @@ el("editSave").addEventListener("click", async () => {
   eerr.hidden = true;
   const url = checked.url;
   const dup = serviceUrlInUse(checked.key, s.id);
+  const proceed = async () => {
+    // URL baru http non-loopback butuh pengakuan baru, kecuali
+    // layanan ini sudah mengakuinya untuk host yang sama.
+    // Mengubah https menjadi http, atau pindah host http,
+    // selalu ditanya lagi di sini.
+    const hostKey = (u) => { try { return new URL(u).hostname.toLowerCase(); } catch { return ""; } };
+    const mustAsk = needsHttpAck(url) && url !== s.url
+      && !(s.httpAck === true && needsHttpAck(s.url) && hostKey(s.url) === hostKey(url));
+    if (mustAsk) {
+      openConfirm({
+        title: "Koneksi tidak aman",
+        body: "URL baru layanan ini memakai http://, bukan https://, jadi data yang dikirim bisa disadap di jaringan. Lanjutkan hanya bila kamu percaya jaringan ini.",
+        okLabel: "Tetap simpan",
+        returnTo: editPanel,
+        onOk: async () => { await saveEditService(s, name, url, true); },
+      });
+      return;
+    }
+    await saveEditService(s, name, url, false);
+  };
   if (dup) {
     openConfirm({
       title: "URL sudah dipakai",
       body: "URL ini sudah dipakai layanan \"" + dup.name + "\". Simpan \"" + name + "\" dengan URL yang sama?",
       okLabel: "Tetap simpan",
       returnTo: editPanel,
-      onOk: async () => { await saveEditService(s, name, url); },
+      onOk: proceed,
     });
     return;
   }
-  await saveEditService(s, name, url);
+  await proceed();
 });
-async function saveEditService(s, name, url) {
+async function saveEditService(s, name, url, httpConfirmed) {
   const urlChanged = url !== s.url;
   const wasDisabled = disabled.has(s.id);
   const wantDisabled = el("editDisabled").checked;
   const wantPin = el("editPin").checked;
+
+  // Pengakuan http: konfirmasi edit menyimpannya, URL yang
+  // tidak lagi butuh pengakuan (https atau loopback)
+  // mengosongkannya. URL http yang tidak berubah, atau pindah
+  // jalur di host yang sama, mempertahankan pengakuan lama.
+  if (httpConfirmed) s.httpAck = true;
+  else if (!needsHttpAck(url)) delete s.httpAck;
 
   s.name = name;
   const grp = normalizeGroupName(el("editGroup").value);
@@ -2651,49 +2776,66 @@ async function saveEditService(s, name, url) {
 // the discard-changes confirmation uses it to hand the user back
 // to the edit dialog with the draft untouched.
 let confirmAction = null;
+let confirmCancelAction = null;
 let confirmFromManage = false;
 let confirmReturnTo = null;
-function openConfirm({ title, body, okLabel, onOk, fromManage, returnTo }) {
+function openConfirm({ title, body, okLabel, onOk, onCancel, fromManage, returnTo }) {
+  // A dialog replaced before it was answered counts as
+  // refused for the caller still waiting on it.
+  if (confirmCancelAction) {
+    const pendingCancel = confirmCancelAction;
+    confirmCancelAction = null;
+    pendingCancel();
+  }
   el("confirmTitle").textContent = title;
   el("confirmBody").textContent = body;
   el("confirmOk").textContent = okLabel || "Hapus";
   confirmAction = onOk || null;
+  confirmCancelAction = onCancel || null;
   confirmFromManage = !!fromManage;
   confirmReturnTo = returnTo || null;
   // A confirm opened from the notification drawer (v0.19.0)
   // suspends the drawer instead of closing it: remember the
   // exact drawer state so cancelling hands it back, pinned
   // or temporary alike.
-  if (returnTo === inboxPanel &&
-      (drawerState === "inbox" || drawerState === "inboxPinned")) {
+  if ((returnTo === inboxPanel &&
+        (drawerState === "inbox" || drawerState === "inboxPinned")) ||
+      (returnTo === dlPanel &&
+        (drawerState === "downloads" || drawerState === "downloadsOverPin"))) {
     drawerReturn = drawerState;
   }
   openPanel(confirmPanel);
 }
 async function cancelConfirm() {
+  const onCancel = confirmCancelAction;
   confirmAction = null;
-  if (confirmReturnTo === inboxPanel) {
-    // Back to the drawer: closePanels restores drawerReturn.
-    confirmReturnTo = null;
-    confirmFromManage = false;
-    await closePanels();
-    return;
+  confirmCancelAction = null;
+  try {
+    if (confirmReturnTo === inboxPanel || confirmReturnTo === dlPanel) {
+      // Back to the drawer: closePanels restores drawerReturn.
+      confirmReturnTo = null;
+      confirmFromManage = false;
+      await closePanels();
+      return;
+    }
+    if (confirmReturnTo) {
+      const p = confirmReturnTo;
+      confirmReturnTo = null;
+      confirmFromManage = false;
+      await openPanel(p);
+      return;
+    }
+    if (confirmFromManage) { confirmFromManage = false; await openManage(); }
+    else await closePanels();
+  } finally {
+    if (onCancel) onCancel();
   }
-  if (confirmReturnTo) {
-    const p = confirmReturnTo;
-    confirmReturnTo = null;
-    confirmFromManage = false;
-    await openPanel(p);
-    return;
-  }
-  if (confirmFromManage) { confirmFromManage = false; await openManage(); }
-  else await closePanels();
 }
 el("confirmCancel").addEventListener("click", cancelConfirm);
 el("confirmOk").addEventListener("click", async () => {
   const f = confirmAction;
   const back = confirmFromManage;
-  confirmAction = null; confirmFromManage = false; confirmReturnTo = null;
+  confirmAction = null; confirmCancelAction = null; confirmFromManage = false; confirmReturnTo = null;
   drawerReturn = null; // the action decides where we land
   if (drawerState === "inbox" || drawerState === "downloads") drawerState = "closed";
   await closePanels();
@@ -3725,6 +3867,10 @@ el("linkCopy").addEventListener("click", async () => {
 // top-bar pill; finishes feed the toast and the history panel
 // (kept in localStorage, newest first, capped at 50).
 let toastTimer = null;
+// Sebab penolakan dari Rust, apa adanya, untuk toast dan catatan.
+function errText(err) {
+  return String(err && err.message ? err.message : err || "sebab tidak diketahui");
+}
 function showToast(text, title) {
   const toast = el("toast");
   toast.textContent = text;
@@ -3935,7 +4081,7 @@ window.__TAURI__.event.listen("download-finished", (e) => {
     // from the history drawer. Imported or older entries are
     // never added here.
     sessionDownloadPaths.add(String(path));
-    if (sourceId === "sodium-update") { installerPath = String(path); refreshUpdateButtons(); verifyInstaller(); }
+    if (sourceId === "sodium-update") { installerPath = String(path); installerVerified = false; installerDownloaded = false; refreshUpdateButtons(); verifyInstaller(); }
     showToast("Tersimpan: " + path, path);
     // A running row for this path is done either way; the
     // observer's own "completed" may land a beat later and
@@ -4087,6 +4233,52 @@ function dlIconBtn(icon, cls, label, fn) {
   return b;
 }
 
+// Membuka berkas hasil unduhan (v0.19.3): gerbang sesi UI
+// tetap untuk pesan cepat, tapi Rust yang memutuskan dari
+// catatan unduhannya sendiri. Penolakan Rust ditampilkan
+// menyebut sebabnya. Berkas yang bisa menjalankan program
+// meminta konfirmasi sekali sebelum dibuka. Installer update
+// tidak pernah dibuka dari sini, jalurnya panel update.
+const EXECUTABLE_DOWNLOAD_EXTS = new Set(["exe", "msi", "bat", "cmd", "ps1", "scr", "lnk"]);
+function isExecutableDownload(d) {
+  const name = String((d && d.path) || (d && d.name) || "").split(/[\\/]/).pop() || "";
+  const dot = name.lastIndexOf(".");
+  return dot > 0 && EXECUTABLE_DOWNLOAD_EXTS.has(name.slice(dot + 1).toLowerCase());
+}
+async function openDownloadFile(d) {
+  if (d.source === "sodium-update") {
+    showToast("Installer update hanya bisa dijalankan dari panel update.");
+    return;
+  }
+  if (!sessionDownloadPaths.has(d.path)) {
+    showToast("File ini tidak diunduh di sesi ini. Buka lewat File Explorer.");
+    return;
+  }
+  const run = async () => {
+    try { await invoke("open_file", { path: d.path }); }
+    catch (err) { showToast("File tidak bisa dibuka: " + errText(err) + ". Buka lewat File Explorer."); }
+  };
+  if (isExecutableDownload(d)) {
+    openConfirm({
+      title: "Buka berkas program?",
+      body: "\"" + d.name + "\" bisa menjalankan program di komputer ini. Buka hanya bila kamu percaya sumber unduhannya.",
+      okLabel: "Tetap buka",
+      returnTo: dlPanel,
+      onOk: run,
+    });
+    return;
+  }
+  await run();
+}
+async function revealDownloadFile(d) {
+  if (!sessionDownloadPaths.has(d.path)) {
+    showToast("File ini tidak diunduh di sesi ini. Buka lewat File Explorer.");
+    return;
+  }
+  try { await invoke("reveal_file", { path: d.path }); }
+  catch (err) { showToast("Folder file tidak bisa dibuka: " + errText(err) + ". Buka lewat File Explorer."); }
+}
+
 function renderDownloads() {
   const list = el("dlList");
   list.innerHTML = "";
@@ -4193,13 +4385,7 @@ function renderDownloads() {
       name.title = "Buka file";
       name.setAttribute("role", "button");
       name.tabIndex = 0;
-      const openIt = () => {
-        // T8: only a file this session actually downloaded may
-        // be opened from here. Older or imported history rows
-        // can point anywhere on disk; open those from Explorer.
-        if (!sessionDownloadPaths.has(d.path)) { showToast("File ini tidak diunduh di sesi ini — buka lewat File Explorer."); return; }
-        invoke("open_file", { path: d.path }).catch(() => {});
-      };
+      const openIt = () => { openDownloadFile(d); };
       name.addEventListener("click", openIt);
       name.addEventListener("keydown", (e) => {
         if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openIt(); }
@@ -4221,12 +4407,7 @@ function renderDownloads() {
     const acts = document.createElement("div");
     acts.className = "dlActs";
     if ((status === "completed" && !missing) || (status === "failed" && d.path && !missing)) {
-      acts.appendChild(dlIconBtn("folder", "", "Buka folder", () => {
-        // S31: same session gate as open_file — only a file this
-        // session actually downloaded may have its folder revealed.
-        if (!sessionDownloadPaths.has(d.path)) { showToast("File ini tidak diunduh di sesi ini — buka lewat File Explorer."); return; }
-        invoke("reveal_file", { path: d.path }).catch(() => {});
-      }));
+      acts.appendChild(dlIconBtn("folder", "", "Buka folder", () => { revealDownloadFile(d); }));
     }
     acts.appendChild(dlIconBtn("trash", "danger", "Hapus", () => {
       downloads = downloads.filter(x => x !== d);
@@ -5048,7 +5229,9 @@ for (const c of el("muteSchedCustom").querySelectorAll("input[data-mute-day]")) 
 let appLocked = false;
 let lockConfigured = false;
 let lockHelloOn = false;
-let lockFails = 0;
+// Sisa tunggu PIN hanya dilukis di sini dari angka Rust
+// (waitSecs). Penghitung gagal dan jedanya milik Rust, jadi
+// mengunci lagi tidak meng-nol-kan apa pun.
 let lockWaitUntil = 0;
 let lockWaitTimer = null;
 let deferredRestore = null; // boot restore, run on first unlock
@@ -5106,11 +5289,11 @@ async function lockApp() {
   paintDrawer();
   syncDrawerStrip();
   invoke("set_app_locked", { locked: true }).catch(() => {});
-  // A leftover wrong-PIN pause from a previous lock cycle
-  // must not greet the new one.
+  // The countdown painting from a previous lock cycle ends
+  // here. The Rust counter itself survives relocking: the
+  // next attempt is answered with the remaining wait.
   if (lockWaitTimer) { clearInterval(lockWaitTimer); lockWaitTimer = null; }
   lockWaitUntil = 0;
-  lockFails = 0;
   el("lockPin").disabled = false;
   el("lockUnlockBtn").disabled = false;
   await closePanels().catch(() => {});
@@ -5130,7 +5313,8 @@ async function unlockApp() {
   if (!appLocked) return;
   appLocked = false;
   invoke("set_app_locked", { locked: false }).catch(() => {});
-  lockFails = 0;
+  if (lockWaitTimer) { clearInterval(lockWaitTimer); lockWaitTimer = null; }
+  lockWaitUntil = 0;
   lockMuteHold = false;
   evaluateMute();
   el("lockScreen").hidden = true;
@@ -5199,26 +5383,24 @@ function paintLockWait() {
   }
   el("lockPin").disabled = true;
   el("lockUnlockBtn").disabled = true;
-  lockMsg("Terlalu banyak percobaan — tunggu " + left + " detik.");
+  lockMsg("Terlalu banyak percobaan, tunggu " + left + " detik lagi.");
 }
 
 async function tryUnlock() {
-  if (!appLocked || Date.now() < lockWaitUntil) return;
+  if (!appLocked) return;
   const pin = el("lockPin").value.trim();
   if (!/^\d{4,6}$/.test(pin)) { lockMsg("PIN salah"); shakePin(); return; }
-  let ok = false;
-  try { ok = await invoke("lock_verify", { pin }); } catch { ok = false; }
-  if (ok) { await unlockApp(); return; }
-  lockFails += 1;
+  let res = null;
+  try { res = await invoke("lock_verify", { pin }); } catch { res = null; }
+  if (res && res.ok) { await unlockApp(); return; }
   el("lockPin").value = "";
-  if (lockFails >= 5) {
-    // Five wrong PINs: a flat 30 s pause (UI timer), the
-    // package's only brute-force brake on the live screen —
-    // the credential itself has no offline-fast hash to
-    // attack (see the Rust lock block).
-    lockFails = 0;
-    lockWaitUntil = Date.now() + 30000;
+  const waitSecs = res && typeof res.waitSecs === "number" ? res.waitSecs : 0;
+  if (waitSecs > 0) {
+    // Rust owns the escalating pause. The UI only paints the
+    // countdown from the seconds Rust reported.
+    lockWaitUntil = Date.now() + waitSecs * 1000;
     paintLockWait();
+    if (lockWaitTimer) clearInterval(lockWaitTimer);
     lockWaitTimer = setInterval(paintLockWait, 500);
   } else {
     lockMsg("PIN salah");
@@ -5591,30 +5773,27 @@ let updateAssetUrl = "";
 let updateReleaseUrl = ""; // S26: the release page, for "Buka di browser"
 let updateAssetSha256 = ""; // S7: digest GitHub publishes for the setup asset
 let pendingLatest = "";
-let installerVerified = false; // S7: true only after the hash matched
+// Status installer adalah cermin tampilan dari Rust
+// (v0.19.3): registrasi hash, ukuran, dan versi dicatat Rust
+// lewat register_update_installer, path unduhan dicatat Rust
+// sendiri, dan verify_pending_installer melaporkan hasil
+// pemeriksaan ukuran dan hash. Flag di sini tidak menentukan
+// apa pun, run_installer memeriksa ulang semuanya di Rust.
+let installerVerified = false; // cermin hashOk dari Rust
+let installerDownloaded = false; // cermin downloaded dari Rust
+let installerRegistered = false; // cermin registered dari Rust
 function installerReady() {
-  // The installer may only run from a file this session
-  // actually downloaded (T8): installerPath can also be
-  // restored from an old history entry, and an imported entry
-  // can point it at any local .exe. A previous session's
-  // installer must be downloaded again — a small price for
-  // closing that hole.
-  return !!installerPath
-    && sessionDownloadPaths.has(installerPath)
-    && downloads.some(d => d.source === "sodium-update" && d.path === installerPath);
+  return installerDownloaded && installerVerified;
 }
 function refreshUpdateButtons() {
-  // S7: the Install button appears only when the installer
-  // was downloaded this session AND its hash verified.
-  const ready = installerReady() && installerVerified;
+  // Tombol Instal hanya tampil bila Rust melaporkan installer
+  // sudah terunduh dan hash-nya cocok.
+  const ready = installerReady();
   el("updateInstall").hidden = !ready;
   // S26: with no setup.exe asset there is nothing to download —
   // hide the button instead of pointing it at a web page.
   el("updateDownload").hidden = ready || !updateAssetUrl;
 }
-// S7 (v0.17.2): verify the downloaded installer against the
-// digest GitHub published for it. Install stays unavailable
-// until the hash matches — or if no hash could be obtained.
 function updateNote(text) {
   const n = el("updateNote");
   if (!n) return;
@@ -5622,24 +5801,36 @@ function updateNote(text) {
   n.hidden = !text;
 }
 async function verifyInstaller() {
-  installerVerified = false;
-  updateNote("");
-  refreshUpdateButtons();
-  if (!installerReady()) return;
-  if (!updateAssetSha256) {
-    updateNote("Hash installer tidak didapat dari GitHub — tombol Instal tidak tersedia.");
+  let st = null;
+  try {
+    st = await invoke("verify_pending_installer", {});
+  } catch (err) {
+    installerVerified = false;
+    installerDownloaded = false;
+    installerRegistered = false;
+    updateNote("Status installer tidak bisa diperiksa: " + errText(err) + ". Tombol Instal tidak tersedia.");
     refreshUpdateButtons();
     return;
   }
-  updateNote("Memverifikasi hash installer…");
-  try {
-    const hash = String(await invoke("file_sha256", { path: installerPath })).toLowerCase();
-    installerVerified = hash === updateAssetSha256;
-    updateNote(installerVerified
-      ? "Hash installer cocok (SHA-256) — aman dijalankan."
-      : "Hash installer TIDAK cocok — file ini tidak akan dijalankan. Unduh lagi.");
-  } catch {
-    updateNote("Hash installer tidak bisa dihitung — tombol Instal tidak tersedia.");
+  installerRegistered = !!(st && st.registered);
+  installerDownloaded = !!(st && st.downloaded);
+  const versionOk = !pendingLatest || !st || !st.version
+    || String(st.version) === pendingLatest;
+  installerVerified = !!(st && st.hashOk) && versionOk;
+  if (installerReady()) {
+    updateNote("Hash installer cocok (SHA-256) dan sudah diperiksa Sodium. Aman dijalankan.");
+  } else if (installerDownloaded && !versionOk) {
+    updateNote("Installer yang terunduh bukan untuk versi update ini. File ini tidak akan dijalankan. Unduh lagi.");
+  } else if (installerDownloaded && st && !st.sizeOk) {
+    updateNote("Ukuran installer tidak cocok dengan rilis di GitHub. File ini tidak akan dijalankan. Unduh lagi.");
+  } else if (installerDownloaded) {
+    updateNote("Hash installer tidak cocok. File ini tidak akan dijalankan. Unduh lagi.");
+  } else if (installerRegistered && installerPath) {
+    updateNote("Installer dari sesi sebelumnya tidak bisa dipakai. Unduh lagi untuk memasang update.");
+  } else if (!installerRegistered && pendingLatest) {
+    updateNote("Installer belum terdaftar untuk diverifikasi. Tombol Instal tidak tersedia.");
+  } else {
+    updateNote("");
   }
   refreshUpdateButtons();
 }
@@ -5673,7 +5864,12 @@ async function checkUpdate(manual) {
     if (!latest || !appVer) throw new Error("no version");
     if (!versionNewer(latest, appVer)) {
       pendingLatest = "";
+      installerVerified = false;
+      installerDownloaded = false;
+      installerRegistered = false;
+      try { await invoke("clear_update_installer", {}); } catch { /* slot sudah kosong */ }
       refreshUpdateDot();
+      refreshUpdateButtons();
       if (manual) showToast("Sodium sudah versi terbaru (v" + appVer + ").");
       return;
     }
@@ -5689,6 +5885,23 @@ async function checkUpdate(manual) {
     updateAssetSha256 = asset && typeof asset.digest === "string"
       ? String(asset.digest).replace(/^sha256:/i, "").toLowerCase() : "";
     pendingLatest = latest;
+    // Daftarkan installer ke Rust begitu asetnya ditemukan,
+    // sebelum tombol Unduh bisa diklik. Hash, ukuran, dan
+    // versi dari API GitHub menjadi acuan pemeriksaan Rust.
+    // Tanpa aset, registrasi lama dibersihkan supaya tidak ada
+    // installer basi yang bisa dijalankan.
+    let registerError = null;
+    if (asset) {
+      try {
+        await invoke("register_update_installer", {
+          sha256: updateAssetSha256,
+          size: Number(asset.size) || 0,
+          version: latest,
+        });
+      } catch (err) { registerError = err; }
+    } else {
+      try { await invoke("clear_update_installer", {}); } catch { /* slot sudah kosong */ }
+    }
     // An installer for this exact version may already sit in the
     // download history (e.g. downloaded in a previous session).
     if (!installerPath) {
@@ -5696,10 +5909,18 @@ async function checkUpdate(manual) {
       if (d) installerPath = d.path;
     }
     refreshUpdateButtons();
-    if (installerReady()) verifyInstaller();
-    // S26: say plainly when the release carries no setup.exe —
-    // the Download button is hidden, the browser link is the way.
-    if (!asset) updateNote("Rilis ini tidak membawa installer setup.exe — unduh dari halaman rilis lewat \"Buka di browser\".");
+    if (registerError) {
+      installerVerified = false;
+      installerDownloaded = false;
+      installerRegistered = false;
+      refreshUpdateButtons();
+      updateNote("Installer tidak bisa didaftarkan untuk diverifikasi: " + errText(registerError) + ". Tombol Instal tidak tersedia.");
+    } else if (asset) {
+      await verifyInstaller();
+    }
+    // S26: say plainly when the release carries no setup.exe.
+    // The Download button is hidden, the browser link is the way.
+    if (!asset) updateNote("Rilis ini tidak membawa installer setup.exe. Unduh dari halaman rilis lewat \"Buka di browser\".");
     refreshUpdateDot();
     el("updateTitle").textContent = "Sodium v" + latest + " tersedia";
     el("updateBody").textContent = (rel.body || "").trim() || "Catatan rilis tidak tersedia.";
@@ -5741,17 +5962,14 @@ el("updateDownload").addEventListener("click", () => {
   closePanels();
 });
 el("updateInstall").addEventListener("click", async () => {
-  if (!installerReady()) { showToast("Installer belum diunduh di sesi ini — unduh lagi."); return; }
-  if (!installerVerified) { showToast("Installer belum terverifikasi — tunggu verifikasi hash selesai."); return; }
-  // S30: re-hash at click time — the file may have been replaced
-  // after the earlier verification. The fresh hash, not the
-  // flag, decides whether the installer runs.
-  await verifyInstaller();
-  if (!installerVerified) { showToast("Verifikasi hash gagal — instalasi dibatalkan."); return; }
+  // Tanpa path dan tanpa hash di UI: Rust memeriksa ukuran
+  // dan hash berkas yang ia catat sendiri, lalu menjalankan
+  // atau menolak dengan sebabnya.
   try {
-    await invoke("run_installer", { path: installerPath });
-  } catch {
-    showToast("Gagal menjalankan installer — buka dari riwayat unduhan.");
+    await invoke("run_installer", {});
+  } catch (err) {
+    showToast("Instalasi ditolak: " + errText(err) + ". Unduh lagi installer dari panel update.");
+    await verifyInstaller();
   }
 });
 
@@ -5952,8 +6170,14 @@ async function startGroup(name) {
   const members = services.filter(s => groupOf(s) === name && !disabled.has(s.id));
   await closePanels();
   for (const m of members) {
-    if (m.id === activeId) continue;
-    try { await invoke("start_service_hidden", { id: m.id, url: m.url }); } catch { /* ignore */ }
+    // The first member is opened by the switchTo below, so
+    // it is not started hidden first. A http member then
+    // asks its one confirmation once, not twice on refusal.
+    if (m.id === activeId || m === members[0]) continue;
+    try {
+      const opened = await invokeServiceOpen("start_service_hidden", m);
+      if (!opened) showToast("Layanan \"" + m.name + "\" tidak dibuka karena koneksi http belum disetujui. Layanan tetap tersimpan.");
+    } catch { /* ignore */ }
   }
   if (members.length) switchTo(members[0]);
 }
@@ -6533,6 +6757,17 @@ function paintRestoreBackupBtn() {
 el("restoreBackupBtn").addEventListener("click", () => {
   const b = readPreImportBackup();
   if (!b) { showToast("Belum ada cadangan impor."); return; }
+  // Pemeriksaan yang sama seperti impor, sampul dulu, sebelum
+  // dialog konfirmasi. Cadangan lama tanpa schemaVersion
+  // diterima sebagai versi 0.
+  const snap = { schemaVersion: b.schemaVersion, rev: b.rev, data: b.data };
+  try { validateImport(snap); }
+  catch (err) {
+    showToast(err && err.message === "schema-newer"
+      ? "Cadangan ini dari versi Sodium yang lebih baru. Perbarui Sodium dulu, lalu pulihkan lagi. Konfigurasi saat ini tidak berubah."
+      : "Cadangan sebelum impor tidak valid.");
+    return;
+  }
   const when = b.at ? new Date(b.at).toLocaleString("id-ID") : "";
   openConfirm({
     title: "Pulihkan cadangan sebelum impor",
@@ -6540,7 +6775,7 @@ el("restoreBackupBtn").addEventListener("click", () => {
     okLabel: "Pulihkan",
     returnTo: settingsPanel,
     onOk: async () => {
-      try { await applyImport({ rev: b.rev, data: b.data }); }
+      try { await applyImport(snap); }
       catch { showToast("Pemulihan cadangan gagal."); return; }
       await openSettings("data");
       showToast("Cadangan sebelum impor dipulihkan.");
@@ -6555,7 +6790,7 @@ async function exportConfig() {
     if (v !== null) data[k] = v;
   }
   try {
-    const done = await invoke("export_config", { data: JSON.stringify({ rev: cfgRev, data }) });
+    const done = await invoke("export_config", { data: JSON.stringify({ schemaVersion: 1, rev: cfgRev, data }) });
     if (done) showToast("Konfigurasi diekspor.");
   } catch { showToast("Gagal mengekspor konfigurasi."); }
 }
@@ -6573,6 +6808,19 @@ async function exportConfig() {
 const IMPORT_MAX_CHARS = 16 * 1024 * 1024;
 function validateImport(snap) {
   if (!snap || typeof snap !== "object" || Array.isArray(snap)) throw new Error("shape");
+  // Sampul diperiksa sebelum isi (v0.19.3). Tanpa
+  // schemaVersion berarti file lama sebelum 0.19.3, diterima
+  // sebagai versi 0 dengan jalur validasi yang sama. Versi 1
+  // diterima. Lebih besar dari 1 berarti file dari Sodium
+  // yang lebih baru, ditolak sebelum apa pun berubah. Bukan
+  // angka bulat positif berarti file rusak. rev tidak
+  // disentuh: ia penghitung revisi, bukan versi skema.
+  if (snap.schemaVersion !== undefined) {
+    if (typeof snap.schemaVersion !== "number"
+        || !Number.isInteger(snap.schemaVersion)
+        || snap.schemaVersion < 1) throw new Error("schema-invalid");
+    if (snap.schemaVersion > 1) throw new Error("schema-newer");
+  }
   if (!snap.data || typeof snap.data !== "object" || Array.isArray(snap.data)) throw new Error("data");
   if (snap.rev !== undefined && typeof snap.rev !== "number") throw new Error("rev");
   const raw = snap.data["sodium.services"];
@@ -6590,6 +6838,10 @@ function validateImport(snap) {
     // through. And s.img rode in unchecked (a file:// or a
     // tracking pixel would load on every sidebar render).
     if (!validateServiceUrl(s.url).ok) throw new Error("url");
+    // Pengakuan http adalah keputusan pengguna di mesin ini,
+    // bukan data yang bisa dibawa file. Layanan http hasil
+    // impor meminta konfirmasi sekali saat pertama dibuka.
+    delete s.httpAck;
     if (s.img !== undefined) {
       const img = String(s.img);
       const imgOk = (img.startsWith("data:image/") && img.includes(";base64,") && img.length <= 700 * 1024)
@@ -6779,7 +7031,7 @@ function backupCurrentConfig() {
     if (v !== null) data[k] = v;
   }
   try {
-    localStorage.setItem("sodium.preImportBackup", JSON.stringify({ rev: cfgRev, data, at: Date.now() }));
+    localStorage.setItem("sodium.preImportBackup", JSON.stringify({ schemaVersion: 1, rev: cfgRev, data, at: Date.now() }));
     return true;
   } catch {
     // R35: the caller now knows the backup failed, so the
@@ -6801,7 +7053,15 @@ async function importConfig() {
   try {
     snap = JSON.parse(text);
     importedServices = validateImport(snap);
-  } catch { showToast("File konfigurasi tidak valid."); return; }
+  } catch (err) {
+    // Penolakan sampul terjadi sebelum dialog konfirmasi dan
+    // sebelum cadangan pra-impor ditulis, jadi tidak ada yang
+    // berubah.
+    showToast(err && err.message === "schema-newer"
+      ? "File ini dari versi Sodium yang lebih baru. Perbarui Sodium dulu, lalu impor lagi. Konfigurasi saat ini tidak berubah."
+      : "File konfigurasi tidak valid.");
+    return;
+  }
 
   // The confirm dialog summarises what the file carries, so
   // the user confirms contents, not just a filename (v0.12.0).
@@ -6957,7 +7217,7 @@ async function reloadImportedState(oldUrls, oldPinned) {
     companionId = null;
     splitPicking = false;
     saveSplitPrefs();
-    invoke("split_set_companion", { id: null, url: null }).catch(() => {});
+    invoke("split_set_companion", { id: null, url: null, httpAck: false }).catch(() => {});
   }
   if (activeGone && splitOn) await exitSplit();
   // A service the import disabled must not stay alive behind
@@ -6979,7 +7239,7 @@ async function reloadImportedState(oldUrls, oldPinned) {
       companionId = null;
       splitPicking = false;
       saveSplitPrefs();
-      invoke("split_set_companion", { id: null, url: null }).catch(() => {});
+      invoke("split_set_companion", { id: null, url: null, httpAck: false }).catch(() => {});
     }
   }
   layoutSplitChrome();
@@ -7019,7 +7279,7 @@ window.addEventListener("keydown", async (e) => {
       // Same implicit-dismiss guards as the outside-click path:
       // Escape on the discard confirmation cancels back to the
       // edit dialog; Escape on a dirty edit draft asks first.
-      if (open === confirmPanel && confirmReturnTo) { await cancelConfirm(); return; }
+      if (open === confirmPanel && (confirmReturnTo || confirmCancelAction)) { await cancelConfirm(); return; }
       if (open === editPanel && editIsDirty()) { confirmDiscardEdit(); return; }
       // R34: Escape on a typed group name asks first, like edit.
       if (open === groupNamePanel && groupNameIsDirty()) { askDiscardGroupName(); return; }
@@ -7153,7 +7413,7 @@ async function init() {
   for (const id of pinned) {
     const s = services.find(x => x.id === id);
     if (s && !disabled.has(id)) {
-      try { await invoke("start_service_hidden", { id: s.id, url: s.url }); } catch {}
+      try { await invokeServiceOpen("start_service_hidden", s); } catch {}
     }
   }
 
