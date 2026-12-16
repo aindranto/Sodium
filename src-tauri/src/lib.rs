@@ -1090,7 +1090,17 @@ fn valid_url(url: &str) -> bool {
 /// be intercepted on the network, so they still need the
 /// user's http acknowledgement.
 fn is_loopback_host(host: &str) -> bool {
+    // host_str() serializes an IPv6 host WITH its brackets
+    // ("[::1]"), unlike the bare form the checks below
+    // compare against, and a domain may keep its trailing
+    // dot ("localhost."). Normalize both away first, the
+    // same way the UI classifier does.
     let host = host.to_ascii_lowercase();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(&host);
+    let host = host.strip_suffix('.').unwrap_or(host);
     if host == "localhost" || host.ends_with(".localhost") {
         return true;
     }
@@ -7580,7 +7590,12 @@ mod tests {
         assert!(is_loopback_host("127.0.0.1"));
         assert!(is_loopback_host("127.0.0.2"));
         assert!(is_loopback_host("127.255.0.9"));
+        assert!(is_loopback_host("127.5.6.7"));
         assert!(is_loopback_host("::1"));
+        // The serialized host_str() form of an IPv6 host
+        // keeps its brackets; that is what the gate feeds in.
+        assert!(is_loopback_host("[::1]"));
+        assert!(is_loopback_host("localhost."));
         // Lookalikes and LAN hosts are not loopback.
         assert!(!is_loopback_host("localhost.evil.com"));
         assert!(!is_loopback_host("evilocalhost"));
@@ -7589,6 +7604,8 @@ mod tests {
         assert!(!is_loopback_host("10.0.0.5"));
         assert!(!is_loopback_host("128.0.0.1"));
         assert!(!is_loopback_host("::2"));
+        assert!(!is_loopback_host("[::2]"));
+        assert!(!is_loopback_host("127.0.0.1.evil.com"));
         assert!(!is_loopback_host("example.com"));
         // The gate: https and loopback http open freely,
         // other http needs the acknowledgement, and the
@@ -7598,11 +7615,17 @@ mod tests {
         assert!(check_service_url("http://sub.localhost/", false).is_ok());
         assert!(check_service_url("http://127.0.0.2/", false).is_ok());
         assert!(check_service_url("http://[::1]/", false).is_ok());
+        assert!(check_service_url("http://[::1]:8080/dasbor", false).is_ok());
+        assert!(check_service_url("http://127.5.6.7:3000/", false).is_ok());
         assert!(check_service_url("http://192.168.1.1/", true).is_ok());
         assert!(check_service_url("http://localhost.evil.com/", true).is_ok());
         let err = check_service_url("http://192.168.1.1/", false).unwrap_err();
         assert!(err.starts_with("HTTP_ACK_REQUIRED"), "got: {err}");
         let err = check_service_url("http://localhost.evil.com/", false).unwrap_err();
+        assert!(err.starts_with("HTTP_ACK_REQUIRED"), "got: {err}");
+        let err = check_service_url("http://127.0.0.1.evil.com/", false).unwrap_err();
+        assert!(err.starts_with("HTTP_ACK_REQUIRED"), "got: {err}");
+        let err = check_service_url("http://[::2]/", false).unwrap_err();
         assert!(err.starts_with("HTTP_ACK_REQUIRED"), "got: {err}");
         // An invalid URL is refused as invalid, with or
         // without an acknowledgement.
