@@ -1363,7 +1363,10 @@ fn clear_pending_installer_path(app: &tauri::AppHandle) {
         if let Some(pending) = slot.as_mut() {
             pending.path = None;
         }
-    }
+    };
+    // The semicolon above is load-bearing: as the tail
+    // expression, the if-let temporary holding the lock
+    // result would outlive `state` (E0597).
 }
 
 /// Note a download that reached a terminal cancelled or
