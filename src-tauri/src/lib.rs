@@ -1022,6 +1022,17 @@ struct PageNotification {
     at_ms: u64,
     #[serde(default)]
     tag: String,
+    /// Which door recorded this entry (v0.19.5 proof
+    /// period): "hook" for the page bridge report,
+    /// "native" for the WebView2 NotificationReceived
+    /// observation. Old stores have no field and read as
+    /// hook, which is what recorded them.
+    #[serde(default = "default_notif_source")]
+    source: String,
+}
+
+fn default_notif_source() -> String {
+    "hook".to_string()
 }
 
 fn unix_ms() -> u64 {
@@ -2637,6 +2648,61 @@ fn attach_bridge(app: &tauri::AppHandle, wv: &tauri::Webview, id: &str) {
             handle_bridge_message(&handler_app, &handler_id, &text);
             Ok(())
         }));
+        // Native notification observation (v0.19.5 proof
+        // period): listen to NotificationReceived and
+        // record what the browser layer sees, including
+        // service worker notifications the page hook cannot
+        // reach. The event is never marked handled, so the
+        // toast and its click behave exactly as before.
+        // Entries are marked source "native" beside the
+        // hook entries so doubles and single-door catches
+        // are visible during the proof.
+        {
+            use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_24;
+            use webview2_com::NotificationReceivedEventHandler;
+            use windows::core::Interface;
+            if let Ok(core24) = core.cast::<ICoreWebView2_24>() {
+                let native_app = app.clone();
+                let native_id = id.clone();
+                let native_handler =
+                    NotificationReceivedEventHandler::create(Box::new(move |_sender, args| {
+                        let Some(args) = args else {
+                            return Ok(());
+                        };
+                        let Ok(notif) = (unsafe { args.Notification() }) else {
+                            return Ok(());
+                        };
+                        let read = |get: &dyn Fn(&mut PWSTR) -> windows::core::Result<()>| {
+                            let mut raw = PWSTR::null();
+                            if get(&mut raw).is_err() {
+                                return String::new();
+                            }
+                            take_pwstr(raw)
+                        };
+                        let clamp = |text: String, max: usize| {
+                            text.chars().take(max).collect::<String>()
+                        };
+                        let note = PageNotification {
+                            service_id: native_id.clone(),
+                            title: clamp(read(&|p| unsafe { notif.Title(p) }), 300),
+                            body: clamp(read(&|p| unsafe { notif.Body(p) }), 1000),
+                            at_ms: unix_ms(),
+                            tag: clamp(read(&|p| unsafe { notif.Tag(p) }), 200),
+                            source: "native".to_string(),
+                        };
+                        {
+                            let state = native_app.state::<AppState>();
+                            let mut list = state.page_notifications.lock().unwrap();
+                            record_native_notification(&mut list, note.clone());
+                        }
+                        let _ = native_app.emit_to(UI_LABEL, "notif-added", note);
+                        schedule_persist_notifications(&native_app);
+                        Ok(())
+                    }));
+                let mut native_token = Default::default();
+                let _ = unsafe { core24.add_NotificationReceived(&native_handler, &mut native_token) };
+            }
+        }
         let mut token = Default::default();
         if unsafe { core.add_WebMessageReceived(&handler, &mut token) }.is_err() {
             // Registration failed: release the v0.14.1 claim
@@ -3958,6 +4024,79 @@ fn record_notification(list: &mut Vec<PageNotification>, note: PageNotification)
     NotifRecord::Added
 }
 
+/// Record one natively observed notification (v0.19.5
+/// proof period). Deliberately bypasses record_notification
+/// dedupe: during the proof both doors record side by side
+/// and the panel marks each entry with its source, so a
+/// double and a single-door catch are both visible. The
+/// hook path is untouched.
+fn record_native_notification(list: &mut Vec<PageNotification>, note: PageNotification) {
+    list.push(note);
+    if list.len() > 200 {
+        let excess = list.len() - 200;
+        list.drain(..excess);
+    }
+}
+
+/// Pure decision for the shared data guard (v0.19.5): the
+/// named mutex already existing means the other Sodium
+/// build is running on the same data folder.
+fn data_guard_allows(already_exists: bool) -> bool {
+    !already_exists
+}
+
+/// Shared data guard (v0.19.5): Dev and standard builds
+/// refuse to run at the same time, because a junction can
+/// point both at one data folder and two processes on one
+/// WebView2 profile set corrupt each other. Same code in
+/// both builds, no Dev branch. Called from setup, after
+/// the single-instance plugin has already handled a second
+/// launch of the same build, so reaching here with the
+/// mutex held means the OTHER build is running. The handle
+/// is leaked on purpose: the OS releases it when the
+/// process dies, crash included.
+#[cfg(target_os = "windows")]
+fn claim_data_guard() -> bool {
+    use windows::core::w;
+    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+    let handle = unsafe { CreateMutexW(None, false, w!("Local\\SodiumDataGuard")) };
+    match handle {
+        Ok(h) => {
+            let exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+            let _ = h; // handle stays open for process life
+            data_guard_allows(exists)
+        }
+        // Failing to create the mutex at all must not brick
+        // the app; the guard is a safety net, not a gate.
+        Err(_) => true,
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn claim_data_guard() -> bool {
+    true
+}
+
+/// Native message box for the data guard refusal. The app
+/// window does not exist yet at that point.
+#[cfg(target_os = "windows")]
+fn data_guard_refused_message() {
+    use windows::core::w;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK};
+    unsafe {
+        MessageBoxW(
+            None,
+            w!("Sodium lain sedang berjalan dan memakai folder data yang sama. Tutup dulu aplikasi itu, lalu buka lagi."),
+            w!("Sodium"),
+            MB_OK | MB_ICONINFORMATION,
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn data_guard_refused_message() {}
+
 /// Handle one raw bridge message from one service's page. The
 /// page is untrusted: the payload is size-capped before
 /// parsing, the version and type must match the known
@@ -3995,6 +4134,7 @@ fn handle_bridge_message(app: &tauri::AppHandle, id: &str, text: &str) {
                 body: bridge_str(&v, "body", 1000),
                 at_ms: unix_ms(),
                 tag: bridge_str(&v, "tag", 200),
+                source: "hook".to_string(),
             };
             let outcome = {
                 let mut list = state.page_notifications.lock().unwrap();
@@ -4010,7 +4150,14 @@ fn handle_bridge_message(app: &tauri::AppHandle, id: &str, text: &str) {
                     let _ = app.emit_to(UI_LABEL, "notif-added", note);
                     schedule_persist_notifications(app);
                 }
-                NotifRecord::Replaced => schedule_persist_notifications(app),
+                NotifRecord::Replaced => {
+                    // v0.19.5: a tag replacement changes the
+                    // store, so the panel mirror hears about
+                    // it too. Before this the replaced entry
+                    // stayed invisible until restart.
+                    let _ = app.emit_to(UI_LABEL, "notif-replaced", note);
+                    schedule_persist_notifications(app);
+                }
                 NotifRecord::Dropped => {}
             }
         }
@@ -6827,6 +6974,15 @@ pub fn run() {
             ..Default::default()
         })
         .setup(|app| {
+            // Shared data guard (v0.19.5): refuse to start
+            // while the other Sodium build runs on the same
+            // data folder. Runs after single-instance, so a
+            // second launch of this same build never lands
+            // here.
+            if !claim_data_guard() {
+                data_guard_refused_message();
+                std::process::exit(0);
+            }
             // The main window is built here as a plain `tauri::Window`
             // (tauri.conf.json declares no windows) because only `Window`
             // supports `add_child`; a config-created window is a
@@ -7061,7 +7217,8 @@ mod tests {
         check_service_url, clamp_split_ratio, companion_rect, crash_action, installer_gate,
         is_loopback_host, layout_order, load_tick, load_transition, lock_verify_decision,
         main_pane_size, modal_park_active, pane_rect_for, parse_unread,
-        record_session_download, session_download_allowed, split_pane_widths,
+        data_guard_allows, record_native_notification, record_session_download,
+        session_download_allowed, PageNotification, split_pane_widths,
         unresponsive_should_mark, valid_id, valid_url, validate_installer_registration,
         CrashAction, InstallerGate, LoadEvent, LoadPhase, LoadState, LockAttempts,
         LogicalPosition, LogicalSize, PaneRect, INSTALLER_MAX_BYTES, INSTALLER_MIN_BYTES,
@@ -7631,5 +7788,41 @@ mod tests {
         // without an acknowledgement.
         assert!(check_service_url("file:///etc/passwd", true).is_err());
         assert!(check_service_url("https://user@example.com/", true).is_err());
+    }
+
+    #[test]
+    fn data_guard_refuses_only_when_mutex_held() {
+        assert!(data_guard_allows(false));
+        assert!(!data_guard_allows(true));
+    }
+
+    #[test]
+    fn native_record_bypasses_dedupe_and_caps() {
+        let note = |at: u64| PageNotification {
+            service_id: "wa".to_string(),
+            title: "Rizqi".to_string(),
+            body: "dimatiin".to_string(),
+            at_ms: at,
+            tag: String::new(),
+            source: "native".to_string(),
+        };
+        let mut list = Vec::new();
+        record_native_notification(&mut list, note(1000));
+        // Identical twin inside the hook dedupe window is
+        // kept on purpose during the proof period.
+        record_native_notification(&mut list, note(2000));
+        assert_eq!(list.len(), 2);
+        for i in 0..205 {
+            record_native_notification(&mut list, note(10_000 + i));
+        }
+        assert_eq!(list.len(), 200);
+    }
+
+    #[test]
+    fn old_store_entries_read_as_hook_source() {
+        let raw = r#"{"service_id":"wa","title":"t","body":"b","at_ms":1}"#;
+        let note: PageNotification = serde_json::from_str(raw).unwrap();
+        assert_eq!(note.source, "hook");
+        assert_eq!(note.tag, "");
     }
 }
