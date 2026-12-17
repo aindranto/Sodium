@@ -1094,6 +1094,9 @@ async function openPanel(panel) {
     drawerHiddenByModal = true;
     paintDrawer();
   } else if (drawerState !== "closed") {
+    // A temporary drawer ends under a modal (only the pin is
+    // suspended), so its search word ends with it (v0.19.4).
+    if (drawerState === "inbox") clearInboxSearch();
     drawerState = "closed";
     paintDrawer();
   }
@@ -1261,6 +1264,20 @@ async function showDrawer(state, opts) {
     if (f) f.focus();
   }
 }
+// The inbox search word lives in its input, outside the list
+// that renderInbox rebuilds, so typing keeps focus and the
+// word survives downloads swapping over the pin and a modal
+// suspending the pinned panel (v0.19.4). A genuine close
+// clears it: reopening always starts from the full list,
+// never a list silently narrowed by an old word.
+function clearInboxSearch() {
+  const input = el("inboxSearch");
+  if (input) input.value = "";
+  const clear = el("inboxSearchClear");
+  if (clear) clear.hidden = true;
+  const count = el("inboxSearchCount");
+  if (count) count.textContent = "";
+}
 // Close the drawer for good (temporary drawer dismissed, or
 // the pin released through inboxBtn / the X button). The exit
 // beat keeps the strip taken until the panel has slid out, so
@@ -1271,6 +1288,7 @@ async function closeDrawer() {
   hideDlMenu();
   if (drawerState === "closed" && !drawerClosing) { paintDrawer(); return; }
   const panel = !inboxPanel.hidden ? inboxPanel : (!dlPanel.hidden ? dlPanel : null);
+  const wasInbox = drawerState === "inbox" || drawerState === "inboxPinned" || drawerState === "downloadsOverPin";
   const seq = ++drawerSeq;
   drawerState = "closed";
   drawerReturn = null;
@@ -1284,6 +1302,7 @@ async function closeDrawer() {
     panel.classList.remove("closing");
     drawerClosing = false;
   }
+  if (wasInbox) clearInboxSearch();
   paintDrawer();
   await syncDrawerStrip();
 }
@@ -4524,8 +4543,8 @@ function saveInboxSeenAt() {
 
 // "5 mnt lalu" while it is fresh; a plain date + time once it
 // is a day old, when a relative label stops meaning anything.
-function relTimeNotif(ms) {
-  const diff = Date.now() - ms;
+function relTimeNotif(ms, now) {
+  const diff = (now == null ? Date.now() : now) - ms;
   if (diff < 60 * 1000) return "baru saja";
   if (diff < 60 * 60 * 1000) return Math.floor(diff / 60000) + " mnt lalu";
   if (diff < 24 * 60 * 60 * 1000) return Math.floor(diff / 3600000) + " jam lalu";
@@ -4548,8 +4567,47 @@ function inboxDayLabel(ms) {
   return new Date(ms).toLocaleDateString("id-ID", { day: "numeric", month: "long", year: "numeric" });
 }
 
+// Inbox search predicate (v0.19.4): case-insensitive substring
+// over the title, the body, and the service name as shown.
+// q arrives trimmed and lowercased; an empty q matches all.
+// The tag and the relative time are never searched: neither
+// is text the user reads as content.
+function inboxFilterMatch(n, svcName, q) {
+  if (!q) return true;
+  if ((n.title || "").toLowerCase().includes(q)) return true;
+  if ((n.body || "").toLowerCase().includes(q)) return true;
+  return (svcName || "").toLowerCase().includes(q);
+}
+
+// Relative time labels are painted once at render, so a pinned
+// panel left alone froze on "baru saja" for hours (v0.19.4).
+// This refresh touches only the label text nodes, from the
+// at_ms stamped on each at render: no list rebuild, so scroll,
+// focus, and the search word are all undisturbed.
+function refreshInboxTimes(now) {
+  if (inboxPanel.hidden) return;
+  for (const t of inboxPanel.querySelectorAll(".inboxTime[data-at-ms]")) {
+    const label = relTimeNotif(Number(t.dataset.atMs), now);
+    if (t.textContent !== label) t.textContent = label;
+  }
+}
+setInterval(() => refreshInboxTimes(), 30000);
+
 function renderInbox() {
   const list = el("inboxList");
+  const searchInput = el("inboxSearch");
+  const q = searchInput ? searchInput.value.trim().toLowerCase() : "";
+  const filtering = q.length > 0;
+  const clearBtn = el("inboxSearchClear");
+  if (clearBtn) clearBtn.hidden = !(searchInput && searchInput.value);
+  const shownItems = filtering
+    ? inboxItems.filter(n => {
+        const s = services.find(x => x.id === n.service_id);
+        return inboxFilterMatch(n, s ? s.name : n.service_id, q);
+      })
+    : inboxItems;
+  const count = el("inboxSearchCount");
+  if (count) count.textContent = filtering ? shownItems.length + " dari " + inboxItems.length : "";
   list.innerHTML = "";
   if (!inboxItems.length) {
     const wrap = document.createElement("div");
@@ -4567,8 +4625,21 @@ function renderInbox() {
     list.appendChild(wrap);
     return;
   }
+  if (!shownItems.length) {
+    const wrap = document.createElement("div");
+    wrap.className = "inboxEmpty";
+    const t = document.createElement("div");
+    t.className = "inboxEmptyTitle";
+    t.textContent = "Tidak ada notifikasi yang cocok dengan kata itu.";
+    const sub = document.createElement("div");
+    sub.className = "inboxEmptySub";
+    sub.textContent = "Coba kata lain, atau bersihkan pencarian untuk melihat semua notifikasi tercatat.";
+    wrap.append(t, sub);
+    list.appendChild(wrap);
+    return;
+  }
   let lastDay = null;
-  for (const n of inboxItems) {
+  for (const n of shownItems) {
     const key = inboxDayKey(n.at_ms);
     if (key !== lastDay) {
       lastDay = key;
@@ -4610,6 +4681,7 @@ function renderInbox() {
     svc.textContent = s ? s.name : n.service_id;
     const time = document.createElement("span");
     time.className = "inboxTime";
+    time.dataset.atMs = String(n.at_ms);
     time.textContent = relTimeNotif(n.at_ms);
     head.append(svc, time);
     if (unread) {
@@ -4677,6 +4749,26 @@ el("inboxBtn").addEventListener("click", () => {
 el("inboxClose").addEventListener("click", () => {
   if (inboxPinnedPref) { inboxPinnedPref = false; saveInboxPinnedPref(); }
   closeDrawer();
+});
+// Inbox search (v0.19.4): live filtering on every keystroke,
+// mirroring the Settings manage filter. No autofocus anywhere:
+// a pinned panel must never steal typing from the service
+// beside it. Escape with a word clears the word first and
+// stops there; a second Escape reaches the global handler and
+// closes a temporary drawer as before (the pin ignores it).
+el("inboxSearch").addEventListener("input", () => renderInbox());
+el("inboxSearch").addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && el("inboxSearch").value) {
+    e.preventDefault();
+    e.stopPropagation();
+    clearInboxSearch();
+    renderInbox();
+  }
+});
+el("inboxSearchClear").addEventListener("click", () => {
+  clearInboxSearch();
+  renderInbox();
+  el("inboxSearch").focus();
 });
 // The pin button itself only toggles the preference: pinning
 // keeps the panel where it is; unpinning leaves it open as a
