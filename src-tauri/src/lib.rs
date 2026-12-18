@@ -4003,10 +4003,13 @@ enum NotifRecord {
 ///   and time refreshed, the entry moves to the newest
 ///   position, the count is unchanged.
 /// - Identical repeat: a report identical to one already
-///   stored (same service, title and body) whose stored
-///   time is within the last 5 s is dropped. A genuinely
-///   repeated message after the window is a new entry, as
-///   it should be.
+///   stored (same service, tag, title and body) whose
+///   stored time is within the last 5 s is dropped. The
+///   tag is part of the identity: the same text under a
+///   different tag is a different notification (two chats
+///   both saying "OK" seconds apart), never a duplicate.
+///   A genuinely repeated message after the window is a
+///   new entry, as it should be.
 fn record_notification(list: &mut Vec<PageNotification>, note: PageNotification) -> NotifRecord {
     if !note.tag.is_empty() {
         if let Some(pos) = list
@@ -4020,6 +4023,7 @@ fn record_notification(list: &mut Vec<PageNotification>, note: PageNotification)
     }
     let duplicate = list.iter().any(|n| {
         n.service_id == note.service_id
+            && n.tag == note.tag
             && n.title == note.title
             && n.body == note.body
             && note.at_ms >= n.at_ms
@@ -7788,6 +7792,13 @@ mod tests {
             NotifRecord::Replaced
         ));
         assert_eq!(list.len(), 2);
+        // Same text under a different tag is a different
+        // notification, even inside the dedupe window.
+        assert!(matches!(
+            record_notification(&mut list, note(4500, "chat-2")),
+            NotifRecord::Added
+        ));
+        assert_eq!(list.len(), 3);
     }
 
     #[test]
