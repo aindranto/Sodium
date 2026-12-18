@@ -4683,12 +4683,7 @@ function renderInbox() {
     time.className = "inboxTime";
     time.dataset.atMs = String(n.at_ms);
     time.textContent = relTimeNotif(n.at_ms);
-    // Proof period source mark (v0.19.5): which door
-    // recorded this entry, hook or native.
-    const src = document.createElement("span");
-    src.className = "inboxSource";
-    src.textContent = n.source === "native" ? "native" : "hook";
-    head.append(svc, src, time);
+    head.append(svc, time);
     if (unread) {
       const dot = document.createElement("span");
       dot.className = "inboxDot";

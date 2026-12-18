@@ -1025,8 +1025,10 @@ struct PageNotification {
     /// Which door recorded this entry (v0.19.5 proof
     /// period): "hook" for the page bridge report,
     /// "native" for the WebView2 NotificationReceived
-    /// observation. Old stores have no field and read as
-    /// hook, which is what recorded them.
+    /// observation. Since v0.19.6 native is the only
+    /// recording door and the mark is no longer shown;
+    /// the field stays so old stores keep loading
+    /// unchanged, with no destructive migration.
     #[serde(default = "default_notif_source")]
     source: String,
 }
@@ -2648,15 +2650,16 @@ fn attach_bridge(app: &tauri::AppHandle, wv: &tauri::Webview, id: &str) {
             handle_bridge_message(&handler_app, &handler_id, &text);
             Ok(())
         }));
-        // Native notification observation (v0.19.5 proof
-        // period): listen to NotificationReceived and
-        // record what the browser layer sees, including
-        // service worker notifications the page hook cannot
-        // reach. The event is never marked handled, so the
-        // toast and its click behave exactly as before.
-        // Entries are marked source "native" beside the
-        // hook entries so doubles and single-door catches
-        // are visible during the proof.
+        // Native notification recording (v0.19.5 proof,
+        // sole door since v0.19.6): listen to
+        // NotificationReceived and record what the browser
+        // layer sees, including service worker
+        // notifications the page hook cannot reach. Field
+        // proof showed native catches everything and the
+        // hook only a subset, so the hook report no longer
+        // records. The event is never marked handled, so
+        // the toast and its click behave exactly as
+        // before.
         {
             use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_24;
             use webview2_com::NotificationReceivedEventHandler;
@@ -2690,13 +2693,27 @@ fn attach_bridge(app: &tauri::AppHandle, wv: &tauri::Webview, id: &str) {
                             tag: clamp(read(&|p| unsafe { notif.Tag(p) }), 200),
                             source: "native".to_string(),
                         };
-                        {
+                        let outcome = {
                             let state = native_app.state::<AppState>();
                             let mut list = state.page_notifications.lock().unwrap();
-                            record_native_notification(&mut list, note.clone());
+                            let outcome = record_notification(&mut list, note.clone());
+                            if list.len() > 200 {
+                                let excess = list.len() - 200;
+                                list.drain(..excess);
+                            }
+                            outcome
+                        };
+                        match outcome {
+                            NotifRecord::Added => {
+                                let _ = native_app.emit_to(UI_LABEL, "notif-added", note);
+                                schedule_persist_notifications(&native_app);
+                            }
+                            NotifRecord::Replaced => {
+                                let _ = native_app.emit_to(UI_LABEL, "notif-replaced", note);
+                                schedule_persist_notifications(&native_app);
+                            }
+                            NotifRecord::Dropped => {}
                         }
-                        let _ = native_app.emit_to(UI_LABEL, "notif-added", note);
-                        schedule_persist_notifications(&native_app);
                         Ok(())
                     }));
                 let mut native_token = Default::default();
@@ -3954,15 +3971,6 @@ fn files_exist(paths: Vec<String>) -> Vec<bool> {
         .collect()
 }
 
-/// One bounded string field out of a bridge message: anything
-/// that is not a string is empty, anything longer is cut.
-fn bridge_str(v: &serde_json::Value, key: &str, max: usize) -> String {
-    match v.get(key).and_then(|x| x.as_str()) {
-        Some(s) => s.chars().take(max).collect(),
-        None => String::new(),
-    }
-}
-
 /// What record_notification did with one report (v0.14.1).
 enum NotifRecord {
     /// A genuinely new entry was appended.
@@ -4022,20 +4030,6 @@ fn record_notification(list: &mut Vec<PageNotification>, note: PageNotification)
     }
     list.push(note);
     NotifRecord::Added
-}
-
-/// Record one natively observed notification (v0.19.5
-/// proof period). Deliberately bypasses record_notification
-/// dedupe: during the proof both doors record side by side
-/// and the panel marks each entry with its source, so a
-/// double and a single-door catch are both visible. The
-/// hook path is untouched.
-fn record_native_notification(list: &mut Vec<PageNotification>, note: PageNotification) {
-    list.push(note);
-    if list.len() > 200 {
-        let excess = list.len() - 200;
-        list.drain(..excess);
-    }
 }
 
 /// Pure decision for the shared data guard (v0.19.5): the
@@ -4117,49 +4111,16 @@ fn handle_bridge_message(app: &tauri::AppHandle, id: &str, text: &str) {
     let state = app.state::<AppState>();
     match v.get("t").and_then(|x| x.as_str()) {
         Some("notif") => {
-            // Recorded for the notification panel (v0.11.0),
-            // capped so a notification-happy page cannot grow
-            // this without bound. The panel learns about a
-            // new entry at once (badge + an open list); the
-            // store file follows on a debounce. v0.14.1: the
-            // insert goes through record_notification's
-            // dedupe — a dropped duplicate changes nothing,
-            // so it neither emits nor persists; a tag
-            // replacement persists silently (it is an update,
-            // not a new notification, and the panel re-reads
-            // the list when it opens).
-            let note = PageNotification {
-                service_id: id.to_string(),
-                title: bridge_str(&v, "title", 300),
-                body: bridge_str(&v, "body", 1000),
-                at_ms: unix_ms(),
-                tag: bridge_str(&v, "tag", 200),
-                source: "hook".to_string(),
-            };
-            let outcome = {
-                let mut list = state.page_notifications.lock().unwrap();
-                let outcome = record_notification(&mut list, note.clone());
-                if list.len() > 200 {
-                    let excess = list.len() - 200;
-                    list.drain(..excess);
-                }
-                outcome
-            };
-            match outcome {
-                NotifRecord::Added => {
-                    let _ = app.emit_to(UI_LABEL, "notif-added", note);
-                    schedule_persist_notifications(app);
-                }
-                NotifRecord::Replaced => {
-                    // v0.19.5: a tag replacement changes the
-                    // store, so the panel mirror hears about
-                    // it too. Before this the replaced entry
-                    // stayed invisible until restart.
-                    let _ = app.emit_to(UI_LABEL, "notif-replaced", note);
-                    schedule_persist_notifications(app);
-                }
-                NotifRecord::Dropped => {}
-            }
+            // v0.19.6: the page hook report no longer
+            // records. Native NotificationReceived is the
+            // sole recording door after the v0.19.5 proof
+            // showed it catches everything, service worker
+            // notifications included, while the hook only
+            // catches a subset. The bridge script still
+            // posts these and its other reports (hello,
+            // pagepointer) keep working; only panel
+            // recording from this door is off, so one
+            // notification is one entry again.
         }
         Some("hello") => {
             // Liveness hello (v0.10.1): the bridge script is
@@ -7217,7 +7178,7 @@ mod tests {
         check_service_url, clamp_split_ratio, companion_rect, crash_action, installer_gate,
         is_loopback_host, layout_order, load_tick, load_transition, lock_verify_decision,
         main_pane_size, modal_park_active, pane_rect_for, parse_unread,
-        data_guard_allows, record_native_notification, record_session_download,
+        data_guard_allows, record_notification, record_session_download, NotifRecord,
         session_download_allowed, PageNotification, split_pane_widths,
         unresponsive_should_mark, valid_id, valid_url, validate_installer_registration,
         CrashAction, InstallerGate, LoadEvent, LoadPhase, LoadState, LockAttempts,
@@ -7797,25 +7758,36 @@ mod tests {
     }
 
     #[test]
-    fn native_record_bypasses_dedupe_and_caps() {
-        let note = |at: u64| PageNotification {
+    fn native_record_dedupes_and_replaces_tag() {
+        let note = |at: u64, tag: &str| PageNotification {
             service_id: "wa".to_string(),
             title: "Rizqi".to_string(),
             body: "dimatiin".to_string(),
             at_ms: at,
-            tag: String::new(),
+            tag: tag.to_string(),
             source: "native".to_string(),
         };
         let mut list = Vec::new();
-        record_native_notification(&mut list, note(1000));
-        // Identical twin inside the hook dedupe window is
-        // kept on purpose during the proof period.
-        record_native_notification(&mut list, note(2000));
+        assert!(matches!(
+            record_notification(&mut list, note(1000, "")),
+            NotifRecord::Added
+        ));
+        // Identical repeat inside the dedupe window drops.
+        assert!(matches!(
+            record_notification(&mut list, note(2000, "")),
+            NotifRecord::Dropped
+        ));
+        assert_eq!(list.len(), 1);
+        // Same tag replaces instead of adding.
+        assert!(matches!(
+            record_notification(&mut list, note(3000, "chat-1")),
+            NotifRecord::Added
+        ));
+        assert!(matches!(
+            record_notification(&mut list, note(4000, "chat-1")),
+            NotifRecord::Replaced
+        ));
         assert_eq!(list.len(), 2);
-        for i in 0..205 {
-            record_native_notification(&mut list, note(10_000 + i));
-        }
-        assert_eq!(list.len(), 200);
     }
 
     #[test]

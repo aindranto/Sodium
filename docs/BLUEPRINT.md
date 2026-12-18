@@ -2228,3 +2228,13 @@ Perbaikan bug dari laporan pengguna di Threads (diteruskan Agung 3 Des 2026): pi
 - **Versi**: naik ke `0.19.5` di `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, entri paket `sodium` di `src-tauri/Cargo.lock`, dan `package.json`. Cabang uji paralel memakai identitas Dev `id.sodium.dev` / "Sodium Dev"; README cocok dengan main dan baris Versi terbaru tetap 0.19.3 sampai rilis.
 - **Cabang uji paralel**: `test/v0.19.5-parallel` dari `test/v0.19.4-parallel` commit `a4f57d30`. Tree kerja `~/workspace/sodium-batch-01905-dev/`. Main tidak disentuh dari cabang ini.
 - **Verifikasi**: `node --check` lolos; tiga tes unit Rust baru untuk keputusan penjaga, pencatatan native melewati dedup dan batas 200, dan store lama terbaca hook, total 20. Audit binding sebelum menulis: `add_NotificationReceived` di `ICoreWebView2_24`, `Notification()` di args, `Title` `Body` `Tag` PWSTR di `ICoreWebView2Notification`, `CreateMutexW` dan `MessageBoxW` di crate windows 0.62 terkunci. Uji lapangan di tangan Agung, termasuk mutex dua arah sesudah produksi berisi penjaga dan membaca tanda sumber di panel.
+
+## 59. v0.19.6 — Native sumber tunggal pencatatan notifikasi (patch, Dev)
+
+- **Jenis**: penutup tahap pembuktian 0.19.5, disetujui Agung 18 Des 2026. Bukti lapangan: Gmail dan WhatsApp dobel native plus hook, entri Mama Lope native saja. Native menangkap semua, hook hanya sebagian.
+- **Native sumber tunggal**: handler `NotificationReceived` kini mencatat lewat `record_notification` yang sama, dedup identik dan penggantian tag berlaku normal, event `notif-added` dan `notif-replaced` mengikuti hasilnya, batas 200 tetap. Event tetap tidak pernah ditandai handled, toast dan klik tidak berubah.
+- **Hook berhenti mencatat**: laporan `notif` dari jembatan halaman diabaikan di jalur pencatatan panel. Skrip jembatan dan laporan lain, hello dan pagepointer, tetap jalan seperti sebelumnya.
+- **Tanda sumber dicabut**: label native dan hook tidak lagi tampil di panel, CSS-nya dihapus. Field `source` di store dipertahankan apa adanya, entri lama tetap terbaca, tanpa migrasi destruktif.
+- **Tetap utuh**: pencarian panel dan penyegar label 0.19.4, penyegaran cermin dan penjaga mutex 0.19.5.
+- **Versi**: naik ke `0.19.6` di empat tempat. Identitas Dev `id.sodium.dev` / "Sodium Dev"; README Versi terbaru tetap 0.19.3 sampai rilis.
+- **Cabang uji paralel**: `test/v0.19.6-parallel` dari `test/v0.19.5-parallel` commit `051db9ef`. Tree kerja `~/workspace/sodium-batch-01906-dev/`. Main tidak disentuh dari cabang ini.
