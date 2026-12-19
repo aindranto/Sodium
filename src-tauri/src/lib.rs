@@ -154,6 +154,14 @@ struct AppState {
     active: Mutex<Option<String>>,
     /// Whether the link popup is currently open over the active service.
     link_open: Mutex<bool>,
+    /// Service id the link popup currently belongs to (v0.19.7):
+    /// updated on every open_link_popup, read by the popup's
+    /// permission handler so mic/camera requests in the popup
+    /// (a call window, say) answer from that service's media
+    /// policy. None means no known source service, and the
+    /// handler then leaves media requests to the WebView2
+    /// default instead of allowing them.
+    popup_source: Mutex<Option<String>>,
     /// Split view (v0.9.0): whether split mode is on. The layout
     /// shows the two panes only while this is on AND the double
     /// gate passes (see gate_ok).
@@ -2453,11 +2461,10 @@ fn create_service_webview(
             PermissionKind::Microphone | PermissionKind::Camera => {
                 let state = app_for_perm.state::<AppState>();
                 let policy = state.media_policy.lock().unwrap();
-                match policy.get(&id_for_perm).map(String::as_str) {
-                    Some("default") => PermissionResponse::Default,
-                    Some("deny") => PermissionResponse::Deny,
-                    _ => PermissionResponse::Allow,
-                }
+                media_permission_response(
+                    policy.get(&id_for_perm).map(String::as_str),
+                    true,
+                )
             }
             _ => PermissionResponse::Default,
         });
@@ -4839,6 +4846,28 @@ async fn open_link_popup(
     state
         .popup_close_deferred
         .store(false, std::sync::atomic::Ordering::SeqCst);
+    // Remember which service this popup belongs to (v0.19.7),
+    // so its permission handler can answer mic/camera from
+    // that service's media policy. A live source service wins;
+    // a link clicked inside the popup itself ("link-popup")
+    // keeps the previous origin; with neither, fall back to
+    // the active service once.
+    {
+        let live_source = source
+            .clone()
+            .filter(|s| app.get_webview(&label_for(s)).is_some());
+        let mut slot = state.popup_source.lock().unwrap();
+        if let Some(s) = live_source {
+            *slot = Some(s);
+        } else if slot.is_none() {
+            *slot = state
+                .active
+                .lock()
+                .unwrap()
+                .clone()
+                .map(|label| id_from_label(&label).to_string());
+        }
+    }
     let active = state.active.lock().unwrap().clone();
     if let Some(active_label) = &active {
         if let Some(wv) = app.get_webview(active_label) {
@@ -4923,7 +4952,34 @@ async fn open_link_popup(
                 app.clone(),
                 state.download_dir.clone(),
                 "link-popup".to_string(),
-            ));
+            ))
+            // Mic/camera in the popup (v0.19.7): a call window
+            // opened by a service page lands here, and without
+            // a handler WebView2 denied its camera silently
+            // ("Couldn't switch camera device"). Answer from
+            // the origin service's media policy, exactly like
+            // the service webview; a service set to Tolak stays
+            // denied, and an unknown origin allows nothing.
+            // Every other permission kind keeps the WebView2
+            // default: notifications in the popup stay
+            // unrecorded and unanswered, as before.
+            .on_permission_request({
+                let app_for_perm = app.clone();
+                move |_, kind| match kind {
+                    PermissionKind::Microphone | PermissionKind::Camera => {
+                        let state = app_for_perm.state::<AppState>();
+                        let source = state.popup_source.lock().unwrap().clone();
+                        let policy = state.media_policy.lock().unwrap();
+                        media_permission_response(
+                            source
+                                .as_deref()
+                                .and_then(|id| policy.get(id).map(String::as_str)),
+                            source.is_some(),
+                        )
+                    }
+                    _ => PermissionResponse::Default,
+                }
+            });
         let (pos, size) = popup_bounds(&window, *state.drawer_open.lock().unwrap());
         // Initial load state before add_child (v0.19.1),
         // like services: the first NavigationStarting may
@@ -5460,6 +5516,23 @@ fn set_service_notif(state: State<'_, AppState>, id: String, mode: String) {
         _ => "allow".to_string(),
     };
     state.notif_policy.lock().unwrap().insert(id, mode);
+}
+
+/// Answer for a microphone/camera permission request from a
+/// stored policy value. `has_source` is false only for a popup
+/// whose origin service is unknown: then nothing is allowed on
+/// its behalf and the request falls to the WebView2 default.
+/// A known service without a policy entry keeps the historical
+/// allow, and "deny" always denies (v0.19.7).
+fn media_permission_response(policy: Option<&str>, has_source: bool) -> PermissionResponse {
+    if !has_source {
+        return PermissionResponse::Default;
+    }
+    match policy {
+        Some("default") => PermissionResponse::Default,
+        Some("deny") => PermissionResponse::Deny,
+        _ => PermissionResponse::Allow,
+    }
 }
 
 /// Set one service's microphone/camera permission policy:
@@ -7182,7 +7255,7 @@ mod tests {
         check_service_url, clamp_split_ratio, companion_rect, crash_action, installer_gate,
         is_loopback_host, layout_order, load_tick, load_transition, lock_verify_decision,
         main_pane_size, modal_park_active, pane_rect_for, parse_unread,
-        data_guard_allows, record_notification, record_session_download, NotifRecord,
+        data_guard_allows, media_permission_response, record_notification, record_session_download, NotifRecord,
         session_download_allowed, PageNotification, split_pane_widths,
         unresponsive_should_mark, valid_id, valid_url, validate_installer_registration,
         CrashAction, InstallerGate, LoadEvent, LoadPhase, LoadState, LockAttempts,
@@ -7799,6 +7872,38 @@ mod tests {
             NotifRecord::Added
         ));
         assert_eq!(list.len(), 3);
+    }
+
+    #[test]
+    fn media_permission_follows_policy_and_source() {
+        use super::PermissionResponse;
+        // Known service: policy decides, no entry allows.
+        assert!(matches!(
+            media_permission_response(None, true),
+            PermissionResponse::Allow
+        ));
+        assert!(matches!(
+            media_permission_response(Some("allow"), true),
+            PermissionResponse::Allow
+        ));
+        assert!(matches!(
+            media_permission_response(Some("deny"), true),
+            PermissionResponse::Deny
+        ));
+        assert!(matches!(
+            media_permission_response(Some("default"), true),
+            PermissionResponse::Default
+        ));
+        // Popup with unknown origin allows nothing on its own,
+        // whatever a stray policy value says.
+        assert!(matches!(
+            media_permission_response(None, false),
+            PermissionResponse::Default
+        ));
+        assert!(matches!(
+            media_permission_response(Some("allow"), false),
+            PermissionResponse::Default
+        ));
     }
 
     #[test]
