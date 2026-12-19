@@ -5,7 +5,7 @@
 Suka ide Ferdium, tapi capek sama RAM-nya? Sodium adalah pembangunan ulang ide itu dari nol: WhatsApp, Telegram, email, marketplace, sampai AI Studio tinggal dalam satu aplikasi Windows yang kecil — installernya cuma sekitar 2 MB — dan pemakaian RAM-nya dijaga tetap rendah dengan satu aturan sederhana: **kamu yang menentukan berapa layanan boleh hidup bersamaan.**
 
 ### [⬇ Unduh versi terbaru](https://github.com/aindranto/Sodium/releases/latest)
-Versi terbaru: **0.19.6** — lihat [catatan rilis](https://github.com/aindranto/Sodium/releases/latest).
+Versi terbaru: **0.19.7** — lihat [catatan rilis](https://github.com/aindranto/Sodium/releases/latest).
 Website resmi: https://aindranto.github.io/sodium-website/
 
 Untuk Windows 10/11 (memakai WebView2 yang sudah terpasang di Windows). Sodium Windows-first: Windows adalah target utama; Linux dan Mac menyusul lewat jalur porting per fase.
@@ -34,7 +34,7 @@ Uji lapangan 12 Desember 2026 pada Sodium 0.18.1 di PC Intel Core i5-8300H, RAM 
 - **Pin panel notifikasi**: sematkan panelnya supaya tetap terbuka sambil pindah-pindah layanan, misalnya memantau notifikasi order sambil bekerja. Membuka unduhan menukar isi panel untuk sementara, klik di luar mengembalikan daftar notifikasi.
 - Notifikasi Windows tetap muncul seperti biasa, sama seperti di browser.
 - **Mode Senyap + Jadwal Tenang**: bisukan semua notifikasi untuk 30 menit, 2 jam, semalaman, atau terjadwal tiap malam — panel tetap mencatat semuanya untuk dibaca nanti.
-- Izin notifikasi serta mikrofon/kamera diatur **per layanan**.
+- Izin notifikasi serta mikrofon/kamera diatur **per layanan**, termasuk jendela panggilan yang dibuka layanan itu: panggilan suara dan video, juga ganti kamera di tengah panggilan, mengikuti kebijakan layanan asalnya. Layanan yang kamu setel Tolak tetap tidak dapat kamera.
 
 ### Unduhan yang kelihatan progresnya
 - **Panel unduhan berbentuk laci** dengan bar progres dan persen asli, ukuran, dan kecepatan unduh.
