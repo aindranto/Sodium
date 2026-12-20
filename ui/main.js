@@ -3932,7 +3932,6 @@ function showToast(text, title) {
 // their own updater flow, exactly as before.
 let downloads = [];
 try { downloads = JSON.parse(localStorage.getItem("sodium.downloads") || "[]"); } catch { downloads = []; }
-let activeDownloads = 0;
 let installerPath = ""; // set when an update installer finishes downloading
 // Paths downloaded in THIS session only (T8): the history
 // drawer also shows entries from previous sessions and from
@@ -4039,24 +4038,40 @@ function renderDlBtn() {
   }
 }
 
-// The top-bar pill follows the running set: one download
-// shows its name and percent, several collapse to a count
-// with the aggregate percent. (The pill's show/hide still
-// rides the Tauri start/finish counter below.)
+// The top-bar pill is derived from the running set alone
+// (v0.19.8): one downloading row shows its name and
+// percent, several collapse to a count with the aggregate
+// percent, and no downloading row hides the pill. The old
+// separate start/finish counter could disagree with the
+// set and leave the pill standing over finished rows.
 function renderDlPill() {
-  if (activeDownloads === 0) return;
   const pill = el("dlPill");
   const rows = [...runningDownloads.values()].filter(r => r.status === "downloading");
+  if (rows.length === 0) { pill.hidden = true; return; }
   let got = 0, tot = 0;
   for (const r of rows) if (r.total > 0) { got += r.received; tot += r.total; }
   const pct = tot > 0 ? " — " + Math.floor((got / tot) * 100) + "%" : "";
   if (rows.length === 1) pill.textContent = "Mengunduh: " + (rows[0].name || "file") + pct;
-  else if (rows.length > 1) pill.textContent = rows.length + " unduhan berjalan" + pct;
+  else pill.textContent = rows.length + " unduhan berjalan" + pct;
   pill.hidden = false;
 }
 
+// Paths whose download-finished already landed in this
+// session, with the time it landed (v0.19.8). The Rust
+// guard can settle a stuck download and the real Tauri
+// Finished can still arrive late for the same path; the
+// second signal must not write a second history entry or
+// toast. Five minutes covers a late signal without
+// swallowing a genuine re-download much later.
+const dlFinishedAt = new Map();
+
 window.__TAURI__.event.listen("download-started", (e) => {
-  activeDownloads += 1;
+  // The progress row may not exist yet; show the name
+  // until renderDlPill takes over from the running set.
+  if ([...runningDownloads.values()].some(r => r.status === "downloading")) {
+    renderDlPill();
+    return;
+  }
   const pill = el("dlPill");
   pill.textContent = "Mengunduh: " + String(e.payload || "file") + "…";
   pill.hidden = false;
@@ -4086,9 +4101,22 @@ window.__TAURI__.event.listen("service-evicted", async (e) => {
 
 window.__TAURI__.event.listen("download-finished", (e) => {
   const [path, sourceId, success] = e.payload || [];
-  activeDownloads = Math.max(0, activeDownloads - 1);
-  if (activeDownloads === 0) el("dlPill").hidden = true;
   if (success && path) {
+    const key = String(path).toLowerCase();
+    const duplicate = Date.now() - (dlFinishedAt.get(key) || 0) < 5 * 60 * 1000;
+    dlFinishedAt.set(key, Date.now());
+    // A running row for this path is done either way;
+    // path comparison ignores case, the two finish
+    // signals do not always spell it identically.
+    for (const [id, r] of runningDownloads) {
+      if (String(r.path).toLowerCase() === key) runningDownloads.delete(id);
+    }
+    if (duplicate) {
+      renderDlBtn();
+      renderDlPill();
+      if (!dlPanel.hidden) renderDownloads();
+      return;
+    }
     const name = String(path).split(/[\\/]/).pop();
     downloads.unshift({
       name, path: String(path), source: sourceId || "", time: Date.now(),
@@ -4102,17 +4130,13 @@ window.__TAURI__.event.listen("download-finished", (e) => {
     sessionDownloadPaths.add(String(path));
     if (sourceId === "sodium-update") { installerPath = String(path); installerVerified = false; installerDownloaded = false; refreshUpdateButtons(); verifyInstaller(); }
     showToast("Tersimpan: " + path, path);
-    // A running row for this path is done either way; the
-    // observer's own "completed" may land a beat later and
-    // finds nothing to do.
-    for (const [id, r] of runningDownloads) {
-      if (r.path === String(path)) runningDownloads.delete(id);
-    }
     renderDlBtn();
+    renderDlPill();
     if (!dlPanel.hidden) renderDownloads();
   } else if (!success) {
     showToast("Unduhan gagal atau dibatalkan.");
   }
+  renderDlPill();
 });
 
 // Progress stream from Rust's observer. Terminal states:
@@ -4182,10 +4206,6 @@ function retireOrphanedDownload(id, status, reason) {
   const prev = runningDownloads.get(id);
   if (!prev) return;
   runningDownloads.delete(id);
-  // download-finished will never arrive for this one, so
-  // settle the pill counter here like it does there.
-  activeDownloads = Math.max(0, activeDownloads - 1);
-  if (activeDownloads === 0) el("dlPill").hidden = true;
   downloads.unshift({
     name: prev.name || "file", path: prev.path || "",
     source: prev.source || "", time: Date.now(),

@@ -992,6 +992,51 @@ struct DlOp {
     source: String,
     last_emit_ms: u64,
     last_received: i64,
+    /// True while a stuck-download guard/watch thread owns
+    /// this entry (v0.19.8): one watcher per download, so
+    /// repeated full-byte progress events cannot stack
+    /// threads. Cleared when the watcher gives up without
+    /// settling (state moved on, pause, final check), so a
+    /// later full-byte event can arm a fresh guard.
+    guard_armed: bool,
+}
+
+/// Whether a full-byte progress report should arm the
+/// stuck-download guard (v0.19.8): the operation claims
+/// every byte arrived, the total is known, and no watcher
+/// owns the entry yet. An unknown total (-1) never arms:
+/// without it there is no proof the bytes are complete.
+fn download_guard_should_arm(
+    in_progress: bool,
+    received: i64,
+    total: i64,
+    already_armed: bool,
+) -> bool {
+    in_progress && total > 0 && received >= total && !already_armed
+}
+
+/// The guard's settle decision (v0.19.8), pure so it can
+/// be unit-tested: settle only when the operation is
+/// still IN_PROGRESS (a pause reads INTERRUPTED /
+/// USER_PAUSED, so pausing at 100 percent is never marked
+/// complete), the byte count is unchanged since the guard
+/// armed, and the file on disk is exactly the total size.
+/// `already_settled` is the idempotence latch: a second
+/// decision for the same download never settles again.
+fn download_guard_decision(
+    in_progress: bool,
+    received: i64,
+    total: i64,
+    armed_received: i64,
+    file_size: Option<i64>,
+    already_settled: bool,
+) -> bool {
+    !already_settled
+        && in_progress
+        && total > 0
+        && received >= total
+        && received == armed_received
+        && file_size == Some(total)
 }
 
 /// One progress report for the downloads drawer (v0.14.0),
@@ -3594,6 +3639,7 @@ fn register_download(
                 source: source.to_string(),
                 last_emit_ms: 0,
                 last_received: -1,
+                guard_armed: false,
             },
         );
         id
@@ -3608,19 +3654,32 @@ fn register_download(
         Ok(())
     }));
     let mut token = Default::default();
-    let _ = unsafe { op.add_BytesReceivedChanged(&progress, &mut token) };
+    if unsafe { op.add_BytesReceivedChanged(&progress, &mut token) }.is_err() {
+        // No progress events will arrive (v0.19.8): log it
+        // and let the watch thread poll the operation
+        // instead, so progress and the terminal settle
+        // still reach the drawer.
+        eprintln!("[sodium] download progress subscription failed for {id}");
+        spawn_download_watch(app, &id);
+    }
 
     let state_app = app.clone();
+    let state_id = id.clone();
     let on_state = StateChangedEventHandler::create(Box::new(move |sender, _args| {
         let Some(op) = sender else {
             return Ok(());
         };
         let mut st = COREWEBVIEW2_DOWNLOAD_STATE::default();
         if unsafe { op.State(&mut st) }.is_err() {
+            // Never leave silently (v0.19.8): the watch
+            // thread re-reads the state on its own clock
+            // and settles or reports whatever it finds.
+            eprintln!("[sodium] download state read failed for {state_id}");
+            spawn_download_watch(&state_app, &state_id);
             return Ok(());
         }
         if st == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
-            emit_download_progress(&state_app, &id, false);
+            emit_download_progress(&state_app, &state_id, false);
             return Ok(());
         }
         // INTERRUPTED (or COMPLETED): why decides what
@@ -3648,7 +3707,7 @@ fn register_download(
             let source = {
                 let state = state_app.state::<AppState>();
                 let map = state.dl_ops.lock().unwrap();
-                map.get(&id).map(|e| e.source.clone())
+                map.get(&state_id).map(|e| e.source.clone())
             };
             if let Some(source) = source {
                 use webview2_com::take_pwstr;
@@ -3662,9 +3721,9 @@ fn register_download(
         // Every other state is reported at once (forced past
         // the throttle): the drawer must never sit on a stale
         // "downloading" row.
-        emit_download_progress(&state_app, &id, true);
+        emit_download_progress(&state_app, &state_id, true);
         if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
-            remove_dl_op(&state_app, &id);
+            remove_dl_op(&state_app, &state_id);
             settle_popup_close(&state_app);
             return Ok(());
         }
@@ -3673,19 +3732,309 @@ fn register_download(
             // cancels the operation from its own handler):
             // the UI drops those without a history row, as
             // before v0.14.0.
-            remove_dl_op(&state_app, &id);
+            remove_dl_op(&state_app, &state_id);
         } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED {
             // Paused: the entry (and its eviction protection)
             // stays — Lanjut calls Resume on this very handle.
         } else if !can.as_bool() {
             // Dead for good: nothing left to call.
-            remove_dl_op(&state_app, &id);
+            remove_dl_op(&state_app, &state_id);
         }
         settle_popup_close(&state_app);
         Ok(())
     }));
     let mut token = Default::default();
-    let _ = unsafe { op.add_StateChanged(&on_state, &mut token) };
+    if unsafe { op.add_StateChanged(&on_state, &mut token) }.is_err() {
+        // No state events will arrive (v0.19.8): log it
+        // and poll instead. The byte-full guard would
+        // catch a stuck completion on its own, but an
+        // unknown-total download has no byte proof, so
+        // the watch thread is its only terminal signal.
+        eprintln!("[sodium] download state subscription failed for {id}");
+        spawn_download_watch(app, &id);
+    }
+}
+
+/// Claim the watcher slot for one download (v0.19.8):
+/// true when this caller armed it, false when a guard or
+/// watch thread already owns the entry (or it is gone).
+fn claim_download_guard(app: &tauri::AppHandle, id: &str) -> bool {
+    let state = app.state::<AppState>();
+    let mut map = state.dl_ops.lock().unwrap();
+    let claimed = match map.get_mut(id) {
+        Some(entry) if !entry.guard_armed => {
+            entry.guard_armed = true;
+            true
+        }
+        _ => false,
+    };
+    claimed
+}
+
+/// Release the watcher slot without settling (v0.19.8),
+/// so a later full-byte event can arm a fresh guard.
+fn clear_download_guard(app: &tauri::AppHandle, id: &str) {
+    let state = app.state::<AppState>();
+    let mut map = state.dl_ops.lock().unwrap();
+    if let Some(entry) = map.get_mut(id) {
+        entry.guard_armed = false;
+    }
+}
+
+/// Arm the stuck-download guard (v0.19.8): the operation
+/// reported every byte received but is still IN_PROGRESS,
+/// the exact shape of the WebView2 runtime bug where
+/// StateChanged Completed never fires and the row sits on
+/// "Sedang berjalan" at 100 percent with the file already
+/// whole on disk. Recheck on the main thread (the STA
+/// thread that owns every WebView2 object) after 5 and
+/// 15 seconds; a download merely finalising normally
+/// changes state inside that grace and the real signal
+/// wins. The caller has already claimed the watcher slot
+/// in emit_download_progress.
+#[cfg(target_os = "windows")]
+fn spawn_download_guard(app: &tauri::AppHandle, id: &str, armed: (i64, i64)) {
+    let app = app.clone();
+    let id = id.to_string();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        let (keep, _) = download_watch_check_on_main(&app, &id, Some(armed), false, false);
+        if keep {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            let _ = download_watch_check_on_main(&app, &id, Some(armed), true, false);
+        }
+    });
+}
+
+/// Poll one download whose event subscription failed
+/// (v0.19.8): every 5 seconds on the main thread, up to
+/// an hour, until it settles, reaches a terminal state,
+/// or leaves dl_ops. A full-byte reading arms the same
+/// stability proof as the guard: the next poll settles
+/// only if the byte count is unchanged and the file on
+/// disk is exactly the total size.
+#[cfg(target_os = "windows")]
+fn spawn_download_watch(app: &tauri::AppHandle, id: &str) {
+    if !claim_download_guard(app, id) {
+        return;
+    }
+    let app = app.clone();
+    let id = id.to_string();
+    std::thread::spawn(move || {
+        let mut armed: Option<(i64, i64)> = None;
+        for _ in 0..720 {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            let (keep, full) = download_watch_check_on_main(&app, &id, armed, false, true);
+            if !keep {
+                return;
+            }
+            armed = full;
+        }
+        clear_download_guard(&app, &id);
+    });
+}
+
+/// Run one guard/watch check on the main thread and wait
+/// for its verdict (v0.19.8): (keep watching, current
+/// full-byte snapshot when still in progress at 100
+/// percent). The check itself touches COM, so it must
+/// run on the STA thread; this helper only sleeps and
+/// waits, never touching the operation.
+#[cfg(target_os = "windows")]
+fn download_watch_check_on_main(
+    app: &tauri::AppHandle,
+    id: &str,
+    armed: Option<(i64, i64)>,
+    final_check: bool,
+    watch: bool,
+) -> (bool, Option<(i64, i64)>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let app2 = app.clone();
+    let id2 = id.to_string();
+    if app
+        .run_on_main_thread(move || {
+            let _ = tx.send(download_watch_check(&app2, &id2, armed, final_check, watch));
+        })
+        .is_err()
+    {
+        return (false, None);
+    }
+    rx.recv().unwrap_or((false, None))
+}
+
+/// One guard/watch check, main thread only (v0.19.8).
+/// COMPLETED settles in full (the Tauri Finished signal
+/// rides the same stuck state change, so history cannot
+/// wait for it). IN_PROGRESS settles only on the guard
+/// decision: bytes full and unchanged since arming, file
+/// on disk exactly the total size. INTERRUPTED reports
+/// the state and does the terminal bookkeeping the state
+/// handler would have done, which is a no-op duplicate
+/// when that handler is alive (the UI retires the row on
+/// the first terminal report and ignores the second).
+#[cfg(target_os = "windows")]
+fn download_watch_check(
+    app: &tauri::AppHandle,
+    id: &str,
+    armed: Option<(i64, i64)>,
+    final_check: bool,
+    watch: bool,
+) -> (bool, Option<(i64, i64)>) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED,
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED,
+    };
+    use webview2_com::take_pwstr;
+    use windows::core::{BOOL, PWSTR};
+
+    let state = app.state::<AppState>();
+    let (op, source) = {
+        let map = state.dl_ops.lock().unwrap();
+        match map.get(id) {
+            Some(e) => (e.op.0.clone(), e.source.clone()),
+            None => return (false, None),
+        }
+    };
+    let mut received: i64 = 0;
+    let mut total: i64 = -1;
+    let mut st = Default::default();
+    let mut reason = Default::default();
+    let mut can = BOOL::default();
+    let mut raw_path = PWSTR::null();
+    unsafe {
+        let _ = op.BytesReceived(&mut received);
+        let _ = op.TotalBytesToReceive(&mut total);
+        if op.State(&mut st).is_err() {
+            // Still unreadable: keep watching unless this
+            // was the guard's last look.
+            if final_check {
+                clear_download_guard(app, id);
+                return (false, None);
+            }
+            return (true, armed);
+        }
+        let _ = op.InterruptReason(&mut reason);
+        let _ = op.CanResume(&mut can);
+        let _ = op.ResultFilePath(&mut raw_path);
+    }
+    let path = take_pwstr(raw_path);
+    if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+        settle_download_completed(app, id);
+        return (false, None);
+    }
+    if st != COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
+        // Paused, cancelled, or interrupted. Report it,
+        // then mirror the state handler's bookkeeping.
+        let terminal_partial = reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED
+            || (reason != COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED
+                && !can.as_bool());
+        if terminal_partial {
+            note_download_terminal(app, &source, &path);
+        }
+        emit_download_progress(app, id, true);
+        if terminal_partial {
+            remove_dl_op(app, id);
+            settle_popup_close(app);
+            return (false, None);
+        }
+        // Paused or resumable: the entry and its eviction
+        // protection stay. The guard stops here (the state
+        // handler owns the rest, and a pause at 100
+        // percent must never be settled); a watch poller
+        // keeps going because its subscriptions are dead
+        // and nothing else will report the resume.
+        if !watch {
+            clear_download_guard(app, id);
+            return (false, None);
+        }
+        return (true, None);
+    }
+    // Still IN_PROGRESS. The watch poller doubles as the
+    // progress source when its subscriptions failed; the
+    // emit is throttled and cannot re-arm (slot claimed).
+    emit_download_progress(app, id, false);
+    let file_size = std::fs::metadata(&path)
+        .ok()
+        .and_then(|m| i64::try_from(m.len()).ok());
+    if let Some((armed_received, _armed_total)) = armed {
+        if download_guard_decision(true, received, total, armed_received, file_size, false) {
+            settle_download_completed(app, id);
+            return (false, None);
+        }
+    }
+    if final_check {
+        clear_download_guard(app, id);
+        return (false, None);
+    }
+    let full = if total > 0 && received >= total {
+        Some((received, total))
+    } else {
+        None
+    };
+    (true, full)
+}
+
+/// Settle one download as completed exactly once
+/// (v0.19.8), the guard's answer to a completion signal
+/// that never arrived. Claiming the entry out of dl_ops
+/// is the idempotence latch: whichever path removes it
+/// first (guard, watch poller, or the real state
+/// handler) owns the settle, and a late real signal
+/// finds nothing to settle twice. Removal also releases
+/// the eviction protection. The file is recorded for the
+/// open-file session gate (or the pending installer, for
+/// sodium-update) before the UI hears download-finished,
+/// exactly like the Tauri handler, and a deferred popup
+/// close settles last. Returns false when the entry was
+/// already gone.
+#[cfg(target_os = "windows")]
+fn settle_download_completed(app: &tauri::AppHandle, id: &str) -> bool {
+    use webview2_com::take_pwstr;
+    use windows::core::PWSTR;
+
+    let state = app.state::<AppState>();
+    let entry = state.dl_ops.lock().unwrap().remove(id);
+    let Some(entry) = entry else {
+        return false;
+    };
+    let op = entry.op.0.clone();
+    let source = entry.source.clone();
+    let mut received: i64 = 0;
+    let mut total: i64 = -1;
+    let mut raw_path = PWSTR::null();
+    unsafe {
+        let _ = op.BytesReceived(&mut received);
+        let _ = op.TotalBytesToReceive(&mut total);
+        let _ = op.ResultFilePath(&mut raw_path);
+    }
+    let path = take_pwstr(raw_path);
+    if !path.is_empty() {
+        note_download_finished(app, &source, std::path::Path::new(&path));
+    }
+    let name = std::path::Path::new(&path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let _ = app.emit_to(
+        UI_LABEL,
+        "download-progress",
+        DownloadProgress {
+            id: id.to_string(),
+            source: source.clone(),
+            name,
+            path: path.clone(),
+            received,
+            total,
+            status: "completed".to_string(),
+            can_resume: false,
+            reason: String::new(),
+        },
+    );
+    let saved = if path.is_empty() { None } else { Some(path) };
+    let _ = app.emit_to(UI_LABEL, "download-finished", (saved, source, true));
+    settle_popup_close(app);
+    true
 }
 
 /// Forget one tracked download (v0.14.0): its operation
@@ -3830,6 +4179,7 @@ fn emit_download_progress(app: &tauri::AppHandle, id: &str, force: bool) {
         "interrupted"
     };
     let now = unix_ms();
+    let mut guard_snapshot: Option<(i64, i64)> = None;
     {
         let mut map = state.dl_ops.lock().unwrap();
         let Some(entry) = map.get_mut(id) else {
@@ -3840,6 +4190,19 @@ fn emit_download_progress(app: &tauri::AppHandle, id: &str, force: bool) {
         }
         entry.last_emit_ms = now;
         entry.last_received = received;
+        // Full bytes while still IN_PROGRESS arms the
+        // stuck-download guard (v0.19.8), claiming the
+        // watcher slot here so repeated full-byte events
+        // cannot stack guard threads.
+        if download_guard_should_arm(
+            st == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
+            received,
+            total,
+            entry.guard_armed,
+        ) {
+            entry.guard_armed = true;
+            guard_snapshot = Some((received, total));
+        }
     }
     let name = std::path::Path::new(&path)
         .file_name()
@@ -3864,6 +4227,9 @@ fn emit_download_progress(app: &tauri::AppHandle, id: &str, force: bool) {
             },
         },
     );
+    if let Some(armed) = guard_snapshot {
+        spawn_download_guard(app, id, armed);
+    }
 }
 
 /// Call one method on a tracked download's live operation
@@ -7255,7 +7621,7 @@ mod tests {
         check_service_url, clamp_split_ratio, companion_rect, crash_action, installer_gate,
         is_loopback_host, layout_order, load_tick, load_transition, lock_verify_decision,
         main_pane_size, modal_park_active, pane_rect_for, parse_unread,
-        data_guard_allows, media_permission_response, record_notification, record_session_download, NotifRecord,
+        data_guard_allows, download_guard_decision, download_guard_should_arm, media_permission_response, record_notification, record_session_download, NotifRecord,
         session_download_allowed, PageNotification, split_pane_widths,
         unresponsive_should_mark, valid_id, valid_url, validate_installer_registration,
         CrashAction, InstallerGate, LoadEvent, LoadPhase, LoadState, LockAttempts,
@@ -7904,6 +8270,33 @@ mod tests {
             media_permission_response(Some("allow"), false),
             PermissionResponse::Default
         ));
+    }
+
+    #[test]
+    fn download_guard_settles_only_full_stable_files() {
+        // Full bytes, unchanged, file exactly the total:
+        // settle.
+        assert!(download_guard_decision(true, 100, 100, 100, Some(100), false));
+        // Paused at 100 percent reads not-in-progress:
+        // never settle.
+        assert!(!download_guard_decision(false, 100, 100, 100, Some(100), false));
+        // Unknown total: no byte proof, never settle.
+        assert!(!download_guard_decision(true, 100, -1, 100, Some(100), false));
+        // File still short of the total: not whole yet.
+        assert!(!download_guard_decision(true, 100, 100, 100, Some(99), false));
+        // File missing or unreadable: no proof.
+        assert!(!download_guard_decision(true, 100, 100, 100, None, false));
+        // Byte count moved since arming: not stable.
+        assert!(!download_guard_decision(true, 101, 100, 100, Some(100), false));
+        // Second settle for the same download: refused.
+        assert!(!download_guard_decision(true, 100, 100, 100, Some(100), true));
+        // Arming needs full bytes, a known total, and a
+        // free watcher slot.
+        assert!(download_guard_should_arm(true, 100, 100, false));
+        assert!(!download_guard_should_arm(true, 99, 100, false));
+        assert!(!download_guard_should_arm(true, 100, -1, false));
+        assert!(!download_guard_should_arm(false, 100, 100, false));
+        assert!(!download_guard_should_arm(true, 100, 100, true));
     }
 
     #[test]
