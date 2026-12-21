@@ -1,12 +1,14 @@
-# Sodium (Na)
+# Sodium
 
 **Semua aplikasi chat dan layanan web kamu, dalam satu jendela yang ringan.**
 
 Suka ide Ferdium, tapi capek sama RAM-nya? Sodium adalah pembangunan ulang ide itu dari nol: WhatsApp, Telegram, email, marketplace, sampai AI Studio tinggal dalam satu aplikasi Windows yang kecil — installernya cuma sekitar 2 MB — dan pemakaian RAM-nya dijaga tetap rendah dengan satu aturan sederhana: **kamu yang menentukan berapa layanan boleh hidup bersamaan.**
 
 ### [⬇ Unduh versi terbaru](https://github.com/aindranto/Sodium/releases/latest)
-Versi terbaru: **0.19.8** — lihat [catatan rilis](https://github.com/aindranto/Sodium/releases/latest).
+Versi terbaru: **0.19.9** — lihat [catatan rilis](https://github.com/aindranto/Sodium/releases/latest).
 Website resmi: https://aindranto.github.io/sodium-website/
+
+Logo baru sejak 0.19.9: spiral obat nyamuk dengan titik kuning di ujung luar. Satu garis untuk semua layanan, satu titik kuning untuk yang sedang hidup. Gulungannya adalah layanan lain yang ditidurkan di dalam untuk menghemat RAM, titik kuningnya satu layanan yang hidup sekaligus satu elektron terluar sodium.
 
 Untuk Windows 10/11 (memakai WebView2 yang sudah terpasang di Windows). Sodium Windows-first: Windows adalah target utama; Linux dan Mac menyusul lewat jalur porting per fase.
 

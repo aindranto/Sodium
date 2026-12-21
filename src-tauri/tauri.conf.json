@@ -1,10 +1,11 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Sodium",
-  "version": "0.19.8",
+  "version": "0.19.9",
   "identifier": "id.sodium.desktop",
   "build": {
-    "frontendDist": "../ui"
+    "frontendDist": "../ui",
+    "beforeBuildCommand": "node scripts/pasang-ikon.js"
   },
   "app": {
     "withGlobalTauri": true,
