@@ -2308,7 +2308,7 @@ async function setServiceDisabled(s, off) {
     if (activeId === id) {
       activeId = null;
       if (localStorage.getItem("sodium.lastActive") === id) localStorage.removeItem("sodium.lastActive"); scheduleConfigSave();
-      el("activeName").textContent = "Sodium";
+      el("activeName").textContent = appName;
       el("welcome").style.display = "";
       showZoom();
     }
@@ -2360,7 +2360,7 @@ async function deleteService(id) {
   crashedServices.delete(id);
   if (activeId === id) {
     activeId = null;
-    el("activeName").textContent = "Sodium";
+    el("activeName").textContent = appName;
     el("welcome").style.display = "";
   }
   if (localStorage.getItem("sodium.lastActive") === id) localStorage.removeItem("sodium.lastActive"); scheduleConfigSave();
@@ -2947,7 +2947,7 @@ function paintSettings() {
     dz = ZOOM_STEPS.reduce((a, b) => Math.abs(b - dz) < Math.abs(a - dz) ? b : a, 1);
   }
   el("defaultZoomSel").value = String(dz);
-  el("settingsVersion").textContent = appVer ? "Sodium v" + appVer : "Sodium";
+  el("settingsVersion").textContent = versionLabel(appName, appVer);
   paintSettingsSection();
   paintSetGroups();
   paintRestoreBackupBtn();
@@ -4092,7 +4092,7 @@ window.__TAURI__.event.listen("service-evicted", async (e) => {
     activeId = null;
     if (localStorage.getItem("sodium.lastActive") === id) localStorage.removeItem("sodium.lastActive");
     scheduleConfigSave();
-    el("activeName").textContent = "Sodium";
+    el("activeName").textContent = appName;
     el("welcome").style.display = "";
     showZoom();
   }
@@ -5607,7 +5607,9 @@ async function paintLockSettings() {
     // disabled switch itself gets a dimmed look (style.css).
     helloToggle.disabled = true;
     note.hidden = false;
-    note.textContent = "Atur PIN dulu untuk memakai Windows Hello.";
+    note.textContent = appOs === "windows" || !appOs
+      ? "Atur PIN dulu untuk memakai Windows Hello."
+      : "Pembuka biometrik hanya tersedia di Windows. Di platform ini PIN saja yang membuka kunci.";
     return;
   }
   let avail = false;
@@ -5615,7 +5617,9 @@ async function paintLockSettings() {
   helloToggle.disabled = !avail && !lockHelloOn;
   if (!avail) {
     note.hidden = false;
-    note.textContent = "Windows Hello belum diatur di perangkat ini — atur dulu di Pengaturan Windows → Akun → Opsi masuk, lalu kembali ke sini.";
+    note.textContent = appOs === "windows" || !appOs
+      ? "Windows Hello belum diatur di perangkat ini, atur dulu di Pengaturan Windows → Akun → Opsi masuk, lalu kembali ke sini."
+      : "Pembuka biometrik hanya tersedia di Windows. Di platform ini PIN saja yang membuka kunci.";
   } else if (lockHelloOn) {
     note.hidden = true;
   } else {
@@ -5906,6 +5910,15 @@ el("permSave").addEventListener("click", async () => {
 // inside Sodium (the UI webview has the same download handler as
 // the service webviews); once it lands, the panel offers to run it.
 let appVer = "";
+// Identity from Rust (app_identity): display name already
+// carries Dev when this is the Dev build, and os/arch name
+// the platform this binary runs on. Defaults keep the
+// standard Windows labels until the answer lands.
+let appName = "Sodium";
+let appIdentifier = "id.sodium.desktop";
+let appOs = "";
+let appArch = "";
+let appDev = false;
 let updateAssetUrl = "";
 let updateReleaseUrl = ""; // S26: the release page, for "Buka di browser"
 let updateAssetSha256 = ""; // S7: digest GitHub publishes for the setup asset
@@ -5927,6 +5940,9 @@ function refreshUpdateButtons() {
   // sudah terunduh dan hash-nya cocok.
   const ready = installerReady();
   el("updateInstall").hidden = !ready;
+  el("updateInstall").textContent = updateInstallLabel(appOs);
+  el("updateDownload").textContent = appOs === "windows" || !appOs
+    ? "Unduh installer" : "Unduh update";
   // S26: with no setup.exe asset there is nothing to download —
   // hide the button instead of pointing it at a web page.
   el("updateDownload").hidden = ready || !updateAssetUrl;
@@ -5977,6 +5993,58 @@ async function verifyInstaller() {
 function refreshUpdateDot() {
   el("updateDot").hidden = !pendingLatest;
 }
+// Pure cross-platform helpers, extracted and unit-tested
+// by the porting checks. Keep them free of DOM and state.
+// [pure:cross-platform]
+function versionLabel(name, version) {
+  return version ? name + " v" + version : name;
+}
+function primaryShortcutLabel(os) {
+  return os === "macos" ? "Cmd" : "Ctrl";
+}
+function altShortcutLabel(os) {
+  return os === "macos" ? "Option" : "Alt";
+}
+function updatePackageLabel(os) {
+  if (os === "linux") return "paket AppImage";
+  if (os === "macos") return "paket DMG";
+  return "installer setup.exe";
+}
+function updateInstallLabel(os) {
+  if (os === "macos") return "Buka DMG";
+  if (os === "linux") return "Pasang update";
+  return "Jalankan installer";
+}
+// Pick the release asset for this platform and CPU, or
+// null when the release carries none. Windows takes the
+// setup exe, Linux the AppImage, macOS the DMG with a
+// universal build preferred over an arch-specific one.
+// An arch-specific asset for the wrong CPU is never
+// picked as a fallback: installing it could not run.
+function pickUpdateAsset(assets, os, arch) {
+  const list = (assets || []).filter(a => a && typeof a.name === "string");
+  const archTokens = arch === "aarch64" ? ["aarch64", "arm64"]
+    : arch === "x86_64" ? ["x86_64", "amd64", "x64"] : [];
+  const byArch = candidates => {
+    const hit = candidates.find(a =>
+      archTokens.some(t => a.name.toLowerCase().includes(t)));
+    if (hit) return hit;
+    return candidates.length === 1 ? candidates[0] : null;
+  };
+  if (os === "windows") {
+    return list.find(a => /setup\.exe$/i.test(a.name)) || null;
+  }
+  if (os === "linux") {
+    return byArch(list.filter(a => /\.AppImage$/i.test(a.name)));
+  }
+  if (os === "macos") {
+    const dmgs = list.filter(a => /\.dmg$/i.test(a.name));
+    return dmgs.find(a => /universal/i.test(a.name)) || byArch(dmgs);
+  }
+  return null;
+}
+// [/pure:cross-platform]
+
 function versionNewer(latest, current) {
   const a = String(latest).split(".").map(n => parseInt(n, 10) || 0);
   const b = String(current).split(".").map(n => parseInt(n, 10) || 0);
@@ -6007,12 +6075,13 @@ async function checkUpdate(manual) {
       try { await invoke("clear_update_installer", {}); } catch { /* slot sudah kosong */ }
       refreshUpdateDot();
       refreshUpdateButtons();
-      if (manual) showToast("Sodium sudah versi terbaru (v" + appVer + ").");
+      if (manual) showToast(appName + " sudah versi terbaru (v" + appVer + ").");
       return;
     }
-    const asset = (rel.assets || []).find(a => /setup\.exe$/i.test(a.name));
-    // S7 (v0.17.2): no "first asset" fallback — only a setup
-    // installer is accepted. The digest GitHub publishes for
+    const asset = pickUpdateAsset(rel.assets || [], appOs, appArch);
+    // S7 (v0.17.2): no "first asset" fallback: only this
+    // platform's package is accepted (setup exe, AppImage,
+    // or DMG). The digest GitHub publishes for
     // the asset is the trust anchor for the Install button.
     // S26: no fallback to the release page — a Download button
     // that opens a web page is not a download. The release page
@@ -6055,11 +6124,12 @@ async function checkUpdate(manual) {
     } else if (asset) {
       await verifyInstaller();
     }
-    // S26: say plainly when the release carries no setup.exe.
-    // The Download button is hidden, the browser link is the way.
-    if (!asset) updateNote("Rilis ini tidak membawa installer setup.exe. Unduh dari halaman rilis lewat \"Buka di browser\".");
+    // S26: say plainly when the release carries no package
+    // for this platform. The Download button is hidden,
+    // the browser link is the way.
+    if (!asset) updateNote("Rilis ini tidak membawa " + updatePackageLabel(appOs) + " untuk platform ini. Unduh dari halaman rilis lewat \"Buka di browser\".");
     refreshUpdateDot();
-    el("updateTitle").textContent = "Sodium v" + latest + " tersedia";
+    el("updateTitle").textContent = appName + " v" + latest + " tersedia";
     el("updateBody").textContent = (rel.body || "").trim() || "Catatan rilis tidak tersedia.";
     // Automatic checks only light the dot; the panel opens from the
     // button (or a manual check), never by popping up on its own.
@@ -6103,7 +6173,12 @@ el("updateInstall").addEventListener("click", async () => {
   // dan hash berkas yang ia catat sendiri, lalu menjalankan
   // atau menolak dengan sebabnya.
   try {
-    await invoke("run_installer", {});
+    const message = await invoke("run_installer", {});
+    // Windows and the Linux AppImage replace exit the app,
+    // so only the paths that stay open (macOS DMG, Linux
+    // manual file) ever show this message.
+    if (message) showToast(String(message));
+    await verifyInstaller();
   } catch (err) {
     showToast("Instalasi ditolak: " + errText(err) + ". Unduh lagi installer dari panel update.");
     await verifyInstaller();
@@ -6221,10 +6296,62 @@ el("adblockToggle").addEventListener("change", async () => {
 });
 el("adblockCheckBtn").addEventListener("click", () => checkYtAdblock(true));
 
-// Read the version from the app so it cannot go stale.
-window.__TAURI__.app.getVersion()
-  .then(v => { appVer = v; el("appVersion").textContent = "Sodium v" + v; el("settingsVersion").textContent = "Sodium v" + v; })
-  .catch(() => {});
+// Read the identity from the app so labels cannot go
+// stale: Rust derives the display name from the baked-in
+// identifier and productName, so a Dev build labels
+// itself "Sodium Dev" in the header, Settings, and the
+// document title with no per-build edit, and os/arch tell
+// the update panel which release asset belongs here.
+function paintIdentity() {
+  el("appVersion").textContent = versionLabel(appName, appVer);
+  el("settingsVersion").textContent = versionLabel(appName, appVer);
+  document.title = appName;
+  const active = el("activeName");
+  if (active && (active.textContent === "Sodium" || active.textContent === "Sodium Dev")) {
+    active.textContent = appName;
+  }
+  const hint = document.querySelector(".welcomeHint");
+  if (hint) {
+    hint.textContent = "Pilih layanan di sidebar untuk memulai · "
+      + primaryShortcutLabel(appOs) + "+1–9 untuk berpindah cepat · "
+      + altShortcutLabel(appOs) + "+Space ganti cepat · Klik + untuk menambah layanan";
+  }
+  const help = el("lockResetHelp");
+  if (help) {
+    const folder = appOs === "macos"
+      ? "~/Library/Application Support/" + appIdentifier
+      : appOs === "linux" ? "~/.local/share/" + appIdentifier
+      : "%APPDATA%\\" + appIdentifier;
+    help.textContent = appOs === "windows" || !appOs
+      ? "Lupa PIN? Bila Windows Hello aktif, buka kunci dengan Hello lalu atur PIN baru di sini. Bila tidak, satu-satunya jalan adalah mengatur ulang dari luar aplikasi: tutup " + appName + ", buka berkas config.json di folder data aplikasi (" + folder + "), hapus kunci sodium.lock, lalu buka lagi. Kunci menjadi nonaktif dan sesi login semua layanan tetap utuh, karena sesi tersimpan di folder profil masing-masing, bukan di berkas itu."
+      : "Lupa PIN? Satu-satunya jalan adalah mengatur ulang dari luar aplikasi: tutup " + appName + ", buka berkas config.json di folder data aplikasi (" + folder + "), hapus kunci sodium.lock, lalu buka lagi. Kunci menjadi nonaktif dan sesi login semua layanan tetap utuh, karena sesi tersimpan di folder profil masing-masing, bukan di berkas itu. Berkas itu hanya bisa dibaca akun pengguna ini (izin 0600), tetapi blob PIN di dalamnya bisa diserang luring bila berkasnya bocor, jadi PIN di sini gerbang layar, bukan enkripsi.";
+  }
+  refreshUpdateButtons();
+}
+invoke("app_identity", {})
+  .then(id => {
+    if (!id) return;
+    appName = id.name || "Sodium";
+    appIdentifier = id.identifier || appIdentifier;
+    appVer = id.version || "";
+    appOs = id.os || "";
+    appArch = id.arch || "";
+    appDev = !!id.dev;
+    paintIdentity();
+  })
+  .catch(() => {
+    // Older Rust without app_identity: name and version
+    // from Tauri itself still label a Dev build right,
+    // because productName carries the Dev there.
+    Promise.all([
+      window.__TAURI__.app.getVersion().catch(() => ""),
+      window.__TAURI__.app.getName().catch(() => "Sodium"),
+    ]).then(([v, name]) => {
+      appVer = v || "";
+      appName = name || "Sodium";
+      paintIdentity();
+    }).catch(() => {});
+  });
 
 // Unread badge counts from Rust (page-title watcher in each service
 // webview). Only the affected tile's badge is updated (v0.8.6);
@@ -6483,13 +6610,13 @@ function quickCommands() {
   cmds.push({
     id: "settings", label: "Pengaturan", caption: "Perintah",
     keywords: "settings preferences setelan konfigurasi options",
-    shortcut: "Ctrl+,", icon: QUICK_ICONS.gear,
+    shortcut: primaryShortcutLabel(appOs) + ",", icon: QUICK_ICONS.gear,
     run: async () => { await closePanels(); await openSettings(); },
   });
   if (lockConfigured) cmds.push({
-    id: "lock", label: "Kunci Sodium", caption: "Perintah",
+    id: "lock", label: "Kunci " + appName, caption: "Perintah",
     keywords: "lock kunci pin gembok lock app",
-    shortcut: "Alt+Shift+L", icon: QUICK_ICONS.lock,
+    shortcut: altShortcutLabel(appOs) + "+Shift+L", icon: QUICK_ICONS.lock,
     run: async () => { await closePanels(); await lockApp(); },
   });
   cmds.push({
@@ -7343,7 +7470,7 @@ async function reloadImportedState(oldUrls, oldPinned) {
   if (activeId && !services.some(s => s.id === activeId)) activeGone = true;
   if (activeGone) {
     activeId = null;
-    el("activeName").textContent = "Sodium";
+    el("activeName").textContent = appName;
     el("welcome").style.display = "";
     showZoom();
   }
@@ -7367,7 +7494,7 @@ async function reloadImportedState(oldUrls, oldPinned) {
     await invoke("close_webview", { id: s.id }).catch(() => {});
     if (activeId === s.id) {
       activeId = null;
-      el("activeName").textContent = "Sodium";
+      el("activeName").textContent = appName;
       el("welcome").style.display = "";
       showZoom();
       if (splitOn) await exitSplit();

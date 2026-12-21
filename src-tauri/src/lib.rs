@@ -25,6 +25,67 @@ const POPUP_LABEL: &str = "link-popup";
 /// Label of the webview that renders Sodium's own UI inside the main window.
 const UI_LABEL: &str = "ui";
 
+/// Whether this build is the Dev build, decided only from
+/// the identity the bundler baked in (identifier and
+/// productName in tauri.conf.json), never from a hand edit
+/// per build: the Dev identity is id.sodium.dev with
+/// productName "Sodium Dev", the standard one is
+/// id.sodium.desktop with "Sodium". Either signal alone is
+/// enough, so a Dev build that only changed one of the two
+/// still labels itself Dev everywhere.
+fn is_dev_build(identifier: &str, product_name: Option<&str>) -> bool {
+    identifier == "id.sodium.dev"
+        || identifier.ends_with(".dev")
+        || product_name == Some("Sodium Dev")
+}
+
+/// The name every surface shows: window title, tray
+/// tooltip, the header version label and Settings. Dev
+/// always reads "Sodium Dev"; standard keeps its
+/// productName, falling back to "Sodium".
+fn app_display_name(identifier: &str, product_name: Option<&str>) -> String {
+    if is_dev_build(identifier, product_name) {
+        "Sodium Dev".to_string()
+    } else {
+        product_name
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or("Sodium")
+            .to_string()
+    }
+}
+
+/// Identity the UI paints and branches on: display name
+/// (Dev aware), identifier, version, and the OS and CPU
+/// architecture this binary runs on, so the update panel
+/// picks the release asset for this platform and the
+/// shortcut hints name the right modifier key. The OS and
+/// arch come from the binary itself, never from a
+/// user-agent string a webview may report loosely.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppIdentity {
+    name: String,
+    identifier: String,
+    version: String,
+    dev: bool,
+    os: &'static str,
+    arch: &'static str,
+}
+
+#[tauri::command]
+fn app_identity(app: tauri::AppHandle) -> AppIdentity {
+    let config = app.config();
+    let product_name = config.product_name.as_deref();
+    AppIdentity {
+        name: app_display_name(&config.identifier, product_name),
+        identifier: config.identifier.clone(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        dev: is_dev_build(&config.identifier, product_name),
+        os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+    }
+}
+
 /// Width of the divider strip between the two panes in split
 /// view (v0.9.0). The strip is rendered by Sodium's own UI in the
 /// gap the layout leaves between the main and companion webviews.
@@ -261,6 +322,37 @@ struct AppState {
     /// its per-webview state, so a re-created webview is
     /// observed again.
     dl_observed: Mutex<HashSet<String>>,
+    /// Linux only: WebKitGTK download-started lives on the
+    /// WebContext, and tauri-runtime-wry shares one context
+    /// per data directory for the whole app lifetime, so a
+    /// service and the link popup on the same profile share
+    /// a context. These three maps keep the observer honest
+    /// under that sharing: contexts already connected (by
+    /// object pointer, stable because the context is never
+    /// freed on Linux), the source each live webview object
+    /// downloads as (by object pointer, filled by
+    /// attach_download_observer and cleared with the
+    /// webview in clear_download_state), and the downloads
+    /// the user cancelled through Batal, whose failed signal
+    /// must read "cancelled" even if the error kind does
+    /// not say so.
+    #[cfg(target_os = "linux")]
+    dl_contexts_observed: Mutex<HashSet<usize>>,
+    #[cfg(target_os = "linux")]
+    dl_webview_sources: Mutex<HashMap<usize, (String, Option<u64>)>>,
+    #[cfg(target_os = "linux")]
+    dl_cancel_requested: Mutex<HashSet<String>>,
+    /// Linux WebContexts whose initialize-notification-
+    /// permissions signal is already connected (by object
+    /// pointer, same lifetime argument as dl_contexts).
+    #[cfg(target_os = "linux")]
+    notif_contexts_observed: Mutex<HashSet<usize>>,
+    /// Linux service webviews start on about:blank so the
+    /// bridge attach can initialize notification
+    /// permissions before the web process loads the real
+    /// page; the target URL waits here by label.
+    #[cfg(target_os = "linux")]
+    linux_pending_nav: Mutex<HashMap<String, String>>,
     /// True while the link popup was asked to close but is
     /// being kept alive (hidden) because one of its downloads
     /// is still in flight (v0.16.1): a DownloadOperation dies
@@ -976,12 +1068,98 @@ struct DlOperation(webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2D
 unsafe impl Send for DlOperation {}
 #[cfg(target_os = "windows")]
 unsafe impl Sync for DlOperation {}
-#[cfg(not(target_os = "windows"))]
-struct DlOperation;
-#[cfg(not(target_os = "windows"))]
+/// Linux twin of the Windows handle above: the WebKitGTK
+/// Download object. It is only ever touched from the main
+/// thread (the download signals fire there, and the
+/// download_* commands are synchronous Tauri commands),
+/// which is what makes the Send/Sync impls sound here too.
+/// WebKitGTK has no pause/resume for downloads, only
+/// cancel; the commands say so honestly.
+#[cfg(target_os = "linux")]
+struct DlOperation(webkit2gtk::Download);
+#[cfg(target_os = "linux")]
 unsafe impl Send for DlOperation {}
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
 unsafe impl Sync for DlOperation {}
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+struct DlOperation;
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+unsafe impl Send for DlOperation {}
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+unsafe impl Sync for DlOperation {}
+
+/// Clamp untrusted text to a character cap (the native
+/// notification doors use 300 / 1000 / 200 for title /
+/// body / tag, the same caps the bridge script applies).
+#[allow(dead_code)]
+fn clamp_chars(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+/// The WebKitGTK download error kinds the observer
+/// distinguishes, as plain data so the terminal decision
+/// is unit-tested without a Download object. Mapped from
+/// the glib error in the failed signal handler.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(dead_code)]
+enum LinuxDlError {
+    CancelledByUser,
+    Network,
+    Destination,
+    Other,
+}
+
+/// Terminal status and drawer reason for one Linux
+/// download that failed (or was cancelled): a Batal the
+/// user asked for through Sodium, and WebKitGTK's own
+/// cancelled-by-user error (the Save As dialog backed
+/// out of, which wry cancels), both read "cancelled";
+/// anything else is "interrupted" with a short label.
+/// Pure: no Download object involved.
+#[allow(dead_code)]
+fn linux_download_terminal(
+    cancel_requested: bool,
+    error: LinuxDlError,
+) -> (&'static str, &'static str) {
+    if cancel_requested || error == LinuxDlError::CancelledByUser {
+        ("cancelled", "")
+    } else if error == LinuxDlError::Network {
+        ("interrupted", "Jaringan bermasalah")
+    } else if error == LinuxDlError::Destination {
+        ("interrupted", "Akses berkas ditolak")
+    } else {
+        ("interrupted", "Terputus")
+    }
+}
+
+/// Total bytes for the drawer from a WebKitGTK response
+/// content length: 0 means the server gave no length, so
+/// the total is unknown (-1, indeterminate bar), exactly
+/// like a WebView2 total of -1. Absurd lengths saturate
+/// instead of wrapping.
+#[allow(dead_code)]
+fn linux_download_total(content_length: u64) -> i64 {
+    if content_length == 0 {
+        -1
+    } else {
+        i64::try_from(content_length).unwrap_or(i64::MAX)
+    }
+}
+
+/// Map a WebKitGTK web-process termination onto the
+/// ProcessFailed kind handle_process_failed routes: a
+/// crashed or memory-killed web process is the render
+/// kind (1, reload the webview in place); a termination
+/// the API asked for is Sodium's own doing (destroying
+/// the webview) and earns no recovery at all.
+#[allow(dead_code)]
+fn linux_crash_kind(terminated_by_api: bool) -> Option<i32> {
+    if terminated_by_api {
+        None
+    } else {
+        Some(1)
+    }
+}
 
 /// One download the v0.14.0 observer is tracking: the live
 /// operation (the Batal / Jeda / Lanjut target), where it
@@ -1108,6 +1286,78 @@ fn label_for(id: &str) -> String {
 
 fn id_from_label(label: &str) -> &str {
     label.strip_prefix("service-").unwrap_or(label)
+}
+
+/// Stable per-service profile identifier for macOS
+/// (porting jalur C). WKWebView has no data_directory:
+/// every webview shares the default WKWebsiteDataStore
+/// unless it is given its own store identifier, so the
+/// per-service profile folders Sodium relies on for
+/// session isolation on Windows simply do not exist on
+/// macOS. Tauri's profile_identifier is the replacement
+/// (the older data_store_identifier name is deprecated in
+/// the locked Tauri 2.13.0 and reaches the same wry path):
+/// wry turns the 16 bytes into an NSUUID and asks WebKit
+/// for the data store with that identifier, so two
+/// services with different identifiers get fully separate
+/// cookies and storage, and the same service keeps its
+/// session across restarts because the identifier is a
+/// pure function of its id.
+///
+/// The derivation is SHA-256 over a versioned namespace
+/// plus the service id, truncated to 16 bytes with the
+/// UUID version and variant bits set, so the bytes read
+/// as a well-formed version 5 style UUID. sha2 is already
+/// a direct dependency for the update-installer check;
+/// this adds no crate. The namespace string is part of
+/// the identity: changing it would orphan every existing
+/// macOS session, so it only ever changes with a
+/// deliberate migration.
+///
+/// Availability floor: wry only honours the identifier on
+/// macOS 14 and newer (WKWebsiteDataStore per-identifier
+/// stores arrived in macOS 14); below that it silently
+/// falls back to the shared default store and services
+/// would share one session jar, breaking the multi
+/// account isolation Sodium exists for. That is why the
+/// bundle floor is macOS 14 (tauri.conf.json
+/// minimumSystemVersion), not 11: on 11 to 13 the app
+/// would run but could not keep two accounts of the same
+/// service apart. See the packaging notes for the full
+/// trade-off.
+fn mac_profile_identifier(id: &str) -> [u8; 16] {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"sodium-profile-v1\0");
+    hasher.update(id.as_bytes());
+    let digest = hasher.finalize();
+    let mut identifier = [0u8; 16];
+    identifier.copy_from_slice(&digest[..16]);
+    // UUID version 5 and the RFC 4122 variant, so the
+    // bytes are a well-formed UUID for NSUUID.
+    identifier[6] = (identifier[6] & 0x0f) | 0x50;
+    identifier[8] = (identifier[8] & 0x3f) | 0x80;
+    identifier
+}
+
+/// Attach the macOS profile identifier to a webview
+/// builder (porting jalur C). On macOS this is the whole
+/// session-isolation story (see mac_profile_identifier);
+/// everywhere else it is the identity function, so the
+/// Windows data_directory profiles and the Linux profile
+/// handling keep their exact current behaviour.
+/// profile_identifier is deliberately NOT set on Windows:
+/// there it would switch WebView2 to a named profile
+/// inside the data directory and silently move every
+/// existing session to a fresh, empty one.
+#[cfg(target_os = "macos")]
+fn with_mac_profile<R: tauri::Runtime>(builder: WebviewBuilder<R>, id: &str) -> WebviewBuilder<R> {
+    builder.profile_identifier(mac_profile_identifier(id))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn with_mac_profile<R: tauri::Runtime>(builder: WebviewBuilder<R>, _id: &str) -> WebviewBuilder<R> {
+    builder
 }
 
 /// Service ids are minted by the UI (catalog slugs, "<slug>-<n>"
@@ -1332,6 +1582,54 @@ fn installer_gate(
         InstallerGate::HashMismatch
     } else {
         InstallerGate::Allow
+    }
+}
+
+/// The update package each platform may install, by file
+/// extension. The UI picks the release asset for this
+/// platform, and Rust refuses anything else here, so a
+/// Windows setup can never be handed to a Linux or Mac
+/// install path and the reverse. Pure, unit-tested.
+fn installer_extension_for_os(os: &str) -> Option<&'static str> {
+    match os {
+        "windows" => Some("exe"),
+        "linux" => Some("AppImage"),
+        "macos" => Some("dmg"),
+        _ => None,
+    }
+}
+
+fn installer_path_matches_os(os: &str, path: &Path) -> bool {
+    let Some(expected) = installer_extension_for_os(os) else {
+        return false;
+    };
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case(expected))
+        .unwrap_or(false)
+}
+
+/// How a verified Linux update gets installed. When
+/// Sodium itself runs as an AppImage, the runtime sets
+/// APPIMAGE to its own path and the verified download
+/// replaces that file, then relaunches it: a real
+/// in-place update. Without it (a deb install, a dev
+/// run) there is no file Sodium may safely overwrite, so
+/// the verified AppImage is made executable and left for
+/// the user to run, said plainly in the message. Pure
+/// decision, unit-tested.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+enum LinuxInstallPlan {
+    ReplaceCurrentAppImage,
+    ManualFile,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn linux_install_plan(appimage_env: Option<&str>) -> LinuxInstallPlan {
+    match appimage_env {
+        Some(path) if !path.trim().is_empty() => LinuxInstallPlan::ReplaceCurrentAppImage,
+        _ => LinuxInstallPlan::ManualFile,
     }
 }
 
@@ -2175,6 +2473,53 @@ fn split_protected_labels(state: &AppState) -> HashSet<String> {
     set
 }
 
+/// Native Save As dialog. Windows and macOS keep rfd, whose
+/// backends there are the platform dialogs. Linux uses the
+/// GTK file chooser directly: rfd's Linux backend is the XDG
+/// desktop portal, absent on minimal window managers, where
+/// the dialog then never appears and the download hangs
+/// undecided (measured in the lab), and rfd's gtk3 feature
+/// cannot link beside WebKitGTK's gtk-sys 0.19.
+#[cfg(not(target_os = "linux"))]
+fn save_file_dialog(
+    suggested: &str,
+    start_dir: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    let mut dialog = rfd::FileDialog::new().set_file_name(suggested);
+    if !start_dir.as_os_str().is_empty() {
+        dialog = dialog.set_directory(start_dir);
+    }
+    dialog.save_file()
+}
+
+#[cfg(target_os = "linux")]
+fn save_file_dialog(
+    suggested: &str,
+    start_dir: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    use gtk::prelude::*;
+    let dialog = gtk::FileChooserDialog::new(
+        Some("Simpan berkas"),
+        None::<&gtk::Window>,
+        gtk::FileChooserAction::Save,
+    );
+    dialog.add_button("Batal", gtk::ResponseType::Cancel);
+    dialog.add_button("Simpan", gtk::ResponseType::Accept);
+    dialog.set_do_overwrite_confirmation(true);
+    dialog.set_current_name(suggested);
+    if !start_dir.as_os_str().is_empty() {
+        dialog.set_current_folder(start_dir);
+    }
+    let response = dialog.run();
+    let path = if response == gtk::ResponseType::Accept {
+        dialog.filename()
+    } else {
+        None
+    };
+    dialog.close();
+    path
+}
+
 /// Download handler for a service or popup webview: without it,
 /// downloads silently go nowhere. Answers with the native Save As
 /// dialog (Downloads first, then the last folder used) and reports
@@ -2193,11 +2538,7 @@ fn make_download_handler(
                     .filter(|n| !n.trim().is_empty())
                     .unwrap_or_else(|| "sodium-download".to_string());
                 let start_dir = download_dir.lock().unwrap().clone();
-                let mut dialog = rfd::FileDialog::new().set_file_name(&suggested);
-                if !start_dir.as_os_str().is_empty() {
-                    dialog = dialog.set_directory(&start_dir);
-                }
-                match dialog.save_file() {
+                match save_file_dialog(&suggested, &start_dir) {
                     Some(path) => {
                         if let Some(parent) = path.parent() {
                             *download_dir.lock().unwrap() = parent.to_path_buf();
@@ -2248,17 +2589,40 @@ fn make_download_handler(
     }
 }
 
-/// Global shortcuts owned by Sodium: Ctrl+1..9 (switch service),
-/// Ctrl+Tab / Ctrl+Shift+Tab (step through services in sidebar
-/// order, v0.18.0), Alt+Space (quick switcher), Ctrl+, (settings
-/// panel, v0.12.0) and Alt+Shift+L (lock the app, v0.15.0 — the
-/// Rambox pattern). They are registered only while the
-/// Sodium window is focused (and released on blur, so other apps keep
-/// their keys): keydown events inside a service webview never reach
-/// Sodium's own UI, so without this the shortcuts would be dead
-/// exactly while the user is chatting.
+/// The modifier Sodium's own shortcuts ride on: Cmd on
+/// macOS, Ctrl everywhere else. Neither Tauri nor wry maps
+/// Ctrl to Cmd for global shortcuts; the plugin registers
+/// exactly the modifiers named here, so the mapping is
+/// Sodium's to make. This mirrors global-hotkey's own
+/// CMD_OR_CTRL constant, which the Tauri plugin does not
+/// re-export.
+fn primary_shortcut_modifier() -> tauri_plugin_global_shortcut::Modifiers {
+    use tauri_plugin_global_shortcut::Modifiers;
+    #[cfg(target_os = "macos")]
+    {
+        Modifiers::SUPER
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Modifiers::CONTROL
+    }
+}
+
+/// Global shortcuts owned by Sodium: Ctrl+1..9 (switch
+/// service, Cmd+1..9 on macOS), Ctrl+Tab / Ctrl+Shift+Tab
+/// (step through services in sidebar order, v0.18.0, Ctrl
+/// on macOS too), Alt+Space (quick switcher), Ctrl+,
+/// (settings panel, v0.12.0, Cmd+, on macOS) and
+/// Alt+Shift+L (lock the app, v0.15.0, the Rambox
+/// pattern). They are registered only while the Sodium
+/// window is focused (and released on blur, so other apps
+/// keep their keys): keydown events inside a service
+/// webview never reach Sodium's own UI, so without this
+/// the shortcuts would be dead exactly while the user is
+/// chatting.
 fn focus_shortcuts() -> Vec<tauri_plugin_global_shortcut::Shortcut> {
     use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut};
+    let primary = primary_shortcut_modifier();
     let mut list: Vec<Shortcut> = [
         Code::Digit1,
         Code::Digit2,
@@ -2271,13 +2635,19 @@ fn focus_shortcuts() -> Vec<tauri_plugin_global_shortcut::Shortcut> {
         Code::Digit9,
     ]
     .iter()
-    .map(|c| Shortcut::new(Some(Modifiers::CONTROL), *c))
+    .map(|c| Shortcut::new(Some(primary), *c))
     .collect();
+    // Alt+Space stays Alt (Option on a Mac keyboard) on
+    // every platform: it is the quick switcher chord users
+    // already know, and Cmd+Space belongs to Spotlight.
     list.push(Shortcut::new(Some(Modifiers::ALT), Code::Space));
-    list.push(Shortcut::new(Some(Modifiers::CONTROL), Code::Comma));
+    list.push(Shortcut::new(Some(primary), Code::Comma));
     // Ctrl+Tab steps forward, Ctrl+Shift+Tab steps back through
     // the services in sidebar order (v0.18.0 — the order set in
     // Settings, not most-recently-used; Agung, 8 Des 2026).
+    // Tab keeps Ctrl even on macOS: Cmd+Tab is the system
+    // app switcher and is not Sodium's to take, while
+    // Ctrl+Tab is the browser convention there too.
     list.push(Shortcut::new(Some(Modifiers::CONTROL), Code::Tab));
     list.push(Shortcut::new(
         Some(Modifiers::CONTROL | Modifiers::SHIFT),
@@ -2424,7 +2794,25 @@ fn create_service_webview(
     let id_for_links = id.to_string();
     let mut load_incarnation_slot =
         std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let mut builder = WebviewBuilder::new(&label, WebviewUrl::External(parsed.clone()))
+    // Linux starts blank: notification permission
+    // initialization only affects web processes not yet
+    // created, so the real page must load after
+    // attach_bridge has initialized the context. The
+    // attach closure navigates to the pending URL.
+    #[cfg(target_os = "linux")]
+    let start_url = {
+        state
+            .linux_pending_nav
+            .lock()
+            .unwrap()
+            .insert(label.clone(), url.to_string());
+        WebviewUrl::External(
+            tauri::Url::parse("about:blank").expect("about:blank parses"),
+        )
+    };
+    #[cfg(not(target_os = "linux"))]
+    let start_url = WebviewUrl::External(parsed.clone());
+    let mut builder = WebviewBuilder::new(&label, start_url)
         .data_directory(data_dir)
         // Tauri's own drop handler replaces WebView2's on Windows,
         // so dropped files would never reach the page (no attaching
@@ -2543,6 +2931,10 @@ fn create_service_webview(
             }
         }
     }
+    // macOS session isolation (porting jalur C): the
+    // profile identifier derived from this service id.
+    // Identity on Windows and Linux, see with_mac_profile.
+    builder = with_mac_profile(builder, id);
     builder = builder.initialization_script(init_script);
     // Geometry + loading bar (v0.19.1): the initial load
     // state exists BEFORE add_child (its NavigationStarting
@@ -2784,9 +3176,496 @@ fn attach_bridge(app: &tauri::AppHandle, wv: &tauri::Webview, id: &str) {
     });
 }
 
-/// Sodium ships for Windows only; anywhere else the bridge is
-/// simply absent and pages cannot report notifications.
-#[cfg(not(target_os = "windows"))]
+/// Linux twin of the Windows attach_bridge above, with
+/// the same exactly-once claim discipline: the label is
+/// claimed synchronously before the with_webview closure
+/// is queued, and released inside it when registration
+/// actually fails, so ensure_bridge_attached can retry.
+///
+/// The channel is a WebKitGTK script message handler
+/// named sodiumBridge on the webview's own
+/// UserContentManager; the bridge script posts the same
+/// JSON string it posts to window.chrome.webview on
+/// Windows. The name is deliberately not wry's own "ipc"
+/// handler: that one stays Tauri's alone. (wry connects
+/// its ipc receiver without a signal detail, so it also
+/// hears sodiumBridge strings and its parser drops them
+/// as non-IPC, exactly like WebMessageReceived on
+/// Windows; our receiver connects with the sodiumBridge
+/// detail and hears only ours.)
+///
+/// Native notification recording rides along here, the
+/// same place the Windows door registers
+/// NotificationReceived: the WebView show-notification
+/// signal is the Linux equivalent, service worker
+/// notifications included. The handler records and
+/// returns false, so WebKitGTK's own presentation (the
+/// system toast and its click) runs unchanged.
+#[cfg(target_os = "linux")]
+fn attach_bridge(app: &tauri::AppHandle, wv: &tauri::Webview, id: &str) {
+    use webkit2gtk::{NotificationExt, UserContentManagerExt, WebViewExt};
+
+    let app = app.clone();
+    let id = id.to_string();
+    {
+        let state = app.state::<AppState>();
+        if !state
+            .bridge_attached
+            .lock()
+            .unwrap()
+            .insert(label_for(&id))
+        {
+            return;
+        }
+    }
+    let _ = wv.with_webview(move |platform| {
+        let webview = platform.inner();
+        let release = |app: &tauri::AppHandle| {
+            let state = app.state::<AppState>();
+            state
+                .bridge_attached
+                .lock()
+                .unwrap()
+                .remove(&label_for(&id));
+        };
+        let Some(manager) = webview.user_content_manager() else {
+            release(&app);
+            return;
+        };
+        // Register before connecting, unlike wry's ipc:
+        // a failed registration then leaves nothing
+        // connected, so releasing the claim and retrying
+        // can never stack a second receiver and double
+        // every report. A hello posted in the gap is
+        // dropped; the DOMContentLoaded hello follows,
+        // the same race Windows already lives with.
+        if !manager.register_script_message_handler("sodiumBridge") {
+            release(&app);
+            return;
+        }
+        let handler_app = app.clone();
+        let handler_id = id.clone();
+        manager.connect_script_message_received(
+            Some("sodiumBridge"),
+            move |_manager, message| {
+                // Liveness before everything, like Windows:
+                // count the RAW callback before the message
+                // is extracted or parsed.
+                {
+                    let state = handler_app.state::<AppState>();
+                    let mut contacts = state.bridge_contacts.lock().unwrap();
+                    let contact = contacts.entry(handler_id.clone()).or_default();
+                    contact.count += 1;
+                    contact.last_ms = unix_ms();
+                }
+                let Some(value) = message.js_value() else {
+                    return;
+                };
+                // Only a JSON string is a bridge report; an
+                // object post is dropped, mirroring
+                // TryGetWebMessageAsString failing on
+                // Windows.
+                use javascriptcore::ValueExt;
+                if !value.is_string() {
+                    return;
+                }
+                let text = value.to_string();
+                handle_bridge_message(&handler_app, &handler_id, &text);
+            },
+        );
+        // Native notification recording (the Linux door;
+        // sole recording door since v0.19.6, the page hook
+        // report does not record). Never handled: return
+        // false so the system notification shows as usual.
+        let native_app = app.clone();
+        let native_id = id.clone();
+        webview.connect_show_notification(move |_webview, notification| {
+            let note = PageNotification {
+                service_id: native_id.clone(),
+                title: clamp_chars(
+                    notification.title().as_deref().unwrap_or_default(),
+                    300,
+                ),
+                body: clamp_chars(
+                    notification.body().as_deref().unwrap_or_default(),
+                    1000,
+                ),
+                at_ms: unix_ms(),
+                tag: clamp_chars(
+                    notification.tag().as_deref().unwrap_or_default(),
+                    200,
+                ),
+                source: "native".to_string(),
+            };
+            record_native_notification(&native_app, note);
+            false
+        });
+        // Notification permission initialization (Linux):
+        // WebKitGTK denies Notification.requestPermission
+        // outright until the app initializes the context's
+        // notification permissions with the origins it
+        // allows; there is no native prompt to fall back
+        // to, so the Tauri permission handler alone never
+        // grants anything here (measured in the lab:
+        // requestPermission resolved "denied" with the
+        // handler answering Allow, and the initialize
+        // signal never fired because Tauri creates the
+        // context inside add_child, before any attach can
+        // connect to it). So initialize directly, once
+        // per context, from the live policy and Mode
+        // Senyap. A "default" policy cannot prompt on
+        // Linux, so it initializes as disallowed, the
+        // honest equivalent.
+        if let Some(context) = webview.context() {
+            use webkit2gtk::glib::object::ObjectType;
+            use webkit2gtk::{SecurityOrigin, WebContextExt};
+            let ptr = context.as_ptr() as usize;
+            let first = {
+                let state = app.state::<AppState>();
+                let inserted =
+                    state.notif_contexts_observed.lock().unwrap().insert(ptr);
+                inserted
+            };
+            if first {
+                let state = app.state::<AppState>();
+                let mute = *state.global_mute.lock().unwrap();
+                let policy = state.notif_policy.lock().unwrap().get(&id).cloned();
+                let uri = state
+                    .linux_pending_nav
+                    .lock()
+                    .unwrap()
+                    .get(&label_for(&id))
+                    .cloned()
+                    .or_else(|| webview.uri().map(|u| u.to_string()));
+                match uri {
+                    Some(uri) => {
+                        let origin = SecurityOrigin::for_uri(&uri);
+                        if linux_notif_origin_allowed(mute, policy.as_deref()) {
+                            context.initialize_notification_permissions(&[&origin], &[]);
+                        } else {
+                            context.initialize_notification_permissions(&[], &[&origin]);
+                        }
+                    }
+                    None => {
+                        context.initialize_notification_permissions(&[], &[]);
+                    }
+                }
+            }
+        }
+        // The blank start ends here: navigate to the real
+        // service page now that permissions are set.
+        let pending = {
+            let state = app.state::<AppState>();
+            let taken = state
+                .linux_pending_nav
+                .lock()
+                .unwrap()
+                .remove(&label_for(&id));
+            taken
+        };
+        if let Some(url) = pending {
+            webview.load_uri(&url);
+        }
+    });
+}
+
+/// Whether a service origin initializes as allowed for
+/// notifications on Linux: Mode Senyap wins, an explicit
+/// deny or default policy disallows (WebKitGTK has no
+/// prompt for default to defer to), anything else allows,
+/// mirroring the Tauri permission handler's answers.
+#[cfg(target_os = "linux")]
+fn linux_notif_origin_allowed(mute: bool, policy: Option<&str>) -> bool {
+    !mute && !matches!(policy, Some("deny") | Some("default"))
+}
+
+#[cfg(target_os = "linux")]
+fn record_native_notification(app: &tauri::AppHandle, note: PageNotification) {
+    let outcome = {
+        let state = app.state::<AppState>();
+        let mut list = state.page_notifications.lock().unwrap();
+        let outcome = record_notification(&mut list, note.clone());
+        if list.len() > 200 {
+            let excess = list.len() - 200;
+            list.drain(..excess);
+        }
+        outcome
+    };
+    match outcome {
+        NotifRecord::Added => {
+            let _ = app.emit_to(UI_LABEL, "notif-added", note);
+            schedule_persist_notifications(app);
+        }
+        NotifRecord::Replaced => {
+            let _ = app.emit_to(UI_LABEL, "notif-replaced", note);
+            schedule_persist_notifications(app);
+        }
+        NotifRecord::Dropped => {}
+    }
+}
+
+/// macOS bridge handler (porting jalur C): one Objective-C
+/// object per service webview, conforming to
+/// WKScriptMessageHandler. The ivars are the same pair the
+/// Windows WebMessageReceived closure captures: the app
+/// handle and the service id this webview belongs to. No
+/// reference back to the webview or its user content
+/// controller, so the controller retaining this handler
+/// (the documented WKUserContentController behaviour, the
+/// same retain wry relies on for its ipc handler) cannot
+/// form a cycle.
+#[cfg(target_os = "macos")]
+struct MacBridgeHandlerIvars {
+    app: tauri::AppHandle,
+    id: String,
+}
+
+#[cfg(target_os = "macos")]
+objc2::define_class!(
+    #[unsafe(super(objc2::runtime::NSObject))]
+    #[name = "SodiumBridgeHandler"]
+    #[thread_kind = objc2::MainThreadOnly]
+    #[ivars = MacBridgeHandlerIvars]
+    struct MacBridgeHandler;
+
+    unsafe impl objc2_foundation::NSObjectProtocol for MacBridgeHandler {}
+
+    unsafe impl objc2_web_kit::WKScriptMessageHandler for MacBridgeHandler {
+        #[unsafe(method(userContentController:didReceiveScriptMessage:))]
+        fn did_receive(
+            &self,
+            _controller: &objc2_web_kit::WKUserContentController,
+            message: &objc2_web_kit::WKScriptMessage,
+        ) {
+            // A panic must never unwind across the
+            // Objective-C boundary into WebKit. The
+            // Windows handler relies on the COM boundary
+            // behaving; here the guard is explicit and
+            // cheap, one catch per bridge report.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                use objc2::DeclaredClass;
+                let ivars = self.ivars();
+                // Liveness before everything (v0.10.1),
+                // exactly like the Windows handler: count
+                // the RAW callback before the message is
+                // extracted, let alone parsed.
+                {
+                    let state = ivars.app.state::<AppState>();
+                    let mut contacts = state.bridge_contacts.lock().unwrap();
+                    let contact = contacts.entry(ivars.id.clone()).or_default();
+                    contact.count += 1;
+                    contact.last_ms = unix_ms();
+                }
+                // Only our own handler name is a bridge
+                // report. The user content controller is
+                // shared with Tauri's ipc handler, and a
+                // message that somehow arrives under
+                // another name is not ours to parse.
+                let name = unsafe { message.name() };
+                if name.to_string() != "sodiumBridge" {
+                    return;
+                }
+                // The bridge script always posts a JSON
+                // string. Anything else (a page posting an
+                // object or a number at the handler) is
+                // dropped, and the byte length is checked
+                // before converting, so a hostile page
+                // cannot make Rust allocate a huge string
+                // only for handle_bridge_message to refuse
+                // it at the same 8192 cap.
+                let body = unsafe { message.body() };
+                let Ok(text) = body.downcast::<objc2_foundation::NSString>() else {
+                    return;
+                };
+                if text.len() > 8192 {
+                    return;
+                }
+                handle_bridge_message(&ivars.app, &ivars.id, &text.to_string());
+            }));
+        }
+    }
+);
+
+/// Strong ownership for the macOS bridge handlers
+/// (porting jalur C), keyed by webview label. The user
+/// content controller retains its script message handlers,
+/// so this map is belt and braces: it guarantees the
+/// handler outlives the attach closure even if that retain
+/// ever changes, and it lives in a thread local because
+/// handlers are created, called and dropped on the main
+/// thread only (the with_webview closure and WebKit both
+/// run there), while clear_bridge_state can run on a
+/// lifecycle thread and must never drop a main-thread-only
+/// object. Entries are replaced when a label is created
+/// again, which drops the previous incarnation's handler
+/// on the main thread; a destroyed label that is never
+/// recreated leaves one small handler in the map until
+/// the app exits, bounded by the number of services.
+#[cfg(target_os = "macos")]
+thread_local! {
+    static MAC_BRIDGE_HANDLERS: std::cell::RefCell<
+        std::collections::HashMap<String, objc2::rc::Retained<MacBridgeHandler>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Attach the receiving end of the bridge to one service
+/// webview on macOS (porting jalur C).
+///
+/// The channel is WKWebView's script message handler: the
+/// page calls
+/// window.webkit.messageHandlers.sodiumBridge.postMessage
+/// and WebKit delivers it to MacBridgeHandler. The webview
+/// comes from Tauri's with_webview platform inner handle,
+/// cast to WKWebView; its configuration's user content
+/// controller is the same controller wry registered
+/// Tauri's ipc handler on (the configuration copy shares
+/// the controller object), and sodiumBridge is added next
+/// to ipc under its own name, so bridge reports and Tauri
+/// IPC can never be mistaken for each other. No delegate
+/// is touched: the navigation and UI delegates stay
+/// wry's, exactly as the Windows path leaves WebView2's
+/// own handlers alone.
+///
+/// Exactly-once uses the same v0.14.1 discipline as
+/// Windows: the label is claimed synchronously in
+/// bridge_attached before the closure is queued, and the
+/// claim is released inside the closure when registration
+/// actually fails, so ensure_bridge_attached can retry.
+/// Registration failure here means an Objective-C
+/// exception from addScriptMessageHandler (WebKit raises
+/// when the name is already taken on that controller) or
+/// a missing main thread marker; both are caught, never
+/// propagated, because an exception crossing into Rust
+/// would abort the process.
+///
+/// NOT field-tested: there is no Mac in the build
+/// environment, so this path is verified by source audit
+/// against objc2-web-kit 0.3.2 and wry 0.58.2 plus the
+/// macOS CI compile, not by a running app. The tester
+/// checklist in the packaging notes covers the first
+/// real run.
+/// Attach the receiving end of the bridge to one service
+/// webview on macOS (porting jalur C).
+///
+/// The channel is WKWebView's script message handler: the
+/// page calls
+/// window.webkit.messageHandlers.sodiumBridge.postMessage
+/// and WebKit delivers it to MacBridgeHandler. The webview
+/// comes from Tauri's with_webview platform inner handle,
+/// cast to WKWebView; its configuration's user content
+/// controller is the same controller wry registered
+/// Tauri's ipc handler on (the configuration copy shares
+/// the controller object), and sodiumBridge is added next
+/// to ipc under its own name, so bridge reports and Tauri
+/// IPC can never be mistaken for each other. No delegate
+/// is touched: the navigation and UI delegates stay
+/// wry's, exactly as the Windows path leaves WebView2's
+/// own handlers alone.
+///
+/// Exactly-once uses the same v0.14.1 discipline as
+/// Windows: the label is claimed synchronously in
+/// bridge_attached before the closure is queued, and the
+/// claim is released inside the closure when registration
+/// actually fails, so ensure_bridge_attached can retry.
+/// Registration failure here means an Objective-C
+/// exception from addScriptMessageHandler (WebKit raises
+/// when the name is already taken on that controller) or
+/// a missing main thread marker; both are caught, never
+/// propagated, because an exception crossing into Rust
+/// would abort the process.
+///
+/// NOT field-tested: there is no Mac in the build
+/// environment, so this path is verified by source audit
+/// against objc2-web-kit 0.3.2 and wry 0.58.2 plus the
+/// macOS CI compile, not by a running app. The tester
+/// checklist in the packaging notes covers the first
+/// real run.
+#[cfg(target_os = "macos")]
+fn attach_bridge(app: &tauri::AppHandle, wv: &tauri::Webview, id: &str) {
+    let app = app.clone();
+    let id = id.to_string();
+    {
+        let state = app.state::<AppState>();
+        if !state
+            .bridge_attached
+            .lock()
+            .unwrap()
+            .insert(label_for(&id))
+        {
+            return;
+        }
+    }
+    // Kept outside the closure so a queueing failure can
+    // release the claim below; the closure owns its clones.
+    let claim_app = app.clone();
+    let claim_id = id.clone();
+    let queued = wv.with_webview(move |platform| {
+        use objc2::rc::Retained;
+        use objc2::runtime::ProtocolObject;
+        let release_claim = |app: &tauri::AppHandle, id: &str| {
+            let state = app.state::<AppState>();
+            state.bridge_attached.lock().unwrap().remove(&label_for(id));
+        };
+        let inner = platform.inner();
+        if inner.is_null() {
+            release_claim(&app, &id);
+            return;
+        }
+        // SAFETY: Tauri documents the macOS inner handle
+        // as the WKWebView pointer, and the closure runs
+        // on the main thread while the webview is alive.
+        let view: &objc2_web_kit::WKWebView = unsafe { &*inner.cast() };
+        let Some(mtm) = objc2::MainThreadMarker::new() else {
+            release_claim(&app, &id);
+            return;
+        };
+        let handler = mtm
+            .alloc::<MacBridgeHandler>()
+            .set_ivars(MacBridgeHandlerIvars {
+                app: app.clone(),
+                id: id.clone(),
+            });
+        let handler: Retained<MacBridgeHandler> =
+            unsafe { objc2::msg_send![super(handler), init] };
+        let controller = unsafe { view.configuration().userContentController() };
+        let proto = ProtocolObject::from_ref(&*handler);
+        let name = objc2_foundation::NSString::from_str("sodiumBridge");
+        // WebKit raises an Objective-C exception when the
+        // name is already registered on this controller.
+        // Catch it the way wry catches its own ipc
+        // registration, and release the claim so the show
+        // paths can retry instead of leaving the bridge
+        // silently dead.
+        let registered = objc2::exception::catch(std::panic::AssertUnwindSafe(|| {
+            unsafe { controller.addScriptMessageHandler_name(proto, &name) };
+        }));
+        if registered.is_err() {
+            release_claim(&app, &id);
+            return;
+        }
+        MAC_BRIDGE_HANDLERS.with(|handlers| {
+            handlers
+                .borrow_mut()
+                .insert(label_for(&id), handler);
+        });
+    });
+    if queued.is_err() {
+        // The closure never ran, so its claim release
+        // never will either. Release here or the label
+        // stays claimed with no handler behind it and
+        // ensure_bridge_attached never retries.
+        let state = claim_app.state::<AppState>();
+        state
+            .bridge_attached
+            .lock()
+            .unwrap()
+            .remove(&label_for(&claim_id));
+    }
+}
+
+/// Anywhere else the bridge receiver is absent and pages
+/// cannot report notifications.
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 fn attach_bridge(_app: &tauri::AppHandle, _wv: &tauri::Webview, _id: &str) {}
 
 /// Re-attach insurance (v0.10.1): paths that SHOW a service
@@ -2823,6 +3702,19 @@ fn ensure_bridge_attached(app: &tauri::AppHandle, state: &AppState, id: &str) {
 /// prevent.
 fn clear_download_state(app: &tauri::AppHandle, state: &AppState, label: &str, source: &str) {
     state.dl_observed.lock().unwrap().remove(label);
+    // Linux: the destroyed webview's object pointer must
+    // stop vouching for a source, or a later download
+    // from a new webview reusing that address would be
+    // attributed to the dead one. The context connection
+    // itself stays: contexts live for the app lifetime
+    // on Linux and the next webview on the same profile
+    // reuses it.
+    #[cfg(target_os = "linux")]
+    state
+        .dl_webview_sources
+        .lock()
+        .unwrap()
+        .retain(|_, (s, _)| s != source);
     let dropped: Vec<String> = {
         let map = state.dl_ops.lock().unwrap();
         map.iter()
@@ -2839,6 +3731,13 @@ fn clear_download_state(app: &tauri::AppHandle, state: &AppState, label: &str, s
             .lock()
             .unwrap()
             .retain(|_, e| e.source != source);
+        #[cfg(target_os = "linux")]
+        {
+            let mut requested = state.dl_cancel_requested.lock().unwrap();
+            for id in &dropped {
+                requested.remove(id);
+            }
+        }
     }
 }
 
@@ -2944,10 +3843,157 @@ fn attach_download_observer(
     });
 }
 
-/// Sodium ships for Windows only; anywhere else there is
-/// simply no download observer and the drawer keeps the
-/// start/finish behaviour it had before v0.14.0.
-#[cfg(not(target_os = "windows"))]
+/// Linux twin of the Windows download observer, with
+/// the same observe-only discipline: wry owns the Save
+/// As flow through its own download-started connection
+/// (decide-destination sets the path or cancels), and
+/// this observer never calls set_destination or cancel
+/// on a download it merely watches. The authoritative
+/// final path keeps arriving through the Tauri
+/// download-finished event.
+///
+/// The one structural difference: WebKitGTK reports
+/// downloads on the WebContext, not the webview, and
+/// tauri-runtime-wry shares one context per data
+/// directory for the app lifetime. A service and the
+/// link popup on the same profile therefore share a
+/// context, so the connection is made once per context
+/// (dl_contexts_observed) and each download is
+/// attributed through Download.web_view() against the
+/// live webview pointers attach registered
+/// (dl_webview_sources). A download whose webview is
+/// unknown (its attach closure has not run yet, or the
+/// webview is already gone) is left to the Tauri
+/// start/finish flow alone rather than guessed at.
+#[cfg(target_os = "linux")]
+fn attach_download_observer(
+    app: &tauri::AppHandle,
+    wv: &tauri::Webview,
+    source: &str,
+    incarnation: Option<u64>,
+) {
+    use webkit2gtk::glib::object::ObjectType;
+    use webkit2gtk::{DownloadExt, WebContextExt, WebViewExt};
+
+    let label = wv.label().to_string();
+    {
+        let state = app.state::<AppState>();
+        if !state.dl_observed.lock().unwrap().insert(label.clone()) {
+            return; // already observed
+        }
+    }
+    let app = app.clone();
+    let source = source.to_string();
+    let _ = wv.with_webview(move |platform| {
+        let webview = platform.inner();
+        let Some(context) = webview.context() else {
+            let state = app.state::<AppState>();
+            state.dl_observed.lock().unwrap().remove(&label);
+            return;
+        };
+        {
+            let state = app.state::<AppState>();
+            state.dl_webview_sources.lock().unwrap().insert(
+                webview.as_ptr() as usize,
+                (source.clone(), incarnation),
+            );
+            if !state
+                .dl_contexts_observed
+                .lock()
+                .unwrap()
+                .insert(context.as_ptr() as usize)
+            {
+                return; // this context already reports
+            }
+        }
+        let handler_app = app.clone();
+        context.connect_download_started(move |_context, download| {
+            let origin = download
+                .web_view()
+                .map(|wv| wv.as_ptr() as usize)
+                .and_then(|ptr| {
+                    let state = handler_app.state::<AppState>();
+                    let map = state.dl_webview_sources.lock().unwrap();
+                    map.get(&ptr).cloned()
+                });
+            let Some((source, incarnation)) = origin else {
+                return;
+            };
+            // Loading-bar correlation, like Windows: a
+            // download that replaced a navigation must not
+            // leave the bar hanging.
+            if let Some(incarnation) = incarnation {
+                if let Some(uri) = download.request().and_then(|req| {
+                    use webkit2gtk::URIRequestExt;
+                    req.uri()
+                }) {
+                    apply_load_event(
+                        &handler_app,
+                        &source,
+                        incarnation,
+                        LoadEvent::Download {
+                            uri: uri.to_string(),
+                        },
+                    );
+                }
+            }
+            register_download_linux(&handler_app, &source, download.clone());
+        });
+    });
+}
+
+/// macOS download observer (porting jalur C): audited,
+/// deliberately not implemented, and the audit is the
+/// deliverable.
+///
+/// Progress itself would be observable without touching
+/// wry's delegate: WKDownload conforms to
+/// NSProgressReporting, so its progress object supports
+/// key-value observation of fractionCompleted and the
+/// completed and total unit counts. The problem is
+/// reaching the WKDownload object at all. WebKit hands it
+/// to exactly one place, the navigation delegate's
+/// webView:navigationAction:didBecomeDownload: and
+/// webView:navigationResponse:didBecomeDownload:, and
+/// that delegate is wry's: wry sets its own download
+/// delegate on the WKDownload there, which decides the
+/// destination through the Tauri download handler and
+/// reports finish and failure. Replacing the navigation
+/// delegate to intercept those two callbacks would take
+/// over navigation policy, page load and process
+/// termination handling with it, and wrapping wry's
+/// delegate object from outside is not possible through
+/// any public handle Tauri exposes. There is no public
+/// path from a WKWebView to its in-flight downloads.
+///
+/// So macOS keeps the Tauri start and finish behaviour:
+/// the Save As dialog, the download-started pill, the
+/// download-finished history entry and toast, and the
+/// session download recording all work through
+/// make_download_handler exactly as they did before
+/// v0.14.0. What macOS does not get is the live progress
+/// row, the percentage, or pause, resume and cancel from
+/// the drawer; the download commands say so plainly
+/// instead of pretending. Two consequences to know: a
+/// downloading service is not eviction-protected on
+/// macOS (dl_ops stays empty, so evicting the service or
+/// closing the popup can kill its download), and a
+/// failed download reports through download-finished
+/// with success false and no reason label. Neither is
+/// claimed as equal to Windows; both are on the tester
+/// checklist. If wry ever exposes the WKDownload or a
+/// progress callback, the KVO route above is the way in,
+/// observing only, never replacing the delegate.
+#[cfg(target_os = "macos")]
+fn attach_download_observer(
+    _app: &tauri::AppHandle,
+    _wv: &tauri::Webview,
+    _source: &str,
+    _incarnation: Option<u64>,
+) {}
+
+/// Anywhere else there is simply no download observer.
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 fn attach_download_observer(
     _app: &tauri::AppHandle,
     _wv: &tauri::Webview,
@@ -3026,6 +4072,26 @@ fn emit_nav_state(
         UI_LABEL,
         "nav-state",
         (id.to_string(), back.as_bool(), fwd.as_bool(), url),
+    );
+}
+
+/// Linux twin of emit_nav_state: can_go_back /
+/// can_go_forward / uri are WebKitGTK's own truth,
+/// including single-page-app navigations the uri
+/// property follows.
+#[cfg(target_os = "linux")]
+fn emit_nav_state(app: &tauri::AppHandle, id: &str, webview: &webkit2gtk::WebView) {
+    use webkit2gtk::WebViewExt;
+    let url = webview.uri().map(|u| u.to_string()).unwrap_or_default();
+    let _ = app.emit_to(
+        UI_LABEL,
+        "nav-state",
+        (
+            id.to_string(),
+            webview.can_go_back(),
+            webview.can_go_forward(),
+            url,
+        ),
     );
 }
 
@@ -3319,7 +4385,183 @@ fn attach_service_watchers(
     });
 }
 
-#[cfg(not(target_os = "windows"))]
+/// Linux loading-bar watchers: WebKitGTK load-changed
+/// stages (Started / Redirected / Committed / Finished)
+/// plus load-failed, fed into the same load_transition
+/// the Windows navigation watchers feed. WebKitGTK has
+/// no NavigationId, so the watcher mints one per Started
+/// from a counter scoped to this webview incarnation;
+/// redirects keep the minted id, exactly the shape
+/// load_transition expects. When `nav` is set (services,
+/// not the popup) every stage also reports the honest
+/// nav state, so back/forward availability follows the
+/// load instead of waiting for a uri change that may
+/// never come (back to the same uri). Nothing here
+/// writes back: load-failed returns false, so the
+/// default error page still shows.
+#[cfg(target_os = "linux")]
+fn attach_load_watchers_linux(
+    app: &tauri::AppHandle,
+    webview: &webkit2gtk::WebView,
+    label: &str,
+    id: &str,
+    incarnation: u64,
+    nav: bool,
+) -> bool {
+    use webkit2gtk::{LoadEvent as WkLoadEvent, WebViewExt};
+
+    let state = app.state::<AppState>();
+    // The current minted navigation id, shared by the
+    // two signal closures. Main thread only, like every
+    // GTK signal in this file.
+    let current = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    if claim_watcher(&state, label, "load-changed") {
+        let handler_app = app.clone();
+        let handler_id = id.to_string();
+        let current = current.clone();
+        webview.connect_load_changed(move |webview, event| {
+            let uri = webview.uri().map(|u| u.to_string()).unwrap_or_default();
+            match event {
+                WkLoadEvent::Started => {
+                    let navigation_id = current.get() + 1;
+                    current.set(navigation_id);
+                    apply_load_event(
+                        &handler_app,
+                        &handler_id,
+                        incarnation,
+                        LoadEvent::Starting {
+                            navigation_id,
+                            uri,
+                            redirected: false,
+                        },
+                    );
+                }
+                WkLoadEvent::Redirected => {
+                    apply_load_event(
+                        &handler_app,
+                        &handler_id,
+                        incarnation,
+                        LoadEvent::Starting {
+                            navigation_id: current.get(),
+                            uri,
+                            redirected: true,
+                        },
+                    );
+                }
+                WkLoadEvent::Committed => {
+                    apply_load_event(
+                        &handler_app,
+                        &handler_id,
+                        incarnation,
+                        LoadEvent::Content {
+                            navigation_id: current.get(),
+                        },
+                    );
+                }
+                WkLoadEvent::Finished => {
+                    apply_load_event(
+                        &handler_app,
+                        &handler_id,
+                        incarnation,
+                        LoadEvent::Completed {
+                            navigation_id: current.get(),
+                            success: true,
+                        },
+                    );
+                }
+                _ => {}
+            }
+            if nav {
+                emit_nav_state(&handler_app, &handler_id, webview);
+            }
+        });
+    }
+    if claim_watcher(&state, label, "load-failed") {
+        let handler_app = app.clone();
+        let handler_id = id.to_string();
+        webview.connect_load_failed(move |webview, _event, _uri, _error| {
+            apply_load_event(
+                &handler_app,
+                &handler_id,
+                incarnation,
+                LoadEvent::Completed {
+                    navigation_id: current.get(),
+                    success: false,
+                },
+            );
+            if nav {
+                emit_nav_state(&handler_app, &handler_id, webview);
+            }
+            false
+        });
+    }
+    // Signal connection cannot fail in the gir bindings
+    // (no Result); the return shape mirrors the Windows
+    // watcher for the callers.
+    true
+}
+
+/// Linux twin of attach_service_watchers: web-process-
+/// terminated for crash recovery, notify::uri for the
+/// topbar buttons (SPA route changes included), and the
+/// loading-bar watchers above. Same exactly-once claim
+/// discipline and stale-incarnation guard as Windows.
+/// There is no unresponsive-renderer signal in
+/// WebKitGTK, so that Windows state has no Linux twin;
+/// a hung page is the user's reload, as before v0.18.3.
+#[cfg(target_os = "linux")]
+fn attach_service_watchers(
+    app: &tauri::AppHandle,
+    wv: &tauri::Webview,
+    id: &str,
+    incarnation: u64,
+) {
+    use webkit2gtk::{WebProcessTerminationReason, WebViewExt};
+
+    let label = label_for(id);
+    {
+        let state = app.state::<AppState>();
+        if !state.watchers_attached.lock().unwrap().insert(label.clone()) {
+            return;
+        }
+    }
+    let app = app.clone();
+    let id = id.to_string();
+    let _ = wv.with_webview(move |platform| {
+        {
+            let state = app.state::<AppState>();
+            if load_incarnation(&state, &id) != Some(incarnation) {
+                return;
+            }
+        }
+        let webview = platform.inner();
+        let state = app.state::<AppState>();
+        if claim_watcher(&state, &label, "process-terminated") {
+            let handler_app = app.clone();
+            let handler_id = id.clone();
+            webview.connect_web_process_terminated(move |_webview, reason| {
+                let terminated_by_api =
+                    reason == WebProcessTerminationReason::TerminatedByApi;
+                if let Some(kind) = linux_crash_kind(terminated_by_api) {
+                    handle_process_failed(&handler_app, &handler_id, kind);
+                }
+            });
+        }
+        if claim_watcher(&state, &label, "uri-notify") {
+            let handler_app = app.clone();
+            let handler_id = id.clone();
+            webview.connect_uri_notify(move |webview| {
+                emit_nav_state(&handler_app, &handler_id, webview);
+            });
+        }
+        attach_load_watchers_linux(&app, &webview, &label, &id, incarnation, true);
+        // First honest report, so the buttons do not wait
+        // for the first navigation to learn their state.
+        emit_nav_state(&app, &id, &webview);
+    });
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 fn attach_service_watchers(
     _app: &tauri::AppHandle,
     _wv: &tauri::Webview,
@@ -3374,7 +4616,42 @@ fn attach_popup_watchers(app: &tauri::AppHandle, wv: &tauri::Webview, incarnatio
     });
 }
 
-#[cfg(not(target_os = "windows"))]
+/// Linux twin of attach_popup_watchers: loading-bar
+/// watchers only, no crash/nav watching.
+#[cfg(target_os = "linux")]
+fn attach_popup_watchers(app: &tauri::AppHandle, wv: &tauri::Webview, incarnation: u64) {
+    {
+        let state = app.state::<AppState>();
+        if !state
+            .watchers_attached
+            .lock()
+            .unwrap()
+            .insert(POPUP_LABEL.to_string())
+        {
+            return;
+        }
+    }
+    let app = app.clone();
+    let _ = wv.with_webview(move |platform| {
+        {
+            let state = app.state::<AppState>();
+            if load_incarnation(&state, POPUP_LABEL) != Some(incarnation) {
+                return;
+            }
+        }
+        let webview = platform.inner();
+        attach_load_watchers_linux(
+            &app,
+            &webview,
+            POPUP_LABEL,
+            POPUP_LABEL,
+            incarnation,
+            false,
+        );
+    });
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 fn attach_popup_watchers(_app: &tauri::AppHandle, _wv: &tauri::Webview, _incarnation: u64) {}
 
 /// Drop the popup's load state and watcher claims when its
@@ -3753,6 +5030,220 @@ fn register_download(
         eprintln!("[sodium] download state subscription failed for {id}");
         spawn_download_watch(app, &id);
     }
+}
+
+/// Register one freshly started Linux download with the
+/// observer: mint its id, store the Download object for
+/// Batal (and as the eviction protection marker), and
+/// subscribe to its signals. The first progress row is
+/// emitted on created-destination, not here: before the
+/// Save As dialog answers there is no row, so backing
+/// out of the dialog leaves no history trace, exactly
+/// like Windows. Terminal bookkeeping lives in
+/// settle_download_linux, claimed out of dl_ops so the
+/// failed-then-finished signal pair settles once.
+#[cfg(target_os = "linux")]
+fn register_download_linux(app: &tauri::AppHandle, source: &str, download: webkit2gtk::Download) {
+    use webkit2gtk::DownloadExt;
+
+    let id = {
+        let state = app.state::<AppState>();
+        let seq = state
+            .dl_seq
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let id = format!("dl-{seq}");
+        state.dl_ops.lock().unwrap().insert(
+            id.clone(),
+            DlOp {
+                op: DlOperation(download.clone()),
+                source: source.to_string(),
+                last_emit_ms: 0,
+                last_received: -1,
+                guard_armed: false,
+            },
+        );
+        id
+    };
+
+    let created_app = app.clone();
+    let created_id = id.clone();
+    download.connect_created_destination(move |_download, _destination| {
+        emit_download_progress_linux(&created_app, &created_id, true);
+    });
+    let data_app = app.clone();
+    let data_id = id.clone();
+    download.connect_received_data(move |_download, _length| {
+        emit_download_progress_linux(&data_app, &data_id, false);
+    });
+    let failed_app = app.clone();
+    let failed_id = id.clone();
+    download.connect_failed(move |_download, error| {
+        use webkit2gtk::DownloadError;
+        let kind = if error.matches(DownloadError::CancelledByUser) {
+            LinuxDlError::CancelledByUser
+        } else if error.matches(DownloadError::Network) {
+            LinuxDlError::Network
+        } else if error.matches(DownloadError::Destination) {
+            LinuxDlError::Destination
+        } else {
+            LinuxDlError::Other
+        };
+        let cancel_requested = {
+            let state = failed_app.state::<AppState>();
+            let requested = state.dl_cancel_requested.lock().unwrap();
+            requested.contains(&failed_id)
+        };
+        let (status, reason) = linux_download_terminal(cancel_requested, kind);
+        settle_download_linux(&failed_app, &failed_id, status, reason);
+    });
+    let finished_app = app.clone();
+    download.connect_finished(move |_download| {
+        // A failed download also finishes; settle claims
+        // the entry, so whichever signal lands first owns
+        // the terminal report and this one is a no-op
+        // after a failure. Completed history itself
+        // belongs to the Tauri download-finished event,
+        // like Windows, so nothing is recorded here.
+        settle_download_linux(&finished_app, &id, "completed", "");
+    });
+}
+
+/// Read one tracked Linux download and report it to the
+/// UI as "download-progress", throttled like Windows
+/// (state changes pass force). Returns the payload it
+/// emitted, or None when the entry is gone or the emit
+/// was throttled. can_resume is always false: WebKitGTK
+/// downloads cannot pause or resume.
+#[cfg(target_os = "linux")]
+fn emit_download_progress_linux(
+    app: &tauri::AppHandle,
+    id: &str,
+    force: bool,
+) -> Option<DownloadProgress> {
+    use webkit2gtk::{DownloadExt, URIResponseExt};
+
+    let state = app.state::<AppState>();
+    let (download, source) = {
+        let map = state.dl_ops.lock().unwrap();
+        match map.get(id) {
+            Some(e) => (e.op.0.clone(), e.source.clone()),
+            None => return None,
+        }
+    };
+    let received = i64::try_from(download.received_data_length()).unwrap_or(i64::MAX);
+    let total = download
+        .response()
+        .map(|r| linux_download_total(r.content_length()))
+        .unwrap_or(-1);
+    let path = download
+        .destination()
+        .map(|d| d.to_string())
+        .unwrap_or_default();
+    let now = unix_ms();
+    {
+        let mut map = state.dl_ops.lock().unwrap();
+        let entry = map.get_mut(id)?;
+        if !force && now.saturating_sub(entry.last_emit_ms) < 240 && received != total {
+            return None; // throttled, like Windows
+        }
+        entry.last_emit_ms = now;
+        entry.last_received = received;
+    }
+    let name = std::path::Path::new(&path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .or_else(|| {
+            download
+                .response()
+                .and_then(|r| r.suggested_filename())
+                .map(|n| n.to_string())
+        })
+        .unwrap_or_default();
+    let progress = DownloadProgress {
+        id: id.to_string(),
+        source,
+        name,
+        path,
+        received,
+        total,
+        status: "downloading".to_string(),
+        can_resume: false,
+        reason: String::new(),
+    };
+    let _ = app.emit_to(UI_LABEL, "download-progress", progress.clone());
+    Some(progress)
+}
+
+/// Settle one Linux download at a terminal status,
+/// exactly once: claiming the entry out of dl_ops is
+/// the idempotence latch, so the failed/finished pair
+/// and any late signal settle nothing twice, and the
+/// eviction protection ends with the claim. Cancelled
+/// and interrupted partials are recorded for the drawer
+/// before the emit (note_download_terminal, which also
+/// clears a sodium-update pending path); completed
+/// records nothing here because the Tauri
+/// download-finished handler owns that history entry.
+/// Returns false when the entry was already gone.
+#[cfg(target_os = "linux")]
+fn settle_download_linux(
+    app: &tauri::AppHandle,
+    id: &str,
+    status: &str,
+    reason: &str,
+) -> bool {
+    use webkit2gtk::{DownloadExt, URIResponseExt};
+
+    let state = app.state::<AppState>();
+    let entry = state.dl_ops.lock().unwrap().remove(id);
+    let Some(entry) = entry else {
+        return false;
+    };
+    state.dl_cancel_requested.lock().unwrap().remove(id);
+    let download = entry.op.0.clone();
+    let source = entry.source.clone();
+    let received = i64::try_from(download.received_data_length()).unwrap_or(i64::MAX);
+    let total = download
+        .response()
+        .map(|r| linux_download_total(r.content_length()))
+        .unwrap_or(-1);
+    let path = download
+        .destination()
+        .map(|d| d.to_string())
+        .unwrap_or_default();
+    if status != "completed" {
+        note_download_terminal(app, &source, &path);
+    }
+    let name = std::path::Path::new(&path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .or_else(|| {
+            download
+                .response()
+                .and_then(|r| r.suggested_filename())
+                .map(|n| n.to_string())
+        })
+        .unwrap_or_default();
+    let _ = app.emit_to(
+        UI_LABEL,
+        "download-progress",
+        DownloadProgress {
+            id: id.to_string(),
+            source,
+            name,
+            path,
+            received,
+            total,
+            status: status.to_string(),
+            can_resume: false,
+            reason: reason.to_string(),
+        },
+    );
+    settle_popup_close(app);
+    true
 }
 
 /// Claim the watcher slot for one download (v0.19.8):
@@ -4263,6 +5754,28 @@ fn with_dl_op(
     }
 }
 
+/// Linux twin of with_dl_op: same reporting contract,
+/// the handle is the WebKitGTK Download object.
+#[cfg(target_os = "linux")]
+fn with_dl_op(
+    state: &AppState,
+    id: &str,
+    f: impl Fn(&webkit2gtk::Download) -> Result<(), String>,
+) -> Result<(), String> {
+    let op = {
+        state
+            .dl_ops
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|e| e.op.0.clone())
+    };
+    match op {
+        Some(op) => f(&op),
+        None => Err("Unduhan sudah tidak berjalan.".to_string()),
+    }
+}
+
 /// Cancel one in-flight download (v0.14.0). The operation
 /// turns INTERRUPTED / USER_CANCELED, the observer reports
 /// "cancelled" and drops the entry. When the call itself
@@ -4291,8 +5804,31 @@ fn download_cancel(
         }
         return r;
     }
-    #[cfg(not(target_os = "windows"))]
-    return Err("Unduhan tidak didukung di platform ini.".to_string());
+    #[cfg(target_os = "linux")]
+    {
+        use webkit2gtk::DownloadExt;
+        // Mark first: the failed signal this cancel
+        // triggers must read "cancelled" even if its
+        // error kind does not say so. The mark is
+        // cleared by settle_download_linux.
+        state
+            .dl_cancel_requested
+            .lock()
+            .unwrap()
+            .insert(id.clone());
+        let r = with_dl_op(&state, &id, |op| {
+            op.cancel();
+            Ok(())
+        });
+        if r.is_err() {
+            state.dl_cancel_requested.lock().unwrap().remove(&id);
+            state.dl_ops.lock().unwrap().remove(&id);
+            settle_popup_close(&app);
+        }
+        return r;
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    return Err("Kontrol unduhan ini belum tersedia di platform ini.".to_string());
 }
 
 /// Pause one in-flight download (v0.14.0). The operation
@@ -4304,8 +5840,16 @@ fn download_pause(state: State<'_, AppState>, id: String) -> Result<(), String> 
     return with_dl_op(&state, &id, |op| {
         unsafe { op.Pause() }.map_err(|e| e.to_string())
     });
-    #[cfg(not(target_os = "windows"))]
-    return Err("Unduhan tidak didukung di platform ini.".to_string());
+    // WebKitGTK downloads have no pause (audited against
+    // webkit2gtk 3.0.0 DownloadExt: cancel only), so this
+    // fails honestly instead of pretending.
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (state, id);
+        return Err("Jeda unduhan tidak didukung di Linux.".to_string());
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    return Err("Kontrol unduhan ini belum tersedia di platform ini.".to_string());
 }
 
 /// Resume one paused or interrupted download (v0.14.0).
@@ -4317,8 +5861,16 @@ fn download_resume(state: State<'_, AppState>, id: String) -> Result<(), String>
     return with_dl_op(&state, &id, |op| {
         unsafe { op.Resume() }.map_err(|e| e.to_string())
     });
-    #[cfg(not(target_os = "windows"))]
-    return Err("Unduhan tidak didukung di platform ini.".to_string());
+    // No resume either (see download_pause); can_resume
+    // is always false on Linux, so the UI never offers
+    // the button, and this is the honest backstop.
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (state, id);
+        return Err("Lanjut unduhan tidak didukung di Linux.".to_string());
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    return Err("Kontrol unduhan ini belum tersedia di platform ini.".to_string());
 }
 
 /// Ids of the downloads Rust still holds a live operation
@@ -4427,7 +5979,7 @@ fn data_guard_allows(already_exists: bool) -> bool {
 /// is leaked on purpose: the OS releases it when the
 /// process dies, crash included.
 #[cfg(target_os = "windows")]
-fn claim_data_guard() -> bool {
+fn claim_data_guard(_app: &tauri::AppHandle) -> bool {
     use windows::core::w;
     use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows::Win32::System::Threading::CreateMutexW;
@@ -4444,8 +5996,92 @@ fn claim_data_guard() -> bool {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
-fn claim_data_guard() -> bool {
+/// Where the Unix data-guard lock file lives: the parent
+/// of this build's app data folder, under one fixed name.
+/// The identifier makes the data folder itself differ per
+/// build (id.sodium.desktop beside id.sodium.dev, under
+/// ~/.local/share on Linux and ~/Library/Application
+/// Support on macOS), so a lock inside the data folder
+/// would never meet the other build. The parent is the
+/// one folder both builds share, and a fixed name there
+/// mirrors the Windows named mutex: one Sodium per user,
+/// whichever build claimed it first, even when a symlink
+/// points both data folders at one place. Pure path
+/// logic, unit-tested below.
+#[cfg(unix)]
+fn data_guard_lock_path(app_data_dir: &Path) -> Option<PathBuf> {
+    app_data_dir
+        .parent()
+        .map(|parent| parent.join("sodium-data-guard.lock"))
+}
+
+/// The Unix half of the shared data guard: an exclusive
+/// flock(2) on the shared lock file, held for the life of
+/// the process. The kernel releases it when the process
+/// dies, crash included, so there is no stale-lock or
+/// dead-pid cleanup to get wrong, and no create_new race
+/// between two builds starting together: one flock wins,
+/// the other reads EWOULDBLOCK and refuses. The pid is
+/// written into the file only after the lock is held, as
+/// a diagnostic for whoever finds the file later; it
+/// decides nothing. Like the Windows mutex failing to
+/// create, any other failure here allows the start: the
+/// guard is a safety net, not a gate.
+#[cfg(unix)]
+fn claim_data_guard(app: &tauri::AppHandle) -> bool {
+    use std::os::unix::io::AsRawFd;
+    // flock is per open file description, so a second
+    // claim from this same process would refuse itself.
+    // The single-instance plugin already keeps a second
+    // launch of this build out of setup; this flag keeps
+    // the guard honest if setup ever runs twice.
+    static CLAIMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if CLAIMED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return true;
+    }
+    let Ok(data_dir) = app.path().app_data_dir() else {
+        return true;
+    };
+    let Some(lock_path) = data_guard_lock_path(&data_dir) else {
+        return true;
+    };
+    if let Some(parent) = lock_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(&lock_path)
+    {
+        Ok(file) => file,
+        Err(_) => return true,
+    };
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        let errno = std::io::Error::last_os_error().raw_os_error();
+        // EWOULDBLOCK (EWOULDBLOCK == EAGAIN on Linux and
+        // macOS) is the one refusal: the other build holds
+        // the lock. Anything else is a broken lock file or
+        // filesystem, and must not brick the app.
+        return !matches!(errno, Some(e) if e == libc::EWOULDBLOCK);
+    }
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut file = &file;
+        let _ = file.set_len(0);
+        let _ = file.seek(SeekFrom::Start(0));
+        let _ = writeln!(file, "{}", std::process::id());
+    }
+    // Leaked on purpose, like the Windows mutex handle:
+    // closing the descriptor would drop the flock, and the
+    // kernel releases it when the process dies.
+    std::mem::forget(file);
+    true
+}
+
+#[cfg(not(any(target_os = "windows", unix)))]
+fn claim_data_guard(_app: &tauri::AppHandle) -> bool {
     true
 }
 
@@ -4465,8 +6101,38 @@ fn data_guard_refused_message() {
     }
 }
 
+/// The same refusal off Windows: one line on stderr for
+/// whoever launched from a terminal, then a native dialog
+/// through rfd (already a dependency for the file
+/// dialogs) because a double-click launch has no terminal
+/// to read. The app window does not exist yet at that
+/// point, and rfd needs none.
 #[cfg(not(target_os = "windows"))]
-fn data_guard_refused_message() {}
+fn data_guard_refused_message() {
+    let text = "Sodium lain sedang berjalan dan memakai folder data yang sama. \
+                Tutup dulu aplikasi itu, lalu buka lagi.";
+    eprintln!("{text}");
+    let _ = rfd::MessageDialog::new()
+        .set_title("Sodium")
+        .set_description(text)
+        .set_level(rfd::MessageLevel::Info)
+        .show();
+}
+
+/// Whether a page hook notification report records into
+/// the panel on this platform (porting jalur C). True on
+/// macOS only, where WKWebView offers no native
+/// notification observation and the hook is the only
+/// door. False on Windows, where native
+/// NotificationReceived is the sole door since v0.19.6,
+/// and false on Linux, where the native show-notification
+/// signal records and the hook would double every entry.
+/// A pure function of the target so the recording code
+/// above compiles and is reviewed on every platform, and
+/// the decision itself is unit-tested.
+fn hook_notif_records() -> bool {
+    cfg!(target_os = "macos")
+}
 
 /// Handle one raw bridge message from one service's page. The
 /// page is untrusted: the payload is size-capped before
@@ -4488,16 +6154,71 @@ fn handle_bridge_message(app: &tauri::AppHandle, id: &str, text: &str) {
     let state = app.state::<AppState>();
     match v.get("t").and_then(|x| x.as_str()) {
         Some("notif") => {
-            // v0.19.6: the page hook report no longer
-            // records. Native NotificationReceived is the
-            // sole recording door after the v0.19.5 proof
-            // showed it catches everything, service worker
-            // notifications included, while the hook only
-            // catches a subset. The bridge script still
-            // posts these and its other reports (hello,
-            // pagepointer) keep working; only panel
-            // recording from this door is off, so one
-            // notification is one entry again.
+            // Which door records depends on the platform
+            // (see hook_notif_records). On Windows the
+            // v0.19.6 rule stands: the page hook report
+            // does not record, native NotificationReceived
+            // is the sole door, because the v0.19.5 proof
+            // showed it catches everything, service
+            // worker notifications included, while the
+            // hook only catches a subset. On Linux the
+            // native show-notification signal is the door,
+            // so the hook stays silent there too and one
+            // notification is never recorded twice.
+            //
+            // macOS has neither door: WKWebView exposes no
+            // NotificationReceived equivalent, so the page
+            // hook is the only recording path there, the
+            // pre-v0.19.6 arrangement. It records through
+            // the same record_notification dedupe, the
+            // same 200 entry cap and the same panel events
+            // as the native door. The honest limit: the
+            // hook sees only what the page calls, so a
+            // notification raised purely inside a service
+            // worker is missed, and a page whose
+            // Notification constructor WKWebView does not
+            // provide may not notify at all. That is a
+            // subset of the Windows behaviour, recorded
+            // as such in the packaging notes, never
+            // claimed as equal.
+            if hook_notif_records() {
+                let clamp = |key: &str, max: usize| {
+                    v.get(key)
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .chars()
+                        .take(max)
+                        .collect::<String>()
+                };
+                let note = PageNotification {
+                    service_id: id.to_string(),
+                    title: clamp("title", 300),
+                    body: clamp("body", 1000),
+                    at_ms: unix_ms(),
+                    tag: clamp("tag", 200),
+                    source: "hook".to_string(),
+                };
+                let outcome = {
+                    let mut list = state.page_notifications.lock().unwrap();
+                    let outcome = record_notification(&mut list, note.clone());
+                    if list.len() > 200 {
+                        let excess = list.len() - 200;
+                        list.drain(..excess);
+                    }
+                    outcome
+                };
+                match outcome {
+                    NotifRecord::Added => {
+                        let _ = app.emit_to(UI_LABEL, "notif-added", note);
+                        schedule_persist_notifications(app);
+                    }
+                    NotifRecord::Replaced => {
+                        let _ = app.emit_to(UI_LABEL, "notif-replaced", note);
+                        schedule_persist_notifications(app);
+                    }
+                    NotifRecord::Dropped => {}
+                }
+            }
         }
         Some("hello") => {
             // Liveness hello (v0.10.1): the bridge script is
@@ -4845,7 +6566,10 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
     let menu = make_tray_menu(app, false, false)?;
     let mut builder = TrayIconBuilder::with_id("main-tray")
-        .tooltip("Sodium")
+        .tooltip(app_display_name(
+            &app.config().identifier,
+            app.config().product_name.as_deref(),
+        ))
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
@@ -5285,7 +7009,7 @@ async fn open_link_popup(
         let app_for_links = app.clone();
         let mut popup_incarnation_slot =
             std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let builder = WebviewBuilder::new(POPUP_LABEL, WebviewUrl::External(parsed))
+        let mut builder = WebviewBuilder::new(POPUP_LABEL, WebviewUrl::External(parsed))
             .data_directory(data_dir)
             .disable_drag_drop_handler()
             // Same loading-bar safety net as services
@@ -5346,6 +7070,19 @@ async fn open_link_popup(
                     _ => PermissionResponse::Default,
                 }
             });
+        // macOS session isolation (porting jalur C): the
+        // popup takes the identifier of the service the
+        // link came from, mirroring the shared profile
+        // folder above, so a call window opened from a
+        // service is already logged in on macOS too. With
+        // no origin service it keeps its own identifier,
+        // the twin of its own folder. A popup that is
+        // already alive keeps the profile it was created
+        // with, exactly like the folder behaviour.
+        builder = with_mac_profile(
+            builder,
+            profile_id.as_deref().unwrap_or("link-popup"),
+        );
         let (pos, size) = popup_bounds(&window, *state.drawer_open.lock().unwrap());
         // Initial load state before add_child (v0.19.1),
         // like services: the first NavigationStarting may
@@ -5537,20 +7274,27 @@ fn clear_pending_installer_if(state: &AppState, snapshot: &PendingInstaller) {
     }
 }
 
-/// Launch the registered update installer, then exit so
-/// it can replace the running app (v0.19.3). Takes no
-/// path: the file is the one Rust recorded from the
-/// sodium-update download, and it runs only when its
-/// size matches the registration exactly and its
-/// SHA-256, computed here, matches too. A size or hash
-/// failure clears the registration, so the way back is
-/// always the same: check for updates and download
+/// Install the registered update package (v0.19.3,
+/// cross-platform since the port). Takes no path: the
+/// file is the one Rust recorded from the sodium-update
+/// download, and it is used only when it is the package
+/// kind for this platform (setup .exe, .AppImage, or
+/// .dmg), its size matches the registration exactly, and
+/// its SHA-256, computed here, matches too. A size or
+/// hash failure clears the registration, so the way back
+/// is always the same: check for updates and download
 /// again, or download manually from the release page.
-/// The small window between hashing and spawning is
+/// The small window between hashing and installing is
 /// accepted and recorded in the blueprint; closing it
-/// fully waits for Authenticode signing.
+/// fully waits for code signing. Windows spawns the
+/// setup and exits, Linux replaces the running AppImage
+/// and relaunches (or leaves a verified executable file
+/// when Sodium is not itself an AppImage), and macOS
+/// opens the DMG for the manual drag to Applications.
+/// The returned message is what the UI toasts when the
+/// app stays open; the paths that exit never show it.
 #[tauri::command]
-fn run_installer(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+fn run_installer(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<String, String> {
     let pending = state.pending_installer.lock().unwrap().clone();
     let Some(pending) = pending else {
         return Err(
@@ -5564,19 +7308,17 @@ fn run_installer(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<()
             "Installer pembaruan belum selesai diunduh. Unduh installernya dulu.".into(),
         );
     };
-    // Kept from the old command: only a .exe may run.
-    // A renamed download keeps its registration, so
+    // Only this platform's package kind may install. A
+    // renamed download keeps its registration, so
     // renaming it back or downloading again recovers.
-    let is_exe = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case("exe"))
-        .unwrap_or(false);
-    if !is_exe {
-        return Err(
-            "Berkas installer bukan .exe. Unduh ulang installernya dari panel pembaruan."
-                .into(),
-        );
+    if !installer_path_matches_os(std::env::consts::OS, &path) {
+        let expected = installer_extension_for_os(std::env::consts::OS)
+            .map(|ext| format!(".{ext}"))
+            .unwrap_or_else(|| "platform ini".to_string());
+        return Err(format!(
+            "Berkas update bukan paket {expected} untuk platform ini. \
+             Unduh ulang dari panel update."
+        ));
     }
     let Ok(meta) = std::fs::metadata(&path) else {
         return Err(
@@ -5618,12 +7360,102 @@ fn run_installer(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<()
     // A spawn failure keeps the registration: the file
     // itself verified, so trying Instal again is a sane
     // recovery once whatever blocked it is gone.
-    std::process::Command::new(&path)
-        .spawn()
-        .map_err(|e| format!("Installer gagal dijalankan: {e}"))?;
-    clear_pending_installer_if(&state, &pending);
-    app.exit(0);
-    Ok(())
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new(&path)
+            .spawn()
+            .map_err(|e| format!("Installer gagal dijalankan: {e}"))?;
+        clear_pending_installer_if(&state, &pending);
+        app.exit(0);
+        return Ok(String::new());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Opening the DMG mounts it in Finder; replacing
+        // the app bundle is the user's drag, so Sodium
+        // stays open and says what to do. Nothing here
+        // runs code from the download.
+        std::process::Command::new("open")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| format!("DMG update gagal dibuka: {e}"))?;
+        clear_pending_installer_if(&state, &pending);
+        return Ok(
+            "DMG update dibuka. Tutup Sodium, seret Sodium ke folder Applications, \
+             lalu buka lagi."
+                .into(),
+        );
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let appimage_env = std::env::var("APPIMAGE").ok();
+        match linux_install_plan(appimage_env.as_deref()) {
+            LinuxInstallPlan::ManualFile => {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                    .map_err(|e| format!("Paket update gagal dibuat bisa dijalankan: {e}"))?;
+                clear_pending_installer_if(&state, &pending);
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "AppImage".to_string());
+                return Ok(format!(
+                    "Update terverifikasi dan siap sebagai {name} di folder unduhan. \
+                     Sodium ini tidak berjalan sebagai AppImage, jadi jalankan berkas \
+                     itu untuk memasang versi baru."
+                ));
+            }
+            LinuxInstallPlan::ReplaceCurrentAppImage => {
+                let current = PathBuf::from(appimage_env.expect("plan checked the env"));
+                let parent = current.parent().map(|p| p.to_path_buf()).ok_or_else(|| {
+                    "Lokasi AppImage Sodium tidak dikenal. Unduh update dari halaman rilis."
+                        .to_string()
+                })?;
+                // Copy beside the running AppImage first,
+                // then rename over it: the rename is atomic
+                // on one filesystem, the running process
+                // keeps its old inode until it exits, and a
+                // failed copy leaves the old version whole.
+                let staged = parent.join(format!(
+                    ".sodium-update-{}.AppImage",
+                    std::process::id()
+                ));
+                let staged_result = (|| -> Result<(), String> {
+                    std::fs::copy(&path, &staged).map_err(|e| e.to_string())?;
+                    std::fs::set_permissions(
+                        &staged,
+                        std::fs::Permissions::from_mode(0o755),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    std::fs::rename(&staged, &current).map_err(|e| e.to_string())?;
+                    Ok(())
+                })();
+                if let Err(e) = staged_result {
+                    let _ = std::fs::remove_file(&staged);
+                    return Err(format!(
+                        "Update gagal dipasang menggantikan AppImage sekarang: {e}. \
+                         Versi lama tidak berubah."
+                    ));
+                }
+                // Relaunch after a short delay so this
+                // process has exited and released the
+                // single-instance and data guards before
+                // the new build claims them. The path
+                // travels as an argument, never inside the
+                // shell text.
+                std::process::Command::new("/bin/sh")
+                    .args(["-c", "sleep 2; exec \"$1\"", "sodium-update"])
+                    .arg(&current)
+                    .spawn()
+                    .map_err(|e| format!("Sodium versi baru gagal dijalankan: {e}"))?;
+                clear_pending_installer_if(&state, &pending);
+                app.exit(0);
+                return Ok(String::new());
+            }
+        }
+    }
+    #[allow(unreachable_code)]
+    Err("Update dalam aplikasi tidak tersedia di platform ini.".into())
 }
 
 /// Destroy one service's webview and forget it (used when the user
@@ -6232,6 +8064,21 @@ fn reload_service(app: tauri::AppHandle, state: State<'_, AppState>) {
 /// watchers' nav-state reports, so this never fires blind.
 #[tauri::command]
 fn service_go_back(app: tauri::AppHandle, state: State<'_, AppState>) {
+    #[cfg(target_os = "linux")]
+    {
+        use webkit2gtk::WebViewExt;
+        let active = state.active.lock().unwrap().clone();
+        if let Some(label) = active {
+            if let Some(wv) = app.get_webview(&label) {
+                let _ = wv.with_webview(|platform| {
+                    let webview = platform.inner();
+                    if webview.can_go_back() {
+                        webview.go_back();
+                    }
+                });
+            }
+        }
+    }
     #[cfg(target_os = "windows")]
     {
         let active = state.active.lock().unwrap().clone();
@@ -6247,7 +8094,7 @@ fn service_go_back(app: tauri::AppHandle, state: State<'_, AppState>) {
             }
         }
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         let _ = (app, state);
     }
@@ -6257,6 +8104,21 @@ fn service_go_back(app: tauri::AppHandle, state: State<'_, AppState>) {
 /// of service_go_back.
 #[tauri::command]
 fn service_go_forward(app: tauri::AppHandle, state: State<'_, AppState>) {
+    #[cfg(target_os = "linux")]
+    {
+        use webkit2gtk::WebViewExt;
+        let active = state.active.lock().unwrap().clone();
+        if let Some(label) = active {
+            if let Some(wv) = app.get_webview(&label) {
+                let _ = wv.with_webview(|platform| {
+                    let webview = platform.inner();
+                    if webview.can_go_forward() {
+                        webview.go_forward();
+                    }
+                });
+            }
+        }
+    }
     #[cfg(target_os = "windows")]
     {
         let active = state.active.lock().unwrap().clone();
@@ -6272,7 +8134,7 @@ fn service_go_forward(app: tauri::AppHandle, state: State<'_, AppState>) {
             }
         }
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         let _ = (app, state);
     }
@@ -6285,6 +8147,26 @@ fn service_go_forward(app: tauri::AppHandle, state: State<'_, AppState>) {
 /// webview answers honestly disabled.
 #[tauri::command]
 fn service_nav_state(app: tauri::AppHandle, id: String) {
+    #[cfg(target_os = "linux")]
+    {
+        let label = label_for(&id);
+        match app.get_webview(&label) {
+            Some(wv) => {
+                let app2 = app.clone();
+                let id2 = id.clone();
+                let _ = wv.with_webview(move |platform| {
+                    emit_nav_state(&app2, &id2, &platform.inner());
+                });
+            }
+            None => {
+                let _ = app.emit_to(
+                    UI_LABEL,
+                    "nav-state",
+                    (id.clone(), false, false, String::new()),
+                );
+            }
+        }
+    }
     #[cfg(target_os = "windows")]
     {
         let label = label_for(&id);
@@ -6318,7 +8200,7 @@ fn service_nav_state(app: tauri::AppHandle, id: String) {
             }
         }
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         let _ = app.emit_to(UI_LABEL, "nav-state", (id, false, false, String::new()));
     }
@@ -6584,6 +8466,37 @@ fn load_config(app: tauri::AppHandle) -> Option<String> {
 /// existing key is carried over verbatim; when the lock has
 /// been disabled the key is absent from disk and nothing is
 /// resurrected.
+/// Write a config file only this user can read. On Unix
+/// config.json carries the PIN credential blob, so the
+/// temp file is created 0600 and tightened again in case
+/// a loose temp file from an older version is reused;
+/// the rename then lands a 0600 config.json with no
+/// window where the credential sits world-readable.
+/// Windows keeps the plain write: the DPAPI blob is
+/// bound to the user by the OS, and ACLs are untouched.
+fn write_private_file(path: &Path, data: &[u8]) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| e.to_string())?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| e.to_string())?;
+        file.write_all(data).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, data).map_err(|e| e.to_string())
+    }
+}
+
 #[tauri::command]
 fn save_config(app: tauri::AppHandle, data: String) -> Result<(), String> {
     // S27: serialize with write_lock_store — both write
@@ -6596,7 +8509,7 @@ fn save_config(app: tauri::AppHandle, data: String) -> Result<(), String> {
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let data = preserve_lock_key(&dir.join("config.json"), data);
     let tmp = dir.join("config.json.tmp");
-    std::fs::write(&tmp, data).map_err(|e| e.to_string())?;
+    write_private_file(&tmp, data.as_bytes())?;
     std::fs::rename(&tmp, dir.join("config.json")).map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -6634,14 +8547,17 @@ fn preserve_lock_key(path: &std::path::Path, data: String) -> String {
 // App lock (v0.15.0) — Kunci Aplikasi PIN, Opsi B.
 //
 // The PIN is never stored and never hashed. Setting a PIN
-// mints a random 32-byte token and DPAPI-encrypts it with the
-// PIN as optional entropy; only the blob is kept, in this
+// mints a random 32-byte token and encrypts it under the
+// PIN (DPAPI with the PIN as optional entropy on Windows,
+// a PBKDF2-derived key on Linux and macOS, see
+// credential_protect); only the blob is kept, in this
 // file's top-level "sodium.lock" key, managed ONLY by the
 // commands below: the key never enters the UI's CFG_KEYS
 // mirror (so it is never exported), imports ignore it, and
 // save_config carries it over verbatim (see preserve_lock_key
-// above). Unlocking = a trial decryption: DPAPI integrity
-// makes a wrong PIN fail, a right one succeed. Windows Hello
+// above). Unlocking = a trial decryption: the blob's
+// integrity check makes a wrong PIN fail, a right one
+// succeed. Windows Hello
 // is the alternative opener: a second blob of the SAME token,
 // DPAPI-encrypted with NO entropy, created only after the PIN
 // has been presented once; opening via Hello means the OS
@@ -6652,17 +8568,20 @@ fn preserve_lock_key(path: &std::path::Path, data: String) -> String {
 //
 // Honest scope (also stated in the Settings UI): this is a
 // screen gate, not encryption. Service profiles on disk stay
-// readable, and DPAPI blobs are bound to this Windows user on
-// this machine — useless copied elsewhere, openable by any
-// process running as the same user.
+// readable. A DPAPI blob is bound to this Windows user on
+// this machine, useless copied elsewhere and openable by
+// any process running as the same user; the Unix blob is
+// weaker, because a copied blob can be attacked offline
+// against its short PIN, slowed by the PBKDF2 rounds and
+// kept from other local users by the 0600 config file.
 
-/// The stored credential: two DPAPI blobs of one random token.
+/// The stored credential: platform blobs of one random token.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct LockStore {
     v: u32,
-    /// Base64 DPAPI blob of the token, PIN as entropy.
+    /// Base64 blob of the token, sealed under the PIN.
     pin: String,
-    /// Base64 DPAPI blob of the same token, no entropy — the
+    /// Base64 blob of the same token, no entropy, the
     /// Windows Hello path, gated by the OS verification.
     #[serde(default)]
     hello: Option<String>,
@@ -6689,7 +8608,7 @@ fn write_config_value(app: &tauri::AppHandle, value: &serde_json::Value) -> Resu
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let tmp = dir.join("config.json.tmp");
     let text = serde_json::to_string(value).map_err(|e| e.to_string())?;
-    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    write_private_file(&tmp, text.as_bytes())?;
     std::fs::rename(&tmp, dir.join("config.json")).map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -6790,7 +8709,7 @@ fn b64_decode(text: &str) -> Option<Vec<u8>> {
 /// (the PIN). CRYPTPROTECT_UI_FORBIDDEN guarantees no system
 /// prompt can ever appear from this call.
 #[cfg(windows)]
-fn dpapi_protect(data: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
+fn credential_protect(data: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
     use windows::Win32::Foundation::{LocalFree, HLOCAL};
     use windows::Win32::Security::Cryptography::{
         CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
@@ -6824,15 +8743,173 @@ fn dpapi_protect(data: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, String>
     }
 }
 
-#[cfg(not(windows))]
-fn dpapi_protect(_data: &[u8], _entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
-    Err("DPAPI hanya tersedia di Windows.".to_string())
+/// The Unix credential blob, Linux and macOS. There is no
+/// DPAPI here, and the keyring crate was weighed and set
+/// aside for this port: its current release splits into
+/// per-platform store crates that are not in Cargo.lock,
+/// so it would add a new dependency tree for a screen
+/// gate, with a Secret Service that may not even be
+/// running on a given Linux desktop. Instead the same
+/// token model is kept with the PIN itself as the key:
+/// PBKDF2-HMAC-SHA256 (built on the sha2 crate already
+/// locked for the update hash) stretches the PIN with a
+/// random 16-byte salt, the token is XORed with a key
+/// stream derived from that key, and an HMAC over the
+/// whole blob makes a wrong PIN fail instead of returning
+/// garbage, exactly the trial-decryption shape DPAPI
+/// gives on Windows. Blob layout: magic "SDU1", salt,
+/// MAC, ciphertext. The blob lives in config.json, which
+/// Unix writes with 0600 permissions (see
+/// write_private_file).
+///
+/// Honest difference from DPAPI, also stated in Settings:
+/// a DPAPI blob copied to another machine or user is
+/// useless, while this blob copied anywhere can be
+/// attacked offline, and a 4 to 6 digit PIN has only ten
+/// thousand to a million candidates. The iteration count
+/// makes each guess cost real time, and 0600 keeps other
+/// local users from reading the blob at all, but anyone
+/// who can read it as this user can eventually recover
+/// the PIN. That user can already read the service
+/// profiles on disk, so the scope stays what it was: a
+/// screen gate, not encryption. Moving the token into
+/// Secret Service or Keychain remains the upgrade path if
+/// that difference ever matters more than the dependency.
+#[cfg(unix)]
+const UNIX_CREDENTIAL_MAGIC: &[u8; 4] = b"SDU1";
+#[cfg(unix)]
+const UNIX_CREDENTIAL_SALT_BYTES: usize = 16;
+#[cfg(unix)]
+const UNIX_CREDENTIAL_MAC_BYTES: usize = 32;
+/// PBKDF2 rounds for the PIN key. High enough that
+/// offline guessing pays per candidate, low enough that
+/// one unlock attempt still feels instant.
+#[cfg(unix)]
+const UNIX_CREDENTIAL_ITERATIONS: u32 = 310_000;
+
+#[cfg(unix)]
+fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    use sha2::Digest;
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        let digest = sha2::Sha256::digest(key);
+        key_block[..32].copy_from_slice(&digest);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0u8; 64];
+    let mut opad = [0u8; 64];
+    for (i, b) in key_block.iter().enumerate() {
+        ipad[i] = b ^ 0x36;
+        opad[i] = b ^ 0x5c;
+    }
+    let mut inner = sha2::Sha256::new();
+    inner.update(ipad);
+    for part in parts {
+        inner.update(part);
+    }
+    let inner_digest = inner.finalize();
+    let mut outer = sha2::Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    outer.finalize().into()
+}
+
+/// PBKDF2-HMAC-SHA256 with a 32-byte output (one block),
+/// the only shape the credential blob needs. Checked
+/// against the published test vectors in the unit tests.
+#[cfg(unix)]
+fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    let mut block = salt.to_vec();
+    block.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = hmac_sha256(password, &[&block]);
+    let mut out = u;
+    for _ in 1..iterations.max(1) {
+        u = hmac_sha256(password, &[&u]);
+        for (o, x) in out.iter_mut().zip(u.iter()) {
+            *o ^= x;
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+fn unix_credential_keys(pin: &[u8], salt: &[u8]) -> ([u8; 32], [u8; 32]) {
+    use sha2::Digest;
+    let key = pbkdf2_hmac_sha256(pin, salt, UNIX_CREDENTIAL_ITERATIONS);
+    let mut enc = sha2::Sha256::new();
+    enc.update(key);
+    enc.update(b"sodium-lock-enc");
+    let mut mac = sha2::Sha256::new();
+    mac.update(key);
+    mac.update(b"sodium-lock-mac");
+    (enc.finalize().into(), mac.finalize().into())
+}
+
+#[cfg(unix)]
+fn unix_credential_xor(enc_key: &[u8; 32], salt: &[u8], data: &[u8]) -> Vec<u8> {
+    use sha2::Digest;
+    let mut out = Vec::with_capacity(data.len());
+    for (index, chunk) in data.chunks(32).enumerate() {
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(enc_key);
+        hasher.update(salt);
+        hasher.update((index as u32).to_be_bytes());
+        let stream = hasher.finalize();
+        out.extend(chunk.iter().zip(stream.iter()).map(|(a, b)| a ^ b));
+    }
+    out
+}
+
+/// Constant-time equality for the MAC check, so the
+/// comparison itself does not leak how much of a guessed
+/// blob was right.
+#[cfg(unix)]
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[cfg(unix)]
+fn credential_protect(data: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    // No entropy means the biometric opener blob, which
+    // has no Unix equivalent yet: refusing here keeps
+    // lock_hello_setup honest instead of storing a token
+    // anyone could unwrap.
+    let Some(pin) = entropy else {
+        return Err(
+            "Pembuka biometrik tidak tersedia di platform ini. Pakai PIN saja.".to_string(),
+        );
+    };
+    let salt = random_bytes(UNIX_CREDENTIAL_SALT_BYTES)?;
+    let (enc_key, mac_key) = unix_credential_keys(pin, &salt);
+    let cipher = unix_credential_xor(&enc_key, &salt, data);
+    let mac = hmac_sha256(&mac_key, &[UNIX_CREDENTIAL_MAGIC, &salt, &cipher]);
+    let mut blob = Vec::with_capacity(
+        UNIX_CREDENTIAL_MAGIC.len() + salt.len() + mac.len() + cipher.len(),
+    );
+    blob.extend_from_slice(UNIX_CREDENTIAL_MAGIC);
+    blob.extend_from_slice(&salt);
+    blob.extend_from_slice(&mac);
+    blob.extend_from_slice(&cipher);
+    Ok(blob)
+}
+
+#[cfg(not(any(windows, unix)))]
+fn credential_protect(_data: &[u8], _entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    Err("Kredensial PIN tidak tersedia di platform ini.".to_string())
 }
 
 /// Trial decryption is the PIN check: DPAPI integrity makes a
 /// wrong entropy fail instead of returning garbage.
 #[cfg(windows)]
-fn dpapi_unprotect(blob: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
+fn credential_unprotect(blob: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
     use windows::Win32::Foundation::{LocalFree, HLOCAL};
     use windows::Win32::Security::Cryptography::{
         CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
@@ -6866,9 +8943,37 @@ fn dpapi_unprotect(blob: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, Strin
     }
 }
 
-#[cfg(not(windows))]
-fn dpapi_unprotect(_blob: &[u8], _entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
-    Err("DPAPI hanya tersedia di Windows.".to_string())
+/// Trial decryption on Unix: the MAC is checked first,
+/// in constant time, so a wrong PIN fails the same way a
+/// wrong DPAPI entropy fails on Windows.
+#[cfg(unix)]
+fn credential_unprotect(blob: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    let Some(pin) = entropy else {
+        return Err(
+            "Pembuka biometrik tidak tersedia di platform ini. Pakai PIN saja.".to_string(),
+        );
+    };
+    let header = UNIX_CREDENTIAL_MAGIC.len()
+        + UNIX_CREDENTIAL_SALT_BYTES
+        + UNIX_CREDENTIAL_MAC_BYTES;
+    if blob.len() <= header || &blob[..UNIX_CREDENTIAL_MAGIC.len()] != UNIX_CREDENTIAL_MAGIC {
+        return Err("Kredensial PIN rusak atau dari platform lain.".to_string());
+    }
+    let salt = &blob[UNIX_CREDENTIAL_MAGIC.len()
+        ..UNIX_CREDENTIAL_MAGIC.len() + UNIX_CREDENTIAL_SALT_BYTES];
+    let mac = &blob[UNIX_CREDENTIAL_MAGIC.len() + UNIX_CREDENTIAL_SALT_BYTES..header];
+    let cipher = &blob[header..];
+    let (enc_key, mac_key) = unix_credential_keys(pin, salt);
+    let expected = hmac_sha256(&mac_key, &[UNIX_CREDENTIAL_MAGIC, salt, cipher]);
+    if !constant_time_eq(mac, &expected) {
+        return Err("PIN salah.".to_string());
+    }
+    Ok(unix_credential_xor(&enc_key, salt, cipher))
+}
+
+#[cfg(not(any(windows, unix)))]
+fn credential_unprotect(_blob: &[u8], _entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    Err("Kredensial PIN tidak tersedia di platform ini.".to_string())
 }
 
 /// The lock token: 32 bytes from the Windows cryptographic
@@ -6886,9 +8991,28 @@ fn random_token() -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-#[cfg(not(windows))]
+/// Random bytes from the kernel RNG. /dev/urandom is
+/// the one source Linux and macOS share with no new
+/// dependency; it never blocks after boot on either.
+#[cfg(unix)]
+fn random_bytes(count: usize) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut buf = vec![0u8; count];
+    let mut file = std::fs::File::open("/dev/urandom")
+        .map_err(|e| format!("RNG sistem tidak bisa dibuka: {e}"))?;
+    file.read_exact(&mut buf)
+        .map_err(|e| format!("RNG sistem gagal dibaca: {e}"))?;
+    Ok(buf)
+}
+
+#[cfg(unix)]
 fn random_token() -> Result<Vec<u8>, String> {
-    Err("RNG sistem hanya tersedia di Windows.".to_string())
+    random_bytes(32)
+}
+
+#[cfg(not(any(windows, unix)))]
+fn random_token() -> Result<Vec<u8>, String> {
+    Err("RNG sistem tidak tersedia di platform ini.".to_string())
 }
 
 fn valid_pin(pin: &str) -> bool {
@@ -6900,7 +9024,7 @@ fn valid_pin(pin: &str) -> bool {
 /// decryption from ever counting as success.
 fn unlock_token(store: &LockStore, pin: &str) -> Option<Vec<u8>> {
     let blob = b64_decode(&store.pin)?;
-    let token = dpapi_unprotect(&blob, Some(pin.as_bytes())).ok()?;
+    let token = credential_unprotect(&blob, Some(pin.as_bytes())).ok()?;
     if token.len() == 32 {
         Some(token)
     } else {
@@ -6949,7 +9073,7 @@ fn lock_setup(
         return Err("PIN sudah diatur — pakai Ganti PIN.".to_string());
     }
     let token = random_token()?;
-    let blob = dpapi_protect(&token, Some(pin.as_bytes()))?;
+    let blob = credential_protect(&token, Some(pin.as_bytes()))?;
     let store = LockStore {
         v: 1,
         pin: b64_encode(&blob),
@@ -7007,7 +9131,7 @@ fn lock_change(app: tauri::AppHandle, old_pin: String, new_pin: String) -> Resul
     let Some(token) = unlock_token(&store, &old_pin) else {
         return Ok(false);
     };
-    store.pin = b64_encode(&dpapi_protect(&token, Some(new_pin.as_bytes()))?);
+    store.pin = b64_encode(&credential_protect(&token, Some(new_pin.as_bytes()))?);
     write_lock_store(&app, Some(&store))?;
     Ok(true)
 }
@@ -7126,7 +9250,7 @@ fn lock_hello_setup(app: tauri::AppHandle, pin: String) -> Result<bool, String> 
     let Some(token) = unlock_token(&store, &pin) else {
         return Ok(false);
     };
-    store.hello = Some(b64_encode(&dpapi_protect(&token, None)?));
+    store.hello = Some(b64_encode(&credential_protect(&token, None)?));
     store.hello_on = true;
     write_lock_store(&app, Some(&store))?;
     Ok(true)
@@ -7190,7 +9314,7 @@ fn lock_hello_verify(app: tauri::AppHandle, state: State<'_, AppState>) -> bool 
     let Some(blob) = b64_decode(&blob_b64) else {
         return false;
     };
-    let ok = dpapi_unprotect(&blob, None)
+    let ok = credential_unprotect(&blob, None)
         .map(|t| t.len() == 32)
         .unwrap_or(false);
     if ok {
@@ -7335,7 +9459,9 @@ pub fn run() {
                                 let _ = wv.set_focus();
                             }
                             let _ = app.emit_to(UI_LABEL, "quick-switch", ());
-                        } else if shortcut.key == Code::Comma && shortcut.mods == Modifiers::CONTROL {
+                        } else if shortcut.key == Code::Comma
+                            && shortcut.mods == primary_shortcut_modifier()
+                        {
                             if let Some(wv) = app.get_webview(UI_LABEL) {
                                 let _ = wv.set_focus();
                             }
@@ -7357,8 +9483,10 @@ pub fn run() {
                         {
                             // Ctrl+Shift+Tab: previous service in sidebar order.
                             let _ = app.emit_to(UI_LABEL, "shortcut-cycle", -1i32);
-                        } else if let Some(idx) = shortcut_index(shortcut.key) {
-                            let _ = app.emit_to(UI_LABEL, "shortcut-switch", idx);
+                        } else if shortcut.mods == primary_shortcut_modifier() {
+                            if let Some(idx) = shortcut_index(shortcut.key) {
+                                let _ = app.emit_to(UI_LABEL, "shortcut-switch", idx);
+                            }
                         }
                     }
                 })
@@ -7383,7 +9511,7 @@ pub fn run() {
             // data folder. Runs after single-instance, so a
             // second launch of this same build never lands
             // here.
-            if !claim_data_guard() {
+            if !claim_data_guard(app.handle()) {
                 data_guard_refused_message();
                 std::process::exit(0);
             }
@@ -7391,8 +9519,16 @@ pub fn run() {
             // (tauri.conf.json declares no windows) because only `Window`
             // supports `add_child`; a config-created window is a
             // WebviewWindow, which cannot host service webviews.
+            // The title names the build from its baked-in
+            // identity alone: "Sodium Dev" for the Dev
+            // identifier or productName, "Sodium" for the
+            // standard build. No per-build hand edit.
+            let window_title = app_display_name(
+                &app.config().identifier,
+                app.config().product_name.as_deref(),
+            );
             let mut win_builder = tauri::window::WindowBuilder::new(app, "main")
-                .title("Sodium")
+                .title(window_title)
                 .inner_size(1280.0, 800.0)
                 .min_inner_size(900.0, 600.0);
             if let Some(saved) = load_window_state(app.handle()) {
@@ -7467,6 +9603,7 @@ pub fn run() {
             _ => PermissionResponse::Default,
         })
         .invoke_handler(tauri::generate_handler![
+            app_identity,
             switch_service,
             focus_active_service,
             start_service_hidden,
@@ -7621,10 +9758,12 @@ mod tests {
         check_service_url, clamp_split_ratio, companion_rect, crash_action, installer_gate,
         is_loopback_host, layout_order, load_tick, load_transition, lock_verify_decision,
         main_pane_size, modal_park_active, pane_rect_for, parse_unread,
-        data_guard_allows, download_guard_decision, download_guard_should_arm, media_permission_response, record_notification, record_session_download, NotifRecord,
+        clamp_chars, data_guard_allows, download_guard_decision, download_guard_should_arm, hook_notif_records, linux_crash_kind, linux_download_terminal, linux_download_total, mac_profile_identifier, media_permission_response, record_notification, record_session_download, LinuxDlError, NotifRecord,
         session_download_allowed, PageNotification, split_pane_widths,
         unresponsive_should_mark, valid_id, valid_url, validate_installer_registration,
-        CrashAction, InstallerGate, LoadEvent, LoadPhase, LoadState, LockAttempts,
+        app_display_name, installer_extension_for_os, installer_path_matches_os,
+        is_dev_build, linux_install_plan, CrashAction, InstallerGate, LinuxInstallPlan,
+        LoadEvent, LoadPhase, LoadState, LockAttempts,
         LogicalPosition, LogicalSize, PaneRect, INSTALLER_MAX_BYTES, INSTALLER_MIN_BYTES,
         PARK_POS,
     };
@@ -7672,6 +9811,63 @@ mod tests {
         assert_eq!(crash_action(9), CrashAction::Ignore); // unknown
         assert_eq!(crash_action(-1), CrashAction::Ignore);
         assert_eq!(crash_action(99), CrashAction::Ignore);
+    }
+
+    #[test]
+    fn linux_notification_text_clamps_by_chars() {
+        assert_eq!(clamp_chars("halo", 300), "halo");
+        assert_eq!(clamp_chars(&"a".repeat(400), 300).chars().count(), 300);
+        // Multi-byte chars count once, never split.
+        assert_eq!(clamp_chars("ééé", 2), "éé");
+        assert_eq!(clamp_chars("", 200), "");
+    }
+
+    #[test]
+    fn linux_download_terminal_statuses() {
+        // Batal through Sodium and WebKitGTK's own
+        // cancelled-by-user (Save As backed out of) both
+        // read cancelled, with no reason label.
+        assert_eq!(
+            linux_download_terminal(true, LinuxDlError::Network),
+            ("cancelled", "")
+        );
+        assert_eq!(
+            linux_download_terminal(false, LinuxDlError::CancelledByUser),
+            ("cancelled", "")
+        );
+        assert_eq!(
+            linux_download_terminal(false, LinuxDlError::Network),
+            ("interrupted", "Jaringan bermasalah")
+        );
+        assert_eq!(
+            linux_download_terminal(false, LinuxDlError::Destination),
+            ("interrupted", "Akses berkas ditolak")
+        );
+        assert_eq!(
+            linux_download_terminal(false, LinuxDlError::Other),
+            ("interrupted", "Terputus")
+        );
+    }
+
+    #[test]
+    fn linux_download_total_unknown_and_saturating() {
+        assert_eq!(linux_download_total(0), -1);
+        assert_eq!(linux_download_total(1), 1);
+        assert_eq!(linux_download_total(5_000_000), 5_000_000);
+        assert_eq!(linux_download_total(u64::MAX), i64::MAX);
+    }
+
+    #[test]
+    fn linux_crash_kind_maps_to_reload_only() {
+        // Crashed / memory-killed web process: render
+        // kind, reload in place. Terminated by API is
+        // Sodium destroying the webview: no recovery.
+        assert_eq!(linux_crash_kind(false), Some(1));
+        assert_eq!(linux_crash_kind(true), None);
+        assert_eq!(
+            crash_action(linux_crash_kind(false).unwrap()),
+            CrashAction::Reload
+        );
     }
 
     #[test]
@@ -8241,6 +10437,34 @@ mod tests {
     }
 
     #[test]
+    fn mac_profile_identifier_is_stable_and_separate() {
+        // Same service, same identifier, every run: the
+        // session survives restarts on macOS.
+        assert_eq!(mac_profile_identifier("wa"), mac_profile_identifier("wa"));
+        // Different services and clones never share a
+        // store, and the popup fallback is its own.
+        assert_ne!(mac_profile_identifier("wa"), mac_profile_identifier("wa-1"));
+        assert_ne!(
+            mac_profile_identifier("wa"),
+            mac_profile_identifier("link-popup")
+        );
+        // Well-formed UUID shape: version 5, RFC 4122
+        // variant, so NSUUID reads it as a UUID.
+        let id = mac_profile_identifier("wa");
+        assert_eq!(id[6] & 0xf0, 0x50);
+        assert_eq!(id[8] & 0xc0, 0x80);
+    }
+
+    #[test]
+    fn hook_notif_records_only_on_macos() {
+        // Windows records through native
+        // NotificationReceived, Linux through its native
+        // signal; the hook door records on macOS only, so
+        // no platform can double-record.
+        assert_eq!(hook_notif_records(), cfg!(target_os = "macos"));
+    }
+
+    #[test]
     fn media_permission_follows_policy_and_source() {
         use super::PermissionResponse;
         // Known service: policy decides, no entry allows.
@@ -8305,5 +10529,117 @@ mod tests {
         let note: PageNotification = serde_json::from_str(raw).unwrap();
         assert_eq!(note.source, "hook");
         assert_eq!(note.tag, "");
+    }
+
+    #[test]
+    fn dev_identity_comes_from_identifier_or_product_name() {
+        assert!(is_dev_build("id.sodium.dev", Some("Sodium")));
+        assert!(is_dev_build("id.sodium.desktop", Some("Sodium Dev")));
+        assert!(is_dev_build("id.sodium.dev", Some("Sodium Dev")));
+        assert!(!is_dev_build("id.sodium.desktop", Some("Sodium")));
+        assert!(!is_dev_build("id.sodium.desktop", None));
+        assert_eq!(
+            app_display_name("id.sodium.dev", Some("Sodium")),
+            "Sodium Dev"
+        );
+        assert_eq!(
+            app_display_name("id.sodium.desktop", Some("Sodium")),
+            "Sodium"
+        );
+        assert_eq!(app_display_name("id.sodium.desktop", None), "Sodium");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn data_guard_lock_is_shared_between_builds() {
+        use super::data_guard_lock_path;
+        // Linux shape: identifier folders side by side
+        // under one parent, one fixed lock name there.
+        let standard = PathBuf::from("/home/user/.local/share/id.sodium.desktop");
+        let dev = PathBuf::from("/home/user/.local/share/id.sodium.dev");
+        assert_eq!(data_guard_lock_path(&standard), data_guard_lock_path(&dev));
+        assert_eq!(
+            data_guard_lock_path(&standard),
+            Some(PathBuf::from(
+                "/home/user/.local/share/sodium-data-guard.lock"
+            ))
+        );
+        // macOS shape: Application Support parent.
+        let mac = PathBuf::from(
+            "/Users/user/Library/Application Support/id.sodium.dev",
+        );
+        assert_eq!(
+            data_guard_lock_path(&mac),
+            Some(PathBuf::from(
+                "/Users/user/Library/Application Support/sodium-data-guard.lock"
+            ))
+        );
+        assert_eq!(data_guard_lock_path(&PathBuf::from("/")), None);
+    }
+
+    #[test]
+    fn installer_package_kind_matches_platform() {
+        assert_eq!(installer_extension_for_os("windows"), Some("exe"));
+        assert_eq!(installer_extension_for_os("linux"), Some("AppImage"));
+        assert_eq!(installer_extension_for_os("macos"), Some("dmg"));
+        assert_eq!(installer_extension_for_os("freebsd"), None);
+        let exe = PathBuf::from("Sodium_0.20.0_x64-setup.exe");
+        let appimage = PathBuf::from("Sodium_0.20.0_amd64.AppImage");
+        let dmg = PathBuf::from("Sodium_0.20.0_universal.dmg");
+        assert!(installer_path_matches_os("windows", &exe));
+        assert!(installer_path_matches_os("linux", &appimage));
+        assert!(installer_path_matches_os("macos", &dmg));
+        // A package for another platform never installs.
+        assert!(!installer_path_matches_os("linux", &exe));
+        assert!(!installer_path_matches_os("macos", &appimage));
+        assert!(!installer_path_matches_os("windows", &dmg));
+        assert!(!installer_path_matches_os(
+            "linux",
+            &PathBuf::from("Sodium_0.20.0_amd64.deb")
+        ));
+        assert_eq!(
+            linux_install_plan(Some("/home/user/Apps/Sodium.AppImage")),
+            LinuxInstallPlan::ReplaceCurrentAppImage
+        );
+        assert_eq!(linux_install_plan(Some("")), LinuxInstallPlan::ManualFile);
+        assert_eq!(linux_install_plan(None), LinuxInstallPlan::ManualFile);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_credential_roundtrip_and_wrong_pin() {
+        use super::{credential_protect, credential_unprotect, pbkdf2_hmac_sha256};
+        // Published PBKDF2-HMAC-SHA256 vectors (RFC 7914).
+        let hex = |bytes: &[u8]| {
+            bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+        assert_eq!(
+            hex(&pbkdf2_hmac_sha256(b"password", b"salt", 1)),
+            "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+        );
+        assert_eq!(
+            hex(&pbkdf2_hmac_sha256(b"password", b"salt", 2)),
+            "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
+        );
+        let token = [7u8; 32];
+        let blob = credential_protect(&token, Some(b"1234")).unwrap();
+        assert_eq!(
+            credential_unprotect(&blob, Some(b"1234")).unwrap(),
+            token.to_vec()
+        );
+        // Wrong PIN fails the MAC, never returns garbage.
+        assert!(credential_unprotect(&blob, Some(b"9999")).is_err());
+        // A tampered blob fails too.
+        let mut tampered = blob.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert!(credential_unprotect(&tampered, Some(b"1234")).is_err());
+        // No PIN is the biometric blob shape, refused on
+        // Unix instead of storing an openable token.
+        assert!(credential_protect(&token, None).is_err());
+        assert!(credential_unprotect(&blob, None).is_err());
+        // Two seals of one token differ: random salt.
+        let again = credential_protect(&token, Some(b"1234")).unwrap();
+        assert_ne!(blob, again);
     }
 }

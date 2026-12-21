@@ -25,6 +25,23 @@ tauri-plugin-global-shortcut = "2"
 # dependency of sodium, so --locked builds work.
 sha2 = "=0.11.2"
 
+# Linux bridge / notification / download / watcher parity:
+# webkit2gtk and javascriptcore-rs are already in Cargo.lock
+# as transitive dependencies of wry at exactly these versions
+# (wry enables the v2_38 / v2_28 feature sets); naming them
+# here only makes them direct, the same pattern as the
+# Windows crates below. No new packages.
+[target.'cfg(target_os = "linux")'.dependencies]
+webkit2gtk = { version = "=3.0.0", features = ["v2_38"] }
+javascriptcore-rs = { version = "=2.0.0", features = ["v2_28"] }
+# Save As dialog on Linux: rfd's default backend is the XDG
+# desktop portal, absent on minimal window managers and in
+# headless lab sessions, where save_file then never shows,
+# and rfd's gtk3 feature pins gtk-sys 0.18 against the 0.19
+# WebKitGTK links. So the Linux dialog is Sodium's own GTK
+# file chooser; gtk is already in the lock through wry.
+gtk = "=0.19.0"
+
 # Media bridge (v0.10.0): the WebView2 host-message receiver is
 # attached through the raw CoreWebView2 object behind Tauri's
 # with_webview. Both crates are already in Cargo.lock as
@@ -42,3 +59,28 @@ webview2-com = "0.39"
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Com", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_System_SystemInformation", "Win32_System_WinRT", "Win32_UI_Input_KeyboardAndMouse", "Security_Credentials_UI"] }
 windows-future = "0.3"
 
+
+# Data guard flock (porting Linux/Mac): libc is already in
+# Cargo.lock as a transitive dependency at exactly this
+# version; naming it here only makes it direct, for the
+# flock(2) call that mirrors the Windows named mutex.
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.191"
+
+# macOS bridge (porting jalur C): the WKWebView script message
+# handler named sodiumBridge is attached through Tauri's
+# with_webview platform inner handle. All three crates are
+# already in Cargo.lock as transitive dependencies of wry at
+# exactly these versions (objc2 0.6.5, objc2-foundation
+# 0.3.2, objc2-web-kit 0.3.2); naming them here only makes
+# them direct, the same move the Windows block above makes
+# for webview2-com. Features list only what lib.rs names:
+# define_class plus the exception catcher from objc2,
+# NSString and NSObjectProtocol from objc2-foundation, and
+# the WKWebView / configuration / user content controller /
+# script message types from objc2-web-kit. No new packages
+# enter the lockfile.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", features = ["exception"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSObject"] }
+objc2-web-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-app-kit", "WKWebView", "WKWebViewConfiguration", "WKUserContentController", "WKScriptMessageHandler", "WKScriptMessage"] }

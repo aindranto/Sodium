@@ -5,11 +5,15 @@
 // (Jalur B): the foundation the v0.11.0 notification panel
 // will stand on.
 //
-// The page reports to Sodium through WebView2's native host
-// messaging: window.chrome.webview.postMessage(JSON string).
-// Sodium's Rust side listens with ICoreWebView2's
-// WebMessageReceived event (see attach_bridge in
-// src-tauri/src/lib.rs). The channel is one-way data: the
+// The page reports to Sodium through the webview's native
+// host messaging: window.chrome.webview.postMessage(JSON
+// string) on Windows (WebView2), and
+// window.webkit.messageHandlers.sodiumBridge.postMessage
+// (JSON string) on Linux (WebKitGTK) and macOS (WKWebView). Sodium's Rust side
+// listens with ICoreWebView2's WebMessageReceived event on
+// Windows and a script message handler named sodiumBridge
+// on Linux and macOS (see attach_bridge in src-tauri/src/lib.rs).
+// The channel is one-way data: the
 // page can only SEND small, strictly-shaped reports; it
 // cannot call any Sodium command, and Sodium never evaluates
 // anything in response to a page message.
@@ -54,8 +58,21 @@
   window.__sodiumBridge = true;
 
   function host() {
+    // One report shape, three host doors. Windows keeps the
+    // WebView2 object it has always used. macOS (WKWebView)
+    // and Linux (WebKitGTK) both expose script message
+    // handlers under window.webkit.messageHandlers; Sodium
+    // registers its own name, sodiumBridge, next to the
+    // ipc handler Tauri owns, so page reports can never be
+    // mistaken for Tauri IPC. The handler object has the
+    // same postMessage(string) shape on every engine, which
+    // is all post() below needs.
     try {
-      return window.chrome && window.chrome.webview ? window.chrome.webview : null;
+      if (window.chrome && window.chrome.webview) return window.chrome.webview;
+    } catch (e) { /* fall through to the WebKitGTK handler */ }
+    try {
+      var handlers = window.webkit && window.webkit.messageHandlers;
+      return handlers && handlers.sodiumBridge ? handlers.sodiumBridge : null;
     } catch (e) {
       return null;
     }

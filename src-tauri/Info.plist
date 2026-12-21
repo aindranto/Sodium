@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Sodium macOS Info.plist merge file (porting jalur C).
+
+  Tauri merges this file over the Info.plist it generates
+  (bundle.macOS.infoPlist in tauri.conf.json), so only the
+  keys Sodium adds live here. The bundle name, identifier,
+  version, icon and LSMinimumSystemVersion keep coming from
+  tauri.conf.json; duplicating them here would let the two
+  sources drift.
+
+  The two usage descriptions are what macOS shows in the
+  camera and microphone permission prompts. Without them
+  the prompt never appears and getUserMedia in a service
+  page (a WhatsApp or Meet call) fails silently, the macOS
+  twin of the WebView2 silent-deny problem v0.8.8 fixed.
+  The text says plainly that the device is used only when
+  a service the user opened asks for it, matching the
+  per-service media policy in lib.rs.
+-->
+<plist version="1.0">
+<dict>
+	<key>NSCameraUsageDescription</key>
+	<string>Sodium menggunakan kamera hanya ketika layanan yang Anda buka meminta kamera untuk panggilan video.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Sodium menggunakan mikrofon hanya ketika layanan yang Anda buka meminta mikrofon untuk panggilan suara atau video.</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+</dict>
+</plist>

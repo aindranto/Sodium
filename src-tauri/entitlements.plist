@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Sodium macOS entitlements (porting jalur C).
+
+  Sodium ships without a paid Apple Developer account, so
+  the app is ad-hoc signed at most and never notarized.
+  Hardened runtime stays on (bundle.macOS.hardenedRuntime)
+  because it costs nothing here and keeps the door open if
+  signing ever arrives; under hardened runtime, camera and
+  microphone access needs these two device entitlements in
+  addition to the Info.plist usage descriptions, or the
+  permission prompt is suppressed.
+
+  Deliberately absent:
+  - App Sandbox (com.apple.security.app-sandbox): Sodium
+    writes profiles, downloads and config in the usual
+    per-user locations and spawns no helpers; sandboxing
+    would change file access behaviour for no user gain
+    while the app is not going through the App Store.
+  - JIT and unsigned executable memory: WKWebView renders
+    in its own process, the host binary runs no JIT.
+  - Network client/server: only meaningful under sandbox.
+-->
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.device.camera</key>
+	<true/>
+	<key>com.apple.security.device.audio-input</key>
+	<true/>
+</dict>
+</plist>
