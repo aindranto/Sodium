@@ -3420,6 +3420,15 @@ struct MacBridgeHandlerIvars {
     id: String,
 }
 
+// define_class! takes bare protocol names only; a path
+// with :: fails macro matching (CI run #320), so the two
+// protocol traits are imported into scope first, the same
+// shape wry's own delegate classes use.
+#[cfg(target_os = "macos")]
+use objc2_foundation::NSObjectProtocol;
+#[cfg(target_os = "macos")]
+use objc2_web_kit::WKScriptMessageHandler;
+
 #[cfg(target_os = "macos")]
 objc2::define_class!(
     #[unsafe(super(objc2::runtime::NSObject))]
@@ -3428,9 +3437,9 @@ objc2::define_class!(
     #[ivars = MacBridgeHandlerIvars]
     struct MacBridgeHandler;
 
-    unsafe impl objc2_foundation::NSObjectProtocol for MacBridgeHandler {}
+    unsafe impl NSObjectProtocol for MacBridgeHandler {}
 
-    unsafe impl objc2_web_kit::WKScriptMessageHandler for MacBridgeHandler {
+    unsafe impl WKScriptMessageHandler for MacBridgeHandler {
         #[unsafe(method(userContentController:didReceiveScriptMessage:))]
         fn did_receive(
             &self,
