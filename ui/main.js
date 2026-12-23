@@ -171,7 +171,18 @@ function scheduleConfigSave() {
       const v = localStorage.getItem(k);
       if (v !== null) data[k] = v;
     }
-    invoke("save_config", { data: JSON.stringify({ schemaVersion: 1, rev: cfgRev, data }) }).catch(() => {
+    invoke("save_config", { data: JSON.stringify({ schemaVersion: 1, rev: cfgRev, data }) }).then(() => {
+      const note = document.getElementById("settingsSavedNote");
+      if (note) {
+        note.textContent = "Tersimpan";
+        note.classList.add("savedNow");
+        clearTimeout(note._savedTimer);
+        note._savedTimer = setTimeout(() => {
+          note.textContent = "Semua perubahan tersimpan otomatis";
+          note.classList.remove("savedNow");
+        }, 1600);
+      }
+    }).catch(() => {
       // S4: a failed config.json mirror used to vanish silently.
       const now = Date.now();
       if (now - storageFullWarnedAt > 10000) {
@@ -204,6 +215,36 @@ const navState = new Map();
 // and, for the active service or split companion, the recovery
 // panel. Cleared by "service-recovered" or a manual reload.
 const crashedServices = new Map();
+// Alive service ids from the last alive_services answer (v0.19.10):
+// the sidebar sleep/alive markers paint only from this, never from
+// a click guess. aliveKnown stays false until the first answer, so
+// tiles never flash dimmed before Rust has spoken.
+let aliveIds = new Set();
+let aliveKnown = false;
+function paintAliveMarkers() {
+  if (!aliveKnown) return;
+  for (const b of nav.querySelectorAll(".svc[data-svc]")) {
+    const id = b.dataset.svc;
+    const alive = aliveIds.has(id);
+    const isActive = id === activeId;
+    b.classList.toggle("sleeping", !alive && !isActive);
+    let dot = b.querySelector(".aliveDot");
+    if (alive && !isActive) {
+      if (!dot) { dot = document.createElement("span"); dot.className = "aliveDot"; b.appendChild(dot); }
+    } else if (dot) dot.remove();
+    const base = b.title.replace(/ \((sedang hidup|tidur)\)$/, "");
+    b.title = base + (isActive || alive ? " (sedang hidup)" : " (tidur)");
+    b.setAttribute("aria-label", b.title);
+  }
+}
+async function refreshAliveMarkers() {
+  try {
+    const labels = await invoke("alive_services");
+    aliveIds = new Set(labels.map(l => l.startsWith("service-") ? l.slice("service-".length) : l));
+    aliveKnown = true;
+    paintAliveMarkers();
+  } catch { /* keep last known markers */ }
+}
 // Loading-bar state per service id (and "link-popup"), as
 // last reported by Rust's WebView2 navigation watchers
 // (event "load-state", v0.19.1). Rust is the source of
@@ -234,12 +275,21 @@ function loadStageCeiling(phase) {
   return st ? st[1] : 0;
 }
 let showNames = localStorage.getItem("sodium.showNames") === "1";
-// Sidebar icon size (40/48/56 px button): a CSS variable the
+// Sidebar icon size (32/40/48/56 px button): a CSS variable the
 // stylesheet reads, so low-resolution screens can shrink the icons.
+// Sangat kecil (32) also shrinks the rail itself 76 -> 60 px so the
+// service area gains the space; Rust mirrors the rail width for the
+// native webview bounds via set_sidebar_width (v0.19.10).
 let iconSize = parseInt(localStorage.getItem("sodium.iconSize") || "48", 10) || 48;
+if (![32, 40, 48, 56].includes(iconSize)) iconSize = 48;
+function railWidthFor(size) { return size === 32 ? 60 : 76; }
 function applyIconSize() {
   document.documentElement.style.setProperty("--svc", iconSize + "px");
   document.documentElement.style.setProperty("--svc-sm", Math.round(iconSize * 28 / 48) + "px");
+  document.documentElement.style.setProperty("--rail", railWidthFor(iconSize) + "px");
+  if (window.__TAURI__ && window.__TAURI__.core) {
+    window.__TAURI__.core.invoke("set_sidebar_width", { width: railWidthFor(iconSize) }).catch(() => {});
+  }
 }
 function svcGlyphPx() { return Math.round(iconSize * 26 / 48); }
 applyIconSize();
@@ -754,7 +804,7 @@ function saveSplitPrefs() {
 // mirroring split_pane_widths in lib.rs, so both panes shrink
 // beside a pinned panel instead of the companion parking.
 function splitMainW() {
-  const avail = Math.max(0, window.innerWidth - 76 - drawerWidthPx() - SPLIT_DIVIDER_W);
+  const avail = Math.max(0, window.innerWidth - railWidthFor(iconSize) - drawerWidthPx() - SPLIT_DIVIDER_W);
   if (avail <= 0) return 0;
   const minMain = Math.min(SPLIT_MIN_PANE, avail / 2);
   return Math.min(Math.max(avail * splitRatio, minMain), avail - minMain);
@@ -777,10 +827,10 @@ function layoutSplitChrome() {
   if (!splitOn) { div.hidden = true; picker.hidden = true; bar.hidden = true; paintLoadBars(); return; }
   const mainW = splitMainW();
   div.hidden = false;
-  div.style.left = (76 + mainW) + "px";
-  const avail = Math.max(1, window.innerWidth - 76 - drawerWidthPx() - SPLIT_DIVIDER_W);
+  div.style.left = (railWidthFor(iconSize) + mainW) + "px";
+  const avail = Math.max(1, window.innerWidth - railWidthFor(iconSize) - drawerWidthPx() - SPLIT_DIVIDER_W);
   div.setAttribute("aria-valuenow", String(Math.round(mainW / avail * 100)));
-  const rightLeft = 76 + mainW + SPLIT_DIVIDER_W;
+  const rightLeft = railWidthFor(iconSize) + mainW + SPLIT_DIVIDER_W;
   // The companion strip and picker end where the drawer strip
   // begins (v0.19.0); their CSS right:0 would otherwise slide
   // the Ganti/Tutup buttons under a pinned panel.
@@ -1219,6 +1269,7 @@ async function syncDrawerStrip() {
   layoutSplitChrome();
   paintCrashPanel();
   paintLoadBars();
+  paintAliveMarkers();
 }
 // Show a drawer state. `animate` is false for content swaps
 // (notifications <-> downloads over the pin) and for panels
@@ -1933,6 +1984,7 @@ async function switchTo(s) {
     scrollActiveTileIntoView(); positionPill(true);
     showZoom();
     invoke("service_nav_state", { id: s.id }).catch(() => {});
+    refreshAliveMarkers();
     return;
   }
   activeId = s.id; render();
@@ -1960,6 +2012,8 @@ async function switchTo(s) {
     showZoom();
     invoke("service_nav_state", { id: s.id }).catch(() => {});
     const alive = await invoke("alive_services");
+    aliveIds = new Set(alive.map(l => l.startsWith("service-") ? l.slice("service-".length) : l));
+    aliveKnown = true; paintAliveMarkers();
     el("ramNote").textContent = "";
     el("ramNote").classList.remove("error");
     console.log("Sodium alive webviews:", alive);
@@ -2947,7 +3001,7 @@ function paintSettings() {
     dz = ZOOM_STEPS.reduce((a, b) => Math.abs(b - dz) < Math.abs(a - dz) ? b : a, 1);
   }
   el("defaultZoomSel").value = String(dz);
-  el("settingsVersion").textContent = appVer ? "Sodium v" + appVer : "Sodium";
+  el("settingsVersion").textContent = appVer ? "Sodium Dev v" + appVer : "Sodium Dev";
   paintSettingsSection();
   paintSetGroups();
   paintRestoreBackupBtn();
@@ -4097,6 +4151,7 @@ window.__TAURI__.event.listen("service-evicted", async (e) => {
     showZoom();
   }
   render();
+  refreshAliveMarkers();
 });
 
 window.__TAURI__.event.listen("download-finished", (e) => {
@@ -4654,7 +4709,15 @@ function renderInbox() {
     const sub = document.createElement("div");
     sub.className = "inboxEmptySub";
     sub.textContent = "Coba kata lain, atau bersihkan pencarian untuk melihat semua notifikasi tercatat.";
-    wrap.append(t, sub);
+    const clearSearchBtn = document.createElement("button");
+    clearSearchBtn.className = "btnGhost";
+    clearSearchBtn.textContent = "Bersihkan pencarian";
+    clearSearchBtn.addEventListener("click", () => {
+      searchInput.value = "";
+      renderInbox();
+      searchInput.focus();
+    });
+    wrap.append(t, sub, clearSearchBtn);
     list.appendChild(wrap);
     return;
   }
@@ -5071,16 +5134,16 @@ function paintLoadBars() {
   const modalOpen = allPanels.some(p => !p.hidden);
   const popupOpen = !el("linkBar").hidden;
   const blocked = modalOpen || appLocked;
-  const contentW = Math.max(0, window.innerWidth - 76 - drawerWidthPx());
+  const contentW = Math.max(0, window.innerWidth - railWidthFor(iconSize) - drawerWidthPx());
   let mainW = contentW;
   let compLeft = 0;
   let compW = 0;
   if (splitOn && splitGateOk) {
     mainW = splitMainW();
-    compLeft = 76 + mainW + SPLIT_DIVIDER_W;
+    compLeft = railWidthFor(iconSize) + mainW + SPLIT_DIVIDER_W;
     compW = Math.max(0, contentW - mainW - SPLIT_DIVIDER_W);
   }
-  paintLoadSegment(el("loadBarMain"), activeId, 76, mainW,
+  paintLoadSegment(el("loadBarMain"), activeId, railWidthFor(iconSize), mainW,
     !blocked && !popupOpen && !!activeId && !crashedServices.has(activeId));
   paintLoadSegment(el("loadBarCompanion"), companionId, compLeft, compW,
     !blocked && !popupOpen && splitOn && splitGateOk && !!companionId &&
@@ -5139,12 +5202,12 @@ function paintCrashPanel() {
   // its width, and in split mode both panes share what the
   // drawer leaves (v0.19.0) at splitRatio with a 6px divider.
   const W = window.innerWidth, H = window.innerHeight;
-  let left = 76, top = 44, width = W - 76, height = H - 44;
+  let left = railWidthFor(iconSize), top = 44, width = W - railWidthFor(iconSize), height = H - 44;
   if (splitOn && splitGateOk) {
     const avail = width - drawerWidthPx() - 6;
     let mainW = avail * splitRatio;
     mainW = Math.max(400, Math.min(avail - 400, mainW));
-    if (role === "companion") { left = 76 + mainW + 6; width = avail - mainW; top = 44 + 32; height = H - 44 - 32; }
+    if (role === "companion") { left = railWidthFor(iconSize) + mainW + 6; width = avail - mainW; top = 44 + 32; height = H - 44 - 32; }
     else width = mainW;
   } else {
     width -= drawerWidthPx();
@@ -5191,11 +5254,13 @@ window.__TAURI__.event.listen("service-crashed", (e) => {
   if (!id) return;
   crashedServices.set(id, kind === "unresponsive" ? "unresponsive" : "crashed");
   render();
+  refreshAliveMarkers();
 });
 window.__TAURI__.event.listen("service-recovered", (e) => {
   const id = String(e.payload || "");
   if (!id) return;
   if (crashedServices.delete(id)) render();
+  refreshAliveMarkers();
 });
 
 // Bell button (v0.8.5): toggles the notification menu for the
@@ -5300,6 +5365,7 @@ async function freeRam() {
       ? "Bebaskan RAM: " + n + " layanan ditutup, sesi tetap tersimpan."
       : "Tidak ada layanan lain yang hidup.");
   } catch { showToast("Bebaskan RAM gagal."); }
+  refreshAliveMarkers();
 }
 el("freeRamBtn").addEventListener("click", () => { freeRam(); });
 // The tray menu's "Bebaskan RAM" arrives as a "free-ram" event
@@ -5791,7 +5857,7 @@ splitDivider.addEventListener("dblclick", async () => {
 splitDivider.addEventListener("keydown", async (e) => {
   if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
   e.preventDefault();
-  const avail = Math.max(1, window.innerWidth - 76 - drawerWidthPx() - SPLIT_DIVIDER_W);
+  const avail = Math.max(1, window.innerWidth - railWidthFor(iconSize) - drawerWidthPx() - SPLIT_DIVIDER_W);
   const cur = splitMainW() / avail;
   const next = Math.min(0.95, Math.max(0.05, cur + (e.key === "ArrowRight" ? 0.02 : -0.02)));
   splitRatio = next;
@@ -6187,14 +6253,14 @@ async function checkYtAdblock(manual) {
       info.source = "Unduhan";
       saveYtAdblockInfo(info);
       try { await invoke("set_adblock_script", { script: text }); } catch { /* older Rust */ }
-      if (manual) showToast("Adblock YouTube diperbarui ke v" + latest + ".");
+      if (manual) showToast("Pemblokir iklan YouTube diperbarui ke v" + latest + ".");
     } else {
       saveYtAdblockInfo(info);
-      if (manual) showToast("Adblock YouTube sudah versi terbaru (v" + ytAdblockVersion() + ").");
+      if (manual) showToast("Pemblokir iklan YouTube sudah versi terbaru (v" + ytAdblockVersion() + ").");
     }
   } catch (err) {
     if (manual) showToast(String(err && err.message) === "bad hash"
-      ? "Adblock YouTube gagal diperbarui — skrip tidak cocok (hash salah)."
+      ? "Pemblokir iklan YouTube gagal diperbarui — skrip tidak cocok (hash salah)."
       : "Gagal memeriksa update adblock — periksa koneksi internet.");
   }
   if (!settingsPanel.hidden && settingsSectionName === "adblock") paintAdblockPanel();
@@ -6223,7 +6289,7 @@ el("adblockCheckBtn").addEventListener("click", () => checkYtAdblock(true));
 
 // Read the version from the app so it cannot go stale.
 window.__TAURI__.app.getVersion()
-  .then(v => { appVer = v; el("appVersion").textContent = "Sodium v" + v; el("settingsVersion").textContent = "Sodium v" + v; })
+  .then(v => { appVer = v; el("appVersion").textContent = "Sodium Dev v" + v; el("settingsVersion").textContent = "Sodium Dev v" + v; })
   .catch(() => {});
 
 // Unread badge counts from Rust (page-title watcher in each service
@@ -7092,7 +7158,7 @@ function validateImport(snap) {
   }
   if (snap.data["sodium.iconSize"] !== undefined) {
     const iz = parseInt(snap.data["sodium.iconSize"], 10);
-    if (![40, 48, 56].includes(iz)) delete snap.data["sodium.iconSize"];
+    if (![32, 40, 48, 56].includes(iz)) delete snap.data["sodium.iconSize"];
   }
   if (snap.data["sodium.theme"] !== undefined) {
     if (!["obsidian", "glass"].includes(snap.data["sodium.theme"])) delete snap.data["sodium.theme"];
@@ -7601,6 +7667,8 @@ async function init() {
   await applyInboxPinnedPref();
   scheduleAutoUpdateChecks();
   scheduleYtAdblockCheck();
+  applyIconSize();
+  refreshAliveMarkers();
 }
 
 async function applyConfigFromRust() {

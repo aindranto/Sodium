@@ -234,6 +234,10 @@ struct AppState {
     /// drawer — a UI reload resets it. One flag for both
     /// drawers: the UI never shows two at once.
     drawer_open: Mutex<bool>,
+    /// Sidebar rail width pushed by the UI (v0.19.10): 60 in the
+    /// Sangat kecil icon mode, 76 otherwise. Zero (Default) reads
+    /// as 76 through sidebar_w().
+    sidebar_w: Mutex<f64>,
     /// True while a divider drag session is polling the cursor.
     split_dragging: std::sync::atomic::AtomicBool,
     /// Folder the Save As dialog starts in: the user's Downloads folder
@@ -1590,13 +1594,19 @@ fn full_bounds(window: &tauri::Window) -> (LogicalPosition<f64>, LogicalSize<f64
 
 /// Bounds for a service webview: right of the sidebar, below the top
 /// bar.
-fn service_bounds(window: &tauri::Window) -> (LogicalPosition<f64>, LogicalSize<f64>) {
+/// Current rail width: only the two widths the UI offers, so a
+/// stray value can never strand the service area off the rail.
+fn sidebar_w(state: &AppState) -> f64 {
+    if (*state.sidebar_w.lock().unwrap() - 60.0).abs() < 0.5 { 60.0 } else { SIDEBAR_W }
+}
+
+fn service_bounds(window: &tauri::Window, rail_w: f64) -> (LogicalPosition<f64>, LogicalSize<f64>) {
     let size = logical_inner_size(window);
-    let w = size.width.max(SIDEBAR_W + 100.0);
+    let w = size.width.max(rail_w + 100.0);
     let h = size.height.max(TOPBAR_H + 100.0);
     (
-        LogicalPosition::new(SIDEBAR_W, TOPBAR_H),
-        LogicalSize::new(w - SIDEBAR_W, h - TOPBAR_H),
+        LogicalPosition::new(rail_w, TOPBAR_H),
+        LogicalSize::new(w - rail_w, h - TOPBAR_H),
     )
 }
 
@@ -1752,7 +1762,7 @@ fn initial_service_size(
     window: &tauri::Window,
     role: InitialRole,
 ) -> LogicalSize<f64> {
-    let (cpos, csize) = service_bounds(window);
+    let (cpos, csize) = service_bounds(window, sidebar_w(state));
     let split = *state.split_mode.lock().unwrap() && *state.gate_ok.lock().unwrap();
     let drawer_w = if *state.drawer_open.lock().unwrap() {
         drawer_width(window)
@@ -1940,7 +1950,7 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
     if layout_is_degenerate(window) {
         return;
     }
-    let (cpos, csize) = service_bounds(window);
+    let (cpos, csize) = service_bounds(window, sidebar_w(state));
     let active = state.active.lock().unwrap().clone();
     let companion = state.companion.lock().unwrap().clone();
     let split = *state.split_mode.lock().unwrap() && *state.gate_ok.lock().unwrap();
@@ -1965,7 +1975,7 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
     // (v0.18.2): bounds only, never hidden or shown, and
     // one set_bounds so it cannot flash at a half size.
     if let Some(wv) = app.get_webview(POPUP_LABEL) {
-        let (ppos, psize) = popup_bounds(window, drawer);
+        let (ppos, psize) = popup_bounds(window, drawer, sidebar_w(state));
         set_bounds_logical(&wv, ppos, psize);
     }
     // Final rects for the visible panes. A drawer pushes
@@ -2372,9 +2382,9 @@ fn save_window_state(app: &tauri::AppHandle, window: &tauri::Window) {
 /// the drawer's width, like the active service (v0.11.1): the popup
 /// is a native webview above the UI webview, so at full width it
 /// would cover the drawer. Position, height, and margins unchanged.
-fn popup_bounds(window: &tauri::Window, drawer_open: bool) -> (LogicalPosition<f64>, LogicalSize<f64>) {
+fn popup_bounds(window: &tauri::Window, drawer_open: bool, rail_w: f64) -> (LogicalPosition<f64>, LogicalSize<f64>) {
     let size = logical_inner_size(window);
-    let x = SIDEBAR_W + 24.0;
+    let x = rail_w + 24.0;
     let y = TOPBAR_H + LINKBAR_H + 16.0;
     let mut w = (size.width - x - 24.0).max(200.0);
     if drawer_open {
@@ -4845,7 +4855,7 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
     let menu = make_tray_menu(app, false, false)?;
     let mut builder = TrayIconBuilder::with_id("main-tray")
-        .tooltip("Sodium")
+        .tooltip("Sodium Dev")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
@@ -5183,6 +5193,25 @@ fn set_drawer_open(app: tauri::AppHandle, state: State<'_, AppState>, open: bool
     }
 }
 
+/// Rail width from the UI icon-size setting (v0.19.10): 60 only
+/// for Sangat kecil, 76 for every other size. Anything else is
+/// ignored so the native bounds always match the rendered rail.
+#[tauri::command]
+fn set_sidebar_width(app: tauri::AppHandle, state: State<'_, AppState>, width: f64) {
+    let w = if (width - 60.0).abs() < 0.5 { 60.0 } else { SIDEBAR_W };
+    let changed = {
+        let mut cur = state.sidebar_w.lock().unwrap();
+        let changed = (*cur - w).abs() > 0.5;
+        *cur = w;
+        changed
+    };
+    if changed {
+        if let Some(window) = state.main_window.lock().unwrap().clone() {
+            layout_services(&app, &state, &window);
+        }
+    }
+}
+
 /// Open the link popup over the active service, or navigate it if it is
 /// already open. The active service webview is hidden while the popup is
 /// open: the UI's link bar sits in the strip above the popup and would
@@ -5255,7 +5284,7 @@ async fn open_link_popup(
         let incarnation = restart_load_state(&app, &state, POPUP_LABEL, &url);
         attach_popup_watchers(&app, &wv, incarnation);
         let _ = wv.navigate(parsed);
-        let (pos, size) = popup_bounds(&window, *state.drawer_open.lock().unwrap());
+        let (pos, size) = popup_bounds(&window, *state.drawer_open.lock().unwrap(), sidebar_w(&state));
         set_bounds_logical(&wv, pos, size);
         let _ = wv.show();
     } else {
@@ -5346,7 +5375,7 @@ async fn open_link_popup(
                     _ => PermissionResponse::Default,
                 }
             });
-        let (pos, size) = popup_bounds(&window, *state.drawer_open.lock().unwrap());
+        let (pos, size) = popup_bounds(&window, *state.drawer_open.lock().unwrap(), sidebar_w(&state));
         // Initial load state before add_child (v0.19.1),
         // like services: the first NavigationStarting may
         // fire before the watchers attach.
@@ -6184,14 +6213,14 @@ fn split_drag_start(app: tauri::AppHandle, state: State<'_, AppState>) {
             } else {
                 0.0
             };
-            let content_w = size.width - SIDEBAR_W - drawer_w;
+            let content_w = size.width - sidebar_w(&state) - drawer_w;
             if content_w <= DIVIDER_W + 2.0 {
                 continue;
             }
             // cursor_position is relative to the window's client
             // area, in physical pixels: to logical content
             // coordinates, then to a (clamped) ratio.
-            let x = pos.x / scale - SIDEBAR_W;
+            let x = pos.x / scale - sidebar_w(&state);
             let ratio = clamp_split_ratio(x / (content_w - DIVIDER_W), content_w);
             let changed = {
                 let mut r = state.split_ratio.lock().unwrap();
@@ -7392,7 +7421,7 @@ pub fn run() {
             // supports `add_child`; a config-created window is a
             // WebviewWindow, which cannot host service webviews.
             let mut win_builder = tauri::window::WindowBuilder::new(app, "main")
-                .title("Sodium")
+                .title("Sodium Dev")
                 .inner_size(1280.0, 800.0)
                 .min_inner_size(900.0, 600.0);
             if let Some(saved) = load_window_state(app.handle()) {
@@ -7473,6 +7502,7 @@ pub fn run() {
             set_services_visible,
             set_services_parked,
             set_drawer_open,
+            set_sidebar_width,
             close_service,
             close_webview,
             free_ram,
