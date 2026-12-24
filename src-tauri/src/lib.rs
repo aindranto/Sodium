@@ -53,6 +53,11 @@ struct AppState {
     /// the same time. 1 = lightest (default). 0 = unlimited (Ferdium-like,
     /// RAM grows with every service opened).
     max_alive: Mutex<usize>,
+    /// Quick-switcher shortcut combo text (v0.19.10 gabungan):
+    /// "Alt+Space" default, "Ctrl+Shift+K" style, or "off".
+    /// Pushed by the UI from config; the global-shortcut
+    /// handler compares against this, never a fixed combo.
+    quick_shortcut: Mutex<String>,
     /// Browser-style page zoom per service (service id -> scale,
     /// 1.0 = 100%). Each service remembers its own zoom; services without
     /// an entry use 100%.
@@ -2267,7 +2272,83 @@ fn make_download_handler(
 /// their keys): keydown events inside a service webview never reach
 /// Sodium's own UI, so without this the shortcuts would be dead
 /// exactly while the user is chatting.
-fn focus_shortcuts() -> Vec<tauri_plugin_global_shortcut::Shortcut> {
+/// Parse the UI's quick-switcher combo text into a Shortcut.
+/// None means off or invalid. Reserved Sodium combos are
+/// refused here too, so a hand-edited config cannot steal
+/// Ctrl+1..9, Ctrl+Tab, Ctrl+comma, or Alt+Shift+L.
+fn parse_quick_shortcut(
+    combo: &str,
+) -> Option<tauri_plugin_global_shortcut::Shortcut> {
+    use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut};
+    if combo == "off" {
+        return None;
+    }
+    let parts: Vec<&str> = combo.split('+').collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let (key, mods) = parts.split_last()?;
+    let mut modifiers = Modifiers::empty();
+    for m in mods {
+        match *m {
+            "Ctrl" => modifiers |= Modifiers::CONTROL,
+            "Alt" => modifiers |= Modifiers::ALT,
+            "Shift" => modifiers |= Modifiers::SHIFT,
+            _ => return None,
+        }
+    }
+    if modifiers.is_empty() {
+        return None;
+    }
+    let code = match *key {
+        "Space" => Code::Space,
+        "Comma" => Code::Comma,
+        "Period" => Code::Period,
+        "Slash" => Code::Slash,
+        "Semicolon" => Code::Semicolon,
+        "Quote" => Code::Quote,
+        "BracketLeft" => Code::BracketLeft,
+        "BracketRight" => Code::BracketRight,
+        "Minus" => Code::Minus,
+        "Equal" => Code::Equal,
+        "Backslash" => Code::Backslash,
+        "Backquote" => Code::Backquote,
+        "Tab" => Code::Tab,
+        "Enter" => Code::Enter,
+        "A" => Code::KeyA, "B" => Code::KeyB, "C" => Code::KeyC,
+        "D" => Code::KeyD, "E" => Code::KeyE, "F" => Code::KeyF,
+        "G" => Code::KeyG, "H" => Code::KeyH, "I" => Code::KeyI,
+        "J" => Code::KeyJ, "K" => Code::KeyK, "L" => Code::KeyL,
+        "M" => Code::KeyM, "N" => Code::KeyN, "O" => Code::KeyO,
+        "P" => Code::KeyP, "Q" => Code::KeyQ, "R" => Code::KeyR,
+        "S" => Code::KeyS, "T" => Code::KeyT, "U" => Code::KeyU,
+        "V" => Code::KeyV, "W" => Code::KeyW, "X" => Code::KeyX,
+        "Y" => Code::KeyY, "Z" => Code::KeyZ,
+        "0" => Code::Digit0, "1" => Code::Digit1, "2" => Code::Digit2,
+        "3" => Code::Digit3, "4" => Code::Digit4, "5" => Code::Digit5,
+        "6" => Code::Digit6, "7" => Code::Digit7, "8" => Code::Digit8,
+        "9" => Code::Digit9,
+        "F1" => Code::F1, "F2" => Code::F2, "F3" => Code::F3,
+        "F4" => Code::F4, "F5" => Code::F5, "F6" => Code::F6,
+        "F7" => Code::F7, "F8" => Code::F8, "F9" => Code::F9,
+        "F10" => Code::F10, "F11" => Code::F11, "F12" => Code::F12,
+        _ => return None,
+    };
+    let reserved = (modifiers == Modifiers::CONTROL
+        && matches!(code, Code::Digit1 | Code::Digit2 | Code::Digit3
+            | Code::Digit4 | Code::Digit5 | Code::Digit6 | Code::Digit7
+            | Code::Digit8 | Code::Digit9 | Code::Tab | Code::Comma))
+        || (modifiers == (Modifiers::CONTROL | Modifiers::SHIFT) && code == Code::Tab)
+        || (modifiers == (Modifiers::ALT | Modifiers::SHIFT) && code == Code::KeyL);
+    if reserved {
+        return None;
+    }
+    Some(Shortcut::new(Some(modifiers), code))
+}
+
+fn focus_shortcuts(
+    quick: Option<tauri_plugin_global_shortcut::Shortcut>,
+) -> Vec<tauri_plugin_global_shortcut::Shortcut> {
     use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut};
     let mut list: Vec<Shortcut> = [
         Code::Digit1,
@@ -2283,7 +2364,9 @@ fn focus_shortcuts() -> Vec<tauri_plugin_global_shortcut::Shortcut> {
     .iter()
     .map(|c| Shortcut::new(Some(Modifiers::CONTROL), *c))
     .collect();
-    list.push(Shortcut::new(Some(Modifiers::ALT), Code::Space));
+    if let Some(q) = quick {
+        list.push(q);
+    }
     list.push(Shortcut::new(Some(Modifiers::CONTROL), Code::Comma));
     // Ctrl+Tab steps forward, Ctrl+Shift+Tab steps back through
     // the services in sidebar order (v0.18.0 — the order set in
@@ -5212,6 +5295,41 @@ fn set_sidebar_width(app: tauri::AppHandle, state: State<'_, AppState>, width: f
     }
 }
 
+/// Set the quick-switcher shortcut (v0.19.10 gabungan). The
+/// new combo is registered for real: if another app already
+/// owns it, registration fails, the old combo is restored,
+/// and the error reaches the UI instead of failing silently.
+/// "off" unregisters and stores the off state.
+#[tauri::command]
+fn set_quick_shortcut(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    combo: String,
+) -> Result<(), String> {
+    use tauri_plugin_global_shortcut::GlobalShortcutExt;
+    let new_shortcut = if combo == "off" {
+        None
+    } else {
+        Some(parse_quick_shortcut(&combo).ok_or("kombinasi tidak valid")?)
+    };
+    let old_combo = state.quick_shortcut.lock().unwrap().clone();
+    let old_shortcut = parse_quick_shortcut(&old_combo);
+    let gs = app.global_shortcut();
+    if let Some(old) = old_shortcut {
+        let _ = gs.unregister(old);
+    }
+    if let Some(new_s) = new_shortcut {
+        if let Err(e) = gs.register(new_s) {
+            if let Some(old) = old_shortcut {
+                let _ = gs.register(old);
+            }
+            return Err(e.to_string());
+        }
+    }
+    *state.quick_shortcut.lock().unwrap() = combo;
+    Ok(())
+}
+
 /// Open the link popup over the active service, or navigate it if it is
 /// already open. The active service webview is hidden while the popup is
 /// open: the UI's link bar sits in the strip above the popup and would
@@ -7353,7 +7471,17 @@ pub fn run() {
                 .with_handler(|app, shortcut, event| {
                     use tauri_plugin_global_shortcut::{Code, Modifiers, ShortcutState};
                     if event.state() == ShortcutState::Pressed {
-                        if shortcut.key == Code::Space && shortcut.mods == Modifiers::ALT {
+                        let quick_match = app
+                            .try_state::<AppState>()
+                            .map(|st| {
+                                parse_quick_shortcut(
+                                    &st.quick_shortcut.lock().unwrap(),
+                                )
+                                .map(|q| q.key == shortcut.key && q.mods == shortcut.mods)
+                                .unwrap_or(false)
+                            })
+                            .unwrap_or(false);
+                        if quick_match {
                             // Focus the UI webview first (v0.16.7): the
                             // event alone only reaches the page — while
                             // the user sits inside a service webview,
@@ -7395,6 +7523,7 @@ pub fn run() {
         )
         .manage(AppState {
             max_alive: Mutex::new(1),
+            quick_shortcut: Mutex::new("Alt+Space".to_string()),
             split_ratio: Mutex::new(0.5),
             zoom: Mutex::new(HashMap::new()),
             adblock_script: Mutex::new(BUNDLED_YT_ADBLOCK.to_string()),
@@ -7433,10 +7562,13 @@ pub fn run() {
             let window = win_builder.build()?;
             {
                 use tauri_plugin_global_shortcut::GlobalShortcutExt;
+                let quick = parse_quick_shortcut(
+                    &app.state::<AppState>().quick_shortcut.lock().unwrap(),
+                );
                 let _ = app
                     .handle()
                     .global_shortcut()
-                    .register_multiple(focus_shortcuts());
+                    .register_multiple(focus_shortcuts(quick));
             }
             let size = window.inner_size()?;
             let state = app.state::<AppState>();
@@ -7503,6 +7635,7 @@ pub fn run() {
             set_services_parked,
             set_drawer_open,
             set_sidebar_width,
+            set_quick_shortcut,
             close_service,
             close_webview,
             free_ram,
@@ -7573,10 +7706,18 @@ pub fn run() {
                     // while its window is focused; release them when
                     // it blurs.
                     WindowEvent::Focused(true) => {
+                        let quick = parse_quick_shortcut(
+                            &window
+                                .app_handle()
+                                .state::<AppState>()
+                                .quick_shortcut
+                                .lock()
+                                .unwrap(),
+                        );
                         let _ = window
                             .app_handle()
                             .global_shortcut()
-                            .register_multiple(focus_shortcuts());
+                            .register_multiple(focus_shortcuts(quick));
                         // v0.18.0: re-run the layout pass on focus
                         // regain (alt-tab back, tray restore,
                         // restore from minimize). A restore first
@@ -7589,10 +7730,18 @@ pub fn run() {
                         apply_window_layout(&window.app_handle(), window);
                     }
                     WindowEvent::Focused(false) => {
+                        let quick = parse_quick_shortcut(
+                            &window
+                                .app_handle()
+                                .state::<AppState>()
+                                .quick_shortcut
+                                .lock()
+                                .unwrap(),
+                        );
                         let _ = window
                             .app_handle()
                             .global_shortcut()
-                            .unregister_multiple(focus_shortcuts());
+                            .unregister_multiple(focus_shortcuts(quick));
                     }
                     WindowEvent::CloseRequested { api, .. } => {
                         save_window_state(&window.app_handle(), window);
