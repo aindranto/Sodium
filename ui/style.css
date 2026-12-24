@@ -15,21 +15,21 @@
      tombol tambah grup, dulu literal #3a3d46 di dua tempat) */
   --border:#22242a; --border-strong:#2c2e36; --border-dash:#3a3d46;
   /* on-surface text: primary / secondary / muted / faint */
-  --text:#f2f3f5; --text-2:#c9cdd4; --muted:#9ba1ab; --faint:#6e727c;
+  --text:#f2f3f5; --text-2:#c9cdd4; --muted:#9ba1ab; --faint:#838995;
   /* accent (Sodium yellow): rest / hover / press / dim wash /
      text on accent */
   --accent:#f5c518; --accent-hover:#ffd23d; --accent-press:#e0af14;
   --accent-dim:rgba(245,197,24,.12); --on-accent:#14161a;
   /* danger: wash / wash hover / text; badge (unread, update dot) */
   --danger-bg:rgba(229,72,77,.14); --danger-bg-hover:rgba(229,72,77,.2);
-  --danger-text:#f09399; --badge:#e5484d;
+  --danger-text:#f09399; --badge:#d63a40;
   /* elevation */
   --shadow:0 12px 40px rgba(0,0,0,.5);
   /* motion */
   --ease-out:cubic-bezier(0.23,1,0.32,1);
   --ease-in-out:cubic-bezier(0.77,0,0.175,1);
   /* geometry: service tile / small tile */
-  --svc:48px; --svc-sm:28px}
+  --svc:48px; --svc-sm:28px; --rail:var(--rail)}
 /* Tema Glass (v0.18.1, Level 1 — CSS saja, tanpa ubah Rust,
    tanpa jendela transparan, tanpa restart): menimpa permukaan
    opak Obsidian dengan rgba semi transparan dan memberi blur
@@ -63,7 +63,7 @@ body{-webkit-user-select:none;user-select:none}
 input,textarea,select,[contenteditable]{-webkit-user-select:text;user-select:text}
 img,.svcImg{-webkit-user-drag:none}
 body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--text);overflow:hidden}
-#sidebar{position:fixed;left:0;top:0;bottom:0;width:76px;background:var(--chrome);display:flex;flex-direction:column;align-items:center;padding:10px 0;gap:8px;z-index:10}
+#sidebar{position:fixed;left:0;top:0;bottom:0;width:var(--rail);background:var(--chrome);display:flex;flex-direction:column;align-items:center;padding:10px 0;gap:8px;z-index:10}
 #activePill{position:absolute;left:3px;top:0;width:4px;height:24px;border-radius:2px;background:var(--accent);transition:transform .18s var(--ease-in-out),opacity .15s ease;z-index:11;pointer-events:none}
 #servicesWrap{position:relative;flex:1;min-height:0;width:100%;display:flex;flex-direction:column;align-items:center}
 #services{display:flex;flex-direction:column;gap:8px;overflow-y:auto;overscroll-behavior:contain;flex:1;min-height:0}
@@ -76,6 +76,9 @@ body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--
 .svc .pin{position:absolute;top:3px;left:3px;width:8px;height:8px;border-radius:50%;background:var(--accent);z-index:2}
 .svc .badge{position:absolute;top:1px;right:1px;min-width:17px;height:17px;border-radius:9px;background:var(--badge);color:#fff;font-size:10px;font-weight:700;font-variant-numeric:tabular-nums;display:flex;align-items:center;justify-content:center;padding:0 4px;z-index:2;transition:transform .15s var(--ease-out)}
 .svc .badge.pop{transform:scale(1.25)}
+.svc.sleeping .svcImg,.svc.sleeping .svgIcon,.svc.sleeping .txtIcon{opacity:.45;filter:grayscale(.7)}
+.svc.sleeping .svcName{opacity:.55}
+.svc .aliveDot{position:absolute;right:3px;bottom:3px;width:8px;height:8px;border-radius:50%;background:var(--accent);border:2px solid var(--chrome);z-index:2}
 .svc .crashMark{position:absolute;bottom:3px;left:50%;transform:translateX(-50%);width:8px;height:8px;border-radius:50%;background:var(--badge);z-index:2}
 .svcImg{width:100%;height:100%;object-fit:cover;display:block}
 #addBtn{width:44px;height:44px;border-radius:14px;border:1px dashed var(--border-dash);background:transparent;color:var(--muted);font-size:22px;cursor:pointer}
@@ -88,7 +91,7 @@ body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--
 #lockBtn{width:44px;height:44px;border-radius:14px;border:1px solid var(--border-strong);background:var(--raised);color:var(--muted);cursor:pointer;display:flex;align-items:center;justify-content:center}
 #lockBtn:hover{background:var(--hover);color:var(--text)}
 .svc{display:flex;flex-direction:column;align-items:center;justify-content:center}
-.svcName{font-size:9px;line-height:1.15;color:var(--muted);max-width:64px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.svcName{font-size:10.5px;line-height:1.15;color:var(--muted);max-width:68px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .svc.active .svcName{color:var(--text)}
 body.showNames .svc{height:calc(var(--svc) + 14px)}
 body.showNames .svc .svgIcon,body.showNames .svc .txtIcon{width:var(--svc-sm);height:var(--svc-sm);flex:none}
@@ -120,7 +123,7 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .mgPill{font-size:10px;font-weight:600;padding:2px 8px;border-radius:99px;border:1px solid var(--border-strong);color:var(--muted);white-space:nowrap}
 .mgPill.pin{background:var(--accent-dim);border-color:transparent;color:var(--accent)}
 .mgActs{display:flex;gap:4px}
-.mgAct{width:28px;height:28px;display:flex;align-items:center;justify-content:center;border-radius:8px;border:1px solid transparent;background:transparent;color:var(--muted);cursor:pointer;padding:0}
+.mgAct{width:36px;height:36px;display:flex;align-items:center;justify-content:center;border-radius:8px;border:1px solid transparent;background:transparent;color:var(--muted);cursor:pointer;padding:0}
 .mgAct:hover{background:var(--hover);color:var(--text)}
 .mgAct[disabled]{opacity:.3;cursor:default}
 .mgAct[disabled]:hover{background:transparent;color:var(--muted)}
@@ -135,7 +138,7 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .mgFormBtns{display:flex;justify-content:space-between;gap:8px;margin-top:12px;flex-wrap:wrap}
 .mgFormBtnsSide{display:flex;gap:8px;flex-wrap:wrap}
 .mgFormBtns button{padding:7px 12px;border-radius:8px;border:0;font-weight:600;cursor:pointer;font-size:12px}
-#topbar{position:fixed;left:76px;top:0;right:0;height:44px;background:var(--chrome);border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:flex-start;gap:12px;padding:0 14px;z-index:9}
+#topbar{position:fixed;left:var(--rail);top:0;right:0;height:44px;background:var(--chrome);border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:flex-start;gap:12px;padding:0 14px;z-index:9}
 /* Loading bar (v0.19.1): a 3px accent line on the bottom edge
    of the chrome that owns the pane (topbar, companion header,
    link bar), because an HTML bar over the native service area
@@ -145,7 +148,7 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
    painted by paintLoadBars in main.js. */
 .loadBar{position:fixed;height:3px;background:var(--accent-dim);pointer-events:none;z-index:9;overflow:hidden}
 .loadBar[hidden]{display:none}
-#loadBarMain{left:76px;top:41px}
+#loadBarMain{left:var(--rail);top:41px}
 #loadBarCompanion{top:73px;z-index:8}
 #loadBarPopup{left:100px;top:81px}
 .loadBarFill{height:100%;width:100%;background:var(--accent);border-radius:0 2px 2px 0;transform-origin:left;transform:scaleX(0);transition:transform .18s var(--ease-out),opacity .12s ease}
@@ -162,17 +165,17 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 ::-webkit-scrollbar-track{background:transparent}
 .topTools{display:flex;align-items:center;gap:16px;margin-left:auto}
 .zoomCtl{display:flex;align-items:center;gap:4px}
-.zoomCtl button{background:var(--raised);color:var(--text);border:1px solid var(--border-strong);border-radius:8px;min-width:30px;height:28px;font-weight:600;cursor:pointer}
+.zoomCtl button{background:var(--raised);color:var(--text);border:1px solid var(--border-strong);border-radius:8px;min-width:32px;height:32px;font-weight:600;cursor:pointer}
 .zoomCtl button:hover{background:var(--hover)}
 #zoomLabel{min-width:54px;font-size:12px;font-variant-numeric:tabular-nums}
-#crashPanel{position:fixed;left:76px;right:0;top:44px;bottom:0;z-index:7;background:var(--bg);display:flex;align-items:center;justify-content:center;padding:24px;overflow-y:auto}
+#crashPanel{position:fixed;left:var(--rail);right:0;top:44px;bottom:0;z-index:7;background:var(--bg);display:flex;align-items:center;justify-content:center;padding:24px;overflow-y:auto}
 #crashPanel[hidden]{display:none}
 .crashCard{max-width:420px;text-align:center}
 .crashCard h2{margin:0 0 10px;font-size:20px}
 .crashCard p{margin:0 0 20px;font-size:13px;line-height:1.55;color:var(--muted)}
 .crashBtns{display:flex;gap:10px;justify-content:center;flex-wrap:wrap}
 .crashBtns button{padding:9px 16px;border-radius:8px;border:0;font-weight:600;cursor:pointer;font-size:13px}
-#linkBar{position:fixed;left:76px;right:0;top:44px;height:40px;background:var(--panel);border-bottom:1px solid var(--border-strong);display:flex;align-items:center;gap:12px;padding:0 12px;z-index:9}
+#linkBar{position:fixed;left:var(--rail);right:0;top:44px;height:40px;background:var(--panel);border-bottom:1px solid var(--border-strong);display:flex;align-items:center;gap:12px;padding:0 12px;z-index:9}
 #linkBar[hidden]{display:none}
 body.drawerOccupied #linkBar{right:min(380px,calc(100vw - 108px))}
 body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
@@ -183,7 +186,7 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
 #toast{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%) translateY(-4px);width:min(520px,42vw);background:var(--raised);border:1px solid var(--border-strong);border-radius:99px;padding:4px 14px;font-size:12px;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:center;opacity:0;transition:opacity .15s var(--ease-out),transform .15s var(--ease-out)}
 #toast[hidden]{display:none}
 #toast:not([hidden]):not(.closing){opacity:1;transform:translate(-50%,-50%) translateY(0)}
-.toolBtn{display:flex;align-items:center;justify-content:center;min-width:30px;height:30px;padding:0 6px;background:transparent;border:1px solid transparent;border-radius:8px;color:var(--muted);cursor:pointer}
+.toolBtn{display:flex;align-items:center;justify-content:center;min-width:36px;height:36px;padding:0 6px;background:transparent;border:1px solid transparent;border-radius:8px;color:var(--muted);cursor:pointer}
 .toolBtn:hover{background:var(--raised);color:var(--text)}
 .toolBtn.wide{font-size:12px;padding:0 10px}
 .toolBtn:disabled{opacity:.35;cursor:default}
@@ -289,7 +292,7 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
 .inboxEmptyTitle{font-size:14px;font-weight:600;color:var(--text-2)}
 .inboxEmptySub{font-size:12.5px;color:var(--muted);line-height:1.55}
 .updateBody{white-space:pre-wrap;font-size:13px;line-height:1.5;color:var(--text-2);overflow-y:auto;overscroll-behavior:contain;max-height:300px}
-#welcome{margin-left:76px;margin-top:44px;min-height:calc(100vh - 44px);display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:48px 24px}
+#welcome{margin-left:var(--rail);margin-top:44px;height:calc(100vh - 44px);overflow-y:auto;display:flex;flex-direction:column;align-items:center;justify-content:safe center;text-align:center;padding:32px 24px}
 #welcome h1{font-size:36px;margin:0 0 10px}
 .tagline{color:var(--muted);font-size:16px;line-height:1.55;margin:0;max-width:520px}
 .featureCards{display:flex;gap:12px;flex-wrap:wrap;justify-content:center;margin:30px 0 6px;max-width:780px}
@@ -319,12 +322,12 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
 #ramNote.error{color:var(--danger-text);font-weight:600}
 .pickerEmpty{grid-column:1/-1;color:var(--muted);font-size:13px;padding:18px 4px;line-height:1.5}
 
-.picker{position:fixed;left:calc(76px + (100vw - 76px)/2);top:calc(44px + (100vh - 44px)/2);transform:translate(-50%,-50%);width:min(620px,calc(100vw - 108px));max-height:min(640px,calc(100vh - 96px));background:var(--panel);color:var(--text);border:1px solid var(--border-strong);border-radius:16px;padding:20px;z-index:30;display:flex;flex-direction:column;box-shadow:var(--shadow)}
+.picker{position:fixed;left:calc(var(--rail) + (100vw - var(--rail))/2);top:calc(44px + (100vh - 44px)/2);transform:translate(-50%,-50%);width:min(620px,calc(100vw - 108px));max-height:min(640px,calc(100vh - 96px));background:var(--panel);color:var(--text);border:1px solid var(--border-strong);border-radius:16px;padding:20px;z-index:30;display:flex;flex-direction:column;box-shadow:var(--shadow)}
 .picker:not([hidden]){animation:panelIn .18s var(--ease-out)}
 #quickPanel:not([hidden]){animation:none}
 @keyframes panelIn{from{opacity:0;transform:translate(-50%,-50%) translateY(6px) scale(.95)}to{opacity:1;transform:translate(-50%,-50%) translateY(0) scale(1)}}
 #ctxPanel{width:min(340px,calc(100vw - 108px))}
-#scrim{position:fixed;left:76px;top:44px;right:0;bottom:0;background:rgba(0,0,0,.5);z-index:25}
+#scrim{position:fixed;left:var(--rail);top:44px;right:0;bottom:0;background:rgba(0,0,0,.5);z-index:25}
 #scrim[hidden]{display:none}
 #scrim:not([hidden]){animation:fadeIn .14s var(--ease-out)}
 @keyframes fadeIn{from{opacity:0}}
@@ -428,9 +431,11 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
 #cIconPreview{cursor:pointer}
 .iconMsg{font-size:12px;color:var(--danger-text);min-height:14px;margin:8px 0 0}
 
-.svcSep{flex:none;width:40px;height:2px;background:var(--border-dash);margin:7px auto;border-radius:1px}
+.svcSep{flex:none;width:40px;height:16px;background:linear-gradient(to bottom,transparent 7px,var(--border-dash) 7px,var(--border-dash) 9px,transparent 9px);margin:0 auto;border-radius:8px}
+.svcSep[data-group]:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+.inboxRow.clickable:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
 .svcSep[data-group]{cursor:context-menu}
-.svcSep[data-group]:hover{background:var(--accent)}
+.svcSep[data-group]:hover{background:linear-gradient(to bottom,transparent 7px,var(--accent) 7px,var(--accent) 9px,transparent 9px)}
 #quickPanel{width:min(480px,calc(100vw - 108px))}
 #quickList{max-height:min(46vh,380px);overflow-y:auto;overscroll-behavior:contain;margin-top:14px;display:flex;flex-direction:column;gap:4px;padding-right:4px}
 .qRow{display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:10px;cursor:pointer}
@@ -731,3 +736,6 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
 @media (prefers-reduced-motion: reduce){
   #lockPin.shake{animation:none}
 }
+
+.settingsFoot .savedNow{color:var(--accent);font-weight:600}
+.inboxEmpty .btnGhost{margin-top:10px}
