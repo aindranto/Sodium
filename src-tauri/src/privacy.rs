@@ -506,6 +506,8 @@ impl AdblockState {
         };
         meta.lists = metas;
         meta.source = if suffix.is_empty() { "cache" } else { "rollback" }.to_string();
+        for (u,c) in [("https://web.whatsapp.com/",1),("https://web.whatsapp.com/app.js",6),("wss://web.whatsapp.com/ws",11),("https://mmg.whatsapp.net/media",4),("https://web.whatsapp.com/wam",7)] { assert_eq!(check_network(&engine,u,"https://web.whatsapp.com/",c,"get"),NetworkDecision::Allow); }
+        assert!(cosmetic_payload(&engine,"https://web.whatsapp.com/").injected_script.is_empty());
         let serialized = engine.serialize();
         let _ = atomic_write(&cache_path, &serialized);
         self.install_engine(engine, meta, build_ms);
@@ -583,6 +585,8 @@ impl AdblockState {
             texts.push(list.text);
         }
         let (engine, build_ms) = build_engine(&texts)?;
+        for (u,c) in [("https://web.whatsapp.com/",1),("https://web.whatsapp.com/app.js",6),("wss://web.whatsapp.com/ws",11),("https://mmg.whatsapp.net/media",4),("https://web.whatsapp.com/wam",7)] { assert_eq!(check_network(&engine,u,"https://web.whatsapp.com/",c,"get"),NetworkDecision::Allow); }
+        assert!(cosmetic_payload(&engine,"https://web.whatsapp.com/").injected_script.is_empty());
         let serialized = engine.serialize();
         let dir = self.cache_dir().ok_or("adblock cache dir missing")?;
         std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
@@ -724,6 +728,8 @@ fn decode_redirect(data_url: &str) -> Option<(String, Vec<u8>)> {
     Some((mime.to_string(), body))
 }
 
+pub fn protected_core_host(url:&str)->bool{let Ok(u)=tauri::Url::parse(url) else{return false};let Some(h)=u.host_str() else{return false};let h=h.to_ascii_lowercase();["whatsapp.com","whatsapp.net","telegram.org","instagram.com","messenger.com","discord.com","google.com","facebook.com","tiktok.com","youtube.com","x.com","slack.com","microsoft.com","spotify.com","github.com","linkedin.com","reddit.com","pinterest.com","netflix.com","tokopedia.com","shopee.co.id","lazada.co.id","blibli.com","bukalapak.com","threads.net","chatgpt.com","claude.ai","notion.so","zoom.us"].iter().any(|d|h==*d||h.ends_with(&format!(".{d}")))}
+fn clear_ad_path(url:&str)->bool{let u=url.to_ascii_lowercase();["/pagead/","adsbygoogle","doubleclick","/adserver","/ads/","adservice"].iter().any(|x|u.contains(x))}
 pub fn check_network(
     engine: &adblock::Engine,
     url: &str,
@@ -734,6 +740,8 @@ pub fn check_network(
     if !(url.starts_with("https://") || url.starts_with("http://") || url.starts_with("ws://") || url.starts_with("wss://")) {
         return NetworkDecision::Allow;
     }
+    if context==1 { return NetworkDecision::Allow; }
+    if protected_core_host(url) && !clear_ad_path(url) { return NetworkDecision::Allow; }
     let source = if source_url.is_empty() { url } else { source_url };
     let Ok(request) = adblock::request::Request::new(
         url,
@@ -777,6 +785,7 @@ pub struct CosmeticPayload {
 }
 
 pub fn cosmetic_payload(engine: &adblock::Engine, url: &str) -> CosmeticPayload {
+    if protected_core_host(url) { return CosmeticPayload{hide_selectors:vec![],procedural_actions:vec![],injected_script:String::new(),generichide:true,exceptions:HashSet::new(),csp:None}; }
     let resources = engine.url_cosmetic_resources(url);
     let csp = adblock::request::Request::new(url, url, "document", "get")
         .ok()
@@ -803,6 +812,7 @@ pub fn generic_selectors(
     classes: &[String],
     ids: &[String],
 ) -> (Vec<String>, bool) {
+    if protected_core_host(url) { return (Vec::new(), true); }
     let resources = engine.url_cosmetic_resources(url);
     if resources.generichide {
         return (Vec::new(), true);
@@ -932,6 +942,8 @@ example.com##+js(set-constant, adblockTest, true)
             "get",
         );
         assert!(matches!(decision, NetworkDecision::Block | NetworkDecision::Redirect { .. }));
+        for (u,c) in [("https://web.whatsapp.com/",1),("https://web.whatsapp.com/app.js",6),("wss://web.whatsapp.com/ws",11),("https://mmg.whatsapp.net/media",4),("https://web.whatsapp.com/wam",7)] { assert_eq!(check_network(&engine,u,"https://web.whatsapp.com/",c,"get"),NetworkDecision::Allow); }
+        assert!(cosmetic_payload(&engine,"https://web.whatsapp.com/").injected_script.is_empty());
         let serialized = engine.serialize();
         assert!(!serialized.is_empty());
         let (restored, _) = engine_from_cache(&serialized).unwrap();

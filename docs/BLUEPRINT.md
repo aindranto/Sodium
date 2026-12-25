@@ -2366,3 +2366,6 @@ Perbaikan bug dari laporan pengguna di Threads (diteruskan Agung 3 Des 2026): pi
 - **Lisensi**: atribusi di aplikasi, README, dan `adblock/LICENSES.md`. EasyList dan EasyPrivacy oleh The EasyList authors, ABPindo oleh The ABPindo authors, daftar dual licence GPLv3 atau lebih baru dan CC BY-SA 3.0 atau lebih baru. Resource Brave turunan uBlock Origin adalah gerbang lisensi sebelum publish produksi; Dev ini bukan keputusan lisensi final.
 - **Belum terbukti**: resolver WebView2, race document-start di Windows, perilaku layanan nyata, RAM, start dingin, dan CPU lawan baseline. Installer dan engine bytes/build ms diukur dari artefak dan status aplikasi; angka RAM Windows tidak dikarang.
 
+
+## 73. Patch WhatsApp blank (Dev 0.24.1)
+- Laporan Agung WhatsApp blank hitam Dev 0.24.0. Dokumen utama tidak pernah diblokir kosong. Domain inti katalog dilindungi network cosmetic scriptlet kecuali jalur iklan jelas, WhatsApp whatsapp.com dan whatsapp.net aman. Fixture WhatsApp dokumen script websocket media wam lolos, iklan fixture tetap blokir.

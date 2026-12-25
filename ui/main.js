@@ -7436,7 +7436,7 @@ el("adblockReportBtn").addEventListener("click", async () => {
   }
 });
 el("adblockLicenseBtn").addEventListener("click", () => {
-  invoke("open_external", { url: "https://github.com/aindranto/Sodium/blob/test/v0.24.0-parallel/adblock/LICENSES.md" }).catch(() => {});
+  invoke("open_external", { url: "https://github.com/aindranto/Sodium/blob/test/v0.24.1-parallel/adblock/LICENSES.md" }).catch(() => {});
 });
 el("adblockToggle").addEventListener("change", async () => {
   ytAdblockEnabled = el("adblockToggle").checked;

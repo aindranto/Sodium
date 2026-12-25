@@ -1,6 +1,6 @@
 [package]
 name = "sodium"
-version = "0.24.0"
+version = "0.24.1"
 description = "Sodium - lightweight social aggregator inspired by Ferdium"
 authors = ["Agung Indra Oktoverianto"]
 edition = "2021"
@@ -24,7 +24,7 @@ tauri-plugin-global-shortcut = "2"
 # dependency. R39: the lock now lists sha2 as a direct
 # dependency of sodium, so --locked builds work.
 sha2 = "=0.11.2"
-# Adblock full (Dev 0.24.0): Brave adblock-rust terpini.
+# Adblock full (Dev 0.24.1): Brave adblock-rust terpini.
 # single-thread dimatikan supaya satu engine bersama aman
 # dibaca handler WebView2; resource-assembler tidak dipakai
 # karena resource resmi dibundel sebagai JSON terpin hash.
