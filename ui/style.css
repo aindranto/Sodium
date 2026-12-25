@@ -15,44 +15,21 @@
      tombol tambah grup, dulu literal #3a3d46 di dua tempat) */
   --border:#22242a; --border-strong:#2c2e36; --border-dash:#3a3d46;
   /* on-surface text: primary / secondary / muted / faint */
-  --text:#f2f3f5; --text-2:#c9cdd4; --muted:#9ba1ab; --faint:#6e727c;
+  --text:#f2f3f5; --text-2:#c9cdd4; --muted:#9ba1ab; --faint:#838995;
   /* accent (Sodium yellow): rest / hover / press / dim wash /
      text on accent */
   --accent:#f5c518; --accent-hover:#ffd23d; --accent-press:#e0af14;
   --accent-dim:rgba(245,197,24,.12); --on-accent:#14161a;
   /* danger: wash / wash hover / text; badge (unread, update dot) */
   --danger-bg:rgba(229,72,77,.14); --danger-bg-hover:rgba(229,72,77,.2);
-  --danger-text:#f09399; --badge:#e5484d;
+  --danger-text:#f09399; --badge:#d63a40;
   /* elevation */
   --shadow:0 12px 40px rgba(0,0,0,.5);
   /* motion */
   --ease-out:cubic-bezier(0.23,1,0.32,1);
   --ease-in-out:cubic-bezier(0.77,0,0.175,1);
   /* geometry: service tile / small tile */
-  --svc:48px; --svc-sm:28px}
-/* Tema Glass (v0.18.1, Level 1 — CSS saja, tanpa ubah Rust,
-   tanpa jendela transparan, tanpa restart): menimpa permukaan
-   opak Obsidian dengan rgba semi transparan dan memberi blur
-   pada chrome + panel mengambang. Tanpa atribut data-theme,
-   atau data-theme="obsidian", CSS di atas berlaku persis
-   seperti sebelumnya. Aksen, badge, dan token lain tidak
-   disentuh. Konten layanan tidak ikut berubah. */
-:root[data-theme="glass"]{
-  --bg:rgba(14,15,18,.88); --chrome:rgba(21,23,28,.72);
-  --panel:rgba(23,25,31,.78); --raised:rgba(31,33,39,.62);
-  --hover:rgba(38,40,47,.72); --pressed:rgba(26,28,33,.8);
-  --border:rgba(255,255,255,.09); --border-strong:rgba(255,255,255,.16);
-  --border-dash:rgba(255,255,255,.22)}
-:root[data-theme="glass"] #sidebar,
-:root[data-theme="glass"] #topbar,
-:root[data-theme="glass"] #linkBar,
-:root[data-theme="glass"] #companionBar,
-:root[data-theme="glass"] #splitPicker,
-:root[data-theme="glass"] #crashPanel,
-:root[data-theme="glass"] .picker,
-:root[data-theme="glass"] .drawer,
-:root[data-theme="glass"] .popMenu,
-:root[data-theme="glass"] #toast{backdrop-filter:blur(20px) saturate(1.4);-webkit-backdrop-filter:blur(20px) saturate(1.4)}
+  --svc:48px; --svc-sm:28px; --rail:76px}
 *{box-sizing:border-box}
 /* Text selection is off across the app UI (5 Des 2026): Sodium is a
    desktop app, not a web page, so labels, buttons and panel text must
@@ -63,21 +40,23 @@ body{-webkit-user-select:none;user-select:none}
 input,textarea,select,[contenteditable]{-webkit-user-select:text;user-select:text}
 img,.svcImg{-webkit-user-drag:none}
 body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--text);overflow:hidden}
-#sidebar{position:fixed;left:0;top:0;bottom:0;width:76px;background:var(--chrome);display:flex;flex-direction:column;align-items:center;padding:10px 0;gap:8px;z-index:10}
+#sidebar{position:fixed;left:0;top:0;bottom:0;width:var(--rail);background:var(--chrome);display:flex;flex-direction:column;align-items:center;padding:10px 0;gap:8px;z-index:10}
 #activePill{position:absolute;left:3px;top:0;width:4px;height:24px;border-radius:2px;background:var(--accent);transition:transform .18s var(--ease-in-out),opacity .15s ease;z-index:11;pointer-events:none}
 #servicesWrap{position:relative;flex:1;min-height:0;width:100%;display:flex;flex-direction:column;align-items:center}
 #services{display:flex;flex-direction:column;gap:8px;overflow-y:auto;overscroll-behavior:contain;flex:1;min-height:0}
 .svcFade{position:absolute;left:0;right:0;height:28px;pointer-events:none;z-index:2}
 #svcFadeTop{top:0;background:linear-gradient(var(--chrome),transparent)}
 #svcFadeBottom{bottom:0;background:linear-gradient(transparent,var(--chrome))}
-.svc{width:var(--svc);height:var(--svc);flex:none;border-radius:14px;border:2px solid transparent;background:var(--raised);color:var(--text);font-size:calc(var(--svc)*.375);font-weight:700;cursor:pointer;position:relative;overflow:hidden;padding:0}
+.svc{width:var(--svc);height:var(--svc);flex:none;border-radius:14px;border:2px solid transparent;background:var(--raised);color:var(--text);font-size:calc(var(--svc)*.375);font-weight:700;cursor:pointer;position:relative;overflow:visible;padding:0}
 .svc:hover{background:var(--hover)}
 .svc.active{background:var(--hover)}
 .svc .pin{position:absolute;top:3px;left:3px;width:8px;height:8px;border-radius:50%;background:var(--accent);z-index:2}
-.svc .badge{position:absolute;top:1px;right:1px;min-width:17px;height:17px;border-radius:9px;background:var(--badge);color:#fff;font-size:10px;font-weight:700;font-variant-numeric:tabular-nums;display:flex;align-items:center;justify-content:center;padding:0 4px;z-index:2;transition:transform .15s var(--ease-out)}
+.svc .badge{position:absolute;top:-5px;right:-5px;min-width:17px;height:17px;border-radius:9px;background:var(--badge);color:#fff;font-size:10px;font-weight:700;font-variant-numeric:tabular-nums;display:flex;align-items:center;justify-content:center;padding:0 4px;z-index:2;transition:transform .15s var(--ease-out)}
 .svc .badge.pop{transform:scale(1.25)}
+.svc.sleeping .svcImg,.svc.sleeping .svgIcon,.svc.sleeping .txtIcon{opacity:.45;filter:grayscale(.7)}
+.svc .aliveDot{position:absolute;right:3px;bottom:3px;width:8px;height:8px;border-radius:50%;background:var(--accent);border:2px solid var(--chrome);z-index:2}
 .svc .crashMark{position:absolute;bottom:3px;left:50%;transform:translateX(-50%);width:8px;height:8px;border-radius:50%;background:var(--badge);z-index:2}
-.svcImg{width:100%;height:100%;object-fit:cover;display:block}
+.svcImg{width:100%;height:100%;object-fit:cover;display:block;border-radius:12px}
 #addBtn{width:44px;height:44px;border-radius:14px;border:1px dashed var(--border-dash);background:transparent;color:var(--muted);font-size:22px;cursor:pointer}
 #parkedBtn{position:relative;width:44px;height:44px;flex:none;border-radius:14px;border:1px solid var(--border-strong);background:var(--raised);color:var(--muted);cursor:pointer;display:flex;align-items:center;justify-content:center}
 #parkedBtn[hidden]{display:none}
@@ -88,11 +67,6 @@ body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--
 #lockBtn{width:44px;height:44px;border-radius:14px;border:1px solid var(--border-strong);background:var(--raised);color:var(--muted);cursor:pointer;display:flex;align-items:center;justify-content:center}
 #lockBtn:hover{background:var(--hover);color:var(--text)}
 .svc{display:flex;flex-direction:column;align-items:center;justify-content:center}
-.svcName{font-size:9px;line-height:1.15;color:var(--muted);max-width:64px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.svc.active .svcName{color:var(--text)}
-body.showNames .svc{height:calc(var(--svc) + 14px)}
-body.showNames .svc .svgIcon,body.showNames .svc .txtIcon{width:var(--svc-sm);height:var(--svc-sm);flex:none}
-body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8px;flex:none}
 .mgSettings{display:flex;flex-wrap:wrap;gap:8px 24px;padding:12px 0;border-bottom:1px solid var(--border);margin-bottom:12px}
 .mgSetItem{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted);cursor:pointer}
 .mgSetItem select{background:var(--raised);color:var(--text);border:1px solid var(--border-strong);border-radius:8px;padding:4px 6px;font-size:12px}
@@ -118,13 +92,13 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .mgSub{font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .mgStatusSlot{display:flex;flex-direction:column;align-items:flex-end;gap:4px}
 .mgPill{font-size:10px;font-weight:600;padding:2px 8px;border-radius:99px;border:1px solid var(--border-strong);color:var(--muted);white-space:nowrap}
-.mgPill.pin{background:var(--accent-dim);border-color:transparent;color:var(--accent)}
+.mgPill.pin{background:var(--accent-dim);border-color:transparent;color:var(--accent-text)}
 .mgActs{display:flex;gap:4px}
-.mgAct{width:28px;height:28px;display:flex;align-items:center;justify-content:center;border-radius:8px;border:1px solid transparent;background:transparent;color:var(--muted);cursor:pointer;padding:0}
+.mgAct{width:36px;height:36px;display:flex;align-items:center;justify-content:center;border-radius:8px;border:1px solid transparent;background:transparent;color:var(--muted);cursor:pointer;padding:0}
 .mgAct:hover{background:var(--hover);color:var(--text)}
 .mgAct[disabled]{opacity:.3;cursor:default}
 .mgAct[disabled]:hover{background:transparent;color:var(--muted)}
-.mgAct.on{background:var(--accent-dim);color:var(--accent)}
+.mgAct.on{background:var(--accent-dim);color:var(--accent-text)}
 .mgAct.warn.on{background:var(--danger-bg);color:var(--danger-text)}
 .mgForm{grid-column:1/-1;border-top:1px solid var(--border-strong);padding-top:10px;margin-top:2px}
 .mgFormGrid{display:grid;grid-template-columns:minmax(130px,1fr) minmax(190px,1.6fr);gap:12px}
@@ -135,7 +109,7 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .mgFormBtns{display:flex;justify-content:space-between;gap:8px;margin-top:12px;flex-wrap:wrap}
 .mgFormBtnsSide{display:flex;gap:8px;flex-wrap:wrap}
 .mgFormBtns button{padding:7px 12px;border-radius:8px;border:0;font-weight:600;cursor:pointer;font-size:12px}
-#topbar{position:fixed;left:76px;top:0;right:0;height:44px;background:var(--chrome);border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:flex-start;gap:12px;padding:0 14px;z-index:9}
+#topbar{position:fixed;left:var(--rail);top:0;right:0;height:44px;background:var(--chrome);border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:flex-start;gap:12px;padding:0 14px;z-index:9}
 /* Loading bar (v0.19.1): a 3px accent line on the bottom edge
    of the chrome that owns the pane (topbar, companion header,
    link bar), because an HTML bar over the native service area
@@ -145,7 +119,7 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
    painted by paintLoadBars in main.js. */
 .loadBar{position:fixed;height:3px;background:var(--accent-dim);pointer-events:none;z-index:9;overflow:hidden}
 .loadBar[hidden]{display:none}
-#loadBarMain{left:76px;top:41px}
+#loadBarMain{left:var(--rail);top:41px}
 #loadBarCompanion{top:73px;z-index:8}
 #loadBarPopup{left:100px;top:81px}
 .loadBarFill{height:100%;width:100%;background:var(--accent);border-radius:0 2px 2px 0;transform-origin:left;transform:scaleX(0);transition:transform .18s var(--ease-out),opacity .12s ease}
@@ -162,20 +136,20 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 ::-webkit-scrollbar-track{background:transparent}
 .topTools{display:flex;align-items:center;gap:16px;margin-left:auto}
 .zoomCtl{display:flex;align-items:center;gap:4px}
-.zoomCtl button{background:var(--raised);color:var(--text);border:1px solid var(--border-strong);border-radius:8px;min-width:30px;height:28px;font-weight:600;cursor:pointer}
+.zoomCtl button{background:var(--raised);color:var(--text);border:1px solid var(--border-strong);border-radius:8px;min-width:32px;height:32px;font-weight:600;cursor:pointer}
 .zoomCtl button:hover{background:var(--hover)}
 #zoomLabel{min-width:54px;font-size:12px;font-variant-numeric:tabular-nums}
-#crashPanel{position:fixed;left:76px;right:0;top:44px;bottom:0;z-index:7;background:var(--bg);display:flex;align-items:center;justify-content:center;padding:24px;overflow-y:auto}
+#crashPanel{position:fixed;left:var(--rail);right:0;top:44px;bottom:0;z-index:7;background:var(--bg);display:flex;align-items:center;justify-content:center;padding:24px;overflow-y:auto}
 #crashPanel[hidden]{display:none}
 .crashCard{max-width:420px;text-align:center}
 .crashCard h2{margin:0 0 10px;font-size:20px}
 .crashCard p{margin:0 0 20px;font-size:13px;line-height:1.55;color:var(--muted)}
 .crashBtns{display:flex;gap:10px;justify-content:center;flex-wrap:wrap}
 .crashBtns button{padding:9px 16px;border-radius:8px;border:0;font-weight:600;cursor:pointer;font-size:13px}
-#linkBar{position:fixed;left:76px;right:0;top:44px;height:40px;background:var(--panel);border-bottom:1px solid var(--border-strong);display:flex;align-items:center;gap:12px;padding:0 12px;z-index:9}
+#linkBar{position:fixed;left:var(--rail);right:0;top:44px;height:40px;background:var(--panel);border-bottom:1px solid var(--border-strong);display:flex;align-items:center;gap:12px;padding:0 12px;z-index:9}
 #linkBar[hidden]{display:none}
-body.drawerOccupied #linkBar{right:min(380px,calc(100vw - 108px))}
-body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
+body.drawerOccupied #linkBar{right:min(360px,calc(100vw - 108px))}
+body.drawerOccupied #welcome{margin-right:min(360px,calc(100vw - 108px))}
 #linkUrlText{flex:1;font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .linkBtns{display:flex;gap:6px}
 .linkBtns button{background:var(--raised);color:var(--text);border:1px solid var(--border-strong);border-radius:8px;padding:5px 10px;font-size:12px;font-weight:600;cursor:pointer}
@@ -183,7 +157,7 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
 #toast{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%) translateY(-4px);width:min(520px,42vw);background:var(--raised);border:1px solid var(--border-strong);border-radius:99px;padding:4px 14px;font-size:12px;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:center;opacity:0;transition:opacity .15s var(--ease-out),transform .15s var(--ease-out)}
 #toast[hidden]{display:none}
 #toast:not([hidden]):not(.closing){opacity:1;transform:translate(-50%,-50%) translateY(0)}
-.toolBtn{display:flex;align-items:center;justify-content:center;min-width:30px;height:30px;padding:0 6px;background:transparent;border:1px solid transparent;border-radius:8px;color:var(--muted);cursor:pointer}
+.toolBtn{display:flex;align-items:center;justify-content:center;min-width:36px;height:36px;padding:0 6px;background:transparent;border:1px solid transparent;border-radius:8px;color:var(--muted);cursor:pointer}
 .toolBtn:hover{background:var(--raised);color:var(--text)}
 .toolBtn.wide{font-size:12px;padding:0 10px}
 .toolBtn:disabled{opacity:.35;cursor:default}
@@ -195,7 +169,7 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
 .topLeft #notifBtn{flex:none}
 #notifBtn[hidden]{display:none}
 #notifBtn.notifDim{opacity:.55}
-#dlPill{background:var(--raised);border:1px solid var(--accent);border-radius:99px;padding:3px 12px;font-size:12px;font-variant-numeric:tabular-nums;color:var(--accent);white-space:nowrap}
+#dlPill{background:var(--raised);border:1px solid var(--accent);border-radius:99px;padding:3px 12px;font-size:12px;font-variant-numeric:tabular-nums;color:var(--accent-text);white-space:nowrap}
 #dlPill[hidden]{display:none}
 #dlPill:not([hidden]){animation:dropIn .15s var(--ease-out)}
 @keyframes dropIn{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:translateY(0)}}
@@ -238,7 +212,7 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
 .dlIconBtn:hover{background:var(--raised)}
 .dlIconBtn.danger:hover{background:var(--danger-bg);color:var(--danger-text)}
 .dlNameLink{cursor:pointer}
-.dlNameLink:hover{color:var(--accent);text-decoration:underline;text-underline-offset:2px}
+.dlNameLink:hover{color:var(--accent-text);text-decoration:underline;text-underline-offset:2px}
 .dlRow.stale{opacity:.55}
 .dlStatusFail{color:var(--danger-text)}
 .dlStatusMuted{color:var(--muted)}
@@ -254,12 +228,12 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
    is mirrored in Rust (drawer_width, shared with the
    downloads drawer since v0.14.0) — keep the two in step.
    The header stays fixed; only the list scrolls. */
-.drawer{position:fixed;top:44px;right:0;bottom:0;width:min(380px,calc(100vw - 108px));background:var(--panel);color:var(--text);border-left:1px solid var(--border-strong);z-index:30;display:flex;flex-direction:column;box-shadow:var(--shadow)}
+.drawer{position:fixed;top:44px;right:0;bottom:0;width:min(360px,calc(100vw - 108px));background:var(--panel);color:var(--text);border-left:1px solid var(--border-strong);z-index:30;display:flex;flex-direction:column;box-shadow:var(--shadow)}
 .drawer[hidden]{display:none}
 .drawer:not([hidden]){animation:drawerIn .18s var(--ease-out)}
 .drawer.noDrawerAnim:not([hidden]){animation:none}
-#inboxPinBtn.on{background:var(--accent-dim);color:var(--accent)}
-@keyframes drawerIn{from{opacity:0;transform:translateX(14px)}to{opacity:1;transform:translateX(0)}}
+#inboxPinBtn.on{background:var(--accent-dim);color:var(--accent-text)}
+@keyframes drawerIn{from{opacity:0;transform:translateX(6px)}to{opacity:1;transform:translateX(0)}}
 .drawerHead{position:relative;display:flex;align-items:center;gap:6px;padding:12px 10px 12px 16px;border-bottom:1px solid var(--border);flex:none}
 .drawerHead h2{margin:0;font-size:16px;font-weight:600;flex:1;min-width:0}
 .inboxSearch{display:flex;align-items:center;gap:6px;padding:10px 12px;border-bottom:1px solid var(--border);flex:none}
@@ -289,7 +263,7 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
 .inboxEmptyTitle{font-size:14px;font-weight:600;color:var(--text-2)}
 .inboxEmptySub{font-size:12.5px;color:var(--muted);line-height:1.55}
 .updateBody{white-space:pre-wrap;font-size:13px;line-height:1.5;color:var(--text-2);overflow-y:auto;overscroll-behavior:contain;max-height:300px}
-#welcome{margin-left:76px;margin-top:44px;min-height:calc(100vh - 44px);display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:48px 24px}
+#welcome{margin-left:var(--rail);margin-top:44px;height:calc(100vh - 44px);overflow-y:auto;display:flex;flex-direction:column;align-items:center;justify-content:safe center;text-align:center;padding:32px 24px}
 #welcome h1{font-size:36px;margin:0 0 10px}
 .tagline{color:var(--muted);font-size:16px;line-height:1.55;margin:0;max-width:520px}
 .featureCards{display:flex;gap:12px;flex-wrap:wrap;justify-content:center;margin:30px 0 6px;max-width:780px}
@@ -319,12 +293,12 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
 #ramNote.error{color:var(--danger-text);font-weight:600}
 .pickerEmpty{grid-column:1/-1;color:var(--muted);font-size:13px;padding:18px 4px;line-height:1.5}
 
-.picker{position:fixed;left:calc(76px + (100vw - 76px)/2);top:calc(44px + (100vh - 44px)/2);transform:translate(-50%,-50%);width:min(620px,calc(100vw - 108px));max-height:min(640px,calc(100vh - 96px));background:var(--panel);color:var(--text);border:1px solid var(--border-strong);border-radius:16px;padding:20px;z-index:30;display:flex;flex-direction:column;box-shadow:var(--shadow)}
+.picker{position:fixed;left:calc(var(--rail) + (100vw - var(--rail))/2);top:calc(44px + (100vh - 44px)/2);transform:translate(-50%,-50%);width:min(620px,calc(100vw - 108px));max-height:min(640px,calc(100vh - 96px));background:var(--panel);color:var(--text);border:1px solid var(--border-strong);border-radius:16px;padding:20px;z-index:30;display:flex;flex-direction:column;box-shadow:var(--shadow)}
 .picker:not([hidden]){animation:panelIn .18s var(--ease-out)}
 #quickPanel:not([hidden]){animation:none}
 @keyframes panelIn{from{opacity:0;transform:translate(-50%,-50%) translateY(6px) scale(.95)}to{opacity:1;transform:translate(-50%,-50%) translateY(0) scale(1)}}
 #ctxPanel{width:min(340px,calc(100vw - 108px))}
-#scrim{position:fixed;left:76px;top:44px;right:0;bottom:0;background:rgba(0,0,0,.5);z-index:25}
+#scrim{position:fixed;left:var(--rail);top:44px;right:0;bottom:0;background:rgba(0,0,0,.5);z-index:25}
 #scrim[hidden]{display:none}
 #scrim:not([hidden]){animation:fadeIn .14s var(--ease-out)}
 @keyframes fadeIn{from{opacity:0}}
@@ -338,7 +312,7 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
 .popItem{display:flex;align-items:center;gap:9px;background:transparent;border:0;color:var(--text);font:inherit;font-size:13px;text-align:left;padding:8px 10px;border-radius:8px;cursor:pointer}
 .popItem:hover{background:var(--raised)}
 .popDot{width:8px;height:8px;border-radius:50%;border:1.5px solid var(--muted);flex:none;box-sizing:border-box}
-.popItem.on .popDot{background:var(--accent);border-color:var(--accent)}
+.popItem.on .popDot{background:var(--accent);border-color:var(--accent-text)}
 .pickerHead{display:flex;gap:12px;align-items:center;justify-content:space-between}
 .pickerHead h2{margin:0;font-size:18px;font-weight:600}
 #pickerSearch,#quickSearch{flex:0 1 280px;padding:9px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg);color:var(--text)}
@@ -378,7 +352,7 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
 .parkedIconImg{width:100%;height:100%;display:block;object-fit:cover}
 .parkedName{max-width:100%;font-size:13px;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .parkedActivate{font-size:12px;line-height:1.25;padding:3px 12px;border:1px solid var(--border-dash);border-radius:999px;color:var(--text-2);transition:background-color .12s ease,border-color .12s ease,color .12s ease}
-.parkedCard:hover .parkedActivate,.parkedMain:focus-visible .parkedActivate{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
+.parkedCard:hover .parkedActivate,.parkedMain:focus-visible .parkedActivate{background:var(--accent);border-color:var(--accent-text);color:var(--on-accent)}
 .parkedMore{position:absolute;top:0;right:0;width:44px;height:44px;padding:0;background:transparent;border:0;border-radius:0 12px 0 8px;color:var(--muted);font:inherit;font-size:18px;line-height:1;cursor:pointer;transition:background-color .12s ease,color .12s ease}
 .parkedMore:hover{background:var(--hover);color:var(--text)}
 .parkedEmpty{color:var(--muted);font-size:13px;line-height:1.55;padding:18px 12px 8px}
@@ -396,7 +370,7 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
 .glyphGrid{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
 .glyphBtn{width:38px;height:38px;border-radius:10px;border:1px solid var(--border-strong);background:var(--raised);color:var(--muted);cursor:pointer;display:flex;align-items:center;justify-content:center;padding:0}
 .glyphBtn:hover{background:var(--hover);color:var(--text)}
-.glyphBtn.sel{border-color:var(--accent);color:var(--accent);background:var(--accent-dim)}
+.glyphBtn.sel{border-color:var(--accent-text);color:var(--accent-text);background:var(--accent-dim)}
 .pickerFoot{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}
 .pickerFoot button{padding:8px 14px;border-radius:8px;border:0;font-weight:600;cursor:pointer}
 
@@ -406,7 +380,7 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
    controls reuse the settings selects/buttons and add only
    the row layout, the schedule block and the day chips. */
 #muteBtn{position:relative}
-#muteBtn.on{color:var(--accent);background:var(--accent-dim)}
+#muteBtn.on{color:var(--accent-text);background:var(--accent-dim)}
 .muteRow{flex-wrap:wrap;margin:6px 0}
 .muteRow select,.muteRow input[type="time"]{background:var(--raised);color:var(--text);border:1px solid var(--border-strong);border-radius:8px;padding:4px 6px;font-size:12px;font:inherit;font-size:12px}
 .muteRow .btnGhost{border:1px solid var(--border-strong);border-radius:8px;padding:5px 12px;font-size:12px;font-weight:600;cursor:pointer}
@@ -428,9 +402,11 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
 #cIconPreview{cursor:pointer}
 .iconMsg{font-size:12px;color:var(--danger-text);min-height:14px;margin:8px 0 0}
 
-.svcSep{flex:none;width:40px;height:2px;background:var(--border-dash);margin:7px auto;border-radius:1px}
+.svcSep{flex:none;width:40px;height:16px;background:linear-gradient(to bottom,transparent 7px,var(--border-dash) 7px,var(--border-dash) 9px,transparent 9px);margin:0 auto;border-radius:8px}
+.svcSep[data-group]:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+.inboxRow.clickable:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
 .svcSep[data-group]{cursor:context-menu}
-.svcSep[data-group]:hover{background:var(--accent)}
+.svcSep[data-group]:hover{background:linear-gradient(to bottom,transparent 7px,var(--accent) 7px,var(--accent) 9px,transparent 9px)}
 #quickPanel{width:min(480px,calc(100vw - 108px))}
 #quickList{max-height:min(46vh,380px);overflow-y:auto;overscroll-behavior:contain;margin-top:14px;display:flex;flex-direction:column;gap:4px;padding-right:4px}
 .qRow{display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:10px;cursor:pointer}
@@ -442,7 +418,7 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
 .qName{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .qGroup{font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .qAlive{width:8px;height:8px;border-radius:50%;background:var(--accent);flex:none}
-.qName b{color:var(--accent);font-weight:700}
+.qName b{color:var(--accent-text);font-weight:700}
 .qGroup b{color:var(--text-2);font-weight:600}
 .qKey{font-size:11px;color:var(--faint);flex:none;white-space:nowrap}
 .quickFoot{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:12px;padding-top:10px;border-top:1px solid var(--border);font-size:11px;color:var(--faint)}
@@ -489,7 +465,7 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
 .popMenu.closing{animation:popOut .11s var(--ease-out) forwards}
 @keyframes popOut{from{opacity:1;transform:scale(1)}to{opacity:0;transform:scale(.96)}}
 .drawer.closing{animation:drawerOut .11s var(--ease-out) forwards}
-@keyframes drawerOut{from{opacity:1;transform:translateX(0)}to{opacity:0;transform:translateX(10px)}}
+@keyframes drawerOut{from{opacity:1;transform:translateX(0)}to{opacity:0;transform:translateX(6px)}}
 #toast.closing{opacity:0;transform:translate(-50%,-50%) translateY(-4px);transition-duration:.1s}
 @media (prefers-reduced-motion: reduce){*,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}}
 
@@ -502,10 +478,10 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
 .iconModes{display:flex;gap:6px;flex-wrap:wrap}
 .iconModes button{padding:7px 12px;border-radius:99px;border:1px solid var(--border-strong);background:var(--raised);color:var(--muted);font-size:12px;font-weight:600;cursor:pointer}
 .iconModes button:hover{background:var(--hover);color:var(--text)}
-.iconModes button.sel{border-color:var(--accent);color:var(--accent);background:var(--accent-dim)}
+.iconModes button.sel{border-color:var(--accent-text);color:var(--accent-text);background:var(--accent-dim)}
 #editIconText{margin-top:10px;width:150px;padding:9px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg);color:var(--text);text-align:center}
 .hueRow{display:flex;align-items:center;gap:10px;margin-top:12px;font-size:13px;color:var(--muted)}
-.hueRow input[type="range"]{flex:1;accent-color:var(--accent)}
+.hueRow input[type="range"]{flex:1;accent-color:var(--accent-text)}
 .hueRow .hueVal{min-width:34px;text-align:right;color:var(--text);font-weight:600;font-variant-numeric:tabular-nums}
 .hueRow button{padding:6px 10px;border-radius:8px;border:0;font-weight:600;cursor:pointer;font-size:12px}
 .editToggles{display:flex;flex-direction:column;gap:10px;margin-top:16px;border-top:1px solid var(--border);padding-top:14px}
@@ -532,7 +508,7 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
 .permSeg{display:flex;gap:6px;flex:none}
 .permSeg button{padding:7px 12px;border-radius:99px;border:1px solid var(--border-strong);background:var(--raised);color:var(--muted);font-size:12px;font-weight:600;cursor:pointer}
 .permSeg button:hover{background:var(--hover);color:var(--text)}
-.permSeg button.sel{border-color:var(--accent);color:var(--accent);background:var(--accent-dim)}
+.permSeg button.sel{border-color:var(--accent-text);color:var(--accent-text);background:var(--accent-dim)}
 .permNote{font-size:12px;margin:10px 0 0}
 
 /* New-group prompt (v0.8.8): one text input, same field styling as
@@ -559,7 +535,7 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
 .mgGroupActs .mgAct[disabled]{opacity:.3}
 @media (pointer:coarse){.mgGroupActs .mgAct{opacity:1}}
 .mgDropSlot{border:1.5px dashed var(--border-strong);border-radius:12px;min-height:56px;display:flex;align-items:center;justify-content:center;color:var(--faint);font-size:12px;padding:10px 12px;text-align:center}
-.mgDropSlot.dropTarget{border-color:var(--accent);color:var(--accent);background:var(--accent-dim)}
+.mgDropSlot.dropTarget{border-color:var(--accent-text);color:var(--accent-text);background:var(--accent-dim)}
 .mgAddGroup{width:100%;padding:9px;border-radius:10px;border:1px dashed var(--border-dash);background:transparent;color:var(--muted);font:inherit;font-size:13px;font-weight:600;cursor:pointer}
 .mgAddGroup:hover{background:var(--raised);color:var(--text)}
 .popItem:disabled{opacity:.45;cursor:default}
@@ -573,7 +549,7 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
    empty right pane region (left edge set from JS to match the
    layout's main-pane width). No bounds animation anywhere: the
    panes are native webviews and move instantly. */
-#splitBtn.on{background:var(--accent-dim);color:var(--accent)}
+#splitBtn.on{background:var(--accent-dim);color:var(--accent-text)}
 #splitBtn[hidden]{display:none}
 #splitDivider{position:fixed;top:44px;bottom:0;width:6px;cursor:ew-resize;z-index:8;touch-action:none}
 #splitDivider::after{content:"";position:absolute;left:2px;top:0;bottom:0;width:2px;border-radius:1px;background:var(--border-strong)}
@@ -628,7 +604,7 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
 .settingsNav{display:flex;flex-direction:column;gap:4px;width:184px;flex:none;padding:12px 10px 12px 0;border-right:1px solid var(--border);overflow-y:auto;overscroll-behavior:contain}
 .setNavItem{display:flex;align-items:center;gap:10px;padding:9px 10px;border-radius:10px;border:0;background:transparent;color:var(--muted);font:inherit;font-size:13px;font-weight:600;cursor:pointer;text-align:left;white-space:nowrap}
 .setNavItem:hover{background:var(--hover);color:var(--text)}
-.setNavItem.sel{background:var(--accent-dim);color:var(--accent)}
+.setNavItem.sel{background:var(--accent-dim);color:var(--accent-text)}
 .setNavItem svg{flex:none}
 .settingsContent{flex:1;min-width:0;min-height:0;display:flex}
 .setSection{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column;padding:20px 8px 0 20px}
@@ -672,7 +648,7 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
 .statusPill{display:inline-block;align-self:flex-start;font-size:12px;font-weight:600;padding:3px 10px;border-radius:99px;background:var(--raised);border:1px solid var(--border-strong);color:var(--muted)}
 /* S9 (v0.17.2): the pill's active variant — the state is visible
    at a glance instead of only in the text. */
-.statusPill.on{background:var(--accent-dim);color:var(--accent)}
+.statusPill.on{background:var(--accent-dim);color:var(--accent-text)}
 .pinFormBox{background:var(--raised);border:1px solid var(--border-strong);border-radius:10px;padding:12px}
 /* S8 (v0.17.2): PIN inputs get the app's input style (like
    .mgForm input) instead of the browser default. The dead
@@ -688,7 +664,7 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
 .setSection .mgSetItem input[type="checkbox"],.editToggles .mgSetItem input[type="checkbox"]{position:absolute;width:1px;height:1px;opacity:0;margin:0}
 .setSection .switchVisual,.editToggles .switchVisual{position:relative;width:40px;height:22px;flex:none;border-radius:99px;border:1px solid var(--border-strong);background:var(--raised);transition:background 160ms var(--ease-out),border-color 160ms var(--ease-out)}
 .setSection .switchVisual::after,.editToggles .switchVisual::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:var(--muted);transition:transform 160ms var(--ease-out),background 160ms var(--ease-out)}
-.setSection .mgSetItem input[type="checkbox"]:checked ~ .switchVisual,.editToggles .mgSetItem input[type="checkbox"]:checked ~ .switchVisual{background:var(--accent);border-color:var(--accent)}
+.setSection .mgSetItem input[type="checkbox"]:checked ~ .switchVisual,.editToggles .mgSetItem input[type="checkbox"]:checked ~ .switchVisual{background:var(--accent);border-color:var(--accent-text)}
 .setSection .mgSetItem input[type="checkbox"]:checked ~ .switchVisual::after,.editToggles .mgSetItem input[type="checkbox"]:checked ~ .switchVisual::after{transform:translateX(18px);background:var(--on-accent)}
 .setSection .mgSetItem input[type="checkbox"]:focus-visible ~ .switchVisual,.editToggles .mgSetItem input[type="checkbox"]:focus-visible ~ .switchVisual{outline:2px solid var(--accent);outline-offset:2px}
 .setSection .mgSetItem input[type="checkbox"]:disabled ~ .switchVisual,.editToggles .mgSetItem input[type="checkbox"]:disabled ~ .switchVisual{opacity:.45;cursor:not-allowed}
@@ -701,7 +677,7 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
 .dataRow{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:2px 0 10px;border-bottom:1px solid var(--border);font-size:13px;margin-bottom:16px}
 .dataRow span{color:var(--muted)}
 .settingsFoot{margin-top:12px;padding-top:10px;border-top:1px solid var(--border);font-size:12px;color:var(--muted);display:flex;align-items:center;gap:8px;flex:none}
-.settingsFoot svg{color:var(--accent);flex:none}
+.settingsFoot svg{color:var(--accent-text);flex:none}
 @media (max-width:640px){
   .settingsBody{flex-direction:column}
   .settingsNav{flex-direction:row;width:auto;border-right:0;border-bottom:1px solid var(--border);padding:8px 0;overflow-x:auto;overflow-y:hidden}
@@ -731,3 +707,471 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
 @media (prefers-reduced-motion: reduce){
   #lockPin.shake{animation:none}
 }
+
+.settingsFoot .savedNow{color:var(--accent-text);font-weight:600}
+.inboxEmpty .btnGhost{margin-top:10px}
+
+/* v0.20.0 tiga tingkat tema, sidebar dua mode, pencarian
+   Pengaturan, jendela kecil. Token bentuk sama semua tema:
+   radius, margin melayang, lebar rail, tinggi topbar tidak
+   berubah antar tema, warna permukaan saja yang beda. */
+:root{
+  --rail-w:76px; --topbar-h:44px; --float-gap:10px;
+  --radius-s:8px; --radius-m:12px; --radius-l:16px; --radius-xl:18px;
+  --control-h:36px; --text-s:12px; --text-m:13px; --text-l:14px;
+  --opacity-off:.45; --opacity-sleep:.55; --opacity-dim:.72;
+  --accent-text:var(--accent); --focus-ring:var(--accent);
+}
+:root[data-theme="obsidian-light"]{color-scheme:light;
+  --bg:#f4f2ec; --chrome:#ebe8df; --panel:#fbfaf6; --raised:#efede6;
+  --hover:#e3e0d5; --pressed:#d8d4c7;
+  --border:#d8d4c8; --border-strong:#b9b4a5; --border-dash:#8f8a7a;
+  --text:#1d1f24; --text-2:#33363d; --muted:#4d5158; --faint:#5d6169;
+  --accent-dim:rgba(245,197,24,.28); --accent-text:#6e5200; --focus-ring:#6e5200;
+  --danger-bg:rgba(214,58,64,.12); --danger-bg-hover:rgba(214,58,64,.2);
+  --danger-text:#a61e26; --shadow:0 12px 40px rgba(40,36,20,.22);
+}
+:root[data-theme="graphite"]{
+  --bg:#0d0e11; --chrome:#17191e; --panel:#1b1d23; --raised:#23262e;
+  --hover:#2b2f38; --pressed:#121317;
+  --border:#2e323b; --border-strong:#414653; --border-dash:#555b68;
+  --text:#f2f3f5; --text-2:#d4d7de; --muted:#a8adb8; --faint:#8d939f;
+  --shadow:0 14px 44px rgba(0,0,0,.55);
+}
+:root[data-theme="glass"]{
+  --bg:#101116; --chrome:rgba(23,25,33,.76); --panel:rgba(25,27,35,.9);
+  --raised:rgba(40,43,54,.86); --hover:rgba(54,58,70,.9); --pressed:rgba(20,22,29,.88);
+  --border:rgba(255,255,255,.28); --border-strong:rgba(255,255,255,.4);
+  --border-dash:rgba(255,255,255,.48);
+  --text:#f5f6f8; --text-2:#dde0e7; --muted:#c0c5cf; --faint:#aeb5c1;
+  --shadow:0 16px 48px rgba(0,0,0,.55);
+}
+:root[data-theme="glass"] body{
+  background:
+    radial-gradient(720px 420px at 18% 0%,rgba(245,197,24,.16),transparent 62%),
+    radial-gradient(820px 520px at 92% 12%,rgba(90,120,180,.22),transparent 64%),
+    linear-gradient(150deg,#171923,#0e0f13 58%,#14161c);
+}
+/* Blur hanya panel kecil, bukan sidebar/topbar. */
+:root[data-theme="glass"] .drawer,
+:root[data-theme="glass"] .picker,
+:root[data-theme="glass"] .popMenu,
+:root[data-theme="glass"] #toast{
+  backdrop-filter:blur(18px) saturate(1.35);
+  -webkit-backdrop-filter:blur(18px) saturate(1.35);
+}
+/* Graphite dan Glass melayang: chrome kartu berjarak tepi.
+   Margin menyusut di jendela kecil, geometri rail tetap. */
+:root[data-theme="graphite"] #sidebar,
+:root[data-theme="glass"] #sidebar{
+  top:var(--float-gap);bottom:var(--float-gap);left:var(--float-gap);
+  width:calc(var(--rail-w) - var(--float-gap));
+  border:1px solid var(--border);border-radius:var(--radius-xl);
+  box-shadow:var(--shadow);
+}
+:root[data-theme="graphite"] #topbar,
+:root[data-theme="glass"] #topbar{
+  top:var(--float-gap);left:calc(var(--rail-w) + var(--float-gap));
+  right:var(--float-gap);height:calc(var(--topbar-h) - var(--float-gap));
+  border:1px solid var(--border);border-radius:var(--radius-l);
+  box-shadow:var(--shadow);
+}
+@media (max-width:900px),(max-height:640px){
+  :root{--float-gap:5px}
+}
+/* Fokus terlihat terang dan gelap, aktif tidak hanya warna. */
+:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
+/* Layanan aktif tanpa frame: garis kuning di samping ikon
+   (#activePill) penandanya, bukan kotak mengelilingi ikon. */
+.svc.active{box-shadow:none}
+:root[data-theme="obsidian-light"] #activePill{background:#6e5200}
+:root[data-theme="obsidian-light"] .svc .pin,
+:root[data-theme="obsidian-light"] .svc .aliveDot{background:#6e5200}
+/* Tidur di tema terang: grayscale plus latar beda dan
+   label aksesibel menyebut tidur. */
+:root[data-theme="obsidian-light"] .svc.sleeping{background:#e7e3d8}
+:root[data-theme="obsidian-light"] ::-webkit-scrollbar-thumb{background:#a8a294;border-color:var(--bg)}
+/* Badge lebar tetap 99+ */
+.svc .badge{min-width:24px}
+/* Pencarian Pengaturan */
+.srOnly{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.settingsSearch{display:flex;align-items:center;gap:8px;flex:1;min-width:0;margin:0 12px}
+#settingsSearch{
+  flex:1;min-width:0;height:var(--control-h);padding:8px 10px;
+  border-radius:var(--radius-s);border:1px solid var(--border-strong);
+  background:var(--bg);color:var(--text);font:inherit;font-size:var(--text-m);
+}
+.settingsSearchCount{font-size:var(--text-s);color:var(--muted);white-space:nowrap}
+.settingsSearchResults{
+  display:flex;flex-direction:column;gap:6px;margin-top:12px;
+  max-height:220px;overflow-y:auto;overscroll-behavior:contain;
+}
+.settingsSearchResults[hidden]{display:none}
+.settingsSearchHit{
+  display:flex;justify-content:space-between;gap:12px;align-items:center;
+  padding:10px 12px;border:1px solid var(--border-strong);
+  border-radius:var(--radius-m);background:var(--raised);color:var(--text);
+  cursor:pointer;text-align:left;font:inherit;
+}
+.settingsSearchHit:hover,.settingsSearchHit:focus-visible{background:var(--hover)}
+.settingsSearchHit span{font-size:var(--text-s);color:var(--muted)}
+.settingsSearchEmpty{
+  display:flex;justify-content:space-between;gap:12px;align-items:center;
+  padding:10px 12px;border:1px dashed var(--border-dash);
+  border-radius:var(--radius-m);color:var(--text-2);font-size:var(--text-m);
+}
+.searchHit{
+  outline:2px solid var(--focus-ring);outline-offset:3px;
+  background:var(--accent-dim);border-radius:var(--radius-m);
+}
+.glassMigrateNote{
+  display:flex;justify-content:space-between;gap:12px;align-items:center;
+  margin-top:10px;padding:10px 12px;border:1px solid var(--border-strong);
+  border-radius:var(--radius-m);color:var(--text-2);font-size:var(--text-m);
+}
+.glassMigrateNote[hidden]{display:none}
+/* Jendela kecil dan skala 150 persen */
+#settingsPanel{width:min(720px,calc(100vw - var(--rail-w) - 24px));max-width:calc(100vw - 16px)}
+.picker{width:min(620px,calc(100vw - var(--rail-w) - 24px))}
+.drawer{width:min(360px,calc(100vw - var(--rail-w) - 32px))}
+body.drawerOccupied #linkBar{right:min(360px,calc(100vw - var(--rail-w) - 32px))}
+body.drawerOccupied #welcome{margin-right:min(360px,calc(100vw - var(--rail-w) - 32px))}
+#welcome{overflow-y:auto;justify-content:safe center}
+@media (max-width:900px){
+  .topTools{gap:8px}
+  .zoomCtl{display:none}
+  #activeName{font-size:13px}
+  .settingsSearch{margin:0 6px}
+  .settingsSearchCount{display:none}
+}
+@media (max-height:640px){
+  #welcome{padding:18px 16px;justify-content:flex-start}
+  #welcome h1{font-size:28px}
+  .featureCards{margin-top:16px}
+}
+@media (forced-colors:active){
+  .searchHit{outline:2px solid Highlight}
+  #activePill{background:Highlight}
+}
+
+/* v0.20.1: ikon tanpa frame di Graphite/Glass, gradasi Glass
+   tepat di belakang chrome, scrollbar melayang, versi
+   minimalist, sidebar ikon saja. */
+/* Gradasi Glass di permukaan chrome sendiri, bukan latar
+   yang tertutup isi web. Garis putih dan sorotan atas inset
+   membedakannya dari Graphite matte. */
+:root[data-theme="glass"] #sidebar,
+:root[data-theme="glass"] #topbar{
+  background-image:linear-gradient(145deg,rgba(245,197,24,.18),rgba(90,120,180,.22) 55%,rgba(255,255,255,.05));
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.18),var(--shadow);
+}
+:root[data-theme="graphite"] #sidebar,
+:root[data-theme="graphite"] #topbar{
+  background-image:none;
+  box-shadow:var(--shadow);
+}
+/* Tanpa frame: diam transparan, frame muncul hover dan
+   selalu muncul fokus keyboard. Target klik tidak mengecil.
+   Tombol tambah pengecualian, garis putus penandanya dan
+   tanda plus diperbesar. */
+:root[data-theme="graphite"] .svc,
+:root[data-theme="glass"] .svc,
+:root[data-theme="graphite"] #parkedBtn,
+:root[data-theme="glass"] #parkedBtn,
+:root[data-theme="graphite"] #lockBtn,
+:root[data-theme="glass"] #lockBtn,
+:root[data-theme="graphite"] #settingsBtn,
+:root[data-theme="glass"] #settingsBtn{
+  background:transparent;border-color:transparent;
+}
+:root[data-theme="graphite"] .svc:hover,
+:root[data-theme="glass"] .svc:hover,
+:root[data-theme="graphite"] #parkedBtn:hover,
+:root[data-theme="glass"] #parkedBtn:hover,
+:root[data-theme="graphite"] #lockBtn:hover,
+:root[data-theme="glass"] #lockBtn:hover,
+:root[data-theme="graphite"] #settingsBtn:hover,
+:root[data-theme="glass"] #settingsBtn:hover,
+:root[data-theme="graphite"] .svc:focus-visible,
+:root[data-theme="glass"] .svc:focus-visible,
+:root[data-theme="graphite"] #parkedBtn:focus-visible,
+:root[data-theme="glass"] #parkedBtn:focus-visible,
+:root[data-theme="graphite"] #lockBtn:focus-visible,
+:root[data-theme="glass"] #lockBtn:focus-visible,
+:root[data-theme="graphite"] #settingsBtn:focus-visible,
+:root[data-theme="glass"] #settingsBtn:focus-visible{
+  background:var(--hover);border-color:var(--border-strong);
+}
+:root[data-theme="graphite"] .svc.active,
+:root[data-theme="glass"] .svc.active{background:transparent;border-color:transparent}
+:root[data-theme="graphite"] .svc.active:hover,
+:root[data-theme="glass"] .svc.active:hover,
+:root[data-theme="graphite"] .svc.active:focus-visible,
+:root[data-theme="glass"] .svc.active:focus-visible{
+  background:var(--hover);border-color:var(--border-strong);
+}
+:root[data-theme="graphite"] #addBtn,
+:root[data-theme="glass"] #addBtn{font-size:28px;line-height:1}
+:root[data-theme="graphite"] #addBtn:hover,
+:root[data-theme="glass"] #addBtn:hover,
+:root[data-theme="graphite"] #addBtn:focus-visible,
+:root[data-theme="glass"] #addBtn:focus-visible{
+  background:var(--hover);color:var(--text);border-color:var(--border-strong);
+}
+/* Logo gelap tidak tenggelam: ikon gambar dapat alas
+   kontras tipis dan sudut membulat di dua tema melayang. */
+:root[data-theme="graphite"] .svcImg,
+:root[data-theme="glass"] .svcImg{
+  border-radius:12px;
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,.16);
+}
+/* Scrollbar melayang: bawaan disembunyikan, thumb kustom
+   tipis di kanan rel, muncul hover, scroll, fokus di
+   sidebar. Lebar target seret 12px, batang terlihat 4px. */
+#services{scrollbar-width:none;align-items:center;width:100%}
+#services::-webkit-scrollbar{display:none;width:0;height:0}
+#svcScrollThumb{
+  position:absolute;right:1px;top:0;width:12px;min-height:36px;
+  border-radius:6px;cursor:grab;touch-action:none;z-index:3;
+  background:linear-gradient(to right,transparent 4px,var(--border-strong) 4px,var(--border-strong) 8px,transparent 8px);
+  opacity:0;transition:opacity .15s ease;
+}
+#svcScrollThumb[hidden]{display:none}
+#servicesWrap:hover #svcScrollThumb,
+#sidebar:focus-within #svcScrollThumb,
+#svcScrollThumb.show{opacity:1}
+#svcScrollThumb:active{cursor:grabbing}
+/* Versi minimalist: teks redup bisa diklik, tanpa pil. */
+.versionBtn{
+  position:relative;display:inline-flex;align-items:center;gap:6px;
+  min-height:32px;padding:4px 6px;background:transparent;border:0;
+  color:var(--muted);font:inherit;font-size:12px;white-space:nowrap;cursor:pointer;
+}
+.versionBtn:hover{color:var(--text);text-decoration:underline;text-underline-offset:3px}
+.versionBtn:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px;border-radius:6px}
+.versionBtn .updateDot{
+  position:static;width:8px;height:8px;border-radius:50%;
+  background:var(--accent);flex:none;
+}
+@media (max-width:1000px){.versionBtn{display:none}}
+@media (prefers-reduced-transparency: reduce){
+  :root[data-theme="glass"] #sidebar,
+  :root[data-theme="glass"] #topbar{background-image:none}
+  :root[data-theme="glass"]{--chrome:#171923;--panel:#1a1c24;--raised:#262a36;--hover:#313644}
+}
+
+/* Tooltip nama layanan (v0.20.1): tampil hover dan fokus
+   keyboard tanpa jeda, supaya akun mirip bisa dibedakan
+   sebelum klik. Elemen tetap di body, tidak terpotong
+   gulir sidebar. */
+#svcTip{
+  position:fixed;z-index:60;max-width:280px;padding:6px 10px;
+  border-radius:8px;border:1px solid var(--border-strong);
+  background:var(--panel);color:var(--text);font-size:12px;
+  line-height:1.4;pointer-events:none;box-shadow:var(--shadow);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+#svcTip[hidden]{display:none}
+
+/* v0.21.0: chrome Graphite/Glass tanpa frame, jarak rapat,
+   Glass liquid diam, sidebar kanan melayang. Obsidian tidak
+   diubah. Target klik tidak mengecil, yang rapat jarak visual. */
+#sidebar{gap:4px}
+#services{gap:4px}
+#topbar{gap:8px;padding:0 10px}
+.topLeft{gap:4px}
+.topTools{gap:8px}
+.zoomCtl{gap:2px}
+#zoomLabel{min-width:44px}
+/* Satu aturan chrome tanpa frame Graphite dan Glass. */
+:root[data-theme="graphite"] .zoomCtl button,
+:root[data-theme="glass"] .zoomCtl button,
+:root[data-theme="graphite"] #addBtn,
+:root[data-theme="glass"] #addBtn,
+:root[data-theme="graphite"] .toolBtn,
+:root[data-theme="glass"] .toolBtn{
+  background:transparent;border-color:transparent;
+}
+:root[data-theme="graphite"] .zoomCtl,
+:root[data-theme="glass"] .zoomCtl{
+  border-radius:99px;padding:2px;
+}
+:root[data-theme="graphite"] .zoomCtl:hover,
+:root[data-theme="glass"] .zoomCtl:hover{background:var(--hover)}
+:root[data-theme="graphite"] .zoomCtl button,
+:root[data-theme="glass"] .zoomCtl button{border-radius:99px;min-width:32px}
+:root[data-theme="graphite"] #zoomLabel,
+:root[data-theme="glass"] #zoomLabel{min-width:44px}
+:root[data-theme="graphite"] .zoomCtl button:hover,
+:root[data-theme="glass"] .zoomCtl button:hover,
+:root[data-theme="graphite"] .toolBtn:hover,
+:root[data-theme="glass"] .toolBtn:hover{background:var(--hover);color:var(--text)}
+:root[data-theme="graphite"] #addBtn,
+:root[data-theme="glass"] #addBtn{
+  width:48px;height:48px;border-radius:50%;font-size:28px;line-height:1;color:var(--text-2);
+}
+:root[data-theme="graphite"] #addBtn:hover,
+:root[data-theme="glass"] #addBtn:hover,
+:root[data-theme="graphite"] #addBtn:focus-visible,
+:root[data-theme="glass"] #addBtn:focus-visible{
+  background:var(--hover);color:var(--text);border-color:transparent;
+}
+/* Pil unduhan: teks kuning tanpa pil di tema melayang. */
+:root[data-theme="graphite"] #dlPill,
+:root[data-theme="glass"] #dlPill{background:transparent;border-color:transparent;padding:3px 4px}
+/* Glass liquid diam: sorotan tepi atas, bayangan dalam bawah,
+   garis gradasi, kilau diagonal lembut, radius lebih besar,
+   bayangan luar biru gelap. Tanpa blur sidebar/topbar, tanpa
+   animasi. Area teks di atas permukaan peneduh panel. */
+:root[data-theme="glass"]{
+  --chrome:rgba(23,25,33,.68);
+  --shadow:0 18px 52px rgba(8,12,28,.6);
+}
+:root[data-theme="glass"] #sidebar{
+  border-radius:22px;border:1px solid rgba(255,255,255,.22);
+  background-image:
+    linear-gradient(155deg,rgba(255,255,255,.14),rgba(255,255,255,.02) 42%,rgba(90,120,180,.16) 78%,rgba(245,197,24,.10)),
+    linear-gradient(180deg,rgba(245,197,24,.14),rgba(90,120,180,.20) 55%,rgba(20,22,30,.10));
+  box-shadow:
+    inset 0 1px 0 rgba(255,255,255,.35),
+    inset 0 -14px 26px rgba(0,0,0,.28),
+    inset 1px 0 0 rgba(255,255,255,.14),
+    var(--shadow);
+}
+:root[data-theme="glass"] #topbar{
+  border-radius:18px;border:1px solid rgba(255,255,255,.22);
+  background-image:
+    linear-gradient(100deg,rgba(255,255,255,.13),rgba(255,255,255,.02) 45%,rgba(90,120,180,.15)),
+    linear-gradient(90deg,rgba(245,197,24,.12),rgba(90,120,180,.18) 60%,rgba(255,255,255,.04));
+  box-shadow:
+    inset 0 1px 0 rgba(255,255,255,.35),
+    inset 0 -10px 20px rgba(0,0,0,.24),
+    var(--shadow);
+}
+:root[data-theme="glass"] .drawer{
+  background-image:linear-gradient(160deg,rgba(255,255,255,.10),rgba(255,255,255,.01) 40%,rgba(90,120,180,.10));
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.32),inset 0 -16px 30px rgba(0,0,0,.26),var(--shadow);
+}
+/* Sidebar kanan melayang: panel geser dari kanan bawaan
+   tertutup, margin tepi, sudut membulat, bayangan. Strip
+   kanan tetap diambil dari layanan supaya panel HTML tidak
+   tertutup webview native. */
+.drawer{
+  top:calc(var(--topbar-h) + var(--float-gap));
+  right:var(--float-gap);bottom:var(--float-gap);
+  width:min(360px,calc(100vw - var(--rail-w) - 32px));
+  border:1px solid var(--border-strong);border-radius:var(--radius-xl);
+  overflow:hidden;
+}
+:root[data-theme="obsidian"] .drawer,
+:root[data-theme="obsidian-light"] .drawer{top:44px;right:0;bottom:0;border-radius:0;border-right:0;border-bottom:0}
+@media (prefers-reduced-transparency: reduce){
+  :root[data-theme="glass"] #sidebar,
+  :root[data-theme="glass"] #topbar,
+  :root[data-theme="glass"] .drawer{background-image:none;box-shadow:var(--shadow)}
+  :root[data-theme="glass"]{--chrome:#171923;--panel:#1a1c24;--raised:#262a36;--hover:#313644}
+}
+@media (prefers-reduced-motion: reduce){
+  .drawer:not([hidden]),.drawer.closing{animation:none}
+}
+
+/* v0.21.1: panel kanan Glass liquid lebih terasa dan garis
+   frame panel utuh semua sisi. Koreksi Agung 25 Des 2026:
+   bukan header kepotong, garis frame panel terlihat tidak
+   lengkap. Garis gradasi digambar lapisan border-box supaya
+   atas dan sudut tidak putus. Sorotan di tepi panel, kartu
+   notifikasi dan unduhan lebih pekat tenang, teks tidak
+   dilintasi sorotan. */
+.drawerHead{min-height:48px;padding:14px 16px 12px;box-sizing:border-box}
+.drawerHead .toolBtn{min-width:38px;height:38px;flex:none}
+.drawerHead .toolBtn:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+:root[data-theme="glass"] body{
+  background:
+    radial-gradient(760px 460px at 100% 8%,rgba(90,120,180,.34),transparent 64%),
+    radial-gradient(620px 420px at 96% 88%,rgba(245,197,24,.18),transparent 62%),
+    radial-gradient(720px 420px at 18% 0%,rgba(245,197,24,.16),transparent 62%),
+    radial-gradient(820px 520px at 92% 12%,rgba(90,120,180,.22),transparent 64%),
+    linear-gradient(150deg,#171923,#0e0f13 58%,#14161c);
+}
+:root[data-theme="glass"] .drawer{
+  border:1px solid transparent;border-radius:22px;
+  background-color:rgba(25,27,35,.80);
+  background-image:
+    linear-gradient(160deg,rgba(255,255,255,.12),rgba(255,255,255,.02) 38%,rgba(90,120,180,.14) 78%,rgba(245,197,24,.07)),
+    linear-gradient(180deg,rgba(255,255,255,.55),rgba(255,255,255,.28) 35%,rgba(255,255,255,.16));
+  background-origin:border-box;
+  background-clip:padding-box,border-box;
+  box-shadow:
+    inset 0 1px 0 rgba(255,255,255,.42),
+    inset 1px 0 0 rgba(255,255,255,.20),
+    inset 0 -18px 32px rgba(0,0,0,.30),
+    inset -1px 0 0 rgba(255,255,255,.10),
+    var(--shadow);
+}
+:root[data-theme="glass"] .inboxRow,
+:root[data-theme="glass"] .dlRow{
+  background:rgba(34,37,47,.92);
+  border:1px solid rgba(255,255,255,.20);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.14);
+}
+@media (prefers-reduced-transparency: reduce){
+  :root[data-theme="glass"] .drawer{
+    background-color:#1a1c24;background-image:none;
+    border:1px solid rgba(255,255,255,.32);
+    box-shadow:var(--shadow);
+  }
+  :root[data-theme="glass"] .inboxRow,
+  :root[data-theme="glass"] .dlRow{background:#262a36;box-shadow:none}
+}
+
+/* v0.21.1 tambahan material-glass tim: bevel berlapis,
+   hairline dalam terpisah garis luar, specular rim utuh.
+   Tanpa refraksi, dispersi, SVG, blur besar, animasi kilau.
+   Panel besar pola Frosted lebih pekat, chrome ramping
+   lebih jernih, token panel dan chrome tetap terpisah. */
+:root[data-theme="glass"] .drawer{
+  box-shadow:
+    inset 0 1px 0 rgba(255,255,255,.48),
+    inset 1px 0 0 rgba(255,255,255,.24),
+    inset 0 2px 6px rgba(255,255,255,.10),
+    inset 2px 0 6px rgba(255,255,255,.06),
+    inset 0 0 0 1px rgba(255,255,255,.14),
+    inset 0 -18px 32px rgba(0,0,0,.30),
+    inset -14px 0 26px rgba(0,0,0,.20),
+    inset -1px 0 0 rgba(0,0,0,.22),
+    inset 0 -1px 0 rgba(0,0,0,.26),
+    var(--shadow);
+  backdrop-filter:blur(18px) saturate(1.3);
+  -webkit-backdrop-filter:blur(18px) saturate(1.3);
+}
+@media (prefers-reduced-transparency: reduce){
+  :root[data-theme="glass"] .drawer{
+    backdrop-filter:none;-webkit-backdrop-filter:none;
+    box-shadow:var(--shadow);
+  }
+}
+
+/* v0.21.2: rounded frame panel Graphite dan Glass terpotong.
+   Strip kanan Rust 360, panel lama 360 plus right float-gap
+   10 total 370, sisi kiri 10 tertutup webview native.
+   Panel kini 340, jarak kiri kanan float-gap simetris di
+   dalam strip 360. Jendela kecil float-gap menyusut dan
+   panel menyesuaikan. Obsidian tetap nempel radius 0. */
+:root[data-theme="graphite"] .drawer,
+:root[data-theme="glass"] .drawer{
+  width:calc(min(360px,calc(100vw - var(--rail-w) - 32px)) - var(--float-gap) * 2);
+  /* Bayangan luar digeser kanan dan sebaran dikecilkan,
+     tepi kiri hanya float-gap dari webview layanan,
+     bayangan besar terpotong strip terlihat garis keras. */
+  --shadow:6px 10px 16px rgba(0,0,0,.5);
+}
+
+/* v0.22.0 custom theme */
+.customThemeBox{margin-top:12px;border-top:1px solid var(--border);padding-top:12px}
+.customThemeBtns{flex-wrap:wrap}
+.themePreviewBox{margin-top:12px;padding:12px;border:1px solid var(--border-strong);border-radius:var(--radius-m);background:var(--raised)}
+.themePreviewBox .mgSetItem{margin-top:10px}
+.themePreviewWarn{margin:10px 0;padding-left:18px;color:var(--danger-text);font-size:var(--text-s);line-height:1.5}
+.themePreviewWarn:empty{display:none}
+body[data-custom-theme="1"] .drawer,body[data-custom-theme="1"] .picker,body[data-custom-theme="1"] .popMenu,body[data-custom-theme="1"] #toast{backdrop-filter:blur(var(--custom-blur,0px)) saturate(1.3);-webkit-backdrop-filter:blur(var(--custom-blur,0px)) saturate(1.3)}
+@media (forced-colors:active){body[data-custom-theme="1"] .drawer,body[data-custom-theme="1"] .picker,body[data-custom-theme="1"] .popMenu,body[data-custom-theme="1"] #toast{backdrop-filter:none;-webkit-backdrop-filter:none}}

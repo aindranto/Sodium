@@ -5,7 +5,7 @@
 Suka ide Ferdium, tapi capek sama RAM-nya? Sodium adalah pembangunan ulang ide itu dari nol: WhatsApp, Telegram, email, marketplace, sampai AI Studio tinggal dalam satu aplikasi Windows yang kecil — installernya cuma sekitar 2 MB — dan pemakaian RAM-nya dijaga tetap rendah dengan satu aturan sederhana: **kamu yang menentukan berapa layanan boleh hidup bersamaan.**
 
 ### [⬇ Unduh versi terbaru](https://github.com/aindranto/Sodium/releases/latest)
-Versi terbaru: **0.19.9** — lihat [catatan rilis](https://github.com/aindranto/Sodium/releases/latest).
+Versi terbaru: **0.22.0** — lihat [catatan rilis](https://github.com/aindranto/Sodium/releases/latest).
 Website resmi: https://aindranto.github.io/sodium-website/
 
 Logo baru sejak 0.19.9: spiral obat nyamuk dengan titik kuning di ujung luar. Satu garis untuk semua layanan, satu titik kuning untuk yang sedang hidup. Gulungannya adalah layanan lain yang ditidurkan di dalam untuk menghemat RAM, titik kuningnya satu layanan yang hidup sekaligus satu elektron terluar sodium.
@@ -56,7 +56,10 @@ Uji lapangan 12 Desember 2026 pada Sodium 0.18.1 di PC Intel Core i5-8300H, RAM 
 
 ### Rapi, dan bisa diatur sesukamu
 - **Panel Pengaturan terpadu** (gir di bawah sidebar, atau **Ctrl+,**): layanan, kelompok, tampilan, adblock, sampai ekspor/impor — semua dalam satu panel. Grup Pengaturan bisa dilipat (bawaan tertutup, statusnya diingat), pengaturannya memakai saklar, dan daftar layanannya bisa disaring menurut nama, alamat, atau kelompok.
-- **Dua tema**: Obsidian Na bawaan, atau Glass dengan chrome blur — pilih di Pengaturan > Tampilan.
+- **Tiga tingkat tema**: Basic Obsidian Gelap dan Obsidian Terang, Medium Graphite, High Glass dengan permukaan berlapis — pilih di Pengaturan > Tampilan. Sidebar cukup ikon dengan tooltip, penanda layanan aktif garis kuning di samping ikon.
+- **Tema custom**: impor satu tema aktif dari file `.sodium-theme.json` di Pengaturan > Tampilan, dengan pratinjau sebelum dipakai dan peringatan kontras. Galeri tema siap unduh ada di [website Sodium](https://aindranto.github.io/sodium-website/tema/), tema baru di galeri tidak perlu menunggu rilis aplikasi.
+- **Panel kanan melayang**: notifikasi dan unduhan tampil sebagai panel geser dari kanan, bawaan tertutup, bisa di-pin tetap terbuka.
+- **Pencarian Pengaturan**: ketik kata seperti tidur, RAM, PIN, atau tema, lalu lompat langsung ke pengaturan yang dicari. Pintasan ganti cepat juga bisa diganti dari Alt+Space bila bentrok dengan aplikasi lain.
 - **Kunci aplikasi** dengan PIN dan Windows Hello — tombol gembok di sidebar, dan pilihan kapan kunci aktif (saat aplikasi dibuka lagi atau setelah tidak aktif).
 - Ikon layanan memakai logo brand asli atau glyph bersih **tanpa emoji**, dan bisa kamu atur sendiri: unggah gambar, pilih warna tile, sampai geser **slider hue** untuk mewarnai ulang ikon.
 - **Zoom per layanan** 50%–200%, tersimpan permanen.
