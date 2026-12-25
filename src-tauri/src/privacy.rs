@@ -1,0 +1,953 @@
+//! DNS aman dan adblock full (Dev 0.24.0).
+//!
+//! DNS: pilihan Sistem atau Cloudflare diterjemahkan menjadi
+//! argumen environment WebView2 saat aplikasi mulai. Flag
+//! Chromium ini belum terbukti dihormati WebView2, jadi modul
+//! ini hanya menyiapkan jalur uji yang jujur: mode fallback,
+//! restart wajib, dan tombol uji resolver di UI. Tidak ada
+//! klaim resolver berubah sebelum uji lapangan Windows.
+//!
+//! Adblock: satu engine Brave adblock-rust bersama untuk semua
+//! layanan. Snapshot EasyList, EasyPrivacy, dan ABPindo dibundel
+//! untuk offline. Update dari UI divalidasi ukuran, judul,
+//! versi, dan SHA-256 di Rust, dibangun menjadi engine baru,
+//! ditulis atomik, lalu ditukar. Gagal di titik mana pun
+//! meninggalkan engine dan daftar lama tetap jalan.
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+pub const ADBLOCK_ENGINE_VERSION: &str = "0.14.0";
+pub const ADBLOCK_RESOURCES_SHA256: &str =
+    "3c4f944e8a312f8fac8966532700658161e08245c6aa2eaa55f346cb94c595ce";
+pub const ADBLOCK_RESOURCES_COMMIT: &str = "c69c8156e8eaa3bdf66545127e3c1915fe7dd7a9";
+
+const BUNDLED_EASYLIST: &str = include_str!("../../adblock/lists/easylist.txt");
+const BUNDLED_EASYPRIVACY: &str = include_str!("../../adblock/lists/easyprivacy.txt");
+const BUNDLED_ABPINDO: &str = include_str!("../../adblock/lists/abpindo.txt");
+const BUNDLED_RESOURCES: &str = include_str!("../../adblock/brave-resources.json");
+pub const COSMETIC_SCRIPT: &str = include_str!("../../bridge/adblock-cosmetic.js");
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DnsMode {
+    #[default]
+    System,
+    Cloudflare,
+}
+
+impl DnsMode {
+    pub fn normalize(value: Option<&str>) -> Self {
+        match value {
+            Some("cloudflare") => Self::Cloudflare,
+            _ => Self::System,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Cloudflare => "cloudflare",
+        }
+    }
+
+    /// Argumen tambahan WebView2. Sistem mengembalikan None
+    /// supaya default wry tetap persis seperti sebelum fitur
+    /// ini. Cloudflare membawa kembali default wry yang hilang
+    /// begitu argumen custom dipasang, termasuk autoplay.
+    ///
+    /// Fallback/true berarti mode automatic Chromium: DoH
+    /// Cloudflare dicoba dulu, DNS sistem menjadi cadangan bila
+    /// endpoint tidak terjangkau. Ini menjaga login Wi-Fi
+    /// publik dan nama internal kantor tetap punya jalan,
+    /// dengan konsekuensi label UI tidak boleh menjanjikan
+    /// semua query selalu terenkripsi.
+    pub fn browser_args(self) -> Option<&'static str> {
+        match self {
+            Self::System => None,
+            Self::Cloudflare => Some(
+                "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
+                 --autoplay-policy=no-user-gesture-required \
+                 --enable-features=DnsOverHttps:Fallback/true/Templates/https%3A%2F%2Fcloudflare-dns.com%2Fdns-query",
+            ),
+        }
+    }
+}
+
+fn config_data_value(dir: &Path, key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join("config.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    value
+        .get("data")?
+        .get(key)?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// DNS dibaca sebelum webview pertama dibuat. Config lama,
+/// hilang, rusak, atau nilai asing jatuh ke Sistem.
+pub fn saved_dns_mode(dir: &Path) -> DnsMode {
+    DnsMode::normalize(config_data_value(dir, "sodium.dnsMode").as_deref())
+}
+
+/// Saklar global dibaca sebelum engine dibangun. Absen berarti
+/// nyala, sesuai keputusan bawaan adblock nyala. Hanya "0"
+/// eksplisit yang mematikan.
+pub fn saved_adblock_enabled(dir: &Path) -> bool {
+    config_data_value(dir, "sodium.adblock").as_deref() != Some("0")
+}
+
+pub fn saved_adblock_paused_until(dir: &Path) -> u64 {
+    config_data_value(dir, "sodium.adblockPausedUntil")
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FilterListMeta {
+    pub id: String,
+    pub title: String,
+    pub version: String,
+    pub bytes: usize,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdblockMeta {
+    pub source: String,
+    pub updated_at_ms: u64,
+    pub last_check_ms: u64,
+    pub lists: Vec<FilterListMeta>,
+    pub resources_sha256: String,
+    pub engine_version: String,
+    pub engine_bytes: usize,
+    pub build_ms: u64,
+    pub error: String,
+}
+
+impl Default for AdblockMeta {
+    fn default() -> Self {
+        Self {
+            source: "bundled".to_string(),
+            updated_at_ms: 0,
+            last_check_ms: 0,
+            lists: bundled_list_meta(),
+            resources_sha256: ADBLOCK_RESOURCES_SHA256.to_string(),
+            engine_version: ADBLOCK_ENGINE_VERSION.to_string(),
+            engine_bytes: 0,
+            build_ms: 0,
+            error: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdblockStatus {
+    pub enabled: bool,
+    pub paused_until_ms: u64,
+    pub ready: bool,
+    pub blocked: u64,
+    pub redirected: u64,
+    pub rewritten: u64,
+    pub documents: u64,
+    pub meta: AdblockMeta,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadedList {
+    pub id: String,
+    pub text: String,
+    pub sha256: String,
+}
+
+struct ListSpec {
+    id: &'static str,
+    title: &'static str,
+    file: &'static str,
+    bundled: &'static str,
+    min_bytes: usize,
+    max_bytes: usize,
+}
+
+const LIST_SPECS: [ListSpec; 3] = [
+    ListSpec {
+        id: "easylist",
+        title: "EasyList",
+        file: "easylist.txt",
+        bundled: BUNDLED_EASYLIST,
+        min_bytes: 500_000,
+        max_bytes: 6_000_000,
+    },
+    ListSpec {
+        id: "easyprivacy",
+        title: "EasyPrivacy",
+        file: "easyprivacy.txt",
+        bundled: BUNDLED_EASYPRIVACY,
+        min_bytes: 300_000,
+        max_bytes: 5_000_000,
+    },
+    ListSpec {
+        id: "abpindo",
+        title: "ABPindo",
+        file: "abpindo.txt",
+        bundled: BUNDLED_ABPINDO,
+        min_bytes: 50_000,
+        max_bytes: 2_000_000,
+    },
+];
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn list_version(text: &str) -> String {
+    for line in text.lines().take(40) {
+        let line = line.trim();
+        if let Some(version) = line.strip_prefix("! Version:") {
+            return version.trim().chars().take(40).collect();
+        }
+    }
+    String::new()
+}
+
+fn validate_list(spec: &ListSpec, text: &str, expected_sha256: Option<&str>) -> Result<FilterListMeta, String> {
+    let bytes = text.len();
+    if bytes < spec.min_bytes || bytes > spec.max_bytes {
+        return Err(format!("{} size out of range", spec.title));
+    }
+    if text.contains('\0') || !text.starts_with("[Adblock") {
+        return Err(format!("{} header invalid", spec.title));
+    }
+    let head: String = text.chars().take(4096).collect();
+    if !head.contains(&format!("! Title: {}", spec.title)) {
+        return Err(format!("{} title mismatch", spec.title));
+    }
+    let version = list_version(text);
+    if version.is_empty() || !version.chars().all(|c| c.is_ascii_digit()) {
+        return Err(format!("{} version invalid", spec.title));
+    }
+    let lines = text.lines().count();
+    if lines < 1_000 {
+        return Err(format!("{} line count invalid", spec.title));
+    }
+    let sha256 = sha256_hex(text.as_bytes());
+    if let Some(expected) = expected_sha256 {
+        if !expected.eq_ignore_ascii_case(&sha256) {
+            return Err(format!("{} checksum mismatch", spec.title));
+        }
+    }
+    Ok(FilterListMeta {
+        id: spec.id.to_string(),
+        title: spec.title.to_string(),
+        version,
+        bytes,
+        sha256,
+    })
+}
+
+fn bundled_list_meta() -> Vec<FilterListMeta> {
+    LIST_SPECS
+        .iter()
+        .map(|spec| {
+            validate_list(spec, spec.bundled, None).unwrap_or(FilterListMeta {
+                id: spec.id.to_string(),
+                title: spec.title.to_string(),
+                version: list_version(spec.bundled),
+                bytes: spec.bundled.len(),
+                sha256: sha256_hex(spec.bundled.as_bytes()),
+            })
+        })
+        .collect()
+}
+
+fn load_resources() -> Result<Vec<adblock::resources::Resource>, String> {
+    if sha256_hex(BUNDLED_RESOURCES.as_bytes()) != ADBLOCK_RESOURCES_SHA256 {
+        return Err("bundled adblock resources checksum mismatch".to_string());
+    }
+    serde_json::from_str(BUNDLED_RESOURCES)
+        .map_err(|error| format!("bundled adblock resources invalid: {error}"))
+}
+
+fn build_engine(texts: &[String]) -> Result<(adblock::Engine, u64), String> {
+    if texts.len() != LIST_SPECS.len() {
+        return Err("filter list count mismatch".to_string());
+    }
+    let started = Instant::now();
+    let mut filter_set = adblock::lists::FilterSet::new(false);
+    for (index, text) in texts.iter().enumerate() {
+        // EasyList and EasyPrivacy may use trusted scriptlets.
+        // ABPindo stays at permission 0, matching the trust
+        // split Brave applies to its default lists.
+        let permissions = if index < 2 {
+            adblock::resources::PermissionMask::from_bits(1)
+        } else {
+            adblock::resources::PermissionMask::default()
+        };
+        filter_set.add_filter_list(
+            text.clone(),
+            adblock::lists::ParseOptions {
+                permissions,
+                ..Default::default()
+            },
+        );
+    }
+    let mut engine = adblock::Engine::new_with_filter_set(filter_set);
+    engine.use_resources(load_resources()?);
+    Ok((engine, started.elapsed().as_millis() as u64))
+}
+
+fn engine_from_cache(bytes: &[u8]) -> Result<(adblock::Engine, u64), String> {
+    let started = Instant::now();
+    let mut engine = adblock::Engine::default();
+    engine
+        .deserialize(bytes)
+        .map_err(|error| format!("compiled adblock cache invalid: {error:?}"))?;
+    engine.use_resources(load_resources()?);
+    Ok((engine, started.elapsed().as_millis() as u64))
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let tmp = path.with_extension(format!(
+        "{}.tmp",
+        path.extension().and_then(|value| value.to_str()).unwrap_or("tmp")
+    ));
+    std::fs::write(&tmp, bytes).map_err(|error| error.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|error| error.to_string())
+}
+
+fn backup_file(path: &Path) {
+    if path.exists() {
+        let backup = path.with_extension(format!(
+            "{}.bak",
+            path.extension().and_then(|value| value.to_str()).unwrap_or("bak")
+        ));
+        let _ = std::fs::copy(path, backup);
+    }
+}
+
+fn restore_backup(path: &Path) -> bool {
+    let backup = path.with_extension(format!(
+        "{}.bak",
+        path.extension().and_then(|value| value.to_str()).unwrap_or("bak")
+    ));
+    if backup.exists() {
+        std::fs::copy(backup, path).is_ok()
+    } else {
+        false
+    }
+}
+
+#[derive(Default)]
+pub struct AdblockState {
+    enabled: AtomicBool,
+    paused_until_ms: AtomicU64,
+    /// Layanan yang dikecualikan. Nilai true berarti adblock
+    /// mati untuk layanan itu. Absen berarti ikut global.
+    exempt: Mutex<HashMap<String, bool>>,
+    engine: RwLock<Option<Arc<adblock::Engine>>>,
+    build_lock: Mutex<()>,
+    meta: RwLock<AdblockMeta>,
+    data_dir: Mutex<Option<PathBuf>>,
+    blocked: AtomicU64,
+    redirected: AtomicU64,
+    rewritten: AtomicU64,
+    documents: AtomicU64,
+}
+
+impl AdblockState {
+    pub fn new(enabled: bool, paused_until_ms: u64) -> Self {
+        Self {
+            enabled: AtomicBool::new(enabled),
+            paused_until_ms: AtomicU64::new(paused_until_ms),
+            ..Default::default()
+        }
+    }
+
+    pub fn set_data_dir(&self, dir: PathBuf) {
+        *self.data_dir.lock().unwrap() = Some(dir.join("adblock"));
+    }
+
+    fn cache_dir(&self) -> Option<PathBuf> {
+        self.data_dir.lock().unwrap().clone()
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::SeqCst);
+        if enabled {
+            let _ = self.ensure_engine();
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::SeqCst)
+    }
+
+    pub fn set_paused_until(&self, until_ms: u64) {
+        self.paused_until_ms.store(until_ms, Ordering::SeqCst);
+    }
+
+    pub fn paused_until(&self) -> u64 {
+        self.paused_until_ms.load(Ordering::SeqCst)
+    }
+
+    pub fn set_service_exempt(&self, id: String, exempt: bool) {
+        let mut map = self.exempt.lock().unwrap();
+        if exempt {
+            map.insert(id, true);
+        } else {
+            map.remove(&id);
+        }
+    }
+
+    pub fn service_enabled(&self, id: Option<&str>) -> bool {
+        if !self.enabled() || self.paused_until() > now_ms() {
+            return false;
+        }
+        match id {
+            Some(id) => !self.exempt.lock().unwrap().get(id).copied().unwrap_or(false),
+            None => true,
+        }
+    }
+
+    pub fn status(&self) -> AdblockStatus {
+        AdblockStatus {
+            enabled: self.enabled(),
+            paused_until_ms: self.paused_until(),
+            ready: self.engine.read().unwrap().is_some(),
+            blocked: self.blocked.load(Ordering::Relaxed),
+            redirected: self.redirected.load(Ordering::Relaxed),
+            rewritten: self.rewritten.load(Ordering::Relaxed),
+            documents: self.documents.load(Ordering::Relaxed),
+            meta: self.meta.read().unwrap().clone(),
+        }
+    }
+
+    fn set_meta_error(&self, error: String) {
+        self.meta.write().unwrap().error = error;
+    }
+
+    fn install_engine(&self, engine: adblock::Engine, mut meta: AdblockMeta, build_ms: u64) {
+        meta.engine_bytes = engine.serialize().len();
+        meta.build_ms = build_ms;
+        meta.error.clear();
+        *self.engine.write().unwrap() = Some(Arc::new(engine));
+        *self.meta.write().unwrap() = meta;
+    }
+
+    fn read_cached_lists(&self, suffix: &str) -> Option<(Vec<String>, Vec<FilterListMeta>, AdblockMeta)> {
+        let dir = self.cache_dir()?;
+        let meta_name = if suffix.is_empty() {
+            "metadata.json".to_string()
+        } else {
+            format!("metadata.json{suffix}")
+        };
+        let meta_text = std::fs::read_to_string(dir.join(meta_name)).ok()?;
+        let meta: AdblockMeta = serde_json::from_str(&meta_text).ok()?;
+        if meta.engine_version != ADBLOCK_ENGINE_VERSION
+            || meta.resources_sha256 != ADBLOCK_RESOURCES_SHA256
+            || meta.lists.len() != LIST_SPECS.len()
+        {
+            return None;
+        }
+        let mut texts = Vec::new();
+        let mut metas = Vec::new();
+        for (spec, saved) in LIST_SPECS.iter().zip(meta.lists.iter()) {
+            if saved.id != spec.id {
+                return None;
+            }
+            let path = dir.join(format!("{}{}", spec.file, suffix));
+            let text = std::fs::read_to_string(path).ok()?;
+            let checked = validate_list(spec, &text, Some(&saved.sha256)).ok()?;
+            texts.push(text);
+            metas.push(checked);
+        }
+        Some((texts, metas, meta))
+    }
+
+    fn load_from_cache(&self, suffix: &str) -> Result<bool, String> {
+        let Some((texts, metas, mut meta)) = self.read_cached_lists(suffix) else {
+            return Ok(false);
+        };
+        let dir = self.cache_dir().ok_or("adblock cache dir missing")?;
+        let cache_name = if suffix.is_empty() {
+            "engine.bin".to_string()
+        } else {
+            format!("engine.bin{suffix}")
+        };
+        let cache_path = dir.join(cache_name);
+        let (engine, build_ms) = match std::fs::read(&cache_path) {
+            Ok(bytes) if !bytes.is_empty() && bytes.len() <= 32 * 1024 * 1024 => {
+                match engine_from_cache(&bytes) {
+                    Ok(pair) => pair,
+                    Err(_) => build_engine(&texts)?,
+                }
+            }
+            _ => build_engine(&texts)?,
+        };
+        meta.lists = metas;
+        meta.source = if suffix.is_empty() { "cache" } else { "rollback" }.to_string();
+        let serialized = engine.serialize();
+        let _ = atomic_write(&cache_path, &serialized);
+        self.install_engine(engine, meta, build_ms);
+        Ok(true)
+    }
+
+    /// Bangun engine sekali. Cache daftar baik terakhir dicoba
+    /// dulu, lalu cadangan rollback, terakhir snapshot bundel.
+    /// Kegagalan cache tidak pernah mengosongkan engine yang
+    /// sudah jalan.
+    pub fn ensure_engine(&self) -> Result<Arc<adblock::Engine>, String> {
+        if let Some(engine) = self.engine.read().unwrap().clone() {
+            return Ok(engine);
+        }
+        let _guard = self.build_lock.lock().unwrap();
+        if let Some(engine) = self.engine.read().unwrap().clone() {
+            return Ok(engine);
+        }
+        match self.load_from_cache("") {
+            Ok(true) => {}
+            Ok(false) => {
+                if !matches!(self.load_from_cache(".bak"), Ok(true)) {
+                    let texts: Vec<String> = LIST_SPECS
+                        .iter()
+                        .map(|spec| spec.bundled.to_string())
+                        .collect();
+                    let (engine, build_ms) = build_engine(&texts)?;
+                    let mut meta = AdblockMeta::default();
+                    meta.source = "bundled".to_string();
+                    if let Some(dir) = self.cache_dir() {
+                        let _ = atomic_write(&dir.join("engine.bin"), &engine.serialize());
+                    }
+                    self.install_engine(engine, meta, build_ms);
+                }
+            }
+            Err(error) => {
+                self.set_meta_error(error);
+                if !matches!(self.load_from_cache(".bak"), Ok(true)) {
+                    let texts: Vec<String> = LIST_SPECS
+                        .iter()
+                        .map(|spec| spec.bundled.to_string())
+                        .collect();
+                    let (engine, build_ms) = build_engine(&texts)?;
+                    self.install_engine(engine, AdblockMeta::default(), build_ms);
+                }
+            }
+        }
+        self.engine
+            .read()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| "adblock engine unavailable".to_string())
+    }
+
+    /// Terima tiga daftar hasil unduhan UI. Semua validasi dan
+    /// pembangunan engine selesai sebelum file lama disentuh.
+    /// Sesudah itu file lama dicadangkan, daftar baru ditulis
+    /// atomik per file, metadata terakhir, engine ditukar.
+    pub fn update_lists(&self, downloaded: Vec<DownloadedList>) -> Result<AdblockStatus, String> {
+        let _guard = self.build_lock.lock().unwrap();
+        if downloaded.len() != LIST_SPECS.len() {
+            return Err("filter list count mismatch".to_string());
+        }
+        let mut by_id: HashMap<String, DownloadedList> = HashMap::new();
+        for list in downloaded {
+            by_id.insert(list.id.clone(), list);
+        }
+        let mut texts = Vec::new();
+        let mut metas = Vec::new();
+        for spec in LIST_SPECS.iter() {
+            let list = by_id
+                .remove(spec.id)
+                .ok_or_else(|| format!("{} missing", spec.title))?;
+            metas.push(validate_list(spec, &list.text, Some(&list.sha256))?);
+            texts.push(list.text);
+        }
+        let (engine, build_ms) = build_engine(&texts)?;
+        let serialized = engine.serialize();
+        let dir = self.cache_dir().ok_or("adblock cache dir missing")?;
+        std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+
+        let mut paths: Vec<PathBuf> = LIST_SPECS.iter().map(|spec| dir.join(spec.file)).collect();
+        paths.push(dir.join("engine.bin"));
+        paths.push(dir.join("metadata.json"));
+        for path in &paths {
+            backup_file(path);
+        }
+
+        let write_result = (|| -> Result<(), String> {
+            for (spec, text) in LIST_SPECS.iter().zip(texts.iter()) {
+                atomic_write(&dir.join(spec.file), text.as_bytes())?;
+            }
+            atomic_write(&dir.join("engine.bin"), &serialized)?;
+            let meta = AdblockMeta {
+                source: "update".to_string(),
+                updated_at_ms: now_ms(),
+                last_check_ms: now_ms(),
+                lists: metas.clone(),
+                resources_sha256: ADBLOCK_RESOURCES_SHA256.to_string(),
+                engine_version: ADBLOCK_ENGINE_VERSION.to_string(),
+                engine_bytes: serialized.len(),
+                build_ms,
+                error: String::new(),
+            };
+            let meta_text = serde_json::to_string_pretty(&meta).map_err(|error| error.to_string())?;
+            atomic_write(&dir.join("metadata.json"), meta_text.as_bytes())?;
+            Ok(())
+        })();
+        if let Err(error) = write_result {
+            for path in &paths {
+                restore_backup(path);
+            }
+            self.set_meta_error(error.clone());
+            return Err(error);
+        }
+
+        let meta = AdblockMeta {
+            source: "update".to_string(),
+            updated_at_ms: now_ms(),
+            last_check_ms: now_ms(),
+            lists: metas,
+            resources_sha256: ADBLOCK_RESOURCES_SHA256.to_string(),
+            engine_version: ADBLOCK_ENGINE_VERSION.to_string(),
+            engine_bytes: serialized.len(),
+            build_ms,
+            error: String::new(),
+        };
+        self.install_engine(engine, meta, build_ms);
+        Ok(self.status())
+    }
+
+    pub fn mark_checked(&self, error: Option<String>) {
+        let mut meta = self.meta.write().unwrap();
+        meta.last_check_ms = now_ms();
+        if let Some(error) = error {
+            meta.error = error;
+        }
+    }
+
+    /// Rollback manual ke daftar baik sebelumnya. Engine lama
+    /// tetap jalan bila cadangan tidak ada atau rusak.
+    pub fn rollback(&self) -> Result<AdblockStatus, String> {
+        let _guard = self.build_lock.lock().unwrap();
+        let Some((texts, metas, mut meta)) = self.read_cached_lists(".bak") else {
+            return Err("no previous filter lists".to_string());
+        };
+        let (engine, build_ms) = build_engine(&texts)?;
+        let dir = self.cache_dir().ok_or("adblock cache dir missing")?;
+        for spec in LIST_SPECS.iter() {
+            restore_backup(&dir.join(spec.file));
+        }
+        restore_backup(&dir.join("engine.bin"));
+        restore_backup(&dir.join("metadata.json"));
+        meta.lists = metas;
+        meta.source = "rollback".to_string();
+        meta.updated_at_ms = now_ms();
+        self.install_engine(engine, meta, build_ms);
+        Ok(self.status())
+    }
+
+    pub fn note_blocked(&self) {
+        self.blocked.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn note_redirected(&self) {
+        self.redirected.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn note_rewritten(&self) {
+        self.rewritten.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn note_document(&self) {
+        self.documents.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NetworkDecision {
+    Allow,
+    Block,
+    Redirect { mime: String, body: Vec<u8> },
+    Rewrite(String),
+}
+
+pub fn request_type_name(context: i32) -> &'static str {
+    // COREWEBVIEW2_WEB_RESOURCE_CONTEXT values from the locked
+    // webview2-com-sys 0.39.1 bindings.
+    match context {
+        1 => "document",
+        2 => "stylesheet",
+        3 => "image",
+        4 => "media",
+        5 => "font",
+        6 => "script",
+        7 => "xmlhttprequest",
+        8 | 10 => "xmlhttprequest",
+        9 => "other",
+        11 => "websocket",
+        12 => "other",
+        13 => "other",
+        14 => "ping",
+        15 => "csp_report",
+        _ => "other",
+    }
+}
+
+fn decode_redirect(data_url: &str) -> Option<(String, Vec<u8>)> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let rest = data_url.strip_prefix("data:")?;
+    let (mime, encoded) = rest.split_once(";base64,")?;
+    if mime.is_empty() || mime.len() > 128 {
+        return None;
+    }
+    let body = STANDARD.decode(encoded).ok()?;
+    if body.len() > 1024 * 1024 {
+        return None;
+    }
+    Some((mime.to_string(), body))
+}
+
+pub fn check_network(
+    engine: &adblock::Engine,
+    url: &str,
+    source_url: &str,
+    context: i32,
+    method: &str,
+) -> NetworkDecision {
+    if !(url.starts_with("https://") || url.starts_with("http://") || url.starts_with("ws://") || url.starts_with("wss://")) {
+        return NetworkDecision::Allow;
+    }
+    let source = if source_url.is_empty() { url } else { source_url };
+    let Ok(request) = adblock::request::Request::new(
+        url,
+        source,
+        request_type_name(context),
+        if method.is_empty() { "get" } else { method },
+    ) else {
+        return NetworkDecision::Allow;
+    };
+    let result = engine.check_network_request(&request);
+    if result.should_block() {
+        if let Some(redirect) = result.redirect.as_deref() {
+            if let Some((mime, body)) = decode_redirect(redirect) {
+                return NetworkDecision::Redirect { mime, body };
+            }
+        }
+        return NetworkDecision::Block;
+    }
+    if let Some(redirect) = result.redirect.as_deref() {
+        // redirect-rule tanpa aturan blokir pendamping tidak
+        // boleh mengganti respons sendirian.
+        let _ = redirect;
+    }
+    if let Some(rewritten) = result.rewritten_url {
+        if rewritten != url {
+            return NetworkDecision::Rewrite(rewritten);
+        }
+    }
+    NetworkDecision::Allow
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CosmeticPayload {
+    pub hide_selectors: Vec<String>,
+    pub procedural_actions: Vec<String>,
+    pub injected_script: String,
+    pub generichide: bool,
+    pub exceptions: HashSet<String>,
+    pub csp: Option<String>,
+}
+
+pub fn cosmetic_payload(engine: &adblock::Engine, url: &str) -> CosmeticPayload {
+    let resources = engine.url_cosmetic_resources(url);
+    let csp = adblock::request::Request::new(url, url, "document", "get")
+        .ok()
+        .and_then(|request| engine.get_csp_directives(&request));
+    let mut hide_selectors: Vec<String> = resources.hide_selectors.into_iter().collect();
+    hide_selectors.sort();
+    hide_selectors.truncate(2000);
+    let mut procedural_actions: Vec<String> = resources.procedural_actions.into_iter().collect();
+    procedural_actions.sort();
+    procedural_actions.truncate(500);
+    CosmeticPayload {
+        hide_selectors,
+        procedural_actions,
+        injected_script: resources.injected_script,
+        generichide: resources.generichide,
+        exceptions: resources.exceptions,
+        csp,
+    }
+}
+
+pub fn generic_selectors(
+    engine: &adblock::Engine,
+    url: &str,
+    classes: &[String],
+    ids: &[String],
+) -> (Vec<String>, bool) {
+    let resources = engine.url_cosmetic_resources(url);
+    if resources.generichide {
+        return (Vec::new(), true);
+    }
+    let mut selectors = engine.hidden_class_id_selectors(classes, ids, &resources.exceptions);
+    selectors.sort();
+    selectors.dedup();
+    selectors.truncate(1000);
+    (selectors, false)
+}
+
+/// Skrip document-start untuk satu host. Payload hanya jalan
+/// bila hostname dokumen sama persis dengan host yang dihitung
+/// Rust, jadi registrasi lama tidak bocor ke situs lain.
+pub fn document_script(url: &str, payload: &CosmeticPayload) -> Option<String> {
+    let parsed = tauri::Url::parse(url).ok()?;
+    let host = parsed.host_str()?.to_string();
+    let host_json = serde_json::to_string(&host).ok()?;
+    let payload_json = serde_json::to_string(&serde_json::json!({
+        "hideSelectors": payload.hide_selectors,
+        "proceduralActions": payload.procedural_actions,
+        "csp": payload.csp,
+    }))
+    .ok()?;
+    let mut script = String::new();
+    script.push_str("(function(){try{");
+    script.push_str(&format!(
+        "if(location.hostname!=={host_json})return;"
+    ));
+    script.push_str(COSMETIC_SCRIPT);
+    script.push_str(&format!(
+        "if(window.__sodiumAdblockApply)window.__sodiumAdblockApply({payload_json});"
+    ));
+    if !payload.injected_script.trim().is_empty() {
+        script.push_str("\ntry{\n");
+        script.push_str(&payload.injected_script);
+        script.push_str("\n}catch(e){}\n");
+    }
+    script.push_str("}catch(e){}})();");
+    Some(script)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dns_normalize_and_args() {
+        assert_eq!(DnsMode::normalize(None), DnsMode::System);
+        assert_eq!(DnsMode::normalize(Some("rusak")), DnsMode::System);
+        assert_eq!(DnsMode::normalize(Some("cloudflare")), DnsMode::Cloudflare);
+        assert!(DnsMode::System.browser_args().is_none());
+        let args = DnsMode::Cloudflare.browser_args().unwrap();
+        assert!(args.contains("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection"));
+        assert!(args.contains("--autoplay-policy=no-user-gesture-required"));
+        assert!(args.contains("DnsOverHttps:Fallback/true/Templates/https%3A%2F%2Fcloudflare-dns.com%2Fdns-query"));
+        assert!(!args.contains("--dns-over-https-mode"));
+    }
+
+    #[test]
+    fn bundled_lists_and_resources_are_pinned() {
+        for spec in LIST_SPECS.iter() {
+            let meta = validate_list(spec, spec.bundled, None).unwrap();
+            assert_eq!(meta.title, spec.title);
+            assert!(!meta.version.is_empty());
+        }
+        assert_eq!(sha256_hex(BUNDLED_RESOURCES.as_bytes()), ADBLOCK_RESOURCES_SHA256);
+        assert_eq!(load_resources().unwrap().len(), 216);
+    }
+
+    #[test]
+    fn fixture_network_cosmetic_scriptlet_redirect() {
+        let list = "\
+||ads.example.com^
+||tracker.example.net^$redirect=noop.js
+||example.com/banner.png$image
+example.com##.ad-box
+example.com##div:has-text(Sponsored)
+example.com##+js(set-constant, adblockTest, true)
+##.generic-ad
+@@||example.com/allowed.js$script
+";
+        let mut filter_set = adblock::lists::FilterSet::new(false);
+        filter_set.add_filter_list(list.to_string(), adblock::lists::ParseOptions::default());
+        let mut engine = adblock::Engine::new_with_filter_set(filter_set);
+        engine.use_resources(load_resources().unwrap());
+
+        assert_eq!(
+            check_network(&engine, "https://ads.example.com/x.js", "https://example.com/", 6, "get"),
+            NetworkDecision::Block
+        );
+        assert!(matches!(
+            check_network(&engine, "https://tracker.example.net/x.js", "https://example.com/", 6, "get"),
+            NetworkDecision::Redirect { .. }
+        ));
+        assert_eq!(
+            check_network(&engine, "https://example.com/allowed.js", "https://example.com/", 6, "get"),
+            NetworkDecision::Allow
+        );
+
+        let payload = cosmetic_payload(&engine, "https://example.com/");
+        assert!(payload.hide_selectors.iter().any(|selector| selector == ".ad-box"));
+        assert!(!payload.procedural_actions.is_empty());
+        assert!(payload.injected_script.contains("adblockTest"));
+
+        let (generic, generichide) = generic_selectors(
+            &engine,
+            "https://other.example/",
+            &["ad-box".to_string(), "generic-ad".to_string()],
+            &[],
+        );
+        assert!(!generichide);
+        assert!(generic.iter().any(|selector| selector == ".generic-ad"));
+        assert!(!generic.iter().any(|selector| selector == ".ad-box"));
+    }
+
+    #[test]
+    fn bundled_engine_blocks_known_ad_host_and_serializes() {
+        let texts: Vec<String> = LIST_SPECS.iter().map(|spec| spec.bundled.to_string()).collect();
+        let (engine, build_ms) = build_engine(&texts).unwrap();
+        assert!(build_ms < 30_000);
+        let decision = check_network(
+            &engine,
+            "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
+            "https://example.com/",
+            6,
+            "get",
+        );
+        assert!(matches!(decision, NetworkDecision::Block | NetworkDecision::Redirect { .. }));
+        let serialized = engine.serialize();
+        assert!(!serialized.is_empty());
+        let (restored, _) = engine_from_cache(&serialized).unwrap();
+        let decision = check_network(
+            &restored,
+            "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
+            "https://example.com/",
+            6,
+            "get",
+        );
+        assert!(matches!(decision, NetworkDecision::Block | NetworkDecision::Redirect { .. }));
+    }
+
+    #[test]
+    fn update_validation_rejects_bad_checksum() {
+        let spec = &LIST_SPECS[0];
+        assert!(validate_list(spec, spec.bundled, Some("00")).is_err());
+    }
+}
