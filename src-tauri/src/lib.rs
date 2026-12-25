@@ -1868,7 +1868,7 @@ fn layout_order(
 /// is open, so the HTML drawer and the native service never
 /// overlap.
 fn drawer_width(window: &tauri::Window, rail_w: f64) -> f64 {
-    (380.0f64)
+    (360.0f64)
         .min(logical_inner_size(window).width - rail_w - 32.0)
         .max(0.0)
 }

@@ -939,7 +939,7 @@ function drawerStripOccupied() {
 }
 function drawerWidthPx() {
   return drawerStripOccupied()
-    ? Math.min(380, Math.max(0, window.innerWidth - 108))
+    ? Math.min(360, Math.max(0, window.innerWidth - 108))
     : 0;
 }
 function reloadSplitPrefs() {
@@ -1523,6 +1523,11 @@ async function closeDrawer() {
   if (wasInbox) clearInboxSearch();
   paintDrawer();
   await syncDrawerStrip();
+  // Sidebar kanan (v0.21.0): fokus keyboard kembali ke tombol
+  // pembuka sesudah panel tutup, termasuk lewat Escape.
+  const opener = el(wasInbox ? "inboxBtn" : "dlBtn");
+  if (opener && document.activeElement && document.activeElement !== document.body
+      && !modalOpen) opener.focus();
 }
 // Persist the pin preference (sodium.inboxPinned rides
 // CFG_KEYS, so it survives the config mirror, export and
@@ -7965,8 +7970,10 @@ window.addEventListener("keydown", async (e) => {
     // (v0.19.0) — downloads over the pin fall back to the
     // pinned notifications, a temporary drawer closes, and
     // the pinned panel itself ignores Escape.
-    if (drawerState !== "closed" && drawerState !== "inboxPinned") {
-      drawerOutsidePress();
+    if (drawerState !== "closed") {
+      if (drawerState === "downloadsOverPin") { showDrawer("inboxPinned", { noAnim: true }); return; }
+      if (inboxPinnedPref) { inboxPinnedPref = false; saveInboxPinnedPref(); }
+      closeDrawer();
       return;
     }
   }
