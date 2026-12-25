@@ -156,7 +156,7 @@ function healDuplicateIds(list) {
 // checkYtAdblock(); the on/off switch (sodium.ytAdblock) and its
 // version metadata (sodium.ytAdblockInfo, no script content) stay
 // in CFG_KEYS as ordinary settings.
-const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.showNames", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.inboxPinned", "sodium.mute", "sodium.lockAuto", "sodium.lockTrigger", "sodium.theme", "sodium.quickShortcut"];
+const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.showNames", "sodium.sidebarMode", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.inboxPinned", "sodium.mute", "sodium.lockAuto", "sodium.lockTrigger", "sodium.theme", "sodium.quickShortcut"];
 let cfgRev = parseInt(localStorage.getItem("sodium.cfgRev") || "0", 10) || 0;
 let cfgTimer = null;
 let applyingConfig = false;
@@ -387,34 +387,95 @@ function loadStageCeiling(phase) {
   return st ? st[1] : 0;
 }
 let showNames = localStorage.getItem("sodium.showNames") === "1";
-// Sidebar icon size (32/40/48/56 px button): a CSS variable the
-// stylesheet reads, so low-resolution screens can shrink the icons.
-// Sangat kecil (32) also shrinks the rail itself 76 -> 60 px so the
-// service area gains the space; Rust mirrors the rail width for the
-// native webview bounds via set_sidebar_width (v0.19.10).
+// Sidebar mode (v0.20.0): Ringkas icons only, Lengkap icon plus
+// side name. Legacy Tampilkan nama migrates once: on -> Lengkap,
+// off -> Ringkas. The stored choice is never overwritten by the
+// narrow-window or split fallback; only the effective mode bends.
+let sidebarMode = localStorage.getItem("sodium.sidebarMode");
+if (sidebarMode !== "ringkas" && sidebarMode !== "lengkap") {
+  sidebarMode = showNames ? "lengkap" : "ringkas";
+  localStorage.setItem("sodium.sidebarMode", sidebarMode);
+}
+showNames = sidebarMode === "lengkap";
+let splitOn = false;
+let sidebarFullEffective = false;
 let iconSize = parseInt(localStorage.getItem("sodium.iconSize") || "48", 10) || 48;
 if (![32, 40, 48, 56].includes(iconSize)) iconSize = 48;
-function railWidthFor(size) { return size === 32 ? 60 : 76; }
+function compactRailWidth() { return iconSize === 32 ? 60 : 76; }
+function effectiveSidebarMode() {
+  if (sidebarMode !== "lengkap" || splitOn) return "ringkas";
+  // Hysteresis: enter Lengkap at 1120, leave below 1040, so a
+  // window hovering at the threshold does not flap the rail.
+  if (sidebarFullEffective) {
+    if (window.innerWidth < 1040) sidebarFullEffective = false;
+  } else if (window.innerWidth >= 1120) sidebarFullEffective = true;
+  return sidebarFullEffective ? "lengkap" : "ringkas";
+}
+function railWidthFor() {
+  return effectiveSidebarMode() === "lengkap" ? 184 : compactRailWidth();
+}
 function applyIconSize() {
   document.documentElement.style.setProperty("--svc", iconSize + "px");
   document.documentElement.style.setProperty("--svc-sm", Math.round(iconSize * 28 / 48) + "px");
-  document.documentElement.style.setProperty("--rail", railWidthFor(iconSize) + "px");
+  applySidebarMode(false);
+}
+function applySidebarMode(rerender) {
+  const mode = effectiveSidebarMode();
+  const width = mode === "lengkap" ? 184 : compactRailWidth();
+  document.body.classList.toggle("sidebarFull", mode === "lengkap");
+  document.body.classList.toggle("sidebarCompact", mode !== "lengkap");
+  document.body.classList.remove("showNames");
+  document.documentElement.style.setProperty("--rail", width + "px");
+  document.documentElement.style.setProperty("--rail-w", width + "px");
   if (window.__TAURI__ && window.__TAURI__.core) {
-    window.__TAURI__.core.invoke("set_sidebar_width", { width: railWidthFor(iconSize) }).catch(() => {});
+    window.__TAURI__.core.invoke("set_sidebar_width", { width }).catch(() => {});
   }
+  if (rerender && typeof render === "function") render();
 }
 function svcGlyphPx() { return Math.round(iconSize * 26 / 48); }
 applyIconSize();
 
-// Tema tampilan (v0.18.1): Obsidian Na (bawaan, opak) atau Glass
-// (chrome blur, CSS saja). Nilai liar dari impor/config lama
-// jatuh ke obsidian, jadi tampilan lama tidak pernah rusak.
+// Tema tiga tingkat (v0.20.0): Basic Obsidian Gelap/Terang,
+// Medium Graphite, High Glass Berlapis. Legacy glass migrates to
+// the layered Glass; legacy obsidian stays Obsidian Gelap.
+const THEMES = ["obsidian", "obsidian-light", "graphite", "glass"];
 let theme = localStorage.getItem("sodium.theme") || "obsidian";
-if (theme !== "glass") theme = "obsidian";
+if (!THEMES.includes(theme)) theme = "obsidian";
 function applyTheme() {
   document.documentElement.setAttribute("data-theme", theme);
+  const note = document.getElementById("glassMigrateNote");
+  if (note) note.hidden = theme !== "glass";
 }
 applyTheme();
+
+// Focus preservation across rerenders (v0.20.0): remember the
+// focused element identity inside a container, restore the
+// equivalent element after rebuild. Background renders never
+// steal focus: restore only when focus was inside and was lost.
+function captureFocus(container) {
+  const a = document.activeElement;
+  if (!a || !container || !container.contains(a)) return null;
+  return {
+    svc: a.dataset ? a.dataset.svc : null,
+    group: a.dataset ? a.dataset.group : null,
+    id: a.id || null,
+    label: a.getAttribute ? a.getAttribute("aria-label") : null,
+    cls: a.className || "",
+  };
+}
+function restoreFocus(container, saved) {
+  if (!saved || !container) return;
+  if (document.activeElement && document.activeElement !== document.body) return;
+  let target = null;
+  if (saved.svc) target = container.querySelector('[data-svc="' + CSS.escape(saved.svc) + '"]');
+  if (!target && saved.group) target = container.querySelector('[data-group="' + CSS.escape(saved.group) + '"]');
+  if (!target && saved.id) target = document.getElementById(saved.id);
+  if (!target && saved.label) {
+    target = [...container.querySelectorAll("button,input,select,[tabindex]")]
+      .find(n => n.getAttribute("aria-label") === saved.label);
+  }
+  if (target) target.focus({ preventScroll: true });
+}
 
 const nav = document.getElementById("services");
 const svcFadeTop = document.getElementById("svcFadeTop");
@@ -828,7 +889,6 @@ loadGroups();
 // picker land exactly on the boundary Rust computes.
 const SPLIT_DIVIDER_W = 6;
 const SPLIT_MIN_PANE = 400;
-let splitOn = false;
 let splitGateOk = false;
 let splitRatio = 0.5;
 let companionId = null;
@@ -916,7 +976,7 @@ function saveSplitPrefs() {
 // mirroring split_pane_widths in lib.rs, so both panes shrink
 // beside a pinned panel instead of the companion parking.
 function splitMainW() {
-  const avail = Math.max(0, window.innerWidth - railWidthFor(iconSize) - drawerWidthPx() - SPLIT_DIVIDER_W);
+  const avail = Math.max(0, window.innerWidth - railWidthFor() - drawerWidthPx() - SPLIT_DIVIDER_W);
   if (avail <= 0) return 0;
   const minMain = Math.min(SPLIT_MIN_PANE, avail / 2);
   return Math.min(Math.max(avail * splitRatio, minMain), avail - minMain);
@@ -939,10 +999,10 @@ function layoutSplitChrome() {
   if (!splitOn) { div.hidden = true; picker.hidden = true; bar.hidden = true; paintLoadBars(); return; }
   const mainW = splitMainW();
   div.hidden = false;
-  div.style.left = (railWidthFor(iconSize) + mainW) + "px";
-  const avail = Math.max(1, window.innerWidth - railWidthFor(iconSize) - drawerWidthPx() - SPLIT_DIVIDER_W);
+  div.style.left = (railWidthFor() + mainW) + "px";
+  const avail = Math.max(1, window.innerWidth - railWidthFor() - drawerWidthPx() - SPLIT_DIVIDER_W);
   div.setAttribute("aria-valuenow", String(Math.round(mainW / avail * 100)));
-  const rightLeft = railWidthFor(iconSize) + mainW + SPLIT_DIVIDER_W;
+  const rightLeft = railWidthFor() + mainW + SPLIT_DIVIDER_W;
   // The companion strip and picker end where the drawer strip
   // begins (v0.19.0); their CSS right:0 would otherwise slide
   // the Ganti/Tutup buttons under a pinned panel.
@@ -1036,6 +1096,7 @@ function renderSplitPicker() {
 async function enterSplit(restoreCompanion = true) {
   if (!activeId || !splitGateOk || splitOn) return;
   splitOn = true;
+  applySidebarMode(true);
   splitPicking = false;
   saveSplitPrefs();
   refreshSplitBtn();
@@ -1055,6 +1116,7 @@ async function enterSplit(restoreCompanion = true) {
 async function exitSplit() {
   if (!splitOn) return;
   splitOn = false;
+  applySidebarMode(true);
   splitPicking = false;
   saveSplitPrefs();
   refreshSplitBtn();
@@ -1769,7 +1831,8 @@ function updateBadge(id, popped) {
 }
 
 function render() {
-  document.body.classList.toggle("showNames", showNames);
+  const savedFocus = captureFocus(nav);
+  applySidebarMode(false);
   // Keep the rail's scroll position across the rebuild below:
   // innerHTML wipes the scroll offset, and without this a user
   // scrolled to the bottom is yanked back to the top on every
@@ -1787,7 +1850,23 @@ function render() {
     // divider that introduces a named group carries the group:
     // right-clicking it offers "Mulai kelompok".
     const g = groupOf(s);
-    if (prevGroup !== null && g !== prevGroup && (g || prevGroup)) {
+    if (effectiveSidebarMode() === "lengkap" && g && g !== prevGroup) {
+      const head = document.createElement("div");
+      head.className = "svcGroupHead";
+      head.dataset.group = g;
+      head.textContent = g;
+      head.title = "Kelompok " + g;
+      head.tabIndex = 0;
+      head.setAttribute("role", "button");
+      head.setAttribute("aria-label", "Kelompok " + g);
+      head.addEventListener("contextmenu", (e) => { e.preventDefault(); openGroupPanel(g); });
+      head.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " " || e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
+          e.preventDefault(); openGroupPanel(g);
+        }
+      });
+      nav.appendChild(head);
+    } else if (prevGroup !== null && g !== prevGroup && (g || prevGroup)) {
       const sep = document.createElement("div");
       sep.className = "svcSep";
       if (g) {
@@ -1843,7 +1922,7 @@ function render() {
     if (pinned.has(s.id)) {
       const p = document.createElement("span"); p.className = "pin"; b.appendChild(p);
     }
-    if (showNames) {
+    if (effectiveSidebarMode() === "lengkap") {
       const nm = document.createElement("span");
       nm.className = "svcName";
       nm.textContent = s.name;
@@ -1894,6 +1973,8 @@ function render() {
   paintParkedBtn();
   if (!parkedPanel.hidden) renderParkedGrid();
   paintLoadBars();
+  paintAliveMarkers();
+  restoreFocus(nav, savedFocus);
 }
 
 // Parked disabled services (v0.19.0): one button at the foot
@@ -2055,7 +2136,12 @@ function updateSvcFades() {
   svcFadeBottom.hidden = !canScroll || nav.scrollTop + nav.clientHeight >= nav.scrollHeight - 1;
 }
 nav.addEventListener("scroll", () => { positionPill(true); updateSvcFades(); });
-window.addEventListener("resize", () => { positionPill(true); updateSvcFades(); });
+let lastRailW = railWidthFor();
+window.addEventListener("resize", () => {
+  const w = railWidthFor();
+  if (w !== lastRailW) { lastRailW = w; applySidebarMode(true); }
+  positionPill(true); updateSvcFades();
+});
 
 // Session usage order for the command palette's "Terakhir
 // dipakai" (v0.16.0): service ids, most recent first, kept
@@ -3150,6 +3236,7 @@ function paintSettings() {
   el("defaultZoomSel").value = String(dz);
   el("settingsVersion").textContent = appVer ? "Sodium Dev v" + appVer : "Sodium Dev";
   paintSettingsSection();
+  paintSettingsSearch();
   paintSetGroups();
   paintRestoreBackupBtn();
 }
@@ -3172,6 +3259,102 @@ for (const b of settingsPanel.querySelectorAll(".setNavItem")) {
     paintSettingsSection();
   });
 }
+// Pencarian Pengaturan (v0.20.0): indeks sinonim statis lokal.
+// Tambah entri di sini tiap pengaturan baru. Hasil melompat ke
+// seksi, membuka grup, menyorot baris, dan memindahkan fokus.
+const SETTINGS_INDEX = [
+  { title: "Hidup bareng", section: "umum", group: "hidup", target: "#maxAlive", keys: "tidur ram hemat hidup bareng batas layanan memori" },
+  { title: "Bebaskan RAM", section: "umum", group: "ram", target: "#freeRamBtn", keys: "tidur ram hemat bebaskan memori tutup layanan" },
+  { title: "Pintasan ganti cepat", section: "umum", group: "pintasan", target: "#quickShortcutChange", keys: "pintasan hotkey shortcut alt space ganti cepat keyboard" },
+  { title: "Zoom bawaan", section: "umum", group: "zoom", target: "#defaultZoomSel", keys: "zoom besar kecil skala tampilan layanan" },
+  { title: "Mode Senyap dan Jadwal Tenang", section: "umum", group: "senyap", target: "#muteSchedOn", keys: "senyap jangan ganggu jadwal tenang notifikasi bisu diam" },
+  { title: "Kunci Aplikasi dan PIN", section: "keamanan", group: "kunci", target: "#lockOnToggle", keys: "kunci pin sidik jari keamanan hello wajah password" },
+  { title: "Sidebar Ringkas dan Lengkap", section: "tampilan", group: null, target: "#sidebarModeSel", keys: "nama ikon sidebar ringkas lengkap tampilkan nama rel" },
+  { title: "Ukuran ikon", section: "tampilan", group: null, target: "#iconSizeSel", keys: "ukuran ikon kecil besar sidebar nama" },
+  { title: "Tema", section: "tampilan", group: null, target: "#themeSel", keys: "tema terang gelap obsidian graphite glass warna tampilan" },
+  { title: "Pemblokir iklan", section: "adblock", group: null, target: "#adblockToggle", keys: "iklan blokir adblock youtube" },
+  { title: "Pembaruan", section: "data", group: "pembaruan", target: "#settingsUpdateBtn", keys: "pembaruan update versi cek" },
+  { title: "Ekspor, impor, dan pulihkan cadangan", section: "data", group: "konfigurasi", target: "#exportBtn", keys: "cadangan ekspor impor pulihkan backup konfigurasi data" },
+  { title: "Layanan", section: "layanan", group: null, target: "#manageFilter", keys: "layanan tambah hapus edit kelompok pin nonaktif" },
+];
+let settingsSearchQuery = "";
+function normalizeSearch(text) {
+  return text.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+}
+function paintSettingsSearch() {
+  const input = el("settingsSearch");
+  const box = el("settingsSearchResults");
+  const count = el("settingsSearchCount");
+  input.value = settingsSearchQuery;
+  const q = normalizeSearch(settingsSearchQuery.trim());
+  box.innerHTML = "";
+  if (!q) {
+    box.hidden = true;
+    count.textContent = "";
+    return;
+  }
+  const words = q.split(/\s+/);
+  const hits = SETTINGS_INDEX.filter(entry => {
+    const hay = normalizeSearch(entry.title + " " + entry.keys);
+    return words.every(w => hay.includes(w));
+  });
+  box.hidden = false;
+  count.textContent = hits.length ? hits.length + " hasil" : "Tidak ada hasil";
+  if (!hits.length) {
+    const empty = document.createElement("div");
+    empty.className = "settingsSearchEmpty";
+    const text = document.createElement("span");
+    text.textContent = "Tidak ada pengaturan untuk \"" + settingsSearchQuery.trim() + "\".";
+    const clear = document.createElement("button");
+    clear.type = "button";
+    clear.className = "btnGhost";
+    clear.textContent = "Bersihkan pencarian";
+    clear.addEventListener("click", () => {
+      settingsSearchQuery = "";
+      paintSettingsSearch();
+      input.focus();
+    });
+    empty.append(text, clear);
+    box.appendChild(empty);
+    return;
+  }
+  for (const hit of hits) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "settingsSearchHit";
+    btn.innerHTML = "<strong></strong><span></span>";
+    btn.querySelector("strong").textContent = hit.title;
+    btn.querySelector("span").textContent = "Buka pengaturan ini";
+    btn.addEventListener("click", () => {
+      settingsSectionName = hit.section;
+      paintSettingsSection();
+      if (hit.group) openSetGroup(hit.group);
+      const target = settingsPanel.querySelector(hit.target);
+      const row = target ? (target.closest(".setGroup, .setCard, .mgSetItem, .setRow") || target) : null;
+      settingsPanel.querySelectorAll(".searchHit").forEach(n => n.classList.remove("searchHit"));
+      if (row) {
+        row.classList.add("searchHit");
+        row.scrollIntoView({ block: "center" });
+      }
+      if (target) target.focus({ preventScroll: true });
+    });
+    box.appendChild(btn);
+  }
+}
+el("settingsSearch").addEventListener("input", () => {
+  settingsSearchQuery = el("settingsSearch").value;
+  paintSettingsSearch();
+});
+el("settingsSearch").addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && settingsSearchQuery) {
+    e.preventDefault();
+    e.stopPropagation();
+    settingsSearchQuery = "";
+    paintSettingsSearch();
+    el("settingsSearch").focus();
+  }
+});
+
 // Collapsible settings groups (v0.16.11; accordion v0.16.12):
 // folded state per group, kept in its own localStorage key — NOT
 // a CFG_KEYS entry, because UI presentation state must never ride
@@ -3361,10 +3544,14 @@ el("manageFilter").addEventListener("keydown", (e) => {
     renderManage();
   }
 });
-el("showNamesToggle").addEventListener("change", () => {
-  showNames = el("showNamesToggle").checked;
-  localStorage.setItem("sodium.showNames", showNames ? "1" : "0"); scheduleConfigSave();
-  render();
+el("sidebarModeSel").addEventListener("change", () => {
+  sidebarMode = el("sidebarModeSel").value === "lengkap" ? "lengkap" : "ringkas";
+  showNames = sidebarMode === "lengkap";
+  localStorage.setItem("sodium.sidebarMode", sidebarMode);
+  localStorage.setItem("sodium.showNames", showNames ? "1" : "0");
+  scheduleConfigSave();
+  applySidebarMode(true);
+  el("sidebarModeSel").focus({ preventScroll: true });
 });
 el("iconSizeSel").addEventListener("change", () => {
   iconSize = Number(el("iconSizeSel").value) || 48;
@@ -3373,9 +3560,17 @@ el("iconSizeSel").addEventListener("change", () => {
   render();
 });
 el("themeSel").addEventListener("change", () => {
-  theme = el("themeSel").value === "glass" ? "glass" : "obsidian";
+  theme = THEMES.includes(el("themeSel").value) ? el("themeSel").value : "obsidian";
   localStorage.setItem("sodium.theme", theme); scheduleConfigSave();
   applyTheme();
+  el("themeSel").focus({ preventScroll: true });
+});
+el("glassBackBtn").addEventListener("click", () => {
+  theme = "obsidian";
+  el("themeSel").value = theme;
+  localStorage.setItem("sodium.theme", theme); scheduleConfigSave();
+  applyTheme();
+  el("themeSel").focus({ preventScroll: true });
 });
 
 const MG_ICONS = {
@@ -3534,8 +3729,13 @@ function manageFilterMatch(s, q) {
 }
 
 function renderManage() {
+  const box = manageList;
+  const saved = captureFocus(box);
+  try { renderManageInner(); } finally { restoreFocus(box, saved); }
+}
+function renderManageInner() {
   hideGroupMenu();
-  el("showNamesToggle").checked = showNames;
+  el("sidebarModeSel").value = sidebarMode;
   el("iconSizeSel").value = String(iconSize);
   el("themeSel").value = theme;
   refreshGroupDatalist();
@@ -4520,6 +4720,11 @@ async function revealDownloadFile(d) {
 }
 
 function renderDownloads() {
+  const box = el("dlList");
+  const saved = captureFocus(box);
+  try { renderDownloadsInner(); } finally { restoreFocus(box, saved); }
+}
+function renderDownloadsInner() {
   const list = el("dlList");
   list.innerHTML = "";
   const running = [...runningDownloads.values()].reverse();
@@ -4825,6 +5030,11 @@ function refreshInboxTimes(now) {
 setInterval(() => refreshInboxTimes(), 30000);
 
 function renderInbox() {
+  const box = el("inboxList");
+  const saved = captureFocus(box);
+  try { renderInboxInner(); } finally { restoreFocus(box, saved); }
+}
+function renderInboxInner() {
   const list = el("inboxList");
   const searchInput = el("inboxSearch");
   const q = searchInput ? searchInput.value.trim().toLowerCase() : "";
@@ -5296,16 +5506,16 @@ function paintLoadBars() {
   const modalOpen = allPanels.some(p => !p.hidden);
   const popupOpen = !el("linkBar").hidden;
   const blocked = modalOpen || appLocked;
-  const contentW = Math.max(0, window.innerWidth - railWidthFor(iconSize) - drawerWidthPx());
+  const contentW = Math.max(0, window.innerWidth - railWidthFor() - drawerWidthPx());
   let mainW = contentW;
   let compLeft = 0;
   let compW = 0;
   if (splitOn && splitGateOk) {
     mainW = splitMainW();
-    compLeft = railWidthFor(iconSize) + mainW + SPLIT_DIVIDER_W;
+    compLeft = railWidthFor() + mainW + SPLIT_DIVIDER_W;
     compW = Math.max(0, contentW - mainW - SPLIT_DIVIDER_W);
   }
-  paintLoadSegment(el("loadBarMain"), activeId, railWidthFor(iconSize), mainW,
+  paintLoadSegment(el("loadBarMain"), activeId, railWidthFor(), mainW,
     !blocked && !popupOpen && !!activeId && !crashedServices.has(activeId));
   paintLoadSegment(el("loadBarCompanion"), companionId, compLeft, compW,
     !blocked && !popupOpen && splitOn && splitGateOk && !!companionId &&
@@ -5364,12 +5574,12 @@ function paintCrashPanel() {
   // its width, and in split mode both panes share what the
   // drawer leaves (v0.19.0) at splitRatio with a 6px divider.
   const W = window.innerWidth, H = window.innerHeight;
-  let left = railWidthFor(iconSize), top = 44, width = W - railWidthFor(iconSize), height = H - 44;
+  let left = railWidthFor(), top = 44, width = W - railWidthFor(), height = H - 44;
   if (splitOn && splitGateOk) {
     const avail = width - drawerWidthPx() - 6;
     let mainW = avail * splitRatio;
     mainW = Math.max(400, Math.min(avail - 400, mainW));
-    if (role === "companion") { left = railWidthFor(iconSize) + mainW + 6; width = avail - mainW; top = 44 + 32; height = H - 44 - 32; }
+    if (role === "companion") { left = railWidthFor() + mainW + 6; width = avail - mainW; top = 44 + 32; height = H - 44 - 32; }
     else width = mainW;
   } else {
     width -= drawerWidthPx();
@@ -6057,7 +6267,7 @@ splitDivider.addEventListener("dblclick", async () => {
 splitDivider.addEventListener("keydown", async (e) => {
   if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
   e.preventDefault();
-  const avail = Math.max(1, window.innerWidth - railWidthFor(iconSize) - drawerWidthPx() - SPLIT_DIVIDER_W);
+  const avail = Math.max(1, window.innerWidth - railWidthFor() - drawerWidthPx() - SPLIT_DIVIDER_W);
   const cur = splitMainW() / avail;
   const next = Math.min(0.95, Math.max(0.05, cur + (e.key === "ArrowRight" ? 0.02 : -0.02)));
   splitRatio = next;
@@ -6086,6 +6296,7 @@ window.__TAURI__.event.listen("split-gate", (e) => {
     // re-entering split (once the gate passes again) brings
     // the same companion back.
     splitOn = false;
+    applySidebarMode(true);
     splitPicking = false;
     layoutSplitChrome();
   }
@@ -7365,8 +7576,11 @@ function validateImport(snap) {
     if (qs) snap.data["sodium.quickShortcut"] = qs;
     else delete snap.data["sodium.quickShortcut"];
   }
+  if (snap.data["sodium.sidebarMode"] !== undefined) {
+    if (!["ringkas", "lengkap"].includes(snap.data["sodium.sidebarMode"])) delete snap.data["sodium.sidebarMode"];
+  }
   if (snap.data["sodium.theme"] !== undefined) {
-    if (!["obsidian", "glass"].includes(snap.data["sodium.theme"])) delete snap.data["sodium.theme"];
+    if (!THEMES.includes(snap.data["sodium.theme"])) delete snap.data["sodium.theme"];
   }
   // S5 (v0.17.2): lock settings never ride an import — the
   // user's own lock stays exactly as it is. Overwrite with
@@ -7577,15 +7791,18 @@ async function reloadImportedState(oldUrls, oldPinned) {
   loadGroups();
   reloadSplitPrefs();
   showNames = localStorage.getItem("sodium.showNames") === "1";
+  sidebarMode = localStorage.getItem("sodium.sidebarMode");
+  if (sidebarMode !== "ringkas" && sidebarMode !== "lengkap") sidebarMode = showNames ? "lengkap" : "ringkas";
+  showNames = sidebarMode === "lengkap";
   iconSize = parseInt(localStorage.getItem("sodium.iconSize") || "48", 10) || 48;
   applyIconSize();
   theme = localStorage.getItem("sodium.theme") || "obsidian";
-  if (theme !== "glass") theme = "obsidian";
+  if (!THEMES.includes(theme)) theme = "obsidian";
   applyTheme();
   try { zoomByService = JSON.parse(localStorage.getItem("sodium.zoomByService") || "{}"); } catch { zoomByService = {}; }
   try { downloads = JSON.parse(localStorage.getItem("sodium.downloads") || "[]"); } catch { downloads = []; }
   renderDlBtn();
-  el("showNamesToggle").checked = showNames;
+  el("sidebarModeSel").value = sidebarMode;
   el("themeSel").value = theme;
   el("maxAlive").value = localStorage.getItem("sodium.maxAlive") || "1";
 
@@ -7969,13 +8186,19 @@ async function applyConfigFromRust() {
     loadGroups();
     reloadSplitPrefs();
     showNames = localStorage.getItem("sodium.showNames") === "1";
+  sidebarMode = localStorage.getItem("sodium.sidebarMode");
+  if (sidebarMode !== "ringkas" && sidebarMode !== "lengkap") sidebarMode = showNames ? "lengkap" : "ringkas";
+  showNames = sidebarMode === "lengkap";
+    sidebarMode = localStorage.getItem("sodium.sidebarMode");
+    if (sidebarMode !== "ringkas" && sidebarMode !== "lengkap") sidebarMode = showNames ? "lengkap" : "ringkas";
+    showNames = sidebarMode === "lengkap";
     iconSize = parseInt(localStorage.getItem("sodium.iconSize") || "48", 10) || 48;
     applyIconSize();
     theme = localStorage.getItem("sodium.theme") || "obsidian";
-    if (theme !== "glass") theme = "obsidian";
+    if (!THEMES.includes(theme)) theme = "obsidian";
     applyTheme();
     try { zoomByService = JSON.parse(localStorage.getItem("sodium.zoomByService") || "{}"); } catch { zoomByService = {}; }
-    el("showNamesToggle").checked = showNames;
+    el("sidebarModeSel").value = sidebarMode;
     el("themeSel").value = theme;
   } catch { applyingConfig = false; }
 }

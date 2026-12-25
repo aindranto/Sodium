@@ -183,8 +183,14 @@
   <div id="settingsPanel" class="picker" hidden role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
     <div class="pickerHead">
       <h2 id="settingsTitle">Pengaturan</h2>
+      <div class="settingsSearch">
+        <label class="srOnly" for="settingsSearch">Cari pengaturan</label>
+        <input id="settingsSearch" type="search" placeholder="Cari pengaturan, mis. tidur, kunci, senyap" autocomplete="off" aria-describedby="settingsSearchCount"/>
+        <span id="settingsSearchCount" class="settingsSearchCount" aria-live="polite"></span>
+      </div>
       <button id="settingsClose" class="toolBtn" title="Tutup pengaturan" aria-label="Tutup pengaturan"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
     </div>
+    <div id="settingsSearchResults" class="settingsSearchResults" hidden></div>
     <div class="settingsBody">
       <div class="settingsNav" role="tablist" aria-label="Seksi pengaturan" aria-orientation="vertical">
         <button type="button" class="setNavItem" role="tab" id="setTab-layanan" data-section="layanan" aria-controls="secLayanan" aria-selected="false" tabindex="-1"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>Layanan</button>
@@ -369,7 +375,12 @@
           <div class="setScroll">
             <div class="setCard">
             <div class="mgSettings">
-              <label class="mgSetItem"><span>Tampilkan nama di ikon sidebar</span><input type="checkbox" id="showNamesToggle"/><span class="switchVisual" aria-hidden="true"></span></label>
+              <label class="mgSetItem"><span>Sidebar</span>
+                <select id="sidebarModeSel" aria-label="Mode sidebar">
+                  <option value="ringkas">Ringkas, ikon saja</option>
+                  <option value="lengkap">Lengkap, ikon dan nama</option>
+                </select>
+              </label>
               <label class="mgSetItem"><span>Ukuran ikon</span>
                 <select id="iconSizeSel" aria-label="Ukuran ikon sidebar">
                   <option value="32">Sangat kecil</option>
@@ -380,12 +391,18 @@
               </label>
               <label class="mgSetItem"><span>Tema</span>
                 <select id="themeSel" aria-label="Tema tampilan">
-                  <option value="obsidian">Obsidian Na</option>
-                  <option value="glass">Glass</option>
+                  <option value="obsidian">Obsidian Gelap (Basic, datar dan ringan)</option>
+                  <option value="obsidian-light">Obsidian Terang (Basic, datar dan ringan)</option>
+                  <option value="graphite">Graphite (Medium, panel melayang)</option>
+                  <option value="glass">Glass (High, kaca dan blur panel)</option>
                 </select>
               </label>
             </div>
-            <p class="setHelp">Nama di sidebar membantu membedakan akun yang mirip. Sangat kecil membuat rel sidebar ikut menyusut supaya area layanan lebih lega. Tema Glass membuat panel tembus pandang dengan blur.</p>
+            <p class="setHelp">Sidebar Lengkap menampilkan nama di samping ikon untuk membedakan akun yang mirip, dan menyusut sendiri jadi Ringkas di jendela sempit atau split. Sangat kecil membuat rel Ringkas ikut menyusut. Basic datar dan ringan, Medium panel melayang, High kaca dengan blur di panel kecil.</p>
+            <div id="glassMigrateNote" class="glassMigrateNote" hidden>
+              <span>Glass sekarang berlapis dengan blur panel yang lebih terasa. Pengguna Glass lama otomatis pindah ke sini.</span>
+              <button id="glassBackBtn" class="btnGhost" type="button">Kembali ke Obsidian Gelap</button>
+            </div>
             </div>
           </div>
         </section>

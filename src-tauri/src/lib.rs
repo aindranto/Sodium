@@ -1602,7 +1602,14 @@ fn full_bounds(window: &tauri::Window) -> (LogicalPosition<f64>, LogicalSize<f64
 /// Current rail width: only the two widths the UI offers, so a
 /// stray value can never strand the service area off the rail.
 fn sidebar_w(state: &AppState) -> f64 {
-    if (*state.sidebar_w.lock().unwrap() - 60.0).abs() < 0.5 { 60.0 } else { SIDEBAR_W }
+    let w = *state.sidebar_w.lock().unwrap();
+    if (w - 60.0).abs() < 0.5 {
+        60.0
+    } else if (w - 184.0).abs() < 0.5 {
+        184.0
+    } else {
+        SIDEBAR_W
+    }
 }
 
 fn service_bounds(window: &tauri::Window, rail_w: f64) -> (LogicalPosition<f64>, LogicalSize<f64>) {
@@ -1770,7 +1777,7 @@ fn initial_service_size(
     let (cpos, csize) = service_bounds(window, sidebar_w(state));
     let split = *state.split_mode.lock().unwrap() && *state.gate_ok.lock().unwrap();
     let drawer_w = if *state.drawer_open.lock().unwrap() {
-        drawer_width(window)
+        drawer_width(window, sidebar_w(state))
     } else {
         0.0
     };
@@ -1854,16 +1861,15 @@ fn layout_order(
 
 /// Width of a right-side drawer (v0.11.1 for the
 /// notification drawer; shared with the downloads drawer
-/// since v0.14.0): mirrors the CSS `min(380px, 100vw -
-/// 108px)` on .drawer, computed from the window's logical
+/// since v0.14.0): mirrors the CSS drawer width, computed from the window's logical
 /// inner width (the UI webview spans the whole window, so
 /// its 100vw is the inner width). The layout pass shrinks
 /// the active service by exactly this much while a drawer
 /// is open, so the HTML drawer and the native service never
 /// overlap.
-fn drawer_width(window: &tauri::Window) -> f64 {
+fn drawer_width(window: &tauri::Window, rail_w: f64) -> f64 {
     (380.0f64)
-        .min(logical_inner_size(window).width - 108.0)
+        .min(logical_inner_size(window).width - rail_w - 32.0)
         .max(0.0)
 }
 
@@ -1973,7 +1979,7 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
     // whatever slot they hold: the UI's recovery panel owns
     // their pane until a reload succeeds.
     let crashed = state.crashed.lock().unwrap().clone();
-    let drawer_w = if drawer { drawer_width(window) } else { 0.0 };
+    let drawer_w = if drawer { drawer_width(window, sidebar_w(state)) } else { 0.0 };
     let ratio = *state.split_ratio.lock().unwrap();
     // The link popup is sized here, in the same pass the
     // drawer toggle reaches through set_drawer_open
@@ -2471,7 +2477,7 @@ fn popup_bounds(window: &tauri::Window, drawer_open: bool, rail_w: f64) -> (Logi
     let y = TOPBAR_H + LINKBAR_H + 16.0;
     let mut w = (size.width - x - 24.0).max(200.0);
     if drawer_open {
-        w = (w - drawer_width(window)).max(200.0);
+        w = (w - drawer_width(window, rail_w)).max(200.0);
     }
     let h = (size.height - y - 24.0).max(200.0);
     (LogicalPosition::new(x, y), LogicalSize::new(w, h))
@@ -5276,12 +5282,18 @@ fn set_drawer_open(app: tauri::AppHandle, state: State<'_, AppState>, open: bool
     }
 }
 
-/// Rail width from the UI icon-size setting (v0.19.10): 60 only
-/// for Sangat kecil, 76 for every other size. Anything else is
-/// ignored so the native bounds always match the rendered rail.
+/// Rail width from the UI sidebar mode (v0.20.0): 60 for
+/// Ringkas Sangat kecil, 76 for Ringkas, 184 for Lengkap.
+/// Anything else is ignored so native bounds match the rail.
 #[tauri::command]
 fn set_sidebar_width(app: tauri::AppHandle, state: State<'_, AppState>, width: f64) {
-    let w = if (width - 60.0).abs() < 0.5 { 60.0 } else { SIDEBAR_W };
+    let w = if (width - 60.0).abs() < 0.5 {
+        60.0
+    } else if (width - 184.0).abs() < 0.5 {
+        184.0
+    } else {
+        SIDEBAR_W
+    };
     let changed = {
         let mut cur = state.sidebar_w.lock().unwrap();
         let changed = (*cur - w).abs() > 0.5;
@@ -6327,7 +6339,7 @@ fn split_drag_start(app: tauri::AppHandle, state: State<'_, AppState>) {
             // against the full width and the panes would jump
             // when the drawer closed.
             let drawer_w = if *state.drawer_open.lock().unwrap() {
-                drawer_width(&window)
+                drawer_width(&window, sidebar_w(&state))
             } else {
                 0.0
             };
