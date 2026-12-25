@@ -747,7 +747,7 @@ pub fn check_network(
     let host=|u:&str|tauri::Url::parse(u).ok().and_then(|x|x.host_str().map(|h|h.to_ascii_lowercase())).unwrap_or_default();
     let (rh,sh)=(host(url),host(source_url));
     let reg=|h:&str|{let p:Vec<&str>=h.split('.').collect();if p.len()>=3&&["co","com","net","org"].contains(&p[p.len()-2]){p[p.len()-3..].join(".")}else if p.len()>=2{p[p.len()-2..].join(".")}else{h.to_string()}};
-    if !sh.is_empty()&&reg(&rh)==reg(&sh){return NetworkDecision::Allow;}
+    if protected_core_host(source_url)&&!sh.is_empty()&&reg(&rh)==reg(&sh){return NetworkDecision::Allow;}
     if ["gstatic.com","googleusercontent.com","ttcdn.com","byteoversea.com","fbcdn.net","akamaihd.net","cloudfront.net","cloudflare.com","jsdelivr.net","unpkg.com"].iter().any(|d|rh==*d||rh.ends_with(&format!(".{d}"))){return NetworkDecision::Allow;}
     let source = if source_url.is_empty() { url } else { source_url };
     let Ok(request) = adblock::request::Request::new(
