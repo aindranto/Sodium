@@ -14,6 +14,7 @@ const SIDEBAR_W: f64 = 76.0;
 /// Height of the top bar rendered by Sodium's own UI (ui/index.html):
 /// active service name, zoom controls and the "Hidup bareng" setting.
 const TOPBAR_H: f64 = 44.0;
+const RIGHT_RAIL_W: f64 = 52.0;
 
 /// Height of the link bar the UI shows above the link popup.
 const LINKBAR_H: f64 = 40.0;
@@ -24,6 +25,37 @@ const POPUP_LABEL: &str = "link-popup";
 
 /// Label of the webview that renders Sodium's own UI inside the main window.
 const UI_LABEL: &str = "ui";
+
+/// Bahasa aktif untuk teks Rust (v0.23.0). Frontend yang
+/// menyelesaikan auto/id/en; Rust hanya menerima id atau en.
+fn lang_is_en(state: &AppState) -> bool {
+    state.language.lock().unwrap().as_str() == "en"
+}
+fn pick<'a>(en: bool, id_text: &'a str, en_text: &'a str) -> &'a str {
+    if en { en_text } else { id_text }
+}
+/// Terjemahkan pesan galat Rust yang dikenal ke bahasa aktif.
+/// Pesan sistem dari OS diteruskan apa adanya.
+fn localize_rust_error(en: bool, msg: String) -> String {
+    if !en {
+        return msg;
+    }
+    let mapped = match msg.as_str() {
+        "PIN harus 4–6 digit angka." => "PIN must be 4–6 digits.",
+        "PIN baru harus 4–6 digit angka." => "New PIN must be 4–6 digits.",
+        "PIN sudah diatur — pakai Ganti PIN." => "PIN is already set. Use Change PIN.",
+        "DPAPI hanya tersedia di Windows." => "DPAPI is only available on Windows.",
+        "RNG sistem hanya tersedia di Windows." => "System RNG is only available on Windows.",
+        "Hash installer tidak valid. Periksa pembaruan lagi, lalu unduh ulang installernya." => "Installer hash is not valid. Check for updates again, then download the installer again.",
+        "Ukuran installer tidak wajar. Periksa pembaruan lagi, lalu unduh ulang installernya." => "Installer size is not plausible. Check for updates again, then download the installer again.",
+        "Versi installer tidak dikenal. Periksa pembaruan lagi, lalu unduh ulang installernya." => "Installer version is not recognised. Check for updates again, then download the installer again.",
+        "Versi installer tidak lebih baru dari Sodium yang berjalan. Periksa pembaruan lagi." => "Installer version is not newer than the running Sodium. Check for updates again.",
+        "file terlalu besar untuk di-hash (maks 1 GiB)" => "file too large to hash (maximum 1 GiB)",
+        "kombinasi tidak valid" => "invalid combination",
+        _ => return msg,
+    };
+    mapped.to_string()
+}
 
 /// Width of the divider strip between the two panes in split
 /// view (v0.9.0). The strip is rendered by Sodium's own UI in the
@@ -87,6 +119,11 @@ struct AppState {
     /// every settings change, and on a periodic re-evaluation
     /// tick (see set_global_mute).
     global_mute: Mutex<bool>,
+    /// Bahasa aktif UI (v0.23.0): "id" atau "en", didorong UI
+    /// lewat set_app_language sesudah pilihan auto/id/en
+    /// diselesaikan di frontend. Kosong berarti Indonesia.
+    /// Tray, dialog file, dan pesan sistem mengikuti nilai ini.
+    language: Mutex<String>,
     /// App lock (v0.15.0, Kunci Aplikasi PIN): whether a PIN
     /// credential exists. The credential itself — two DPAPI
     /// blobs — lives in config.json under the top-level
@@ -1618,7 +1655,7 @@ fn service_bounds(window: &tauri::Window, rail_w: f64) -> (LogicalPosition<f64>,
     let h = size.height.max(TOPBAR_H + 100.0);
     (
         LogicalPosition::new(rail_w, TOPBAR_H),
-        LogicalSize::new(w - rail_w, h - TOPBAR_H),
+        LogicalSize::new((w - rail_w - RIGHT_RAIL_W).max(0.0), h - TOPBAR_H),
     )
 }
 
@@ -1869,7 +1906,7 @@ fn layout_order(
 /// overlap.
 fn drawer_width(window: &tauri::Window, rail_w: f64) -> f64 {
     (360.0f64)
-        .min(logical_inner_size(window).width - rail_w - 32.0)
+        .min(logical_inner_size(window).width - rail_w - RIGHT_RAIL_W - 32.0)
         .max(0.0)
 }
 
@@ -2214,7 +2251,10 @@ fn make_download_handler(
                     .filter(|n| !n.trim().is_empty())
                     .unwrap_or_else(|| "sodium-download".to_string());
                 let start_dir = download_dir.lock().unwrap().clone();
-                let mut dialog = rfd::FileDialog::new().set_file_name(&suggested);
+                let en = lang_is_en(&app.state::<AppState>());
+                let mut dialog = rfd::FileDialog::new()
+                    .set_title(pick(en, "Simpan unduhan", "Save download"))
+                    .set_file_name(&suggested);
                 if !start_dir.as_os_str().is_empty() {
                     dialog = dialog.set_directory(&start_dir);
                 }
@@ -2475,7 +2515,7 @@ fn popup_bounds(window: &tauri::Window, drawer_open: bool, rail_w: f64) -> (Logi
     let size = logical_inner_size(window);
     let x = rail_w + 24.0;
     let y = TOPBAR_H + LINKBAR_H + 16.0;
-    let mut w = (size.width - x - 24.0).max(200.0);
+    let mut w = (size.width - x - 24.0 - RIGHT_RAIL_W).max(200.0);
     if drawer_open {
         w = (w - drawer_width(window, rail_w)).max(200.0);
     }
@@ -4185,6 +4225,7 @@ fn settle_popup_close(app: &tauri::AppHandle) {
 #[cfg(target_os = "windows")]
 fn dl_reason_label(
     reason: webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON,
+    en: bool,
 ) -> String {
     use webview2_com::Microsoft::Web::WebView2::Win32::*;
     let text = if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_DISCONNECTED
@@ -4193,11 +4234,11 @@ fn dl_reason_label(
         || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_TIMEOUT
         || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_INVALID_REQUEST
     {
-        "Jaringan bermasalah"
+        pick(en, "Jaringan bermasalah", "Network problem")
     } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_UNAUTHORIZED
         || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_FORBIDDEN
     {
-        "Server menolak akses"
+        pick(en, "Server menolak akses", "Server refused access")
     } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_BAD_CONTENT
         || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_FAILED
         || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_NO_RANGE
@@ -4206,21 +4247,21 @@ fn dl_reason_label(
         || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_CONTENT_LENGTH_MISMATCH
         || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_CROSS_ORIGIN_REDIRECT
     {
-        "Server bermasalah"
+        pick(en, "Server bermasalah", "Server problem")
     } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE {
-        "Ruang disk habis"
+        pick(en, "Ruang disk habis", "Disk space ran out")
     } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_ACCESS_DENIED
         || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED_BY_POLICY
     {
-        "Akses berkas ditolak"
+        pick(en, "Akses berkas ditolak", "File access denied")
     } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_MALICIOUS
         || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_SECURITY_CHECK_FAILED
     {
-        "Diblokir pemeriksaan keamanan"
+        pick(en, "Diblokir pemeriksaan keamanan", "Blocked by security check")
     } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_SHUTDOWN {
-        "Aplikasi ditutup"
+        pick(en, "Aplikasi ditutup", "App closed")
     } else {
-        "Terputus"
+        pick(en, "Terputus", "Interrupted")
     };
     text.to_string()
 }
@@ -4320,7 +4361,7 @@ fn emit_download_progress(app: &tauri::AppHandle, id: &str, force: bool) {
             status: status.to_string(),
             can_resume: can.as_bool(),
             reason: if status == "interrupted" {
-                dl_reason_label(reason)
+                dl_reason_label(reason, lang_is_en(&app.state::<AppState>()))
             } else {
                 String::new()
             },
@@ -4358,7 +4399,7 @@ fn with_dl_op(
     };
     match op {
         Some(op) => f(&op),
-        None => Err("Unduhan sudah tidak berjalan.".to_string()),
+        None => Err(pick(lang_is_en(state), "Unduhan sudah tidak berjalan.", "Download is no longer running.").to_string()),
     }
 }
 
@@ -4391,7 +4432,7 @@ fn download_cancel(
         return r;
     }
     #[cfg(not(target_os = "windows"))]
-    return Err("Unduhan tidak didukung di platform ini.".to_string());
+    return Err(pick(lang_is_en(&state), "Unduhan tidak didukung di platform ini.", "Downloads are not supported on this platform.").to_string());
 }
 
 /// Pause one in-flight download (v0.14.0). The operation
@@ -4404,7 +4445,7 @@ fn download_pause(state: State<'_, AppState>, id: String) -> Result<(), String> 
         unsafe { op.Pause() }.map_err(|e| e.to_string())
     });
     #[cfg(not(target_os = "windows"))]
-    return Err("Unduhan tidak didukung di platform ini.".to_string());
+    return Err(pick(lang_is_en(&state), "Unduhan tidak didukung di platform ini.", "Downloads are not supported on this platform.").to_string());
 }
 
 /// Resume one paused or interrupted download (v0.14.0).
@@ -4417,7 +4458,7 @@ fn download_resume(state: State<'_, AppState>, id: String) -> Result<(), String>
         unsafe { op.Resume() }.map_err(|e| e.to_string())
     });
     #[cfg(not(target_os = "windows"))]
-    return Err("Unduhan tidak didukung di platform ini.".to_string());
+    return Err(pick(lang_is_en(&state), "Unduhan tidak didukung di platform ini.", "Downloads are not supported on this platform.").to_string());
 }
 
 /// Ids of the downloads Rust still holds a live operation
@@ -4551,21 +4592,43 @@ fn claim_data_guard() -> bool {
 /// Native message box for the data guard refusal. The app
 /// window does not exist yet at that point.
 #[cfg(target_os = "windows")]
-fn data_guard_refused_message() {
-    use windows::core::w;
+fn data_guard_refused_message(en: bool) {
+    use windows::core::HSTRING;
     use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK};
+    let text = HSTRING::from(pick(
+        en,
+        "Sodium lain sedang berjalan dan memakai folder data yang sama. Tutup dulu aplikasi itu, lalu buka lagi.",
+        "Another Sodium is running and using the same data folder. Close that app first, then open again.",
+    ));
+    let title = HSTRING::from("Sodium");
     unsafe {
-        MessageBoxW(
-            None,
-            w!("Sodium lain sedang berjalan dan memakai folder data yang sama. Tutup dulu aplikasi itu, lalu buka lagi."),
-            w!("Sodium"),
-            MB_OK | MB_ICONINFORMATION,
-        );
+        MessageBoxW(None, &text, &title, MB_OK | MB_ICONINFORMATION);
     }
 }
 
 #[cfg(not(target_os = "windows"))]
-fn data_guard_refused_message() {}
+fn data_guard_refused_message(_en: bool) {}
+
+/// Bahasa tersimpan di config.json untuk pesan sebelum UI
+/// hidup (v0.23.0). Hanya "en" eksplisit yang menjadi Inggris;
+/// auto diselesaikan frontend, jadi penjaga data memakai
+/// Indonesia sampai UI mendorong bahasa aktif.
+fn saved_language_en(app: &tauri::AppHandle) -> bool {
+    let Ok(dir) = app.path().app_data_dir() else {
+        return false;
+    };
+    let Ok(text) = std::fs::read_to_string(dir.join("config.json")) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    value
+        .get("data")
+        .and_then(|d| d.get("sodium.language"))
+        .and_then(|v| v.as_str())
+        == Some("en")
+}
 
 /// Handle one raw bridge message from one service's page. The
 /// page is untrusted: the payload is size-capped before
@@ -4903,13 +4966,14 @@ fn make_tray_menu(
     app: &tauri::AppHandle,
     muted: bool,
     lock_configured: bool,
+    en: bool,
 ) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
     use tauri::menu::{CheckMenuItem, MenuBuilder, MenuItem};
-    let open_item = MenuItem::with_id(app, "tray-open", "Buka Sodium", true, None::<&str>)?;
+    let open_item = MenuItem::with_id(app, "tray-open", pick(en, "Buka Sodium", "Open Sodium"), true, None::<&str>)?;
     let mute_item = CheckMenuItem::with_id(
         app,
         "tray-mute",
-        "Mode Senyap",
+        pick(en, "Mode Senyap", "Quiet mode"),
         true,
         muted,
         None::<&str>,
@@ -4921,15 +4985,15 @@ fn make_tray_menu(
     let lock_item = MenuItem::with_id(
         app,
         "tray-lock",
-        "Kunci Sodium",
+        pick(en, "Kunci Sodium", "Lock Sodium"),
         lock_configured,
         None::<&str>,
     )?;
     // "Bebaskan RAM" (v0.18.0): forwarded to the UI as an event,
     // exactly like tray-mute — the UI owns the action and its
     // toast (see the "free-ram" event).
-    let free_ram_item = MenuItem::with_id(app, "tray-free-ram", "Bebaskan RAM", true, None::<&str>)?;
-    let quit_item = MenuItem::with_id(app, "tray-quit", "Keluar", true, None::<&str>)?;
+    let free_ram_item = MenuItem::with_id(app, "tray-free-ram", pick(en, "Bebaskan RAM", "Free up RAM"), true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "tray-quit", pick(en, "Keluar", "Quit"), true, None::<&str>)?;
     MenuBuilder::new(app)
         .item(&open_item)
         .item(&mute_item)
@@ -4942,7 +5006,7 @@ fn make_tray_menu(
 
 fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-    let menu = make_tray_menu(app, false, false)?;
+    let menu = make_tray_menu(app, false, false, false)?;
     let mut builder = TrayIconBuilder::with_id("main-tray")
         .tooltip("Sodium")
         .menu(&menu)
@@ -5322,7 +5386,7 @@ fn set_quick_shortcut(
     let new_shortcut = if combo == "off" {
         None
     } else {
-        Some(parse_quick_shortcut(&combo).ok_or("kombinasi tidak valid")?)
+        Some(parse_quick_shortcut(&combo).ok_or(pick(lang_is_en(&state), "kombinasi tidak valid", "invalid combination"))?)
     };
     let old_combo = state.quick_shortcut.lock().unwrap().clone();
     let old_shortcut = parse_quick_shortcut(&old_combo);
@@ -5612,7 +5676,8 @@ fn register_update_installer(
     size: u64,
     version: String,
 ) -> Result<(), String> {
-    validate_installer_registration(&sha256, size, &version, env!("CARGO_PKG_VERSION"))?;
+    validate_installer_registration(&sha256, size, &version, env!("CARGO_PKG_VERSION"))
+        .map_err(|e| localize_rust_error(lang_is_en(&state), e))?;
     *state.pending_installer.lock().unwrap() = Some(PendingInstaller {
         sha256: sha256.to_ascii_lowercase(),
         size,
@@ -5710,17 +5775,18 @@ fn clear_pending_installer_if(state: &AppState, snapshot: &PendingInstaller) {
 /// fully waits for Authenticode signing.
 #[tauri::command]
 fn run_installer(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let en = lang_is_en(&state);
     let pending = state.pending_installer.lock().unwrap().clone();
     let Some(pending) = pending else {
         return Err(
-            "Belum ada installer pembaruan yang terdaftar. \
-             Periksa pembaruan lagi, lalu unduh installernya."
+            pick(en, "Belum ada installer pembaruan yang terdaftar. \
+             Periksa pembaruan lagi, lalu unduh installernya.", "No update installer is registered yet. Check for updates again, then download the installer.")
                 .into(),
         );
     };
     let Some(path) = pending.path.clone() else {
         return Err(
-            "Installer pembaruan belum selesai diunduh. Unduh installernya dulu.".into(),
+            pick(en, "Installer pembaruan belum selesai diunduh. Unduh installernya dulu.", "The update installer has not finished downloading. Download the installer first.").into(),
         );
     };
     // Kept from the old command: only a .exe may run.
@@ -5733,21 +5799,21 @@ fn run_installer(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<()
         .unwrap_or(false);
     if !is_exe {
         return Err(
-            "Berkas installer bukan .exe. Unduh ulang installernya dari panel pembaruan."
+            pick(en, "Berkas installer bukan .exe. Unduh ulang installernya dari panel pembaruan.", "Installer file is not an .exe. Download the installer again from the update panel.")
                 .into(),
         );
     }
     let Ok(meta) = std::fs::metadata(&path) else {
         return Err(
-            "Berkas installer tidak ditemukan, mungkin sudah dipindah atau dihapus. \
-             Unduh ulang installernya."
+            pick(en, "Berkas installer tidak ditemukan, mungkin sudah dipindah atau dihapus. \
+             Unduh ulang installernya.", "Installer file was not found, it may have been moved or deleted. Download the installer again.")
                 .into(),
         );
     };
     if !meta.is_file() {
         return Err(
-            "Berkas installer tidak ditemukan, mungkin sudah dipindah atau dihapus. \
-             Unduh ulang installernya."
+            pick(en, "Berkas installer tidak ditemukan, mungkin sudah dipindah atau dihapus. \
+             Unduh ulang installernya.", "Installer file was not found, it may have been moved or deleted. Download the installer again.")
                 .into(),
         );
     }
@@ -5755,8 +5821,8 @@ fn run_installer(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<()
     if !size_ok {
         clear_pending_installer_if(&state, &pending);
         return Err(
-            "Ukuran installer tidak cocok dengan data rilis. \
-             Periksa pembaruan lagi, lalu unduh ulang installernya."
+            pick(en, "Ukuran installer tidak cocok dengan data rilis. \
+             Periksa pembaruan lagi, lalu unduh ulang installernya.", "Installer size does not match the release data. Check for updates again, then download the installer again.")
                 .into(),
         );
     }
@@ -5766,8 +5832,8 @@ fn run_installer(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<()
     if installer_gate(true, true, size_ok, hash_ok) != InstallerGate::Allow {
         clear_pending_installer_if(&state, &pending);
         return Err(
-            "Hash installer tidak cocok dengan data rilis, berkasnya mungkin rusak \
-             atau sudah diganti. Periksa pembaruan lagi, lalu unduh ulang installernya."
+            pick(en, "Hash installer tidak cocok dengan data rilis, berkasnya mungkin rusak \
+             atau sudah diganti. Periksa pembaruan lagi, lalu unduh ulang installernya.", "Installer hash does not match the release data, the file may be damaged or replaced. Check for updates again, then download the installer again.")
                 .into(),
         );
     }
@@ -5779,7 +5845,7 @@ fn run_installer(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<()
     // recovery once whatever blocked it is gone.
     std::process::Command::new(&path)
         .spawn()
-        .map_err(|e| format!("Installer gagal dijalankan: {e}"))?;
+        .map_err(|e| format!("{}: {e}", pick(en, "Installer gagal dijalankan", "Installer failed to run")))?;
     clear_pending_installer_if(&state, &pending);
     app.exit(0);
     Ok(())
@@ -6090,6 +6156,22 @@ fn set_service_media(state: State<'_, AppState>, id: String, mode: String) {
 /// its WebView2 profile and cannot be revoked from here).
 /// When the value actually flips, the tray menu is rebuilt
 /// so its Mode Senyap check mark shows the new state.
+/// Bahasa aktif dari UI (v0.23.0): tray dibangun ulang supaya
+/// labelnya langsung mengikuti, tanpa restart.
+#[tauri::command]
+fn set_app_language(app: tauri::AppHandle, state: State<'_, AppState>, language: String) {
+    let clean = if language == "en" { "en" } else { "id" };
+    let changed = {
+        let mut flag = state.language.lock().unwrap();
+        let changed = flag.as_str() != clean;
+        *flag = clean.to_string();
+        changed
+    };
+    if changed {
+        refresh_tray_menu(&app, &state);
+    }
+}
+
 #[tauri::command]
 fn set_global_mute(app: tauri::AppHandle, state: State<'_, AppState>, muted: bool) {
     let flipped = {
@@ -6109,7 +6191,7 @@ fn refresh_tray_menu(app: &tauri::AppHandle, state: &AppState) {
     if let Some(tray) = app.tray_by_id("main-tray") {
         let muted = *state.global_mute.lock().unwrap();
         let lock_on = *state.lock_configured.lock().unwrap();
-        if let Ok(menu) = make_tray_menu(app, muted, lock_on) {
+        if let Ok(menu) = make_tray_menu(app, muted, lock_on, lang_is_en(state)) {
             let _ = tray.set_menu(Some(menu));
         }
     }
@@ -6343,7 +6425,7 @@ fn split_drag_start(app: tauri::AppHandle, state: State<'_, AppState>) {
             } else {
                 0.0
             };
-            let content_w = size.width - sidebar_w(&state) - drawer_w;
+            let content_w = size.width - sidebar_w(&state) - RIGHT_RAIL_W - drawer_w;
             if content_w <= DIVIDER_W + 2.0 {
                 continue;
             }
@@ -7100,15 +7182,17 @@ fn lock_setup(
     pin: String,
 ) -> Result<(), String> {
     if !valid_pin(&pin) {
-        return Err("PIN harus 4–6 digit angka.".to_string());
+        return Err(pick(lang_is_en(&state), "PIN harus 4–6 digit angka.", "PIN must be 4–6 digits.").to_string());
     }
     // R42: setup must not silently replace an existing PIN —
     // changing the PIN goes through lock_change (old PIN first).
     if read_lock_store(&app).is_some() {
-        return Err("PIN sudah diatur — pakai Ganti PIN.".to_string());
+        return Err(pick(lang_is_en(&state), "PIN sudah diatur — pakai Ganti PIN.", "PIN is already set. Use Change PIN.").to_string());
     }
-    let token = random_token()?;
-    let blob = dpapi_protect(&token, Some(pin.as_bytes()))?;
+    let en = lang_is_en(&state);
+    let token = random_token().map_err(|e| localize_rust_error(en, e))?;
+    let blob = dpapi_protect(&token, Some(pin.as_bytes()))
+        .map_err(|e| localize_rust_error(en, e))?;
     let store = LockStore {
         v: 1,
         pin: b64_encode(&blob),
@@ -7156,9 +7240,9 @@ fn lock_verify(
 /// token with the new one. A Hello blob, if any, stays valid —
 /// it wraps the same token.
 #[tauri::command]
-fn lock_change(app: tauri::AppHandle, old_pin: String, new_pin: String) -> Result<bool, String> {
+fn lock_change(app: tauri::AppHandle, state: State<'_, AppState>, old_pin: String, new_pin: String) -> Result<bool, String> {
     if !valid_pin(&new_pin) {
-        return Err("PIN baru harus 4–6 digit angka.".to_string());
+        return Err(pick(lang_is_en(&state), "PIN baru harus 4–6 digit angka.", "New PIN must be 4–6 digits.").to_string());
     }
     let Some(mut store) = read_lock_store(&app) else {
         return Ok(false);
@@ -7166,7 +7250,7 @@ fn lock_change(app: tauri::AppHandle, old_pin: String, new_pin: String) -> Resul
     let Some(token) = unlock_token(&store, &old_pin) else {
         return Ok(false);
     };
-    store.pin = b64_encode(&dpapi_protect(&token, Some(new_pin.as_bytes()))?);
+    store.pin = b64_encode(&dpapi_protect(&token, Some(new_pin.as_bytes())).map_err(|e| localize_rust_error(lang_is_en(&state), e))?);
     write_lock_store(&app, Some(&store))?;
     Ok(true)
 }
@@ -7245,14 +7329,14 @@ fn hello_available_blocking() -> bool {
 /// no window to attach to from a desktop app). True only when
 /// the system reports the user Verified.
 #[cfg(windows)]
-fn hello_verify_blocking(hwnd: windows::Win32::Foundation::HWND) -> bool {
+fn hello_verify_blocking(hwnd: windows::Win32::Foundation::HWND, en: bool) -> bool {
     use windows::Security::Credentials::UI::{UserConsentVerificationResult, UserConsentVerifier};
     use windows::Win32::System::WinRT::IUserConsentVerifierInterop;
     use windows_future::IAsyncOperation;
     (|| -> windows::core::Result<bool> {
         let interop: IUserConsentVerifierInterop =
             windows::core::factory::<UserConsentVerifier, IUserConsentVerifierInterop>()?;
-        let message = windows::core::HSTRING::from("Buka kunci Sodium");
+        let message = windows::core::HSTRING::from(pick(en, "Buka kunci Sodium", "Unlock Sodium"));
         let op: IAsyncOperation<UserConsentVerificationResult> =
             unsafe { interop.RequestVerificationForWindowAsync(hwnd, &message) }?;
         Ok(op.join()? == UserConsentVerificationResult::Verified)
@@ -7261,7 +7345,7 @@ fn hello_verify_blocking(hwnd: windows::Win32::Foundation::HWND) -> bool {
 }
 
 #[cfg(not(windows))]
-fn hello_verify_blocking(_hwnd: ()) -> bool {
+fn hello_verify_blocking(_hwnd: (), _en: bool) -> bool {
     false
 }
 
@@ -7278,14 +7362,14 @@ fn lock_hello_available() -> bool {
 /// the second blob. From then on the OS verification is the
 /// only gate on that blob.
 #[tauri::command]
-fn lock_hello_setup(app: tauri::AppHandle, pin: String) -> Result<bool, String> {
+fn lock_hello_setup(app: tauri::AppHandle, state: State<'_, AppState>, pin: String) -> Result<bool, String> {
     let Some(mut store) = read_lock_store(&app) else {
         return Ok(false);
     };
     let Some(token) = unlock_token(&store, &pin) else {
         return Ok(false);
     };
-    store.hello = Some(b64_encode(&dpapi_protect(&token, None)?));
+    store.hello = Some(b64_encode(&dpapi_protect(&token, None).map_err(|e| localize_rust_error(lang_is_en(&state), e))?));
     store.hello_on = true;
     write_lock_store(&app, Some(&store))?;
     Ok(true)
@@ -7332,10 +7416,12 @@ fn lock_hello_verify(app: tauri::AppHandle, state: State<'_, AppState>) -> bool 
         // value as a usize and rebuild the HWND inside the
         // closure (the standard pattern for HWND + threads).
         let hwnd_raw = hwnd.0 as usize;
+        let en = lang_is_en(&state);
         let verified = run_on_com_thread(move || {
-            hello_verify_blocking(windows::Win32::Foundation::HWND(
-                hwnd_raw as *mut std::ffi::c_void,
-            ))
+            hello_verify_blocking(
+                windows::Win32::Foundation::HWND(hwnd_raw as *mut std::ffi::c_void),
+                en,
+            )
         })
         .unwrap_or(false);
         if !verified {
@@ -7431,8 +7517,10 @@ fn spawn_idle_watcher(app: tauri::AppHandle) {
 /// Export the settings snapshot to a JSON file the user picks.
 /// Returns false when the dialog was cancelled.
 #[tauri::command]
-fn export_config(data: String) -> Result<bool, String> {
+fn export_config(state: State<'_, AppState>, data: String) -> Result<bool, String> {
+    let en = lang_is_en(&state);
     let Some(path) = rfd::FileDialog::new()
+        .set_title(pick(en, "Ekspor konfigurasi", "Export configuration"))
         .set_file_name("sodium-config.json")
         .add_filter("JSON", &["json"])
         .save_file()
@@ -7449,8 +7537,10 @@ fn export_config(data: String) -> Result<bool, String> {
 /// orders of magnitude smaller, and the UI validates the
 /// contents before anything is applied.
 #[tauri::command]
-fn import_config() -> Result<Option<String>, String> {
+fn import_config(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    let en = lang_is_en(&state);
     let Some(path) = rfd::FileDialog::new()
+        .set_title(pick(en, "Impor konfigurasi", "Import configuration"))
         .add_filter("JSON", &["json"])
         .pick_file()
     else {
@@ -7458,7 +7548,7 @@ fn import_config() -> Result<Option<String>, String> {
     };
     let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     if size > 16 * 1024 * 1024 {
-        return Err("Berkas terlalu besar (maks 16 MB).".to_string());
+        return Err(pick(en, "Berkas terlalu besar (maks 16 MB).", "File is too large (maximum 16 MB).").to_string());
     }
     let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
     Ok(Some(text))
@@ -7469,16 +7559,18 @@ fn import_config() -> Result<Option<String>, String> {
 /// the JSON token schema; Rust only caps the size at 64 KB
 /// and reads text, mirroring import_config.
 #[tauri::command]
-fn import_theme_file() -> Result<Option<String>, String> {
+fn import_theme_file(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    let en = lang_is_en(&state);
     let Some(path) = rfd::FileDialog::new()
-        .add_filter("Tema Sodium", &["json"])
+        .set_title(pick(en, "Impor tema", "Import theme"))
+        .add_filter(pick(en, "Tema Sodium", "Sodium theme"), &["json"])
         .pick_file()
     else {
         return Ok(None);
     };
     let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     if size > 64 * 1024 {
-        return Err("File tema terlalu besar, maksimal 64 KB.".to_string());
+        return Err(pick(en, "File tema terlalu besar, maksimal 64 KB.", "Theme file is too large, maximum 64 KB.").to_string());
     }
     let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
     Ok(Some(text))
@@ -7487,9 +7579,10 @@ fn import_theme_file() -> Result<Option<String>, String> {
 /// Export the active custom theme. The suggested file name is
 /// sanitised to a plain basename before the save dialog.
 #[tauri::command]
-fn export_theme_file(data: String, file_name: String) -> Result<bool, String> {
+fn export_theme_file(state: State<'_, AppState>, data: String, file_name: String) -> Result<bool, String> {
+    let en = lang_is_en(&state);
     if data.len() > 64 * 1024 {
-        return Err("Tema terlalu besar untuk diekspor.".to_string());
+        return Err(pick(en, "Tema terlalu besar untuk diekspor.", "Theme is too large to export.").to_string());
     }
     let safe: String = file_name
         .chars()
@@ -7502,8 +7595,9 @@ fn export_theme_file(data: String, file_name: String) -> Result<bool, String> {
         safe
     };
     let Some(path) = rfd::FileDialog::new()
+        .set_title(pick(en, "Ekspor tema aktif", "Export active theme"))
         .set_file_name(&safe)
-        .add_filter("Tema Sodium", &["json"])
+        .add_filter(pick(en, "Tema Sodium", "Sodium theme"), &["json"])
         .save_file()
     else {
         return Ok(false);
@@ -7602,7 +7696,7 @@ pub fn run() {
             // second launch of this same build never lands
             // here.
             if !claim_data_guard() {
-                data_guard_refused_message();
+                data_guard_refused_message(saved_language_en(app.handle()));
                 std::process::exit(0);
             }
             // The main window is built here as a plain `tauri::Window`
@@ -7705,6 +7799,7 @@ pub fn run() {
             set_service_notif,
             set_service_media,
             set_global_mute,
+            set_app_language,
             split_enter,
             split_exit,
             split_set_companion,
