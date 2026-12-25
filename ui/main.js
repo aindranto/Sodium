@@ -156,7 +156,8 @@ function healDuplicateIds(list) {
 // checkYtAdblock(); the on/off switch (sodium.ytAdblock) and its
 // version metadata (sodium.ytAdblockInfo, no script content) stay
 // in CFG_KEYS as ordinary settings.
-const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.inboxPinned", "sodium.mute", "sodium.lockAuto", "sodium.lockTrigger", "sodium.theme", "sodium.customTheme", "sodium.quickShortcut"];
+const t = window.SodiumI18n.t;
+const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.inboxPinned", "sodium.mute", "sodium.lockAuto", "sodium.lockTrigger", "sodium.theme", "sodium.customTheme", "sodium.quickShortcut", "sodium.language"];
 let cfgRev = parseInt(localStorage.getItem("sodium.cfgRev") || "0", 10) || 0;
 let cfgTimer = null;
 let applyingConfig = false;
@@ -917,8 +918,7 @@ function computeMute(now) {
 function muteOnNow() { return !!(muteEff && muteEff.on); }
 
 function fmtClock(ms) {
-  const d = new Date(ms);
-  return String(d.getHours()).padStart(2, "0") + "." + String(d.getMinutes()).padStart(2, "0");
+  return window.SodiumI18n.formatClock(ms);
 }
 function muteDaysLabel() {
   if (muteCfg.schedDays === "everyday") return "Setiap hari";
@@ -928,8 +928,8 @@ function muteDaysLabel() {
 }
 function muteStatusText() {
   if (muteEff.manual) return muteEff.manualEnd ? "Senyap sampai " + fmtClock(muteEff.manualEnd) : "Senyap sampai dimatikan";
-  if (muteEff.sched) return "Jadwal Tenang aktif · " + muteCfg.schedStart.replace(":", ".") + "–" + muteCfg.schedEnd.replace(":", ".");
-  if (muteCfg.schedOn) return "Nonaktif · Jadwal Tenang " + muteCfg.schedStart.replace(":", ".") + "–" + muteCfg.schedEnd.replace(":", ".") + " · " + muteDaysLabel();
+  if (muteEff.sched) return "Jadwal Tenang aktif · " + window.SodiumI18n.formatTimeString(muteCfg.schedStart) + "–" + window.SodiumI18n.formatTimeString(muteCfg.schedEnd);
+  if (muteCfg.schedOn) return "Nonaktif · Jadwal Tenang " + window.SodiumI18n.formatTimeString(muteCfg.schedStart) + "–" + window.SodiumI18n.formatTimeString(muteCfg.schedEnd) + " · " + muteDaysLabel();
   return "Nonaktif";
 }
 
@@ -1154,9 +1154,10 @@ function drawerStripOccupied() {
     !drawerLocked &&
     !(inboxPinnedPref && window.innerWidth < INBOX_PIN_MIN_W);
 }
+const RIGHT_RAIL_W = 52;
 function drawerWidthPx() {
   return drawerStripOccupied()
-    ? Math.min(360, Math.max(0, window.innerWidth - 108))
+    ? Math.min(360, Math.max(0, window.innerWidth - railWidthFor() - RIGHT_RAIL_W - 32))
     : 0;
 }
 function reloadSplitPrefs() {
@@ -1186,7 +1187,7 @@ function saveSplitPrefs() {
 // mirroring split_pane_widths in lib.rs, so both panes shrink
 // beside a pinned panel instead of the companion parking.
 function splitMainW() {
-  const avail = Math.max(0, window.innerWidth - railWidthFor() - drawerWidthPx() - SPLIT_DIVIDER_W);
+  const avail = Math.max(0, window.innerWidth - railWidthFor() - RIGHT_RAIL_W - drawerWidthPx() - SPLIT_DIVIDER_W);
   if (avail <= 0) return 0;
   const minMain = Math.min(SPLIT_MIN_PANE, avail / 2);
   return Math.min(Math.max(avail * splitRatio, minMain), avail - minMain);
@@ -1210,14 +1211,14 @@ function layoutSplitChrome() {
   const mainW = splitMainW();
   div.hidden = false;
   div.style.left = (railWidthFor() + mainW) + "px";
-  const avail = Math.max(1, window.innerWidth - railWidthFor() - drawerWidthPx() - SPLIT_DIVIDER_W);
+  const avail = Math.max(1, window.innerWidth - railWidthFor() - RIGHT_RAIL_W - drawerWidthPx() - SPLIT_DIVIDER_W);
   div.setAttribute("aria-valuenow", String(Math.round(mainW / avail * 100)));
   const rightLeft = railWidthFor() + mainW + SPLIT_DIVIDER_W;
   // The companion strip and picker end where the drawer strip
   // begins (v0.19.0); their CSS right:0 would otherwise slide
   // the Ganti/Tutup buttons under a pinned panel.
-  bar.style.right = drawerWidthPx() + "px";
-  picker.style.right = drawerWidthPx() + "px";
+  bar.style.right = (RIGHT_RAIL_W + drawerWidthPx()) + "px";
+  picker.style.right = (RIGHT_RAIL_W + drawerWidthPx()) + "px";
   if (companionId && !splitPicking) {
     // Companion on display: its header strip owns the top of
     // the right pane (Rust shrinks the webview by the same
@@ -1855,7 +1856,7 @@ document.addEventListener("click", (e) => {
     return;
   }
   // No modal: judge the drawer (v0.19.0). Clicks inside the
-  // drawer (download actions included) and on its two top-bar
+  // drawer (download actions included) and on its two right-rail
   // toggle buttons are the drawer's own business. A sidebar
   // click is a switch command: it collapses downloads-over-pin
   // back to the pin but never dismisses the pin itself, and a
@@ -2843,7 +2844,7 @@ async function setServiceDisabled(s, off) {
     if (activeId === id) {
       activeId = null;
       if (localStorage.getItem("sodium.lastActive") === id) localStorage.removeItem("sodium.lastActive"); scheduleConfigSave();
-      el("activeName").textContent = "Sodium";
+      el("activeName").textContent = "Sodium Dev";
       el("welcome").style.display = "";
       showZoom();
     }
@@ -2895,7 +2896,7 @@ async function deleteService(id) {
   crashedServices.delete(id);
   if (activeId === id) {
     activeId = null;
-    el("activeName").textContent = "Sodium";
+    el("activeName").textContent = "Sodium Dev";
     el("welcome").style.display = "";
   }
   if (localStorage.getItem("sodium.lastActive") === id) localStorage.removeItem("sodium.lastActive"); scheduleConfigSave();
@@ -3494,7 +3495,8 @@ function paintSettings() {
     dz = ZOOM_STEPS.reduce((a, b) => Math.abs(b - dz) < Math.abs(a - dz) ? b : a, 1);
   }
   el("defaultZoomSel").value = String(dz);
-  el("settingsVersion").textContent = appVer ? "Sodium v" + appVer : "Sodium";
+  el("settingsVersion").textContent = appVer ? "Sodium Dev v" + appVer : "Sodium Dev";
+  paintLanguageSel();
   paintSettingsSection();
   paintSettingsSearch();
   paintSetGroups();
@@ -3523,18 +3525,19 @@ for (const b of settingsPanel.querySelectorAll(".setNavItem")) {
 // Tambah entri di sini tiap pengaturan baru. Hasil melompat ke
 // seksi, membuka grup, menyorot baris, dan memindahkan fokus.
 const SETTINGS_INDEX = [
-  { title: "Hidup bareng", section: "umum", group: "hidup", target: "#maxAlive", keys: "tidur ram hemat hidup bareng batas layanan memori" },
-  { title: "Bebaskan RAM", section: "umum", group: "ram", target: "#freeRamBtn", keys: "tidur ram hemat bebaskan memori tutup layanan" },
-  { title: "Pintasan ganti cepat", section: "umum", group: "pintasan", target: "#quickShortcutChange", keys: "pintasan hotkey shortcut alt space ganti cepat keyboard" },
-  { title: "Zoom bawaan", section: "umum", group: "zoom", target: "#defaultZoomSel", keys: "zoom besar kecil skala tampilan layanan" },
-  { title: "Mode Senyap dan Jadwal Tenang", section: "umum", group: "senyap", target: "#muteSchedOn", keys: "senyap jangan ganggu jadwal tenang notifikasi bisu diam" },
-  { title: "Kunci Aplikasi dan PIN", section: "keamanan", group: "kunci", target: "#lockOnToggle", keys: "kunci pin sidik jari keamanan hello wajah password" },
-  { title: "Ukuran ikon sidebar", section: "tampilan", group: null, target: "#iconSizeSel", keys: "nama ikon sidebar tooltip rel ukuran" },
-  { title: "Tema", section: "tampilan", group: null, target: "#themeSel", keys: "tema terang gelap obsidian graphite glass warna tampilan custom impor galeri website unduh" },
-  { title: "Pemblokir iklan", section: "adblock", group: null, target: "#adblockToggle", keys: "iklan blokir adblock youtube" },
-  { title: "Pembaruan", section: "data", group: "pembaruan", target: "#settingsUpdateBtn", keys: "pembaruan update versi cek" },
-  { title: "Ekspor, impor, dan pulihkan cadangan", section: "data", group: "konfigurasi", target: "#exportBtn", keys: "cadangan ekspor impor pulihkan backup konfigurasi data" },
-  { title: "Layanan", section: "layanan", group: null, target: "#manageFilter", keys: "layanan tambah hapus edit kelompok pin nonaktif" },
+  { title: "Bahasa", section: "umum", group: "bahasa", target: "#languageSel", keys: "bahasa language indonesia english inggris locale terjemahan translation" },
+  { title: "Hidup bareng", section: "umum", group: "hidup", target: "#maxAlive", keys: "tidur sleep ram hemat hidup bareng keep awake batas limit layanan service memori memory" },
+  { title: "Bebaskan RAM", section: "umum", group: "ram", target: "#freeRamBtn", keys: "tidur sleep ram hemat bebaskan free up memori memory tutup close layanan service" },
+  { title: "Pintasan ganti cepat", section: "umum", group: "pintasan", target: "#quickShortcutChange", keys: "pintasan hotkey shortcut alt space ganti cepat quick switch keyboard" },
+  { title: "Zoom bawaan", section: "umum", group: "zoom", target: "#defaultZoomSel", keys: "zoom besar kecil skala scale tampilan display layanan service default bawaan" },
+  { title: "Mode Senyap dan Jadwal Tenang", section: "umum", group: "senyap", target: "#muteSchedOn", keys: "senyap quiet jangan ganggu do not disturb jadwal schedule tenang notifikasi notification bisu diam silent mute" },
+  { title: "Kunci Aplikasi dan PIN", section: "keamanan", group: "kunci", target: "#lockOnToggle", keys: "kunci lock pin sidik jari fingerprint keamanan security hello wajah face password" },
+  { title: "Ukuran ikon sidebar", section: "tampilan", group: null, target: "#iconSizeSel", keys: "nama name ikon icon sidebar tooltip rel rail ukuran size" },
+  { title: "Tema", section: "tampilan", group: null, target: "#themeSel", keys: "tema theme terang light gelap dark obsidian graphite glass warna colour color tampilan appearance custom impor import galeri gallery website unduh download" },
+  { title: "Pemblokir iklan", section: "adblock", group: null, target: "#adblockToggle", keys: "iklan ads blokir blocker adblock youtube" },
+  { title: "Pembaruan", section: "data", group: "pembaruan", target: "#settingsUpdateBtn", keys: "pembaruan update versi version cek check" },
+  { title: "Ekspor, impor, dan pulihkan cadangan", section: "data", group: "konfigurasi", target: "#exportBtn", keys: "cadangan backup ekspor export impor import pulihkan restore konfigurasi configuration data" },
+  { title: "Layanan", section: "layanan", group: null, target: "#manageFilter", keys: "layanan services service tambah add hapus delete edit kelompok group pin nonaktif inactive" },
 ];
 let settingsSearchQuery = "";
 function normalizeSearch(text) {
@@ -3558,7 +3561,7 @@ function paintSettingsSearch() {
     return words.every(w => hay.includes(w));
   });
   box.hidden = false;
-  count.textContent = hits.length ? hits.length + " hasil" : "Tidak ada hasil";
+  count.textContent = hits.length ? t("count.result", { count: hits.length }) : t("settings.noResults");
   if (!hits.length) {
     const empty = document.createElement("div");
     empty.className = "settingsSearchEmpty";
@@ -3582,7 +3585,7 @@ function paintSettingsSearch() {
     btn.type = "button";
     btn.className = "settingsSearchHit";
     btn.innerHTML = "<strong></strong><span></span>";
-    btn.querySelector("strong").textContent = hit.title;
+    btn.querySelector("strong").textContent = window.SodiumI18n.translateText(hit.title);
     btn.querySelector("span").textContent = "Buka pengaturan ini";
     btn.addEventListener("click", () => {
       settingsSectionName = hit.section;
@@ -3604,6 +3607,57 @@ el("settingsSearch").addEventListener("input", () => {
   settingsSearchQuery = el("settingsSearch").value;
   paintSettingsSearch();
 });
+// Bahasa (v0.23.0): pilihan sodium.language auto/id/en masuk
+// CFG_KEYS, jadi ikut config mirror, ekspor, dan impor. Ganti
+// langsung tanpa restart: kamus diterapkan ke DOM yang ada,
+// permukaan dinamis yang teksnya dihitung dicat ulang, fokus
+// dan panel terbuka tidak dibangun ulang. Bahasa aktif dikirim
+// ke Rust supaya tray, dialog file, dan pesan sistem mengikuti.
+function paintLanguageSel() {
+  const sel = el("languageSel");
+  if (sel) sel.value = window.SodiumI18n.pref;
+}
+function pushLanguageToRust() {
+  invoke("set_app_language", { language: window.SodiumI18n.active }).catch(() => {});
+}
+function repaintLanguageChrome() {
+  paintLanguageSel();
+  paintMuteChrome(false);
+  paintMuteSettings();
+  paintQuickShortcut();
+  paintParkedBtn();
+  refreshNotifBtn();
+  refreshSplitBtn();
+  refreshUpdateDot();
+  paintAdblockPanel();
+  paintRestoreBackupBtn();
+  render();
+  if (!inboxPanel.hidden) renderInbox();
+  if (!dlPanel.hidden) renderDownloads();
+  if (!settingsPanel.hidden) paintSettings();
+}
+function resyncLanguage(hadData) {
+  const raw = localStorage.getItem("sodium.language");
+  const pref = window.SodiumI18n.normalizePref(raw, hadData);
+  if (raw !== pref) {
+    try { localStorage.setItem("sodium.language", pref); } catch { /* abaikan */ }
+    scheduleConfigSave();
+  }
+  window.SodiumI18n.apply(pref);
+  paintLanguageSel();
+  pushLanguageToRust();
+}
+el("languageSel").addEventListener("change", () => {
+  const v = el("languageSel").value;
+  const pref = ["auto", "id", "en"].includes(v) ? v : "id";
+  try { localStorage.setItem("sodium.language", pref); } catch { /* abaikan */ }
+  scheduleConfigSave();
+  window.SodiumI18n.apply(pref);
+  pushLanguageToRust();
+  repaintLanguageChrome();
+  el("languageSel").focus({ preventScroll: true });
+});
+
 el("settingsSearch").addEventListener("keydown", (e) => {
   if (e.key === "Escape" && settingsSearchQuery) {
     e.preventDefault();
@@ -4262,7 +4316,7 @@ function renderManageInner() {
     }
     if (disabled.has(s.id)) {
       const p = document.createElement("span");
-      p.className = "mgPill"; p.textContent = "Nonaktif";
+      p.className = "mgPill"; p.textContent = t("common.inactive");
       slot.appendChild(p);
     }
     const acts = document.createElement("div");
@@ -4743,9 +4797,9 @@ function sourceName(sourceId) {
 function fmtBytes(n) {
   if (typeof n !== "number" || n < 0) return "";
   if (n < 1024) return n + " B";
-  if (n < 1024 * 1024) return (n / 1024).toLocaleString("id-ID", { maximumFractionDigits: 1 }) + " KB";
-  if (n < 1024 * 1024 * 1024) return (n / (1024 * 1024)).toLocaleString("id-ID", { maximumFractionDigits: 1 }) + " MB";
-  return (n / (1024 * 1024 * 1024)).toLocaleString("id-ID", { maximumFractionDigits: 2 }) + " GB";
+  if (n < 1024 * 1024) return (n / 1024).toLocaleString(window.SodiumI18n.locale(), { maximumFractionDigits: 1 }) + " KB";
+  if (n < 1024 * 1024 * 1024) return (n / (1024 * 1024)).toLocaleString(window.SodiumI18n.locale(), { maximumFractionDigits: 1 }) + " MB";
+  return (n / (1024 * 1024 * 1024)).toLocaleString(window.SodiumI18n.locale(), { maximumFractionDigits: 2 }) + " GB";
 }
 
 function hideDlMenu() {
@@ -4841,7 +4895,7 @@ window.__TAURI__.event.listen("service-evicted", async (e) => {
     activeId = null;
     if (localStorage.getItem("sodium.lastActive") === id) localStorage.removeItem("sodium.lastActive");
     scheduleConfigSave();
-    el("activeName").textContent = "Sodium";
+    el("activeName").textContent = "Sodium Dev";
     el("welcome").style.display = "";
     showZoom();
   }
@@ -5201,7 +5255,7 @@ function renderDownloadsInner() {
     meta.className = "dlMeta";
     let metaText = sourceName(d.source)
       + (d.size ? " · " + fmtBytes(d.size) : "")
-      + " · " + new Date(d.time).toLocaleString("id-ID");
+      + " · " + window.SodiumI18n.formatDateTime(d.time);
     if (status === "failed") metaText += " · Gagal" + (d.reason ? " — " + d.reason : "");
     if (status === "cancelled") metaText += " · Dibatalkan";
     if (missing) metaText += " · Berkas tidak ditemukan";
@@ -5330,10 +5384,10 @@ function saveInboxSeenAt() {
 // is a day old, when a relative label stops meaning anything.
 function relTimeNotif(ms, now) {
   const diff = (now == null ? Date.now() : now) - ms;
-  if (diff < 60 * 1000) return "baru saja";
-  if (diff < 60 * 60 * 1000) return Math.floor(diff / 60000) + " mnt lalu";
-  if (diff < 24 * 60 * 60 * 1000) return Math.floor(diff / 3600000) + " jam lalu";
-  return new Date(ms).toLocaleString("id-ID", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+  if (diff < 60 * 1000) return t("common.justNow");
+  if (diff < 60 * 60 * 1000) return t("count.minuteShortAgo", { count: Math.floor(diff / 60000) });
+  if (diff < 24 * 60 * 60 * 1000) return t("count.hourAgo", { count: Math.floor(diff / 3600000) });
+  return window.SodiumI18n.formatDateTime(ms, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 }
 
 // Day grouping for the drawer list (v0.11.1): "Hari ini" and
@@ -5347,9 +5401,9 @@ function inboxDayKey(ms) {
 function inboxDayLabel(ms) {
   const startOf = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
   const days = Math.round((startOf(new Date()) - startOf(new Date(ms))) / 86400000);
-  if (days <= 0) return "Hari ini";
-  if (days === 1) return "Kemarin";
-  return new Date(ms).toLocaleDateString("id-ID", { day: "numeric", month: "long", year: "numeric" });
+  if (days <= 0) return t("common.today");
+  if (days === 1) return t("common.yesterday");
+  return window.SodiumI18n.formatDate(ms, { day: "numeric", month: "long", year: "numeric" });
 }
 
 // Inbox search predicate (v0.19.4): case-insensitive substring
@@ -5855,7 +5909,7 @@ function paintLoadBars() {
   const modalOpen = allPanels.some(p => !p.hidden);
   const popupOpen = !el("linkBar").hidden;
   const blocked = modalOpen || appLocked;
-  const contentW = Math.max(0, window.innerWidth - railWidthFor() - drawerWidthPx());
+  const contentW = Math.max(0, window.innerWidth - railWidthFor() - RIGHT_RAIL_W - drawerWidthPx());
   let mainW = contentW;
   let compLeft = 0;
   let compW = 0;
@@ -5869,7 +5923,7 @@ function paintLoadBars() {
   paintLoadSegment(el("loadBarCompanion"), companionId, compLeft, compW,
     !blocked && !popupOpen && splitOn && splitGateOk && !!companionId &&
     !splitPicking && !crashedServices.has(companionId));
-  const popupW = Math.max(0, window.innerWidth - 100 - 24 - drawerWidthPx());
+  const popupW = Math.max(0, window.innerWidth - 100 - 24 - RIGHT_RAIL_W - drawerWidthPx());
   paintLoadSegment(el("loadBarPopup"), "link-popup", 100, popupW,
     !blocked && popupOpen);
 }
@@ -5923,7 +5977,7 @@ function paintCrashPanel() {
   // its width, and in split mode both panes share what the
   // drawer leaves (v0.19.0) at splitRatio with a 6px divider.
   const W = window.innerWidth, H = window.innerHeight;
-  let left = railWidthFor(), top = 44, width = W - railWidthFor(), height = H - 44;
+  let left = railWidthFor(), top = 44, width = W - railWidthFor() - RIGHT_RAIL_W, height = H - 44;
   if (splitOn && splitGateOk) {
     const avail = width - drawerWidthPx() - 6;
     let mainW = avail * splitRatio;
@@ -6616,7 +6670,7 @@ splitDivider.addEventListener("dblclick", async () => {
 splitDivider.addEventListener("keydown", async (e) => {
   if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
   e.preventDefault();
-  const avail = Math.max(1, window.innerWidth - railWidthFor() - drawerWidthPx() - SPLIT_DIVIDER_W);
+  const avail = Math.max(1, window.innerWidth - railWidthFor() - RIGHT_RAIL_W - drawerWidthPx() - SPLIT_DIVIDER_W);
   const cur = splitMainW() / avail;
   const next = Math.min(0.95, Math.max(0.05, cur + (e.key === "ArrowRight" ? 0.02 : -0.02)));
   splitRatio = next;
@@ -6895,7 +6949,7 @@ async function checkUpdate(manual) {
     if (!asset) updateNote("Rilis ini tidak membawa installer setup.exe. Unduh dari halaman rilis lewat \"Buka di browser\".");
     refreshUpdateDot();
     el("updateTitle").textContent = "Sodium v" + latest + " tersedia";
-    el("updateBody").textContent = (rel.body || "").trim() || "Catatan rilis tidak tersedia.";
+    el("updateBody").textContent = (rel.body || "").trim() || t("update.releaseNotesUnavailable");
     // Automatic checks only light the dot; the panel opens from the
     // button (or a manual check), never by popping up on its own.
     if (manual) openPanel(updatePanel);
@@ -7047,7 +7101,7 @@ function paintAdblockPanel() {
   const info = ytAdblockInfo();
   el("adblockToggle").checked = ytAdblockEnabled;
   el("adblockVersion").textContent = "v" + ytAdblockVersion() + " (" + (info.source || "Bawaan") + ")";
-  el("adblockChecked").textContent = info.lastCheck ? new Date(info.lastCheck).toLocaleString("id-ID") : "Belum pernah";
+  el("adblockChecked").textContent = info.lastCheck ? window.SodiumI18n.formatDateTime(info.lastCheck) : "Belum pernah";
 }
 el("adblockToggle").addEventListener("change", async () => {
   ytAdblockEnabled = el("adblockToggle").checked;
@@ -7058,7 +7112,7 @@ el("adblockCheckBtn").addEventListener("click", () => checkYtAdblock(true));
 
 // Read the version from the app so it cannot go stale.
 window.__TAURI__.app.getVersion()
-  .then(v => { appVer = v; el("appVersion").textContent = "Sodium v" + v; el("settingsVersion").textContent = "Sodium v" + v; refreshUpdateDot(); })
+  .then(v => { appVer = v; el("appVersion").textContent = "Sodium Dev v" + v; el("settingsVersion").textContent = "Sodium Dev v" + v; refreshUpdateDot(); })
   .catch(() => {});
 
 // Unread badge counts from Rust (page-title watcher in each service
@@ -7314,87 +7368,88 @@ function toggleMuteEffective() {
 // aliases; `shortcut` is display-only — the real shortcuts
 // live in Rust's focus_shortcuts and the UI fallbacks.
 function quickCommands() {
+  const tr = (x) => window.SodiumI18n.translateText(x);
   const cmds = [];
   cmds.push({
-    id: "settings", label: "Pengaturan", caption: "Perintah",
+    id: "settings", label: tr("Pengaturan"), caption: tr("Perintah"),
     keywords: "settings preferences setelan konfigurasi options",
     shortcut: "Ctrl+,", icon: QUICK_ICONS.gear,
     run: async () => { await closePanels(); await openSettings(); },
   });
   if (lockConfigured) cmds.push({
-    id: "lock", label: "Kunci Sodium", caption: "Perintah",
+    id: "lock", label: tr("Kunci Sodium"), caption: tr("Perintah"),
     keywords: "lock kunci pin gembok lock app",
     shortcut: "Alt+Shift+L", icon: QUICK_ICONS.lock,
     run: async () => { await closePanels(); await lockApp(); },
   });
   cmds.push({
-    id: "mute", label: muteOnNow() ? "Matikan Mode Senyap" : "Nyalakan Mode Senyap", caption: "Perintah",
+    id: "mute", label: tr(muteOnNow() ? "Matikan Mode Senyap" : "Nyalakan Mode Senyap"), caption: tr("Perintah"),
     keywords: "mute unmute senyap quiet diam bisukan notifikasi silent",
     icon: QUICK_ICONS.moon,
     run: async () => { await closePanels(); toggleMuteEffective(); },
   });
   cmds.push({
-    id: "inbox", label: "Buka Notifikasi", caption: "Perintah",
+    id: "inbox", label: tr("Buka Notifikasi"), caption: tr("Perintah"),
     keywords: "notifications inbox notifikasi laci pemberitahuan",
     icon: QUICK_ICONS.bell,
     run: async () => { await closePanels(); await openInbox(); },
   });
   cmds.push({
-    id: "downloads", label: "Buka Unduhan", caption: "Perintah",
+    id: "downloads", label: tr("Buka Unduhan"), caption: tr("Perintah"),
     keywords: "downloads download unduhan unduh berkas file",
     icon: QUICK_ICONS.download,
     run: async () => { await closePanels(); openDownloads(); },
   });
   cmds.push({
-    id: "update", label: "Cek pembaruan sekarang", caption: "Perintah",
+    id: "update", label: tr("Cek pembaruan sekarang"), caption: tr("Perintah"),
     keywords: "update check pembaruan versi terbaru upgrade periksa",
     icon: QUICK_ICONS.update,
     run: async () => { await closePanels(); await checkUpdate(true); },
   });
   if (activeId) cmds.push({
-    id: "reload", label: "Muat ulang layanan aktif", caption: "Perintah",
+    id: "reload", label: tr("Muat ulang layanan aktif"), caption: tr("Perintah"),
     keywords: "reload refresh muat ulang segarkan restart",
     icon: QUICK_ICONS.reload,
     run: async () => { await closePanels(); invoke("reload_service").catch(() => {}); },
   });
   cmds.push({
-    id: "add", label: "Tambah layanan…", caption: "Perintah",
+    id: "add", label: tr("Tambah layanan…"), caption: tr("Perintah"),
     keywords: "add new tambah layanan baru service",
     icon: QUICK_ICONS.plus,
     run: async () => { await closePanels(); openPicker(); },
   });
   cmds.push({
-    id: "export", label: "Ekspor konfigurasi…", caption: "Perintah",
+    id: "export", label: tr("Ekspor konfigurasi…"), caption: tr("Perintah"),
     keywords: "export ekspor backup cadangan simpan konfigurasi",
     icon: QUICK_ICONS.export,
     run: async () => { await closePanels(); await exportConfig(); },
   });
   cmds.push({
-    id: "import", label: "Impor konfigurasi…", caption: "Perintah",
+    id: "import", label: tr("Impor konfigurasi…"), caption: tr("Perintah"),
     keywords: "import impor restore pulihkan konfigurasi",
     icon: QUICK_ICONS.import,
     run: async () => { await closePanels(); await importConfig(); },
   });
   for (const name of quickGroupNames()) cmds.push({
-    id: "group:" + name, label: "Mulai kelompok " + name, caption: "Aksi · Kelompok",
+    id: "group:" + name, label: tr("Mulai kelompok ") + name, caption: tr("Aksi · Kelompok"),
     keywords: "mulai kelompok grup group start jalankan " + name.toLowerCase(),
     icon: QUICK_ICONS.play,
     run: async () => { await startGroup(name); },
   });
   if (splitGateOk && activeId && !splitOn) cmds.push({
-    id: "split-enter", label: "Buka split view", caption: "Perintah",
+    id: "split-enter", label: tr("Buka split view"), caption: tr("Perintah"),
     keywords: "split view buka dua panel pendamping berdampingan",
     icon: QUICK_ICONS.split,
     run: async () => { await closePanels(); await enterSplit(); },
   });
   if (splitOn) cmds.push({
-    id: "split-exit", label: "Keluar dari split view", caption: "Perintah",
+    id: "split-exit", label: tr("Keluar dari split view"), caption: tr("Perintah"),
     keywords: "split view keluar tutup selesai single",
     icon: QUICK_ICONS.single,
     run: async () => { await closePanels(); await exitSplit(); },
   });
   cmds.push({
-    id: "tray", label: "Sembunyikan ke tray", caption: "Perintah",
+    id: "tray", label: tr("Sembunyikan ke tray"), caption: tr("Perintah"),
     keywords: "tray hide sembunyikan minimize perkecil latar",
     icon: QUICK_ICONS.tray,
     // window.close() in the UI webview lands in Rust's
@@ -7454,10 +7509,11 @@ function quickServiceEntry(s, namePos, groupPos) {
   if (g) {
     cap.appendChild(document.createTextNode("Layanan · "));
     const gs = document.createElement("span");
+    gs.className = "qGroupName";
     gs.appendChild(highlightedText(g, groupPos));
     cap.appendChild(gs);
   } else {
-    cap.textContent = "Layanan";
+    cap.textContent = t("common.service");
   }
   info.appendChild(cap);
   row.append(tile, info);
@@ -7488,7 +7544,7 @@ function quickCommandEntry(c, labelPos) {
   const info = document.createElement("div");
   info.className = "qInfo";
   const nm = document.createElement("div");
-  nm.className = "qName";
+  nm.className = "qName qCmdName";
   nm.appendChild(highlightedText(c.label, labelPos));
   const cap = document.createElement("div");
   cap.className = "qGroup";
@@ -7724,7 +7780,7 @@ function paintRestoreBackupBtn() {
   const b = readPreImportBackup();
   const btn = el("restoreBackupBtn");
   btn.disabled = !b;
-  btn.title = b ? "Cadangan dari " + new Date(b.at).toLocaleString("id-ID") : "Belum ada cadangan impor";
+  btn.title = b ? "Cadangan dari " + window.SodiumI18n.formatDateTime(b.at) : "Belum ada cadangan impor";
 }
 el("restoreBackupBtn").addEventListener("click", () => {
   const b = readPreImportBackup();
@@ -7740,7 +7796,7 @@ el("restoreBackupBtn").addEventListener("click", () => {
       : "Cadangan sebelum impor tidak valid.");
     return;
   }
-  const when = b.at ? new Date(b.at).toLocaleString("id-ID") : "";
+  const when = b.at ? window.SodiumI18n.formatDateTime(b.at) : "";
   openConfirm({
     title: "Pulihkan cadangan sebelum impor",
     body: "Mengembalikan konfigurasi ke keadaan sebelum impor terakhir" + (when ? " (" + when + ")" : "") + ". Konfigurasi saat ini akan diganti. Sesi login di tiap layanan tidak berubah. Lanjutkan?",
@@ -8009,6 +8065,12 @@ function validateImport(snap) {
       if (!verOk || !checkOk) delete snap.data["sodium.ytAdblockInfo"];
     } catch { delete snap.data["sodium.ytAdblockInfo"]; }
   }
+  // Bahasa (v0.23.0): nilai sah auto/id/en dipertahankan, nilai
+  // rusak jatuh Indonesia, file lama tanpa bahasa adalah config
+  // lama berisi data jadi dimigrasi Indonesia eksplisit. Impor
+  // tidak pernah gagal karena bahasa.
+  snap.data["sodium.language"] =
+    window.SodiumI18n.normalizePref(snap.data["sodium.language"], true);
   return list;
 }
 
@@ -8186,6 +8248,8 @@ async function reloadImportedState(oldUrls, oldPinned) {
     if (!ok) showToast("Pintasan ganti cepat dari konfigurasi tidak bisa didaftarkan, kemungkinan sudah dipakai aplikasi lain.");
   });
   resyncMute();
+  resyncLanguage(true);
+  repaintLanguageChrome();
   for (const id of pinned) invoke("set_pinned", { id, pinned: true });
   for (const s of services) { pushNotifPolicy(s); pushMediaPolicy(s); }
   for (const id of oldPinned) {
@@ -8205,7 +8269,7 @@ async function reloadImportedState(oldUrls, oldPinned) {
   if (activeId && !services.some(s => s.id === activeId)) activeGone = true;
   if (activeGone) {
     activeId = null;
-    el("activeName").textContent = "Sodium";
+    el("activeName").textContent = "Sodium Dev";
     el("welcome").style.display = "";
     showZoom();
   }
@@ -8229,7 +8293,7 @@ async function reloadImportedState(oldUrls, oldPinned) {
     await invoke("close_webview", { id: s.id }).catch(() => {});
     if (activeId === s.id) {
       activeId = null;
-      el("activeName").textContent = "Sodium";
+      el("activeName").textContent = "Sodium Dev";
       el("welcome").style.display = "";
       showZoom();
       if (splitOn) await exitSplit();
@@ -8358,7 +8422,8 @@ function bootRestoreNote(last, isDisabled) {
 }
 
 async function init() {
-  await applyConfigFromRust();
+  const configApplied = await applyConfigFromRust();
+  resyncLanguage(configApplied || window.SodiumI18n.hadExistingData);
 
   // Split gate, asked once up front; Rust recomputes it on
   // resize / move / scale changes and reports flips as
@@ -8541,7 +8606,7 @@ async function applyConfigFromRust() {
     }
     if (!text) { scheduleConfigSave(); return; }
     const snap = JSON.parse(text);
-    if (!snap || !snap.data || !(snap.rev > cfgRev)) return;
+    if (!snap || !snap.data || !(snap.rev > cfgRev)) return false;
     applyingConfig = true;
     for (const k of CFG_KEYS) {
       if (k in snap.data) localStorage.setItem(k, snap.data[k]);
@@ -8567,5 +8632,6 @@ async function applyConfigFromRust() {
     try { zoomByService = JSON.parse(localStorage.getItem("sodium.zoomByService") || "{}"); } catch { zoomByService = {}; }
     paintSidebarMigrateNote();
     el("themeSel").value = theme;
-  } catch { applyingConfig = false; }
+    return true;
+  } catch { applyingConfig = false; return false; }
 }
