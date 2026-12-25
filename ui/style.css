@@ -47,16 +47,16 @@ body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--
 .svcFade{position:absolute;left:0;right:0;height:28px;pointer-events:none;z-index:2}
 #svcFadeTop{top:0;background:linear-gradient(var(--chrome),transparent)}
 #svcFadeBottom{bottom:0;background:linear-gradient(transparent,var(--chrome))}
-.svc{width:var(--svc);height:var(--svc);flex:none;border-radius:14px;border:2px solid transparent;background:var(--raised);color:var(--text);font-size:calc(var(--svc)*.375);font-weight:700;cursor:pointer;position:relative;overflow:hidden;padding:0}
+.svc{width:var(--svc);height:var(--svc);flex:none;border-radius:14px;border:2px solid transparent;background:var(--raised);color:var(--text);font-size:calc(var(--svc)*.375);font-weight:700;cursor:pointer;position:relative;overflow:visible;padding:0}
 .svc:hover{background:var(--hover)}
 .svc.active{background:var(--hover)}
 .svc .pin{position:absolute;top:3px;left:3px;width:8px;height:8px;border-radius:50%;background:var(--accent);z-index:2}
-.svc .badge{position:absolute;top:1px;right:1px;min-width:17px;height:17px;border-radius:9px;background:var(--badge);color:#fff;font-size:10px;font-weight:700;font-variant-numeric:tabular-nums;display:flex;align-items:center;justify-content:center;padding:0 4px;z-index:2;transition:transform .15s var(--ease-out)}
+.svc .badge{position:absolute;top:-5px;right:-5px;min-width:17px;height:17px;border-radius:9px;background:var(--badge);color:#fff;font-size:10px;font-weight:700;font-variant-numeric:tabular-nums;display:flex;align-items:center;justify-content:center;padding:0 4px;z-index:2;transition:transform .15s var(--ease-out)}
 .svc .badge.pop{transform:scale(1.25)}
 .svc.sleeping .svcImg,.svc.sleeping .svgIcon,.svc.sleeping .txtIcon{opacity:.45;filter:grayscale(.7)}
 .svc .aliveDot{position:absolute;right:3px;bottom:3px;width:8px;height:8px;border-radius:50%;background:var(--accent);border:2px solid var(--chrome);z-index:2}
 .svc .crashMark{position:absolute;bottom:3px;left:50%;transform:translateX(-50%);width:8px;height:8px;border-radius:50%;background:var(--badge);z-index:2}
-.svcImg{width:100%;height:100%;object-fit:cover;display:block}
+.svcImg{width:100%;height:100%;object-fit:cover;display:block;border-radius:12px}
 #addBtn{width:44px;height:44px;border-radius:14px;border:1px dashed var(--border-dash);background:transparent;color:var(--muted);font-size:22px;cursor:pointer}
 #parkedBtn{position:relative;width:44px;height:44px;flex:none;border-radius:14px;border:1px solid var(--border-strong);background:var(--raised);color:var(--muted);cursor:pointer;display:flex;align-items:center;justify-content:center}
 #parkedBtn[hidden]{display:none}
@@ -959,3 +959,16 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - var(--rail-w) -
   :root[data-theme="glass"] #topbar{background-image:none}
   :root[data-theme="glass"]{--chrome:#171923;--panel:#1a1c24;--raised:#262a36;--hover:#313644}
 }
+
+/* Tooltip nama layanan (v0.20.1): tampil hover dan fokus
+   keyboard tanpa jeda, supaya akun mirip bisa dibedakan
+   sebelum klik. Elemen tetap di body, tidak terpotong
+   gulir sidebar. */
+#svcTip{
+  position:fixed;z-index:60;max-width:280px;padding:6px 10px;
+  border-radius:8px;border:1px solid var(--border-strong);
+  background:var(--panel);color:var(--text);font-size:12px;
+  line-height:1.4;pointer-events:none;box-shadow:var(--shadow);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+#svcTip[hidden]{display:none}

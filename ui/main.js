@@ -2126,6 +2126,30 @@ function updateSvcFades() {
 }
 nav.addEventListener("scroll", () => { positionPill(true); updateSvcFades(); showSvcThumb(); });
 el("sidebar").addEventListener("focusin", showSvcThumb);
+// Tooltip nama lengkap hover dan fokus keyboard. Title bawaan
+// tetap ada sebagai cadangan, tooltip ini yang tampil cepat.
+function showSvcTip(btn) {
+  const tip = el("svcTip");
+  const label = btn.getAttribute("aria-label") || btn.title;
+  if (!label) { tip.hidden = true; return; }
+  tip.textContent = label;
+  const r = btn.getBoundingClientRect();
+  tip.hidden = false;
+  tip.style.left = (r.right + 10) + "px";
+  tip.style.top = Math.max(6, r.top + (r.height - tip.offsetHeight) / 2) + "px";
+}
+function hideSvcTip() { el("svcTip").hidden = true; }
+nav.addEventListener("mouseover", (e) => {
+  const b = e.target.closest(".svc[data-svc]");
+  if (b) showSvcTip(b);
+});
+nav.addEventListener("mouseleave", hideSvcTip);
+nav.addEventListener("focusin", (e) => {
+  const b = e.target.closest(".svc[data-svc]");
+  if (b) showSvcTip(b);
+});
+nav.addEventListener("focusout", hideSvcTip);
+nav.addEventListener("click", hideSvcTip);
 // Seret thumb melayang: gerak kursor dipetakan ke scrollTop
 // dengan rasio sisa trek, roda dan sentuh tetap jalur bawaan
 // daftar. Pointer capture menjaga seret di luar rel.
