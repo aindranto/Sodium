@@ -157,7 +157,7 @@ function healDuplicateIds(list) {
 // version metadata (sodium.ytAdblockInfo, no script content) stay
 // in CFG_KEYS as ordinary settings.
 const t = window.SodiumI18n.t;
-const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.inboxPinned", "sodium.mute", "sodium.lockAuto", "sodium.lockTrigger", "sodium.theme", "sodium.customTheme", "sodium.quickShortcut", "sodium.language"];
+const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.inboxPinned", "sodium.mute", "sodium.lockAuto", "sodium.lockTrigger", "sodium.theme", "sodium.customTheme", "sodium.quickShortcut", "sodium.language", "sodium.dnsMode", "sodium.adblock", "sodium.adblockPausedUntil", "sodium.adblockInfo"];
 let cfgRev = parseInt(localStorage.getItem("sodium.cfgRev") || "0", 10) || 0;
 let cfgTimer = null;
 let applyingConfig = false;
@@ -194,6 +194,18 @@ function scheduleConfigSave() {
   }, 250);
 }
 
+
+async function saveConfigNow() {
+  clearTimeout(cfgTimer);
+  cfgRev += 1;
+  storageSet("sodium.cfgRev", String(cfgRev));
+  const data = {};
+  for (const k of CFG_KEYS) {
+    const v = localStorage.getItem(k);
+    if (v !== null) data[k] = v;
+  }
+  await invoke("save_config", { data: JSON.stringify({ schemaVersion: 1, rev: cfgRev, data }) });
+}
 
 // Pintasan ganti cepat custom (v0.19.10 gabungan): kombinasi
 // tersimpan sebagai teks "Alt+Space" / "Ctrl+Shift+K" / "off".
@@ -1974,7 +1986,8 @@ async function openCtx(s, fromParked) {
   // through setCompanion, which swaps the right pane without
   // closing the old companion's webview.
   el("ctxSplit").hidden = !splitGateOk || disabled.has(s.id) || s.id === activeId || (splitOn && s.id === companionId);
-  el("ctxAdblock").hidden = !isYouTubeService(s);
+  el("ctxAdblock").hidden = false;
+  el("ctxAdblock").textContent = t(serviceAdblockExcluded(s) ? "adblock.contextOff" : "adblock.contextOn");
   await openPanel(ctxPanel);
   el("ctxPin").focus();
 }
@@ -2641,7 +2654,14 @@ el("ctxManage").addEventListener("click", async () => {
   await openManage();
 });
 el("ctxAdblock").addEventListener("click", async () => {
-  await openSettings("adblock");
+  if (!ctxService) return;
+  const s = ctxService;
+  const excluded = !serviceAdblockExcluded(s);
+  if (excluded) s.adblock = "off"; else delete s.adblock;
+  store.save(services);
+  pushServiceAdblock(s);
+  showToast(t(excluded ? "adblock.excludedToast" : "adblock.includedToast", { name: s.name }));
+  await closePanels();
 });
 
 el("addBtn").addEventListener("click", openPicker);
@@ -2844,7 +2864,7 @@ async function setServiceDisabled(s, off) {
     if (activeId === id) {
       activeId = null;
       if (localStorage.getItem("sodium.lastActive") === id) localStorage.removeItem("sodium.lastActive"); scheduleConfigSave();
-      el("activeName").textContent = "Sodium";
+      el("activeName").textContent = "Sodium Dev";
       el("welcome").style.display = "";
       showZoom();
     }
@@ -2896,7 +2916,7 @@ async function deleteService(id) {
   crashedServices.delete(id);
   if (activeId === id) {
     activeId = null;
-    el("activeName").textContent = "Sodium";
+    el("activeName").textContent = "Sodium Dev";
     el("welcome").style.display = "";
   }
   if (localStorage.getItem("sodium.lastActive") === id) localStorage.removeItem("sodium.lastActive"); scheduleConfigSave();
@@ -2935,6 +2955,7 @@ function editFormState() {
     disabled: el("editDisabled").checked,
     notif: el("editNotif").value,
     media: el("editMedia").value,
+    adblock: el("editAdblock").value,
     draft: editDraft,
   });
 }
@@ -2991,10 +3012,11 @@ async function openEditDialog(s, opts) {
     el("editDisabled").checked = disabled.has(s.id);
     el("editNotif").value = notifModeOf(s);
     el("editMedia").value = mediaModeOf(s);
+    el("editAdblock").value = serviceAdblockExcluded(s) ? "off" : "global";
     el("editIconMsg").textContent = "";
     el("editErr").hidden = true;
   }
-  el("editAdblockBtn").hidden = !isYouTubeService(s);
+  el("editAdblockBtn").hidden = false;
   refreshGroupDatalist();
   paintEditWarn();
   paintEditIcon();
@@ -3270,6 +3292,8 @@ async function saveEditService(s, name, url, httpConfirmed) {
   // Microphone/camera mode: same storage semantics as notif.
   const wantMedia = el("editMedia").value;
   if (wantMedia === "default" || wantMedia === "deny") s.media = wantMedia; else delete s.media;
+  const wasAdblockExcluded = serviceAdblockExcluded(s);
+  if (el("editAdblock").value === "off") s.adblock = "off"; else delete s.adblock;
 
   // Icon draft: the chosen mode clears whatever it overrides, so
   // the explicit choice always wins over the brand logo.
@@ -3298,6 +3322,10 @@ async function saveEditService(s, name, url, httpConfirmed) {
   if (wantPin !== pinned.has(s.id)) togglePin(s);
   pushNotifPolicy(s);
   pushMediaPolicy(s);
+  pushServiceAdblock(s);
+  if (wasAdblockExcluded !== serviceAdblockExcluded(s)) {
+    showToast(t(serviceAdblockExcluded(s) ? "adblock.excludedToast" : "adblock.includedToast", { name: s.name }));
+  }
   render();
 
   if (urlChanged) {
@@ -3485,6 +3513,7 @@ async function openManage() {
 
 function paintSettings() {
   renderManage();
+  paintDnsPanel();
   paintAdblockPanel();
   paintMuteSettings();
   paintLockSettings();
@@ -3495,7 +3524,7 @@ function paintSettings() {
     dz = ZOOM_STEPS.reduce((a, b) => Math.abs(b - dz) < Math.abs(a - dz) ? b : a, 1);
   }
   el("defaultZoomSel").value = String(dz);
-  el("settingsVersion").textContent = appVer ? "Sodium v" + appVer : "Sodium";
+  el("settingsVersion").textContent = appVer ? "Sodium Dev v" + appVer : "Sodium Dev";
   paintLanguageSel();
   paintSettingsSection();
   paintSettingsSearch();
@@ -3534,7 +3563,8 @@ const SETTINGS_INDEX = [
   { title: "Kunci Aplikasi dan PIN", section: "keamanan", group: "kunci", target: "#lockOnToggle", keys: "kunci lock pin sidik jari fingerprint keamanan security hello wajah face password" },
   { title: "Ukuran ikon sidebar", section: "tampilan", group: null, target: "#iconSizeSel", keys: "nama name ikon icon sidebar tooltip rel rail ukuran size" },
   { title: "Tema", section: "tampilan", group: null, target: "#themeSel", keys: "tema theme terang light gelap dark obsidian graphite glass warna colour color tampilan appearance custom impor import galeri gallery website unduh download" },
-  { title: "Pemblokir iklan", section: "adblock", group: null, target: "#adblockToggle", keys: "iklan ads blokir blocker adblock youtube" },
+  { title: "DNS aman dan jaringan", section: "umum", group: "jaringan", target: "#dnsSel", keys: "dns resolver cloudflare doh jaringan network privasi privacy aman secure 1.1.1.1 sistem system" },
+  { title: "Pemblokir iklan, pelacak, dan daftar filter", section: "adblock", group: null, target: "#fullAdblockToggle", keys: "iklan ads blokir blocker adblock tracker pelacak privasi privacy pengecualian exception jeda pause daftar filter list update easylist easyprivacy abpindo youtube" },
   { title: "Pembaruan", section: "data", group: "pembaruan", target: "#settingsUpdateBtn", keys: "pembaruan update versi version cek check" },
   { title: "Ekspor, impor, dan pulihkan cadangan", section: "data", group: "konfigurasi", target: "#exportBtn", keys: "cadangan backup ekspor export impor import pulihkan restore konfigurasi configuration data" },
   { title: "Layanan", section: "layanan", group: null, target: "#manageFilter", keys: "layanan services service tambah add hapus delete edit kelompok group pin nonaktif inactive" },
@@ -3629,6 +3659,7 @@ function repaintLanguageChrome() {
   refreshNotifBtn();
   refreshSplitBtn();
   refreshUpdateDot();
+  paintDnsPanel();
   paintAdblockPanel();
   paintRestoreBackupBtn();
   render();
@@ -4641,12 +4672,7 @@ el("groupNameInput").addEventListener("keydown", (e) => {
 const linkBar = el("linkBar");
 let linkPopupOpen = false;
 let currentLink = "";
-window.__TAURI__.event.listen("link-clicked", async (e) => {
-  // Payload is [sourceId, url] since v0.18.2 (a plain string stays
-  // readable for anything still emitting the old shape).
-  const pair = Array.isArray(e.payload) ? e.payload : [null, e.payload];
-  const source = typeof pair[0] === "string" && pair[0] ? pair[0] : null;
-  const url = String(pair[1] || "");
+async function openLinkPopupFromUi(url, source) {
   if (!url) return;
   currentLink = url;
   el("linkUrlText").textContent = url;
@@ -4657,6 +4683,14 @@ window.__TAURI__.event.listen("link-clicked", async (e) => {
   paintLoadBars();
   try { await invoke("open_link_popup", { url, source }); }
   catch { /* popup failed to open; the bar still offers copy / external */ }
+}
+window.__TAURI__.event.listen("link-clicked", async (e) => {
+  // Payload is [sourceId, url] since v0.18.2 (a plain string stays
+  // readable for anything still emitting the old shape).
+  const pair = Array.isArray(e.payload) ? e.payload : [null, e.payload];
+  const source = typeof pair[0] === "string" && pair[0] ? pair[0] : null;
+  const url = String(pair[1] || "");
+  await openLinkPopupFromUi(url, source);
 });
 async function closeLinkPopup() {
   if (!linkPopupOpen) return;
@@ -4895,7 +4929,7 @@ window.__TAURI__.event.listen("service-evicted", async (e) => {
     activeId = null;
     if (localStorage.getItem("sodium.lastActive") === id) localStorage.removeItem("sodium.lastActive");
     scheduleConfigSave();
-    el("activeName").textContent = "Sodium";
+    el("activeName").textContent = "Sodium Dev";
     el("welcome").style.display = "";
     showZoom();
   }
@@ -7094,15 +7128,316 @@ function scheduleYtAdblockCheck() {
   setTimeout(() => checkYtAdblock(false), 7000);
 }
 
-// The adblock controls live in the Settings panel's Adblock
-// section since v0.12.0 (the standalone panel is gone); the
-// paint function below just fills its toggle + version meta.
+// DNS aman dan adblock full (Dev 0.24.0).
+//
+// DNS hanya pilihan tersimpan di UI. Rust membaca config.json
+// sebelum webview pertama dan memasang argumen environment
+// WebView2; pilihan baru tidak aktif sebelum restart. Status
+// aktif selalu ditanya ke Rust, bukan ditebak dari select.
+//
+// Adblock full bawaan nyala. UI mengunduh tiga daftar resmi
+// lewat HTTPS, menghitung SHA-256, lalu mengirimnya ke Rust.
+// Rust memvalidasi ulang ukuran, judul, versi, dan checksum,
+// membangun engine baru, menulis cache atomik, dan baru
+// menukar engine. Daftar filter tidak masuk config, ekspor,
+// atau impor.
+let dnsActiveMode = "system";
+let fullAdblockEnabled = localStorage.getItem("sodium.adblock") !== "0";
+let adblockPausedUntil = Number(localStorage.getItem("sodium.adblockPausedUntil") || "0") || 0;
+let adblockStatusCache = null;
+let adblockStatusBusy = false;
+let adblockUpdateBusy = false;
+
+function normalizeDnsMode(value) {
+  return value === "cloudflare" ? "cloudflare" : "system";
+}
+function dnsModeLabel(mode) {
+  return t(mode === "cloudflare" ? "dns.cloudflare" : "dns.system");
+}
+async function refreshDnsStatus() {
+  try {
+    const status = await invoke("dns_status");
+    if (status && typeof status.active === "string") dnsActiveMode = normalizeDnsMode(status.active);
+  } catch { /* Rust lama: aktif dianggap Sistem */ }
+  return dnsActiveMode;
+}
+function paintDnsPanel() {
+  const sel = el("dnsSel");
+  if (!sel) return;
+  const configured = normalizeDnsMode(localStorage.getItem("sodium.dnsMode"));
+  sel.value = configured;
+  el("dnsStatus").textContent = dnsModeLabel(dnsActiveMode);
+  const restartNeeded = configured !== dnsActiveMode;
+  el("dnsRestartNote").hidden = !restartNeeded;
+  el("dnsRestartBtn").hidden = !restartNeeded;
+  refreshDnsStatus().then(() => {
+    if (!settingsPanel.hidden) {
+      const nowConfigured = normalizeDnsMode(localStorage.getItem("sodium.dnsMode"));
+      el("dnsStatus").textContent = dnsModeLabel(dnsActiveMode);
+      el("dnsRestartNote").hidden = nowConfigured === dnsActiveMode;
+      el("dnsRestartBtn").hidden = nowConfigured === dnsActiveMode;
+    }
+  });
+}
+async function saveDnsMode(mode, toastKey) {
+  const normalized = normalizeDnsMode(mode);
+  try { localStorage.setItem("sodium.dnsMode", normalized); } catch {}
+  await saveConfigNow().catch(() => scheduleConfigSave());
+  paintDnsPanel();
+  if (normalized !== dnsActiveMode) showToast(t(toastKey || "dns.savedRestart"));
+}
+el("dnsSel").addEventListener("change", () => saveDnsMode(el("dnsSel").value));
+el("dnsSystemBtn").addEventListener("click", () => saveDnsMode("system", "dns.systemSavedRestart"));
+el("dnsRestartBtn").addEventListener("click", async () => {
+  await saveConfigNow().catch(() => {});
+  try { await invoke("restart_app"); } catch { showToast(t("dns.restartNeeded")); }
+});
+el("dnsTestBtn").addEventListener("click", async () => {
+  await closePanels();
+  await openLinkPopupFromUi("https://one.one.one.one/help", activeId || null);
+});
+
+function serviceAdblockExcluded(s) {
+  return !!(s && s.adblock === "off");
+}
+function pushServiceAdblock(s) {
+  if (!s) return;
+  invoke("set_service_adblock", { id: s.id, enabled: !serviceAdblockExcluded(s) }).catch(() => {});
+}
+function adblockInfo() {
+  try {
+    const info = JSON.parse(localStorage.getItem("sodium.adblockInfo") || "{}");
+    return info && typeof info === "object" && !Array.isArray(info) ? info : {};
+  } catch { return {}; }
+}
+function saveAdblockInfo(info) {
+  try { localStorage.setItem("sodium.adblockInfo", JSON.stringify(info)); } catch {}
+  scheduleConfigSave();
+}
+async function pushPrivacyToRust() {
+  fullAdblockEnabled = localStorage.getItem("sodium.adblock") !== "0";
+  adblockPausedUntil = Number(localStorage.getItem("sodium.adblockPausedUntil") || "0") || 0;
+  if (adblockPausedUntil <= Date.now()) adblockPausedUntil = 0;
+  try {
+    adblockStatusCache = await invoke("set_full_adblock_enabled", { enabled: fullAdblockEnabled });
+  } catch { /* older Rust */ }
+  try {
+    adblockStatusCache = await invoke("set_adblock_pause", { pausedUntilMs: adblockPausedUntil });
+  } catch { /* older Rust */ }
+  for (const s of services) pushServiceAdblock(s);
+  await refreshDnsStatus();
+}
+function adblockSourceLabel(source) {
+  if (source === "cache") return t("adblock.sourceCache");
+  if (source === "update") return t("adblock.sourceUpdate");
+  if (source === "rollback") return t("adblock.sourceRollback");
+  return t("adblock.sourceBundled");
+}
+function paintAdblockStatus(status) {
+  if (!status) return;
+  adblockStatusCache = status;
+  fullAdblockEnabled = !!status.enabled;
+  adblockPausedUntil = Number(status.pausedUntilMs || 0) || 0;
+  el("fullAdblockToggle").checked = fullAdblockEnabled;
+  const paused = adblockPausedUntil > Date.now();
+  el("adblockStatusText").textContent = paused
+    ? t("adblock.pausedUntil", { time: window.SodiumI18n.formatClock(adblockPausedUntil) })
+    : t(status.ready ? "adblock.ready" : "adblock.notReady");
+  el("adblockPauseBtn").hidden = paused || !fullAdblockEnabled;
+  el("adblockResumeBtn").hidden = !paused;
+  const meta = status.meta || {};
+  el("adblockSource").textContent = adblockSourceLabel(meta.source);
+  const lists = el("adblockLists");
+  lists.innerHTML = "";
+  for (const list of Array.isArray(meta.lists) ? meta.lists : []) {
+    const row = document.createElement("div");
+    row.className = "setRow";
+    const name = document.createElement("span");
+    name.textContent = t("adblock.listVersion", { title: list.title || list.id || "", version: list.version || "-" });
+    const size = document.createElement("strong");
+    size.textContent = window.SodiumI18n.formatNumber(Number(list.bytes || 0));
+    row.append(name, size);
+    lists.appendChild(row);
+  }
+  el("adblockUpdated").textContent = meta.updatedAtMs
+    ? window.SodiumI18n.formatDateTime(meta.updatedAtMs)
+    : t("common.never");
+  el("adblockListsChecked").textContent = meta.lastCheckMs
+    ? window.SodiumI18n.formatDateTime(meta.lastCheckMs)
+    : t("common.never");
+  el("adblockStats").textContent = t("adblock.stats", {
+    blocked: window.SodiumI18n.formatNumber(Number(status.blocked || 0)),
+    redirected: window.SodiumI18n.formatNumber(Number(status.redirected || 0)),
+    rewritten: window.SodiumI18n.formatNumber(Number(status.rewritten || 0)),
+    documents: window.SodiumI18n.formatNumber(Number(status.documents || 0)),
+  });
+  const err = el("adblockError");
+  err.hidden = !meta.error;
+  err.textContent = meta.error || "";
+  const info = adblockInfo();
+  const nextInfo = {
+    lastCheck: Number(meta.lastCheckMs || info.lastCheck || 0) || 0,
+    updatedAt: Number(meta.updatedAtMs || info.updatedAt || 0) || 0,
+    source: String(meta.source || info.source || "bundled"),
+  };
+  if (JSON.stringify(info) !== JSON.stringify(nextInfo)) saveAdblockInfo(nextInfo);
+}
+async function refreshAdblockStatus() {
+  if (adblockStatusBusy) return adblockStatusCache;
+  adblockStatusBusy = true;
+  try {
+    const status = await invoke("adblock_status");
+    paintAdblockStatus(status);
+    return status;
+  } catch {
+    return adblockStatusCache;
+  } finally {
+    adblockStatusBusy = false;
+  }
+}
 function paintAdblockPanel() {
   const info = ytAdblockInfo();
   el("adblockToggle").checked = ytAdblockEnabled;
-  el("adblockVersion").textContent = "v" + ytAdblockVersion() + " (" + (info.source || "Bawaan") + ")";
-  el("adblockChecked").textContent = info.lastCheck ? window.SodiumI18n.formatDateTime(info.lastCheck) : "Belum pernah";
+  el("adblockVersion").textContent = "v" + ytAdblockVersion() + " (" + (info.source || t("adblock.bundled")) + ")";
+  el("adblockChecked").textContent = info.lastCheck ? window.SodiumI18n.formatDateTime(info.lastCheck) : t("common.never");
+  el("fullAdblockToggle").checked = fullAdblockEnabled;
+  if (adblockStatusCache) paintAdblockStatus(adblockStatusCache);
+  refreshAdblockStatus();
 }
+el("fullAdblockToggle").addEventListener("change", async () => {
+  fullAdblockEnabled = el("fullAdblockToggle").checked;
+  try { localStorage.setItem("sodium.adblock", fullAdblockEnabled ? "1" : "0"); } catch {}
+  scheduleConfigSave();
+  try {
+    paintAdblockStatus(await invoke("set_full_adblock_enabled", { enabled: fullAdblockEnabled }));
+  } catch { paintAdblockPanel(); }
+});
+el("adblockPauseBtn").addEventListener("click", async () => {
+  adblockPausedUntil = Date.now() + 15 * 60 * 1000;
+  try { localStorage.setItem("sodium.adblockPausedUntil", String(adblockPausedUntil)); } catch {}
+  scheduleConfigSave();
+  try { paintAdblockStatus(await invoke("set_adblock_pause", { pausedUntilMs: adblockPausedUntil })); } catch {}
+  showToast(t("adblock.pausedToast"));
+});
+el("adblockResumeBtn").addEventListener("click", async () => {
+  adblockPausedUntil = 0;
+  try { localStorage.setItem("sodium.adblockPausedUntil", "0"); } catch {}
+  scheduleConfigSave();
+  try { paintAdblockStatus(await invoke("set_adblock_pause", { pausedUntilMs: 0 })); } catch {}
+  showToast(t("adblock.resumedToast"));
+});
+
+const ADBLOCK_LIST_SOURCES = [
+  {
+    id: "easylist",
+    urls: ["https://easylist.to/easylist/easylist.txt", "https://easylist-downloads.adblockplus.org/easylist.txt"],
+    minBytes: 500000,
+    maxBytes: 6000000,
+  },
+  {
+    id: "easyprivacy",
+    urls: ["https://easylist.to/easylist/easyprivacy.txt", "https://easylist-downloads.adblockplus.org/easyprivacy.txt"],
+    minBytes: 300000,
+    maxBytes: 5000000,
+  },
+  {
+    id: "abpindo",
+    urls: ["https://raw.githubusercontent.com/ABPindo/indonesianadblockrules/master/subscriptions/abpindo.txt"],
+    minBytes: 50000,
+    maxBytes: 2000000,
+  },
+];
+async function fetchAdblockList(source) {
+  let lastError = null;
+  for (const url of source.urls) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 30000);
+    try {
+      const res = await fetch(url, { signal: controller.signal, cache: "no-store" });
+      if (!res.ok) throw new Error("http " + res.status);
+      const declared = Number(res.headers.get("content-length") || "0") || 0;
+      if (declared && (declared < source.minBytes || declared > source.maxBytes)) {
+        throw new Error("size");
+      }
+      const text = await res.text();
+      const bytes = new TextEncoder().encode(text).length;
+      if (bytes < source.minBytes || bytes > source.maxBytes || text.includes("\0") || !text.startsWith("[Adblock")) {
+        throw new Error("shape");
+      }
+      return { id: source.id, text, sha256: await sha256Hex(text) };
+    } catch (err) {
+      lastError = err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw lastError || new Error("fetch");
+}
+async function updateAdblockLists(manual) {
+  if (adblockUpdateBusy) return false;
+  adblockUpdateBusy = true;
+  el("adblockUpdateBtn").disabled = true;
+  try {
+    const lists = [];
+    for (const source of ADBLOCK_LIST_SOURCES) lists.push(await fetchAdblockList(source));
+    const status = await invoke("adblock_update_lists", { lists });
+    paintAdblockStatus(status);
+    if (manual) showToast(t("adblock.updatedToast"));
+    return true;
+  } catch (err) {
+    const message = errText(err);
+    try { paintAdblockStatus(await invoke("adblock_mark_checked", { error: message })); } catch {}
+    if (manual) showToast(t("adblock.updateFailed"));
+    return false;
+  } finally {
+    adblockUpdateBusy = false;
+    el("adblockUpdateBtn").disabled = false;
+  }
+}
+el("adblockUpdateBtn").addEventListener("click", () => updateAdblockLists(true));
+el("adblockRollbackBtn").addEventListener("click", async () => {
+  try {
+    paintAdblockStatus(await invoke("adblock_rollback"));
+    showToast(t("adblock.rollbackToast"));
+  } catch {
+    showToast(t("adblock.rollbackFailed"));
+  }
+});
+function scheduleAdblockListCheck() {
+  const info = adblockInfo();
+  const last = Number(info.lastCheck || 0) || 0;
+  if (Date.now() - last < 24 * 60 * 60 * 1000) return;
+  setTimeout(() => updateAdblockLists(false), 9000);
+}
+el("adblockReportBtn").addEventListener("click", async () => {
+  const service = services.find(s => s.id === activeId) || null;
+  const status = adblockStatusCache || await refreshAdblockStatus();
+  const lists = status && status.meta && Array.isArray(status.meta.lists)
+    ? status.meta.lists.map(list => (list.title || list.id) + " " + (list.version || "-")).join(", ")
+    : "-";
+  const body = [
+    t("adblock.reportService") + ": " + (service ? service.name : "-"),
+    t("adblock.reportHost") + ": " + (service ? hostOf(service.url) : "-"),
+    t("adblock.reportVersion") + ": " + (appVer || "-"),
+    t("adblock.reportDns") + ": " + dnsActiveMode,
+    t("adblock.reportLists") + ": " + lists,
+    t("adblock.reportGlobal") + ": " + t(fullAdblockEnabled ? "adblock.reportYes" : "adblock.reportNo"),
+    t("adblock.reportException") + ": " + t(service && serviceAdblockExcluded(service) ? "adblock.reportYes" : "adblock.reportNo"),
+  ].join("\n");
+  const url = "https://github.com/aindranto/Sodium/issues/new?title="
+    + encodeURIComponent(t("adblock.reportTitle"))
+    + "&body=" + encodeURIComponent(body);
+  try {
+    await invoke("open_external", { url });
+    showToast(t("adblock.reportOpened"));
+  } catch {
+    try { await navigator.clipboard.writeText(body); } catch {}
+    showToast(t("adblock.reportOpened"));
+  }
+});
+el("adblockLicenseBtn").addEventListener("click", () => {
+  invoke("open_external", { url: "https://github.com/aindranto/Sodium/blob/test/v0.24.0-parallel/adblock/LICENSES.md" }).catch(() => {});
+});
 el("adblockToggle").addEventListener("change", async () => {
   ytAdblockEnabled = el("adblockToggle").checked;
   localStorage.setItem("sodium.ytAdblock", ytAdblockEnabled ? "1" : "0"); scheduleConfigSave();
@@ -7112,7 +7447,7 @@ el("adblockCheckBtn").addEventListener("click", () => checkYtAdblock(true));
 
 // Read the version from the app so it cannot go stale.
 window.__TAURI__.app.getVersion()
-  .then(v => { appVer = v; el("appVersion").textContent = "Sodium v" + v; el("settingsVersion").textContent = "Sodium v" + v; refreshUpdateDot(); })
+  .then(v => { appVer = v; el("appVersion").textContent = "Sodium Dev v" + v; el("settingsVersion").textContent = "Sodium Dev v" + v; refreshUpdateDot(); })
   .catch(() => {});
 
 // Unread badge counts from Rust (page-title watcher in each service
@@ -7870,6 +8205,9 @@ function validateImport(snap) {
     // bukan data yang bisa dibawa file. Layanan http hasil
     // impor meminta konfirmasi sekali saat pertama dibuka.
     delete s.httpAck;
+    if (s.adblock !== undefined && s.adblock !== "off") delete s.adblock;
+    if (s.notif !== undefined && s.notif !== "default" && s.notif !== "deny") delete s.notif;
+    if (s.media !== undefined && s.media !== "default" && s.media !== "deny") delete s.media;
     if (s.img !== undefined) {
       const img = String(s.img);
       const imgOk = (img.startsWith("data:image/") && img.includes(";base64,") && img.length <= 700 * 1024)
@@ -8065,6 +8403,31 @@ function validateImport(snap) {
       if (!verOk || !checkOk) delete snap.data["sodium.ytAdblockInfo"];
     } catch { delete snap.data["sodium.ytAdblockInfo"]; }
   }
+  // DNS dan adblock full (Dev 0.24.0): hanya nilai dikenal
+  // yang ikut impor. DNS hasil impor tidak aktif diam-diam;
+  // UI membandingkan pilihan tersimpan dengan mode aktif Rust
+  // dan meminta restart. Daftar filter tidak pernah ikut file.
+  snap.data["sodium.dnsMode"] = normalizeDnsMode(snap.data["sodium.dnsMode"]);
+  if (snap.data["sodium.adblock"] !== undefined) {
+    snap.data["sodium.adblock"] = snap.data["sodium.adblock"] === "0" ? "0" : "1";
+  }
+  if (snap.data["sodium.adblockPausedUntil"] !== undefined) {
+    const paused = Number(snap.data["sodium.adblockPausedUntil"]);
+    snap.data["sodium.adblockPausedUntil"] = Number.isFinite(paused) && paused > Date.now()
+      ? String(Math.floor(paused))
+      : "0";
+  }
+  if (snap.data["sodium.adblockInfo"] !== undefined) {
+    try {
+      const info = JSON.parse(snap.data["sodium.adblockInfo"]);
+      if (!info || typeof info !== "object" || Array.isArray(info)) throw new Error("shape");
+      const clean = {};
+      if (typeof info.lastCheck === "number" && info.lastCheck <= Date.now()) clean.lastCheck = info.lastCheck;
+      if (typeof info.updatedAt === "number" && info.updatedAt <= Date.now()) clean.updatedAt = info.updatedAt;
+      if (["bundled", "cache", "update", "rollback"].includes(info.source)) clean.source = info.source;
+      snap.data["sodium.adblockInfo"] = JSON.stringify(clean);
+    } catch { delete snap.data["sodium.adblockInfo"]; }
+  }
   // Bahasa (v0.23.0): nilai sah auto/id/en dipertahankan, nilai
   // rusak jatuh Indonesia, file lama tanpa bahasa adalah config
   // lama berisi data jadi dimigrasi Indonesia eksplisit. Impor
@@ -8249,9 +8612,13 @@ async function reloadImportedState(oldUrls, oldPinned) {
   });
   resyncMute();
   resyncLanguage(true);
+  ytAdblockEnabled = localStorage.getItem("sodium.ytAdblock") !== "0";
+  await pushAdblockToRust();
+  await pushPrivacyToRust();
+  await pushPrivacyToRust();
   repaintLanguageChrome();
   for (const id of pinned) invoke("set_pinned", { id, pinned: true });
-  for (const s of services) { pushNotifPolicy(s); pushMediaPolicy(s); }
+  for (const s of services) { pushNotifPolicy(s); pushMediaPolicy(s); pushServiceAdblock(s); }
   for (const id of oldPinned) {
     if (!pinned.has(id)) invoke("set_pinned", { id, pinned: false });
   }
@@ -8269,7 +8636,7 @@ async function reloadImportedState(oldUrls, oldPinned) {
   if (activeId && !services.some(s => s.id === activeId)) activeGone = true;
   if (activeGone) {
     activeId = null;
-    el("activeName").textContent = "Sodium";
+    el("activeName").textContent = "Sodium Dev";
     el("welcome").style.display = "";
     showZoom();
   }
@@ -8293,7 +8660,7 @@ async function reloadImportedState(oldUrls, oldPinned) {
     await invoke("close_webview", { id: s.id }).catch(() => {});
     if (activeId === s.id) {
       activeId = null;
-      el("activeName").textContent = "Sodium";
+      el("activeName").textContent = "Sodium Dev";
       el("welcome").style.display = "";
       showZoom();
       if (splitOn) await exitSplit();
@@ -8575,6 +8942,7 @@ async function init() {
   await applyInboxPinnedPref();
   scheduleAutoUpdateChecks();
   scheduleYtAdblockCheck();
+  scheduleAdblockListCheck();
   applyIconSize();
   refreshAliveMarkers();
 }
