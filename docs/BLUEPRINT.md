@@ -2348,6 +2348,6 @@ Perbaikan bug dari laporan pengguna di Threads (diteruskan Agung 3 Des 2026): pi
 ## 71. Rel kanan ramping tetap (Dev 0.23.1)
 
 - Pilihan Agung 25 Des 2026: rel kanan tetap selalu terlihat lebar 52, ikon saja notifikasi dan unduhan, badge tetap, tombol bilah atas dipindah ke rel tanpa dobel.
-- Klik ikon membuka panel di kiri rel, klik sama menutup, klik lain ganti panel, Escape menutup fokus kembali ikon rel, pin notifikasi tetap.
+- Klik ikon membuka panel di kiri rel, klik sama menutup, klik lain ganti panel, Escape menutup fokus kembali ikon rel. Aturan lama persis, klik di luar panel termasuk layanan dan area rel kosong menutup panel sementara, unduhan di atas pin kembali ke notifikasi pin, notifikasi dipin tetap terbuka.
 - Geometri layanan selalu menyusut 52. Panel terbuka menambah strip 360 di kiri rel, Graphite Glass panel 340 jarak float-gap simetris sudut utuh, Obsidian nempel rel radius 0. Split, welcome, link bar, popup, crash panel mengurangi rel kanan.
 - Aktif garis aksen sisi kiri ikon tanpa frame Graphite Glass, hover fokus frame. Tema custom rel memakai token chrome dan blur custom. Tooltip aria dwibahasa, kamus 698 kunci sepasang.

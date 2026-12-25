@@ -1856,7 +1856,7 @@ document.addEventListener("click", (e) => {
     return;
   }
   // No modal: judge the drawer (v0.19.0). Clicks inside the
-  // drawer (download actions included) and on its two top-bar
+  // drawer (download actions included) and on its two right-rail
   // toggle buttons are the drawer's own business. A sidebar
   // click is a switch command: it collapses downloads-over-pin
   // back to the pin but never dismisses the pin itself, and a
