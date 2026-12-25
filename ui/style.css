@@ -1074,3 +1074,79 @@ body.drawerOccupied #welcome{margin-right:min(360px,calc(100vw - var(--rail-w) -
 @media (prefers-reduced-motion: reduce){
   .drawer:not([hidden]),.drawer.closing{animation:none}
 }
+
+/* v0.21.1: panel kanan Glass liquid lebih terasa dan garis
+   frame panel utuh semua sisi. Koreksi Agung 25 Des 2026:
+   bukan header kepotong, garis frame panel terlihat tidak
+   lengkap. Garis gradasi digambar lapisan border-box supaya
+   atas dan sudut tidak putus. Sorotan di tepi panel, kartu
+   notifikasi dan unduhan lebih pekat tenang, teks tidak
+   dilintasi sorotan. */
+.drawerHead{min-height:48px;padding:14px 16px 12px;box-sizing:border-box}
+.drawerHead .toolBtn{min-width:38px;height:38px;flex:none}
+.drawerHead .toolBtn:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+:root[data-theme="glass"] body{
+  background:
+    radial-gradient(760px 460px at 100% 8%,rgba(90,120,180,.34),transparent 64%),
+    radial-gradient(620px 420px at 96% 88%,rgba(245,197,24,.18),transparent 62%),
+    radial-gradient(720px 420px at 18% 0%,rgba(245,197,24,.16),transparent 62%),
+    radial-gradient(820px 520px at 92% 12%,rgba(90,120,180,.22),transparent 64%),
+    linear-gradient(150deg,#171923,#0e0f13 58%,#14161c);
+}
+:root[data-theme="glass"] .drawer{
+  border:1px solid transparent;border-radius:22px;
+  background-color:rgba(25,27,35,.80);
+  background-image:
+    linear-gradient(160deg,rgba(255,255,255,.12),rgba(255,255,255,.02) 38%,rgba(90,120,180,.14) 78%,rgba(245,197,24,.07)),
+    linear-gradient(180deg,rgba(255,255,255,.55),rgba(255,255,255,.28) 35%,rgba(255,255,255,.16));
+  background-origin:border-box;
+  background-clip:padding-box,border-box;
+  box-shadow:
+    inset 0 1px 0 rgba(255,255,255,.42),
+    inset 1px 0 0 rgba(255,255,255,.20),
+    inset 0 -18px 32px rgba(0,0,0,.30),
+    inset -1px 0 0 rgba(255,255,255,.10),
+    var(--shadow);
+}
+:root[data-theme="glass"] .inboxRow,
+:root[data-theme="glass"] .dlRow{
+  background:rgba(34,37,47,.92);
+  border:1px solid rgba(255,255,255,.20);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.14);
+}
+@media (prefers-reduced-transparency: reduce){
+  :root[data-theme="glass"] .drawer{
+    background-color:#1a1c24;background-image:none;
+    border:1px solid rgba(255,255,255,.32);
+    box-shadow:var(--shadow);
+  }
+  :root[data-theme="glass"] .inboxRow,
+  :root[data-theme="glass"] .dlRow{background:#262a36;box-shadow:none}
+}
+
+/* v0.21.1 tambahan material-glass tim: bevel berlapis,
+   hairline dalam terpisah garis luar, specular rim utuh.
+   Tanpa refraksi, dispersi, SVG, blur besar, animasi kilau.
+   Panel besar pola Frosted lebih pekat, chrome ramping
+   lebih jernih, token panel dan chrome tetap terpisah. */
+:root[data-theme="glass"] .drawer{
+  box-shadow:
+    inset 0 1px 0 rgba(255,255,255,.48),
+    inset 1px 0 0 rgba(255,255,255,.24),
+    inset 0 2px 6px rgba(255,255,255,.10),
+    inset 2px 0 6px rgba(255,255,255,.06),
+    inset 0 0 0 1px rgba(255,255,255,.14),
+    inset 0 -18px 32px rgba(0,0,0,.30),
+    inset -14px 0 26px rgba(0,0,0,.20),
+    inset -1px 0 0 rgba(0,0,0,.22),
+    inset 0 -1px 0 rgba(0,0,0,.26),
+    var(--shadow);
+  backdrop-filter:blur(18px) saturate(1.3);
+  -webkit-backdrop-filter:blur(18px) saturate(1.3);
+}
+@media (prefers-reduced-transparency: reduce){
+  :root[data-theme="glass"] .drawer{
+    backdrop-filter:none;-webkit-backdrop-filter:none;
+    box-shadow:var(--shadow);
+  }
+}
