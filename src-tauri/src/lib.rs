@@ -53,6 +53,11 @@ struct AppState {
     /// the same time. 1 = lightest (default). 0 = unlimited (Ferdium-like,
     /// RAM grows with every service opened).
     max_alive: Mutex<usize>,
+    /// Quick-switcher shortcut combo text (v0.19.10 gabungan):
+    /// "Alt+Space" default, "Ctrl+Shift+K" style, or "off".
+    /// Pushed by the UI from config; the global-shortcut
+    /// handler compares against this, never a fixed combo.
+    quick_shortcut: Mutex<String>,
     /// Browser-style page zoom per service (service id -> scale,
     /// 1.0 = 100%). Each service remembers its own zoom; services without
     /// an entry use 100%.
@@ -234,6 +239,10 @@ struct AppState {
     /// drawer — a UI reload resets it. One flag for both
     /// drawers: the UI never shows two at once.
     drawer_open: Mutex<bool>,
+    /// Sidebar rail width pushed by the UI (v0.19.10): 60 in the
+    /// Sangat kecil icon mode, 76 otherwise. Zero (Default) reads
+    /// as 76 through sidebar_w().
+    sidebar_w: Mutex<f64>,
     /// True while a divider drag session is polling the cursor.
     split_dragging: std::sync::atomic::AtomicBool,
     /// Folder the Save As dialog starts in: the user's Downloads folder
@@ -1590,13 +1599,26 @@ fn full_bounds(window: &tauri::Window) -> (LogicalPosition<f64>, LogicalSize<f64
 
 /// Bounds for a service webview: right of the sidebar, below the top
 /// bar.
-fn service_bounds(window: &tauri::Window) -> (LogicalPosition<f64>, LogicalSize<f64>) {
+/// Current rail width: only the two widths the UI offers, so a
+/// stray value can never strand the service area off the rail.
+fn sidebar_w(state: &AppState) -> f64 {
+    let w = *state.sidebar_w.lock().unwrap();
+    if (w - 60.0).abs() < 0.5 {
+        60.0
+    } else if (w - 184.0).abs() < 0.5 {
+        184.0
+    } else {
+        SIDEBAR_W
+    }
+}
+
+fn service_bounds(window: &tauri::Window, rail_w: f64) -> (LogicalPosition<f64>, LogicalSize<f64>) {
     let size = logical_inner_size(window);
-    let w = size.width.max(SIDEBAR_W + 100.0);
+    let w = size.width.max(rail_w + 100.0);
     let h = size.height.max(TOPBAR_H + 100.0);
     (
-        LogicalPosition::new(SIDEBAR_W, TOPBAR_H),
-        LogicalSize::new(w - SIDEBAR_W, h - TOPBAR_H),
+        LogicalPosition::new(rail_w, TOPBAR_H),
+        LogicalSize::new(w - rail_w, h - TOPBAR_H),
     )
 }
 
@@ -1752,10 +1774,10 @@ fn initial_service_size(
     window: &tauri::Window,
     role: InitialRole,
 ) -> LogicalSize<f64> {
-    let (cpos, csize) = service_bounds(window);
+    let (cpos, csize) = service_bounds(window, sidebar_w(state));
     let split = *state.split_mode.lock().unwrap() && *state.gate_ok.lock().unwrap();
     let drawer_w = if *state.drawer_open.lock().unwrap() {
-        drawer_width(window)
+        drawer_width(window, sidebar_w(state))
     } else {
         0.0
     };
@@ -1839,16 +1861,15 @@ fn layout_order(
 
 /// Width of a right-side drawer (v0.11.1 for the
 /// notification drawer; shared with the downloads drawer
-/// since v0.14.0): mirrors the CSS `min(380px, 100vw -
-/// 108px)` on .drawer, computed from the window's logical
+/// since v0.14.0): mirrors the CSS drawer width, computed from the window's logical
 /// inner width (the UI webview spans the whole window, so
 /// its 100vw is the inner width). The layout pass shrinks
 /// the active service by exactly this much while a drawer
 /// is open, so the HTML drawer and the native service never
 /// overlap.
-fn drawer_width(window: &tauri::Window) -> f64 {
-    (380.0f64)
-        .min(logical_inner_size(window).width - 108.0)
+fn drawer_width(window: &tauri::Window, rail_w: f64) -> f64 {
+    (360.0f64)
+        .min(logical_inner_size(window).width - rail_w - 32.0)
         .max(0.0)
 }
 
@@ -1940,7 +1961,7 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
     if layout_is_degenerate(window) {
         return;
     }
-    let (cpos, csize) = service_bounds(window);
+    let (cpos, csize) = service_bounds(window, sidebar_w(state));
     let active = state.active.lock().unwrap().clone();
     let companion = state.companion.lock().unwrap().clone();
     let split = *state.split_mode.lock().unwrap() && *state.gate_ok.lock().unwrap();
@@ -1958,14 +1979,14 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
     // whatever slot they hold: the UI's recovery panel owns
     // their pane until a reload succeeds.
     let crashed = state.crashed.lock().unwrap().clone();
-    let drawer_w = if drawer { drawer_width(window) } else { 0.0 };
+    let drawer_w = if drawer { drawer_width(window, sidebar_w(state)) } else { 0.0 };
     let ratio = *state.split_ratio.lock().unwrap();
     // The link popup is sized here, in the same pass the
     // drawer toggle reaches through set_drawer_open
     // (v0.18.2): bounds only, never hidden or shown, and
     // one set_bounds so it cannot flash at a half size.
     if let Some(wv) = app.get_webview(POPUP_LABEL) {
-        let (ppos, psize) = popup_bounds(window, drawer);
+        let (ppos, psize) = popup_bounds(window, drawer, sidebar_w(state));
         set_bounds_logical(&wv, ppos, psize);
     }
     // Final rects for the visible panes. A drawer pushes
@@ -2257,7 +2278,83 @@ fn make_download_handler(
 /// their keys): keydown events inside a service webview never reach
 /// Sodium's own UI, so without this the shortcuts would be dead
 /// exactly while the user is chatting.
-fn focus_shortcuts() -> Vec<tauri_plugin_global_shortcut::Shortcut> {
+/// Parse the UI's quick-switcher combo text into a Shortcut.
+/// None means off or invalid. Reserved Sodium combos are
+/// refused here too, so a hand-edited config cannot steal
+/// Ctrl+1..9, Ctrl+Tab, Ctrl+comma, or Alt+Shift+L.
+fn parse_quick_shortcut(
+    combo: &str,
+) -> Option<tauri_plugin_global_shortcut::Shortcut> {
+    use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut};
+    if combo == "off" {
+        return None;
+    }
+    let parts: Vec<&str> = combo.split('+').collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let (key, mods) = parts.split_last()?;
+    let mut modifiers = Modifiers::empty();
+    for m in mods {
+        match *m {
+            "Ctrl" => modifiers |= Modifiers::CONTROL,
+            "Alt" => modifiers |= Modifiers::ALT,
+            "Shift" => modifiers |= Modifiers::SHIFT,
+            _ => return None,
+        }
+    }
+    if modifiers.is_empty() {
+        return None;
+    }
+    let code = match *key {
+        "Space" => Code::Space,
+        "Comma" => Code::Comma,
+        "Period" => Code::Period,
+        "Slash" => Code::Slash,
+        "Semicolon" => Code::Semicolon,
+        "Quote" => Code::Quote,
+        "BracketLeft" => Code::BracketLeft,
+        "BracketRight" => Code::BracketRight,
+        "Minus" => Code::Minus,
+        "Equal" => Code::Equal,
+        "Backslash" => Code::Backslash,
+        "Backquote" => Code::Backquote,
+        "Tab" => Code::Tab,
+        "Enter" => Code::Enter,
+        "A" => Code::KeyA, "B" => Code::KeyB, "C" => Code::KeyC,
+        "D" => Code::KeyD, "E" => Code::KeyE, "F" => Code::KeyF,
+        "G" => Code::KeyG, "H" => Code::KeyH, "I" => Code::KeyI,
+        "J" => Code::KeyJ, "K" => Code::KeyK, "L" => Code::KeyL,
+        "M" => Code::KeyM, "N" => Code::KeyN, "O" => Code::KeyO,
+        "P" => Code::KeyP, "Q" => Code::KeyQ, "R" => Code::KeyR,
+        "S" => Code::KeyS, "T" => Code::KeyT, "U" => Code::KeyU,
+        "V" => Code::KeyV, "W" => Code::KeyW, "X" => Code::KeyX,
+        "Y" => Code::KeyY, "Z" => Code::KeyZ,
+        "0" => Code::Digit0, "1" => Code::Digit1, "2" => Code::Digit2,
+        "3" => Code::Digit3, "4" => Code::Digit4, "5" => Code::Digit5,
+        "6" => Code::Digit6, "7" => Code::Digit7, "8" => Code::Digit8,
+        "9" => Code::Digit9,
+        "F1" => Code::F1, "F2" => Code::F2, "F3" => Code::F3,
+        "F4" => Code::F4, "F5" => Code::F5, "F6" => Code::F6,
+        "F7" => Code::F7, "F8" => Code::F8, "F9" => Code::F9,
+        "F10" => Code::F10, "F11" => Code::F11, "F12" => Code::F12,
+        _ => return None,
+    };
+    let reserved = (modifiers == Modifiers::CONTROL
+        && matches!(code, Code::Digit1 | Code::Digit2 | Code::Digit3
+            | Code::Digit4 | Code::Digit5 | Code::Digit6 | Code::Digit7
+            | Code::Digit8 | Code::Digit9 | Code::Tab | Code::Comma))
+        || (modifiers == (Modifiers::CONTROL | Modifiers::SHIFT) && code == Code::Tab)
+        || (modifiers == (Modifiers::ALT | Modifiers::SHIFT) && code == Code::KeyL);
+    if reserved {
+        return None;
+    }
+    Some(Shortcut::new(Some(modifiers), code))
+}
+
+fn focus_shortcuts(
+    quick: Option<tauri_plugin_global_shortcut::Shortcut>,
+) -> Vec<tauri_plugin_global_shortcut::Shortcut> {
     use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut};
     let mut list: Vec<Shortcut> = [
         Code::Digit1,
@@ -2273,7 +2370,9 @@ fn focus_shortcuts() -> Vec<tauri_plugin_global_shortcut::Shortcut> {
     .iter()
     .map(|c| Shortcut::new(Some(Modifiers::CONTROL), *c))
     .collect();
-    list.push(Shortcut::new(Some(Modifiers::ALT), Code::Space));
+    if let Some(q) = quick {
+        list.push(q);
+    }
     list.push(Shortcut::new(Some(Modifiers::CONTROL), Code::Comma));
     // Ctrl+Tab steps forward, Ctrl+Shift+Tab steps back through
     // the services in sidebar order (v0.18.0 — the order set in
@@ -2372,13 +2471,13 @@ fn save_window_state(app: &tauri::AppHandle, window: &tauri::Window) {
 /// the drawer's width, like the active service (v0.11.1): the popup
 /// is a native webview above the UI webview, so at full width it
 /// would cover the drawer. Position, height, and margins unchanged.
-fn popup_bounds(window: &tauri::Window, drawer_open: bool) -> (LogicalPosition<f64>, LogicalSize<f64>) {
+fn popup_bounds(window: &tauri::Window, drawer_open: bool, rail_w: f64) -> (LogicalPosition<f64>, LogicalSize<f64>) {
     let size = logical_inner_size(window);
-    let x = SIDEBAR_W + 24.0;
+    let x = rail_w + 24.0;
     let y = TOPBAR_H + LINKBAR_H + 16.0;
     let mut w = (size.width - x - 24.0).max(200.0);
     if drawer_open {
-        w = (w - drawer_width(window)).max(200.0);
+        w = (w - drawer_width(window, rail_w)).max(200.0);
     }
     let h = (size.height - y - 24.0).max(200.0);
     (LogicalPosition::new(x, y), LogicalSize::new(w, h))
@@ -4845,7 +4944,7 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
     let menu = make_tray_menu(app, false, false)?;
     let mut builder = TrayIconBuilder::with_id("main-tray")
-        .tooltip("Sodium")
+        .tooltip("Sodium Dev")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
@@ -5183,6 +5282,66 @@ fn set_drawer_open(app: tauri::AppHandle, state: State<'_, AppState>, open: bool
     }
 }
 
+/// Rail width from the UI sidebar mode (v0.20.0): 60 for
+/// Ringkas Sangat kecil, 76 for Ringkas, 184 for Lengkap.
+/// Anything else is ignored so native bounds match the rail.
+#[tauri::command]
+fn set_sidebar_width(app: tauri::AppHandle, state: State<'_, AppState>, width: f64) {
+    let w = if (width - 60.0).abs() < 0.5 {
+        60.0
+    } else if (width - 184.0).abs() < 0.5 {
+        184.0
+    } else {
+        SIDEBAR_W
+    };
+    let changed = {
+        let mut cur = state.sidebar_w.lock().unwrap();
+        let changed = (*cur - w).abs() > 0.5;
+        *cur = w;
+        changed
+    };
+    if changed {
+        if let Some(window) = state.main_window.lock().unwrap().clone() {
+            layout_services(&app, &state, &window);
+        }
+    }
+}
+
+/// Set the quick-switcher shortcut (v0.19.10 gabungan). The
+/// new combo is registered for real: if another app already
+/// owns it, registration fails, the old combo is restored,
+/// and the error reaches the UI instead of failing silently.
+/// "off" unregisters and stores the off state.
+#[tauri::command]
+fn set_quick_shortcut(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    combo: String,
+) -> Result<(), String> {
+    use tauri_plugin_global_shortcut::GlobalShortcutExt;
+    let new_shortcut = if combo == "off" {
+        None
+    } else {
+        Some(parse_quick_shortcut(&combo).ok_or("kombinasi tidak valid")?)
+    };
+    let old_combo = state.quick_shortcut.lock().unwrap().clone();
+    let old_shortcut = parse_quick_shortcut(&old_combo);
+    let gs = app.global_shortcut();
+    if let Some(old) = old_shortcut {
+        let _ = gs.unregister(old);
+    }
+    if let Some(new_s) = new_shortcut {
+        if let Err(e) = gs.register(new_s) {
+            if let Some(old) = old_shortcut {
+                let _ = gs.register(old);
+            }
+            return Err(e.to_string());
+        }
+    }
+    *state.quick_shortcut.lock().unwrap() = combo;
+    Ok(())
+}
+
 /// Open the link popup over the active service, or navigate it if it is
 /// already open. The active service webview is hidden while the popup is
 /// open: the UI's link bar sits in the strip above the popup and would
@@ -5255,7 +5414,7 @@ async fn open_link_popup(
         let incarnation = restart_load_state(&app, &state, POPUP_LABEL, &url);
         attach_popup_watchers(&app, &wv, incarnation);
         let _ = wv.navigate(parsed);
-        let (pos, size) = popup_bounds(&window, *state.drawer_open.lock().unwrap());
+        let (pos, size) = popup_bounds(&window, *state.drawer_open.lock().unwrap(), sidebar_w(&state));
         set_bounds_logical(&wv, pos, size);
         let _ = wv.show();
     } else {
@@ -5346,7 +5505,7 @@ async fn open_link_popup(
                     _ => PermissionResponse::Default,
                 }
             });
-        let (pos, size) = popup_bounds(&window, *state.drawer_open.lock().unwrap());
+        let (pos, size) = popup_bounds(&window, *state.drawer_open.lock().unwrap(), sidebar_w(&state));
         // Initial load state before add_child (v0.19.1),
         // like services: the first NavigationStarting may
         // fire before the watchers attach.
@@ -6180,18 +6339,18 @@ fn split_drag_start(app: tauri::AppHandle, state: State<'_, AppState>) {
             // against the full width and the panes would jump
             // when the drawer closed.
             let drawer_w = if *state.drawer_open.lock().unwrap() {
-                drawer_width(&window)
+                drawer_width(&window, sidebar_w(&state))
             } else {
                 0.0
             };
-            let content_w = size.width - SIDEBAR_W - drawer_w;
+            let content_w = size.width - sidebar_w(&state) - drawer_w;
             if content_w <= DIVIDER_W + 2.0 {
                 continue;
             }
             // cursor_position is relative to the window's client
             // area, in physical pixels: to logical content
             // coordinates, then to a (clamped) ratio.
-            let x = pos.x / scale - SIDEBAR_W;
+            let x = pos.x / scale - sidebar_w(&state);
             let ratio = clamp_split_ratio(x / (content_w - DIVIDER_W), content_w);
             let changed = {
                 let mut r = state.split_ratio.lock().unwrap();
@@ -7324,7 +7483,17 @@ pub fn run() {
                 .with_handler(|app, shortcut, event| {
                     use tauri_plugin_global_shortcut::{Code, Modifiers, ShortcutState};
                     if event.state() == ShortcutState::Pressed {
-                        if shortcut.key == Code::Space && shortcut.mods == Modifiers::ALT {
+                        let quick_match = app
+                            .try_state::<AppState>()
+                            .map(|st| {
+                                parse_quick_shortcut(
+                                    &st.quick_shortcut.lock().unwrap(),
+                                )
+                                .map(|q| q.key == shortcut.key && q.mods == shortcut.mods)
+                                .unwrap_or(false)
+                            })
+                            .unwrap_or(false);
+                        if quick_match {
                             // Focus the UI webview first (v0.16.7): the
                             // event alone only reaches the page — while
                             // the user sits inside a service webview,
@@ -7366,6 +7535,7 @@ pub fn run() {
         )
         .manage(AppState {
             max_alive: Mutex::new(1),
+            quick_shortcut: Mutex::new("Alt+Space".to_string()),
             split_ratio: Mutex::new(0.5),
             zoom: Mutex::new(HashMap::new()),
             adblock_script: Mutex::new(BUNDLED_YT_ADBLOCK.to_string()),
@@ -7392,7 +7562,7 @@ pub fn run() {
             // supports `add_child`; a config-created window is a
             // WebviewWindow, which cannot host service webviews.
             let mut win_builder = tauri::window::WindowBuilder::new(app, "main")
-                .title("Sodium")
+                .title("Sodium Dev")
                 .inner_size(1280.0, 800.0)
                 .min_inner_size(900.0, 600.0);
             if let Some(saved) = load_window_state(app.handle()) {
@@ -7404,10 +7574,13 @@ pub fn run() {
             let window = win_builder.build()?;
             {
                 use tauri_plugin_global_shortcut::GlobalShortcutExt;
+                let quick = parse_quick_shortcut(
+                    &app.state::<AppState>().quick_shortcut.lock().unwrap(),
+                );
                 let _ = app
                     .handle()
                     .global_shortcut()
-                    .register_multiple(focus_shortcuts());
+                    .register_multiple(focus_shortcuts(quick));
             }
             let size = window.inner_size()?;
             let state = app.state::<AppState>();
@@ -7473,6 +7646,8 @@ pub fn run() {
             set_services_visible,
             set_services_parked,
             set_drawer_open,
+            set_sidebar_width,
+            set_quick_shortcut,
             close_service,
             close_webview,
             free_ram,
@@ -7543,10 +7718,18 @@ pub fn run() {
                     // while its window is focused; release them when
                     // it blurs.
                     WindowEvent::Focused(true) => {
+                        let quick = parse_quick_shortcut(
+                            &window
+                                .app_handle()
+                                .state::<AppState>()
+                                .quick_shortcut
+                                .lock()
+                                .unwrap(),
+                        );
                         let _ = window
                             .app_handle()
                             .global_shortcut()
-                            .register_multiple(focus_shortcuts());
+                            .register_multiple(focus_shortcuts(quick));
                         // v0.18.0: re-run the layout pass on focus
                         // regain (alt-tab back, tray restore,
                         // restore from minimize). A restore first
@@ -7559,10 +7742,18 @@ pub fn run() {
                         apply_window_layout(&window.app_handle(), window);
                     }
                     WindowEvent::Focused(false) => {
+                        let quick = parse_quick_shortcut(
+                            &window
+                                .app_handle()
+                                .state::<AppState>()
+                                .quick_shortcut
+                                .lock()
+                                .unwrap(),
+                        );
                         let _ = window
                             .app_handle()
                             .global_shortcut()
-                            .unregister_multiple(focus_shortcuts());
+                            .unregister_multiple(focus_shortcuts(quick));
                     }
                     WindowEvent::CloseRequested { api, .. } => {
                         save_window_state(&window.app_handle(), window);
