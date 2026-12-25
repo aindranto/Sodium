@@ -1,12 +1,13 @@
 {
   "name": "sodium",
-  "version": "0.22.0",
+  "version": "0.23.0",
   "private": true,
   "description": "Sodium - a lightweight social & messaging aggregator, inspired by Ferdium. One webview alive at a time.",
   "scripts": {
     "tauri": "tauri",
     "dev": "tauri dev",
-    "build": "tauri build"
+    "build": "tauri build",
+    "cek-bahasa": "node scripts/cek-bahasa.js"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2"
