@@ -148,8 +148,8 @@ body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--
 .crashBtns button{padding:9px 16px;border-radius:8px;border:0;font-weight:600;cursor:pointer;font-size:13px}
 #linkBar{position:fixed;left:var(--rail);right:0;top:44px;height:40px;background:var(--panel);border-bottom:1px solid var(--border-strong);display:flex;align-items:center;gap:12px;padding:0 12px;z-index:9}
 #linkBar[hidden]{display:none}
-body.drawerOccupied #linkBar{right:min(380px,calc(100vw - 108px))}
-body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
+body.drawerOccupied #linkBar{right:min(360px,calc(100vw - 108px))}
+body.drawerOccupied #welcome{margin-right:min(360px,calc(100vw - 108px))}
 #linkUrlText{flex:1;font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .linkBtns{display:flex;gap:6px}
 .linkBtns button{background:var(--raised);color:var(--text);border:1px solid var(--border-strong);border-radius:8px;padding:5px 10px;font-size:12px;font-weight:600;cursor:pointer}
@@ -228,7 +228,7 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
    is mirrored in Rust (drawer_width, shared with the
    downloads drawer since v0.14.0) — keep the two in step.
    The header stays fixed; only the list scrolls. */
-.drawer{position:fixed;top:44px;right:0;bottom:0;width:min(380px,calc(100vw - 108px));background:var(--panel);color:var(--text);border-left:1px solid var(--border-strong);z-index:30;display:flex;flex-direction:column;box-shadow:var(--shadow)}
+.drawer{position:fixed;top:44px;right:0;bottom:0;width:min(360px,calc(100vw - 108px));background:var(--panel);color:var(--text);border-left:1px solid var(--border-strong);z-index:30;display:flex;flex-direction:column;box-shadow:var(--shadow)}
 .drawer[hidden]{display:none}
 .drawer:not([hidden]){animation:drawerIn .18s var(--ease-out)}
 .drawer.noDrawerAnim:not([hidden]){animation:none}
@@ -833,9 +833,9 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
 /* Jendela kecil dan skala 150 persen */
 #settingsPanel{width:min(720px,calc(100vw - var(--rail-w) - 24px));max-width:calc(100vw - 16px)}
 .picker{width:min(620px,calc(100vw - var(--rail-w) - 24px))}
-.drawer{width:min(380px,calc(100vw - var(--rail-w) - 32px))}
-body.drawerOccupied #linkBar{right:min(380px,calc(100vw - var(--rail-w) - 32px))}
-body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - var(--rail-w) - 32px))}
+.drawer{width:min(360px,calc(100vw - var(--rail-w) - 32px))}
+body.drawerOccupied #linkBar{right:min(360px,calc(100vw - var(--rail-w) - 32px))}
+body.drawerOccupied #welcome{margin-right:min(360px,calc(100vw - var(--rail-w) - 32px))}
 #welcome{overflow-y:auto;justify-content:safe center}
 @media (max-width:900px){
   .topTools{gap:8px}
@@ -972,3 +972,105 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - var(--rail-w) -
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
 }
 #svcTip[hidden]{display:none}
+
+/* v0.21.0: chrome Graphite/Glass tanpa frame, jarak rapat,
+   Glass liquid diam, sidebar kanan melayang. Obsidian tidak
+   diubah. Target klik tidak mengecil, yang rapat jarak visual. */
+#sidebar{gap:4px}
+#services{gap:4px}
+#topbar{gap:8px;padding:0 10px}
+.topLeft{gap:4px}
+.topTools{gap:8px}
+.zoomCtl{gap:2px}
+#zoomLabel{min-width:44px}
+/* Satu aturan chrome tanpa frame Graphite dan Glass. */
+:root[data-theme="graphite"] .zoomCtl button,
+:root[data-theme="glass"] .zoomCtl button,
+:root[data-theme="graphite"] #addBtn,
+:root[data-theme="glass"] #addBtn,
+:root[data-theme="graphite"] .toolBtn,
+:root[data-theme="glass"] .toolBtn{
+  background:transparent;border-color:transparent;
+}
+:root[data-theme="graphite"] .zoomCtl,
+:root[data-theme="glass"] .zoomCtl{
+  border-radius:99px;padding:2px;
+}
+:root[data-theme="graphite"] .zoomCtl:hover,
+:root[data-theme="glass"] .zoomCtl:hover{background:var(--hover)}
+:root[data-theme="graphite"] .zoomCtl button,
+:root[data-theme="glass"] .zoomCtl button{border-radius:99px;min-width:32px}
+:root[data-theme="graphite"] #zoomLabel,
+:root[data-theme="glass"] #zoomLabel{min-width:44px}
+:root[data-theme="graphite"] .zoomCtl button:hover,
+:root[data-theme="glass"] .zoomCtl button:hover,
+:root[data-theme="graphite"] .toolBtn:hover,
+:root[data-theme="glass"] .toolBtn:hover{background:var(--hover);color:var(--text)}
+:root[data-theme="graphite"] #addBtn,
+:root[data-theme="glass"] #addBtn{
+  width:48px;height:48px;border-radius:50%;font-size:28px;line-height:1;color:var(--text-2);
+}
+:root[data-theme="graphite"] #addBtn:hover,
+:root[data-theme="glass"] #addBtn:hover,
+:root[data-theme="graphite"] #addBtn:focus-visible,
+:root[data-theme="glass"] #addBtn:focus-visible{
+  background:var(--hover);color:var(--text);border-color:transparent;
+}
+/* Pil unduhan: teks kuning tanpa pil di tema melayang. */
+:root[data-theme="graphite"] #dlPill,
+:root[data-theme="glass"] #dlPill{background:transparent;border-color:transparent;padding:3px 4px}
+/* Glass liquid diam: sorotan tepi atas, bayangan dalam bawah,
+   garis gradasi, kilau diagonal lembut, radius lebih besar,
+   bayangan luar biru gelap. Tanpa blur sidebar/topbar, tanpa
+   animasi. Area teks di atas permukaan peneduh panel. */
+:root[data-theme="glass"]{
+  --chrome:rgba(23,25,33,.68);
+  --shadow:0 18px 52px rgba(8,12,28,.6);
+}
+:root[data-theme="glass"] #sidebar{
+  border-radius:22px;border:1px solid rgba(255,255,255,.22);
+  background-image:
+    linear-gradient(155deg,rgba(255,255,255,.14),rgba(255,255,255,.02) 42%,rgba(90,120,180,.16) 78%,rgba(245,197,24,.10)),
+    linear-gradient(180deg,rgba(245,197,24,.14),rgba(90,120,180,.20) 55%,rgba(20,22,30,.10));
+  box-shadow:
+    inset 0 1px 0 rgba(255,255,255,.35),
+    inset 0 -14px 26px rgba(0,0,0,.28),
+    inset 1px 0 0 rgba(255,255,255,.14),
+    var(--shadow);
+}
+:root[data-theme="glass"] #topbar{
+  border-radius:18px;border:1px solid rgba(255,255,255,.22);
+  background-image:
+    linear-gradient(100deg,rgba(255,255,255,.13),rgba(255,255,255,.02) 45%,rgba(90,120,180,.15)),
+    linear-gradient(90deg,rgba(245,197,24,.12),rgba(90,120,180,.18) 60%,rgba(255,255,255,.04));
+  box-shadow:
+    inset 0 1px 0 rgba(255,255,255,.35),
+    inset 0 -10px 20px rgba(0,0,0,.24),
+    var(--shadow);
+}
+:root[data-theme="glass"] .drawer{
+  background-image:linear-gradient(160deg,rgba(255,255,255,.10),rgba(255,255,255,.01) 40%,rgba(90,120,180,.10));
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.32),inset 0 -16px 30px rgba(0,0,0,.26),var(--shadow);
+}
+/* Sidebar kanan melayang: panel geser dari kanan bawaan
+   tertutup, margin tepi, sudut membulat, bayangan. Strip
+   kanan tetap diambil dari layanan supaya panel HTML tidak
+   tertutup webview native. */
+.drawer{
+  top:calc(var(--topbar-h) + var(--float-gap));
+  right:var(--float-gap);bottom:var(--float-gap);
+  width:min(360px,calc(100vw - var(--rail-w) - 32px));
+  border:1px solid var(--border-strong);border-radius:var(--radius-xl);
+  overflow:hidden;
+}
+:root[data-theme="obsidian"] .drawer,
+:root[data-theme="obsidian-light"] .drawer{top:44px;right:0;bottom:0;border-radius:0;border-right:0;border-bottom:0}
+@media (prefers-reduced-transparency: reduce){
+  :root[data-theme="glass"] #sidebar,
+  :root[data-theme="glass"] #topbar,
+  :root[data-theme="glass"] .drawer{background-image:none;box-shadow:var(--shadow)}
+  :root[data-theme="glass"]{--chrome:#171923;--panel:#1a1c24;--raised:#262a36;--hover:#313644}
+}
+@media (prefers-reduced-motion: reduce){
+  .drawer:not([hidden]),.drawer.closing{animation:none}
+}
