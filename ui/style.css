@@ -1160,4 +1160,8 @@ body.drawerOccupied #welcome{margin-right:min(360px,calc(100vw - var(--rail-w) -
 :root[data-theme="graphite"] .drawer,
 :root[data-theme="glass"] .drawer{
   width:calc(min(360px,calc(100vw - var(--rail-w) - 32px)) - var(--float-gap) * 2);
+  /* Bayangan luar digeser kanan dan sebaran dikecilkan,
+     tepi kiri hanya float-gap dari webview layanan,
+     bayangan besar terpotong strip terlihat garis keras. */
+  --shadow:6px 10px 16px rgba(0,0,0,.5);
 }
