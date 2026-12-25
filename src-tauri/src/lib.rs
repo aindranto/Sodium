@@ -2979,9 +2979,10 @@ fn attach_adblock(
     initial_url: Option<String>,
 ) {
     use webview2_com::Microsoft::Web::WebView2::Win32::{
-        ICoreWebView2, ICoreWebView2_2, ICoreWebView2_4,
+        ICoreWebView2, ICoreWebView2_2, ICoreWebView2_22, ICoreWebView2_4,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+        COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
     };
     use webview2_com::{
         take_pwstr, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
@@ -3270,13 +3271,27 @@ fn attach_adblock(
         ));
 
         let filter = adblock_wide("*");
-        let filter_ok = unsafe {
-            core.AddWebResourceRequestedFilter(
-                PCWSTR(filter.as_ptr()),
-                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-            )
-        }
-        .is_ok();
+        // Prefer the source-kinds filter so service-worker,
+        // shared-worker, and cross-origin iframe requests are
+        // intercepted too. Older WebView2 runtimes fall back to
+        // the document filter instead of losing adblock.
+        let filter_ok = match core.cast::<ICoreWebView2_22>() {
+            Ok(core22) => unsafe {
+                core22.AddWebResourceRequestedFilterWithRequestSourceKinds(
+                    PCWSTR(filter.as_ptr()),
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                    COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+                )
+            }
+            .is_ok(),
+            Err(_) => unsafe {
+                core.AddWebResourceRequestedFilter(
+                    PCWSTR(filter.as_ptr()),
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                )
+            }
+            .is_ok(),
+        };
         let mut token = Default::default();
         let handler_ok = filter_ok
             && unsafe { core.add_WebResourceRequested(&handler, &mut token) }.is_ok();

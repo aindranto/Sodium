@@ -284,8 +284,22 @@ fn build_engine(texts: &[String]) -> Result<(adblock::Engine, u64), String> {
     }
     let started = Instant::now();
     let mut filter_set = adblock::lists::FilterSet::new(false);
-    for text in texts {
-        filter_set.add_filter_list(text.clone(), adblock::lists::ParseOptions::default());
+    for (index, text) in texts.iter().enumerate() {
+        // EasyList and EasyPrivacy may use trusted scriptlets.
+        // ABPindo stays at permission 0, matching the trust
+        // split Brave applies to its default lists.
+        let permissions = if index < 2 {
+            adblock::resources::PermissionMask::from_bits(1)
+        } else {
+            adblock::resources::PermissionMask::default()
+        };
+        filter_set.add_filter_list(
+            text.clone(),
+            adblock::lists::ParseOptions {
+                permissions,
+                ..Default::default()
+            },
+        );
     }
     let mut engine = adblock::Engine::new_with_filter_set(filter_set);
     engine.use_resources(load_resources()?);
@@ -295,10 +309,10 @@ fn build_engine(texts: &[String]) -> Result<(adblock::Engine, u64), String> {
 fn engine_from_cache(bytes: &[u8]) -> Result<(adblock::Engine, u64), String> {
     let started = Instant::now();
     let mut engine = adblock::Engine::default();
-    engine.use_resources(load_resources()?);
     engine
         .deserialize(bytes)
         .map_err(|error| format!("compiled adblock cache invalid: {error:?}"))?;
+    engine.use_resources(load_resources()?);
     Ok((engine, started.elapsed().as_millis() as u64))
 }
 
@@ -685,9 +699,8 @@ pub fn request_type_name(context: i32) -> &'static str {
         5 => "font",
         6 => "script",
         7 => "xmlhttprequest",
-        8 => "fetch",
+        8 | 10 => "xmlhttprequest",
         9 => "other",
-        10 => "other",
         11 => "websocket",
         12 => "other",
         13 => "other",
