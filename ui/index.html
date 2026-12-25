@@ -11,6 +11,7 @@
     <div id="activePill" hidden></div>
     <div id="servicesWrap">
       <nav id="services"></nav>
+      <div id="svcScrollThumb" aria-hidden="true" hidden></div>
       <div id="svcFadeTop" class="svcFade" aria-hidden="true" hidden></div>
       <div id="svcFadeBottom" class="svcFade" aria-hidden="true" hidden></div>
     </div>
@@ -40,8 +41,7 @@
       <button id="muteBtn" class="toolBtn" title="Mode Senyap" aria-label="Mode Senyap" aria-haspopup="menu"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg></button>
       <button id="inboxBtn" class="toolBtn" title="Notifikasi semua layanan" aria-label="Buka panel notifikasi semua layanan"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg><span id="inboxBadge" class="inboxBadge" hidden></span></button>
       <button id="dlBtn" class="toolBtn" title="Unduhan" aria-label="Buka panel unduhan"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11"/><path d="m6.5 10.5 5.5 5.5 5.5-5.5"/><path d="M4.5 20h15"/></svg><svg id="dlRing" class="dlRing" viewBox="0 0 36 36" width="30" height="30" hidden aria-hidden="true"><circle class="dlRingTrack" cx="18" cy="18" r="16"/><circle id="dlRingFill" class="dlRingFill" cx="18" cy="18" r="16"/></svg><span id="dlCount" class="inboxBadge" hidden></span></button>
-      <button id="updateBtn" class="toolBtn wide" title="Cek pembaruan Sodium">Cek pembaruan<span id="updateDot" class="updateDot" hidden></span></button>
-      <span id="appVersion" class="appVersion"></span>
+      <button id="updateBtn" class="versionBtn" title="Klik untuk cek pembaruan" aria-label="Klik untuk cek pembaruan"><span id="appVersion">Dev</span><span id="updateDot" class="updateDot" hidden></span><span id="updateSr" class="srOnly" role="status" aria-live="polite"></span></button>
     </div>
   </header>
   <div id="loadBarMain" class="loadBar" aria-hidden="true" hidden><div class="loadBarFill"></div></div>
@@ -375,12 +375,6 @@
           <div class="setScroll">
             <div class="setCard">
             <div class="mgSettings">
-              <label class="mgSetItem"><span>Sidebar</span>
-                <select id="sidebarModeSel" aria-label="Mode sidebar">
-                  <option value="ringkas">Ringkas, ikon saja</option>
-                  <option value="lengkap">Lengkap, ikon dan nama</option>
-                </select>
-              </label>
               <label class="mgSetItem"><span>Ukuran ikon</span>
                 <select id="iconSizeSel" aria-label="Ukuran ikon sidebar">
                   <option value="32">Sangat kecil</option>
@@ -398,7 +392,11 @@
                 </select>
               </label>
             </div>
-            <p class="setHelp">Sidebar Lengkap menampilkan nama di samping ikon untuk membedakan akun yang mirip, dan menyusut sendiri jadi Ringkas di jendela sempit atau split. Sangat kecil membuat rel Ringkas ikut menyusut. Basic datar dan ringan, Medium panel melayang, High kaca dengan blur di panel kecil.</p>
+            <p class="setHelp">Sidebar ikon saja. Nama layanan tampil di tooltip saat kursor berhenti di ikon atau ikon difokuskan keyboard. Ukuran Sangat kecil membuat rel ikut menyusut. Basic datar dan ringan, Medium panel melayang, High kaca dengan blur di panel kecil.</p>
+            <div id="sidebarMigrateNote" class="glassMigrateNote" hidden>
+              <span>Mode sidebar Lengkap sudah dibuang. Sidebar sekarang ikon saja, nama layanan ada di tooltip.</span>
+              <button id="sidebarMigrateOk" class="btnGhost" type="button">Mengerti</button>
+            </div>
             <div id="glassMigrateNote" class="glassMigrateNote" hidden>
               <span>Glass sekarang berlapis dengan blur panel yang lebih terasa. Pengguna Glass lama otomatis pindah ke sini.</span>
               <button id="glassBackBtn" class="btnGhost" type="button">Kembali ke Obsidian Gelap</button>

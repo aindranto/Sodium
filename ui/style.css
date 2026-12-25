@@ -54,7 +54,6 @@ body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--
 .svc .badge{position:absolute;top:1px;right:1px;min-width:17px;height:17px;border-radius:9px;background:var(--badge);color:#fff;font-size:10px;font-weight:700;font-variant-numeric:tabular-nums;display:flex;align-items:center;justify-content:center;padding:0 4px;z-index:2;transition:transform .15s var(--ease-out)}
 .svc .badge.pop{transform:scale(1.25)}
 .svc.sleeping .svcImg,.svc.sleeping .svgIcon,.svc.sleeping .txtIcon{opacity:.45;filter:grayscale(.7)}
-.svc.sleeping .svcName{opacity:.55}
 .svc .aliveDot{position:absolute;right:3px;bottom:3px;width:8px;height:8px;border-radius:50%;background:var(--accent);border:2px solid var(--chrome);z-index:2}
 .svc .crashMark{position:absolute;bottom:3px;left:50%;transform:translateX(-50%);width:8px;height:8px;border-radius:50%;background:var(--badge);z-index:2}
 .svcImg{width:100%;height:100%;object-fit:cover;display:block}
@@ -68,11 +67,6 @@ body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--
 #lockBtn{width:44px;height:44px;border-radius:14px;border:1px solid var(--border-strong);background:var(--raised);color:var(--muted);cursor:pointer;display:flex;align-items:center;justify-content:center}
 #lockBtn:hover{background:var(--hover);color:var(--text)}
 .svc{display:flex;flex-direction:column;align-items:center;justify-content:center}
-.svcName{font-size:10.5px;line-height:1.15;color:var(--muted);max-width:68px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.svc.active .svcName{color:var(--text)}
-body.showNames .svc{height:calc(var(--svc) + 14px)}
-body.showNames .svc .svgIcon,body.showNames .svc .txtIcon{width:var(--svc-sm);height:var(--svc-sm);flex:none}
-body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8px;flex:none}
 .mgSettings{display:flex;flex-wrap:wrap;gap:8px 24px;padding:12px 0;border-bottom:1px solid var(--border);margin-bottom:12px}
 .mgSetItem{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted);cursor:pointer}
 .mgSetItem select{background:var(--raised);color:var(--text);border:1px solid var(--border-strong);border-radius:8px;padding:4px 6px;font-size:12px}
@@ -738,17 +732,17 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
   --danger-text:#a61e26; --shadow:0 12px 40px rgba(40,36,20,.22);
 }
 :root[data-theme="graphite"]{
-  --bg:#0f1013; --chrome:#1a1c21; --panel:#1e2026; --raised:#262932;
-  --hover:#2f333d; --pressed:#17191e;
-  --border:#2c2f37; --border-strong:#3a3e48; --border-dash:#4a4f5a;
+  --bg:#0d0e11; --chrome:#17191e; --panel:#1b1d23; --raised:#23262e;
+  --hover:#2b2f38; --pressed:#121317;
+  --border:#2e323b; --border-strong:#414653; --border-dash:#555b68;
   --text:#f2f3f5; --text-2:#d4d7de; --muted:#a8adb8; --faint:#8d939f;
   --shadow:0 14px 44px rgba(0,0,0,.55);
 }
 :root[data-theme="glass"]{
-  --bg:#101116; --chrome:rgba(28,30,38,.92); --panel:rgba(30,32,40,.94);
-  --raised:rgba(44,47,58,.92); --hover:rgba(58,62,74,.94); --pressed:rgba(24,26,33,.9);
-  --border:rgba(255,255,255,.14); --border-strong:rgba(255,255,255,.24);
-  --border-dash:rgba(255,255,255,.34);
+  --bg:#101116; --chrome:rgba(23,25,33,.76); --panel:rgba(25,27,35,.9);
+  --raised:rgba(40,43,54,.86); --hover:rgba(54,58,70,.9); --pressed:rgba(20,22,29,.88);
+  --border:rgba(255,255,255,.28); --border-strong:rgba(255,255,255,.4);
+  --border-dash:rgba(255,255,255,.48);
   --text:#f5f6f8; --text-2:#dde0e7; --muted:#c0c5cf; --faint:#aeb5c1;
   --shadow:0 16px 48px rgba(0,0,0,.55);
 }
@@ -787,49 +781,16 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
 }
 /* Fokus terlihat terang dan gelap, aktif tidak hanya warna. */
 :focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
-.svc.active{box-shadow:inset 0 0 0 2px var(--focus-ring)}
+/* Layanan aktif tanpa frame: garis kuning di samping ikon
+   (#activePill) penandanya, bukan kotak mengelilingi ikon. */
+.svc.active{box-shadow:none}
 :root[data-theme="obsidian-light"] #activePill{background:#6e5200}
 :root[data-theme="obsidian-light"] .svc .pin,
 :root[data-theme="obsidian-light"] .svc .aliveDot{background:#6e5200}
-/* Tidur di tema terang tidak opacity saja: grayscale plus
-   garis bawah nama dan label aksesibel menyebut tidur. */
-.svc.sleeping .svcName{text-decoration:underline dotted;text-underline-offset:3px}
+/* Tidur di tema terang: grayscale plus latar beda dan
+   label aksesibel menyebut tidur. */
 :root[data-theme="obsidian-light"] .svc.sleeping{background:#e7e3d8}
 :root[data-theme="obsidian-light"] ::-webkit-scrollbar-thumb{background:#a8a294;border-color:var(--bg)}
-/* Sidebar Lengkap */
-body.sidebarFull #sidebar{align-items:stretch;padding-left:8px;padding-right:8px}
-body.sidebarFull #services{align-items:stretch;width:100%}
-body.sidebarFull .svc{
-  width:100%;height:48px;flex-direction:row;justify-content:flex-start;
-  gap:10px;padding:0 34px 0 8px;text-align:left;
-}
-body.sidebarFull .svc .svcImg,
-body.sidebarFull .svc .svgIcon,
-body.sidebarFull .svc .txtIcon{
-  width:32px;height:32px;flex:none;border-radius:9px;
-}
-body.sidebarFull .svcName{
-  font-size:13px;line-height:1.2;color:var(--text-2);
-  max-width:none;flex:1;min-width:0;
-}
-body.sidebarFull .svc.active .svcName{color:var(--text);font-weight:700}
-body.sidebarFull .svc .badge{
-  top:50%;right:8px;transform:translateY(-50%);
-  min-width:24px;width:auto;
-}
-body.sidebarFull .svc .badge.pop{transform:translateY(-50%) scale(1.2)}
-body.sidebarFull .svc .aliveDot{right:38px;bottom:6px}
-body.sidebarFull .svc .pin{left:auto;right:38px;top:6px}
-.svcGroupHead{
-  position:sticky;top:0;z-index:3;flex:none;
-  padding:10px 8px 4px;font-size:10.5px;font-weight:800;
-  letter-spacing:.08em;text-transform:uppercase;color:var(--muted);
-  background:var(--chrome);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
-  cursor:context-menu;
-}
-body.sidebarFull #addBtn,body.sidebarFull #parkedBtn,body.sidebarFull #settingsBtn,body.sidebarFull #lockBtn{
-  align-self:center;
-}
 /* Badge lebar tetap 99+ */
 .svc .badge{min-width:24px}
 /* Pencarian Pengaturan */
@@ -889,6 +850,112 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - var(--rail-w) -
   .featureCards{margin-top:16px}
 }
 @media (forced-colors:active){
-  .svc.active,.searchHit{outline:2px solid Highlight}
+  .searchHit{outline:2px solid Highlight}
   #activePill{background:Highlight}
+}
+
+/* v0.20.1: ikon tanpa frame di Graphite/Glass, gradasi Glass
+   tepat di belakang chrome, scrollbar melayang, versi
+   minimalist, sidebar ikon saja. */
+/* Gradasi Glass di permukaan chrome sendiri, bukan latar
+   yang tertutup isi web. Garis putih dan sorotan atas inset
+   membedakannya dari Graphite matte. */
+:root[data-theme="glass"] #sidebar,
+:root[data-theme="glass"] #topbar{
+  background-image:linear-gradient(145deg,rgba(245,197,24,.18),rgba(90,120,180,.22) 55%,rgba(255,255,255,.05));
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.18),var(--shadow);
+}
+:root[data-theme="graphite"] #sidebar,
+:root[data-theme="graphite"] #topbar{
+  background-image:none;
+  box-shadow:var(--shadow);
+}
+/* Tanpa frame: diam transparan, frame muncul hover dan
+   selalu muncul fokus keyboard. Target klik tidak mengecil.
+   Tombol tambah pengecualian, garis putus penandanya dan
+   tanda plus diperbesar. */
+:root[data-theme="graphite"] .svc,
+:root[data-theme="glass"] .svc,
+:root[data-theme="graphite"] #parkedBtn,
+:root[data-theme="glass"] #parkedBtn,
+:root[data-theme="graphite"] #lockBtn,
+:root[data-theme="glass"] #lockBtn,
+:root[data-theme="graphite"] #settingsBtn,
+:root[data-theme="glass"] #settingsBtn{
+  background:transparent;border-color:transparent;
+}
+:root[data-theme="graphite"] .svc:hover,
+:root[data-theme="glass"] .svc:hover,
+:root[data-theme="graphite"] #parkedBtn:hover,
+:root[data-theme="glass"] #parkedBtn:hover,
+:root[data-theme="graphite"] #lockBtn:hover,
+:root[data-theme="glass"] #lockBtn:hover,
+:root[data-theme="graphite"] #settingsBtn:hover,
+:root[data-theme="glass"] #settingsBtn:hover,
+:root[data-theme="graphite"] .svc:focus-visible,
+:root[data-theme="glass"] .svc:focus-visible,
+:root[data-theme="graphite"] #parkedBtn:focus-visible,
+:root[data-theme="glass"] #parkedBtn:focus-visible,
+:root[data-theme="graphite"] #lockBtn:focus-visible,
+:root[data-theme="glass"] #lockBtn:focus-visible,
+:root[data-theme="graphite"] #settingsBtn:focus-visible,
+:root[data-theme="glass"] #settingsBtn:focus-visible{
+  background:var(--hover);border-color:var(--border-strong);
+}
+:root[data-theme="graphite"] .svc.active,
+:root[data-theme="glass"] .svc.active{background:transparent;border-color:transparent}
+:root[data-theme="graphite"] .svc.active:hover,
+:root[data-theme="glass"] .svc.active:hover,
+:root[data-theme="graphite"] .svc.active:focus-visible,
+:root[data-theme="glass"] .svc.active:focus-visible{
+  background:var(--hover);border-color:var(--border-strong);
+}
+:root[data-theme="graphite"] #addBtn,
+:root[data-theme="glass"] #addBtn{font-size:28px;line-height:1}
+:root[data-theme="graphite"] #addBtn:hover,
+:root[data-theme="glass"] #addBtn:hover,
+:root[data-theme="graphite"] #addBtn:focus-visible,
+:root[data-theme="glass"] #addBtn:focus-visible{
+  background:var(--hover);color:var(--text);border-color:var(--border-strong);
+}
+/* Logo gelap tidak tenggelam: ikon gambar dapat alas
+   kontras tipis dan sudut membulat di dua tema melayang. */
+:root[data-theme="graphite"] .svcImg,
+:root[data-theme="glass"] .svcImg{
+  border-radius:12px;
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,.16);
+}
+/* Scrollbar melayang: bawaan disembunyikan, thumb kustom
+   tipis di kanan rel, muncul hover, scroll, fokus di
+   sidebar. Lebar target seret 12px, batang terlihat 4px. */
+#services{scrollbar-width:none;align-items:center;width:100%}
+#services::-webkit-scrollbar{display:none;width:0;height:0}
+#svcScrollThumb{
+  position:absolute;right:1px;top:0;width:12px;min-height:36px;
+  border-radius:6px;cursor:grab;touch-action:none;z-index:3;
+  background:linear-gradient(to right,transparent 4px,var(--border-strong) 4px,var(--border-strong) 8px,transparent 8px);
+  opacity:0;transition:opacity .15s ease;
+}
+#svcScrollThumb[hidden]{display:none}
+#servicesWrap:hover #svcScrollThumb,
+#sidebar:focus-within #svcScrollThumb,
+#svcScrollThumb.show{opacity:1}
+#svcScrollThumb:active{cursor:grabbing}
+/* Versi minimalist: teks redup bisa diklik, tanpa pil. */
+.versionBtn{
+  position:relative;display:inline-flex;align-items:center;gap:6px;
+  min-height:32px;padding:4px 6px;background:transparent;border:0;
+  color:var(--muted);font:inherit;font-size:12px;white-space:nowrap;cursor:pointer;
+}
+.versionBtn:hover{color:var(--text);text-decoration:underline;text-underline-offset:3px}
+.versionBtn:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px;border-radius:6px}
+.versionBtn .updateDot{
+  position:static;width:8px;height:8px;border-radius:50%;
+  background:var(--accent);flex:none;
+}
+@media (max-width:1000px){.versionBtn{display:none}}
+@media (prefers-reduced-transparency: reduce){
+  :root[data-theme="glass"] #sidebar,
+  :root[data-theme="glass"] #topbar{background-image:none}
+  :root[data-theme="glass"]{--chrome:#171923;--panel:#1a1c24;--raised:#262a36;--hover:#313644}
 }

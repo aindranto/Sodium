@@ -156,7 +156,7 @@ function healDuplicateIds(list) {
 // checkYtAdblock(); the on/off switch (sodium.ytAdblock) and its
 // version metadata (sodium.ytAdblockInfo, no script content) stay
 // in CFG_KEYS as ordinary settings.
-const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.showNames", "sodium.sidebarMode", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.inboxPinned", "sodium.mute", "sodium.lockAuto", "sodium.lockTrigger", "sodium.theme", "sodium.quickShortcut"];
+const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.inboxPinned", "sodium.mute", "sodium.lockAuto", "sodium.lockTrigger", "sodium.theme", "sodium.quickShortcut"];
 let cfgRev = parseInt(localStorage.getItem("sodium.cfgRev") || "0", 10) || 0;
 let cfgTimer = null;
 let applyingConfig = false;
@@ -386,45 +386,38 @@ function loadStageCeiling(phase) {
   const st = LOAD_STAGE[phase];
   return st ? st[1] : 0;
 }
-let showNames = localStorage.getItem("sodium.showNames") === "1";
-// Sidebar mode (v0.20.0): Ringkas icons only, Lengkap icon plus
-// side name. Legacy Tampilkan nama migrates once: on -> Lengkap,
-// off -> Ringkas. The stored choice is never overwritten by the
-// narrow-window or split fallback; only the effective mode bends.
-let sidebarMode = localStorage.getItem("sodium.sidebarMode");
-if (sidebarMode !== "ringkas" && sidebarMode !== "lengkap") {
-  sidebarMode = showNames ? "lengkap" : "ringkas";
-  localStorage.setItem("sodium.sidebarMode", sidebarMode);
+// Sidebar ikon saja (v0.20.1): mode Lengkap dibuang atas
+// keputusan Agung sesudah uji Dev 0.20.0, nama kepotong di
+// samping ikon. Pengguna Lengkap atau Tampilkan nama lama
+// dipindah sekali, kunci lama dihapus, catatan sekali tampil
+// di Pengaturan Tampilan. Nama layanan ada di tooltip dan
+// label aksesibel.
+function migrateSidebarKeys() {
+  const wasFull = localStorage.getItem("sodium.sidebarMode") === "lengkap"
+    || localStorage.getItem("sodium.showNames") === "1";
+  if (wasFull) localStorage.setItem("sodium.sidebarMigrateNote", "1");
+  localStorage.removeItem("sodium.sidebarMode");
+  localStorage.removeItem("sodium.showNames");
 }
-showNames = sidebarMode === "lengkap";
+migrateSidebarKeys();
+function paintSidebarMigrateNote() {
+  const note = document.getElementById("sidebarMigrateNote");
+  if (note) note.hidden = localStorage.getItem("sodium.sidebarMigrateNote") !== "1";
+}
 let splitOn = false;
-let sidebarFullEffective = false;
 let iconSize = parseInt(localStorage.getItem("sodium.iconSize") || "48", 10) || 48;
 if (![32, 40, 48, 56].includes(iconSize)) iconSize = 48;
 function compactRailWidth() { return iconSize === 32 ? 60 : 76; }
-function effectiveSidebarMode() {
-  if (sidebarMode !== "lengkap" || splitOn) return "ringkas";
-  // Hysteresis: enter Lengkap at 1120, leave below 1040, so a
-  // window hovering at the threshold does not flap the rail.
-  if (sidebarFullEffective) {
-    if (window.innerWidth < 1040) sidebarFullEffective = false;
-  } else if (window.innerWidth >= 1120) sidebarFullEffective = true;
-  return sidebarFullEffective ? "lengkap" : "ringkas";
-}
-function railWidthFor() {
-  return effectiveSidebarMode() === "lengkap" ? 184 : compactRailWidth();
-}
+function railWidthFor() { return compactRailWidth(); }
 function applyIconSize() {
   document.documentElement.style.setProperty("--svc", iconSize + "px");
   document.documentElement.style.setProperty("--svc-sm", Math.round(iconSize * 28 / 48) + "px");
   applySidebarMode(false);
 }
 function applySidebarMode(rerender) {
-  const mode = effectiveSidebarMode();
-  const width = mode === "lengkap" ? 184 : compactRailWidth();
-  document.body.classList.toggle("sidebarFull", mode === "lengkap");
-  document.body.classList.toggle("sidebarCompact", mode !== "lengkap");
-  document.body.classList.remove("showNames");
+  const width = compactRailWidth();
+  document.body.classList.remove("sidebarFull", "showNames");
+  document.body.classList.add("sidebarCompact");
   document.documentElement.style.setProperty("--rail", width + "px");
   document.documentElement.style.setProperty("--rail-w", width + "px");
   if (window.__TAURI__ && window.__TAURI__.core) {
@@ -1850,23 +1843,7 @@ function render() {
     // divider that introduces a named group carries the group:
     // right-clicking it offers "Mulai kelompok".
     const g = groupOf(s);
-    if (effectiveSidebarMode() === "lengkap" && g && g !== prevGroup) {
-      const head = document.createElement("div");
-      head.className = "svcGroupHead";
-      head.dataset.group = g;
-      head.textContent = g;
-      head.title = "Kelompok " + g;
-      head.tabIndex = 0;
-      head.setAttribute("role", "button");
-      head.setAttribute("aria-label", "Kelompok " + g);
-      head.addEventListener("contextmenu", (e) => { e.preventDefault(); openGroupPanel(g); });
-      head.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" || e.key === " " || e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
-          e.preventDefault(); openGroupPanel(g);
-        }
-      });
-      nav.appendChild(head);
-    } else if (prevGroup !== null && g !== prevGroup && (g || prevGroup)) {
+    if (prevGroup !== null && g !== prevGroup && (g || prevGroup)) {
       const sep = document.createElement("div");
       sep.className = "svcSep";
       if (g) {
@@ -1921,14 +1898,6 @@ function render() {
     }
     if (pinned.has(s.id)) {
       const p = document.createElement("span"); p.className = "pin"; b.appendChild(p);
-    }
-    if (effectiveSidebarMode() === "lengkap") {
-      const nm = document.createElement("span");
-      nm.className = "svcName";
-      nm.textContent = s.name;
-      nm.title = s.name;
-      nm.dir = "auto";
-      b.appendChild(nm);
     }
     if (crashedServices.has(s.id)) {
       const cm = document.createElement("span"); cm.className = "crashMark"; b.appendChild(cm);
@@ -2130,12 +2099,57 @@ function positionPill(instant) {
 // rail while more services sit below the fold, and at the top once
 // scrolled down. The fades are pointer-events:none, so tiles stay
 // clickable through them. The 1px slack absorbs sub-pixel rounding.
+let svcThumbTimer = null;
+function paintSvcThumb() {
+  const thumb = el("svcScrollThumb");
+  const canScroll = nav.scrollHeight > nav.clientHeight + 1;
+  thumb.hidden = !canScroll;
+  if (!canScroll) return;
+  const trackH = nav.clientHeight;
+  const h = Math.max(36, Math.round(trackH * trackH / nav.scrollHeight));
+  const maxTop = trackH - h;
+  const top = maxTop * nav.scrollTop / Math.max(1, nav.scrollHeight - trackH);
+  thumb.style.height = h + "px";
+  thumb.style.transform = "translateY(" + top + "px)";
+}
+function showSvcThumb() {
+  const thumb = el("svcScrollThumb");
+  thumb.classList.add("show");
+  clearTimeout(svcThumbTimer);
+  svcThumbTimer = setTimeout(() => thumb.classList.remove("show"), 900);
+}
 function updateSvcFades() {
   const canScroll = nav.scrollHeight > nav.clientHeight + 1;
   svcFadeTop.hidden = !canScroll || nav.scrollTop <= 1;
   svcFadeBottom.hidden = !canScroll || nav.scrollTop + nav.clientHeight >= nav.scrollHeight - 1;
+  paintSvcThumb();
 }
-nav.addEventListener("scroll", () => { positionPill(true); updateSvcFades(); });
+nav.addEventListener("scroll", () => { positionPill(true); updateSvcFades(); showSvcThumb(); });
+el("sidebar").addEventListener("focusin", showSvcThumb);
+// Seret thumb melayang: gerak kursor dipetakan ke scrollTop
+// dengan rasio sisa trek, roda dan sentuh tetap jalur bawaan
+// daftar. Pointer capture menjaga seret di luar rel.
+el("svcScrollThumb").addEventListener("pointerdown", (e) => {
+  e.preventDefault();
+  const thumb = el("svcScrollThumb");
+  thumb.setPointerCapture(e.pointerId);
+  thumb.classList.add("show");
+  const startY = e.clientY;
+  const startScroll = nav.scrollTop;
+  const trackH = nav.clientHeight;
+  const h = thumb.offsetHeight;
+  const ratio = (nav.scrollHeight - trackH) / Math.max(1, trackH - h);
+  const move = (ev) => { nav.scrollTop = startScroll + (ev.clientY - startY) * ratio; };
+  const up = () => {
+    thumb.removeEventListener("pointermove", move);
+    thumb.removeEventListener("pointerup", up);
+    thumb.removeEventListener("pointercancel", up);
+    showSvcThumb();
+  };
+  thumb.addEventListener("pointermove", move);
+  thumb.addEventListener("pointerup", up);
+  thumb.addEventListener("pointercancel", up);
+});
 let lastRailW = railWidthFor();
 window.addEventListener("resize", () => {
   const w = railWidthFor();
@@ -3269,8 +3283,7 @@ const SETTINGS_INDEX = [
   { title: "Zoom bawaan", section: "umum", group: "zoom", target: "#defaultZoomSel", keys: "zoom besar kecil skala tampilan layanan" },
   { title: "Mode Senyap dan Jadwal Tenang", section: "umum", group: "senyap", target: "#muteSchedOn", keys: "senyap jangan ganggu jadwal tenang notifikasi bisu diam" },
   { title: "Kunci Aplikasi dan PIN", section: "keamanan", group: "kunci", target: "#lockOnToggle", keys: "kunci pin sidik jari keamanan hello wajah password" },
-  { title: "Sidebar Ringkas dan Lengkap", section: "tampilan", group: null, target: "#sidebarModeSel", keys: "nama ikon sidebar ringkas lengkap tampilkan nama rel" },
-  { title: "Ukuran ikon", section: "tampilan", group: null, target: "#iconSizeSel", keys: "ukuran ikon kecil besar sidebar nama" },
+  { title: "Ukuran ikon sidebar", section: "tampilan", group: null, target: "#iconSizeSel", keys: "nama ikon sidebar tooltip rel ukuran" },
   { title: "Tema", section: "tampilan", group: null, target: "#themeSel", keys: "tema terang gelap obsidian graphite glass warna tampilan" },
   { title: "Pemblokir iklan", section: "adblock", group: null, target: "#adblockToggle", keys: "iklan blokir adblock youtube" },
   { title: "Pembaruan", section: "data", group: "pembaruan", target: "#settingsUpdateBtn", keys: "pembaruan update versi cek" },
@@ -3544,14 +3557,10 @@ el("manageFilter").addEventListener("keydown", (e) => {
     renderManage();
   }
 });
-el("sidebarModeSel").addEventListener("change", () => {
-  sidebarMode = el("sidebarModeSel").value === "lengkap" ? "lengkap" : "ringkas";
-  showNames = sidebarMode === "lengkap";
-  localStorage.setItem("sodium.sidebarMode", sidebarMode);
-  localStorage.setItem("sodium.showNames", showNames ? "1" : "0");
-  scheduleConfigSave();
-  applySidebarMode(true);
-  el("sidebarModeSel").focus({ preventScroll: true });
+el("sidebarMigrateOk").addEventListener("click", () => {
+  localStorage.removeItem("sodium.sidebarMigrateNote");
+  paintSidebarMigrateNote();
+  el("iconSizeSel").focus({ preventScroll: true });
 });
 el("iconSizeSel").addEventListener("change", () => {
   iconSize = Number(el("iconSizeSel").value) || 48;
@@ -3735,7 +3744,7 @@ function renderManage() {
 }
 function renderManageInner() {
   hideGroupMenu();
-  el("sidebarModeSel").value = sidebarMode;
+  paintSidebarMigrateNote();
   el("iconSizeSel").value = String(iconSize);
   el("themeSel").value = theme;
   refreshGroupDatalist();
@@ -6453,6 +6462,14 @@ async function verifyInstaller() {
 // and only clears once Sodium is up to date again.
 function refreshUpdateDot() {
   el("updateDot").hidden = !pendingLatest;
+  const btn = el("updateBtn");
+  const label = pendingLatest
+    ? "Versi baru Sodium v" + pendingLatest + " tersedia. Klik untuk melihat pembaruan"
+    : "Klik untuk cek pembaruan";
+  btn.title = label;
+  btn.setAttribute("aria-label", label);
+  el("updateSr").textContent = pendingLatest
+    ? "Versi baru tersedia, Sodium v" + pendingLatest + "." : "";
 }
 function versionNewer(latest, current) {
   const a = String(latest).split(".").map(n => parseInt(n, 10) || 0);
@@ -6464,6 +6481,7 @@ function versionNewer(latest, current) {
 }
 
 async function checkUpdate(manual) {
+  if (manual) el("updateSr").textContent = "Memeriksa pembaruan.";
   try {
     const res = await fetch("https://api.github.com/repos/aindranto/Sodium/releases/latest", {
       headers: { "Accept": "application/vnd.github+json" },
@@ -6484,7 +6502,7 @@ async function checkUpdate(manual) {
       try { await invoke("clear_update_installer", {}); } catch { /* slot sudah kosong */ }
       refreshUpdateDot();
       refreshUpdateButtons();
-      if (manual) showToast("Sodium sudah versi terbaru (v" + appVer + ").");
+      if (manual) { showToast("Sodium sudah versi terbaru (v" + appVer + ")."); el("updateSr").textContent = "Sodium sudah versi terbaru."; }
       return;
     }
     const asset = (rel.assets || []).find(a => /setup\.exe$/i.test(a.name));
@@ -6542,7 +6560,7 @@ async function checkUpdate(manual) {
     // button (or a manual check), never by popping up on its own.
     if (manual) openPanel(updatePanel);
   } catch {
-    if (manual) showToast("Gagal memeriksa update — periksa koneksi internet.");
+    if (manual) { showToast("Gagal memeriksa update — periksa koneksi internet."); el("updateSr").textContent = "Gagal memeriksa pembaruan."; }
   }
 }
 
@@ -6700,7 +6718,7 @@ el("adblockCheckBtn").addEventListener("click", () => checkYtAdblock(true));
 
 // Read the version from the app so it cannot go stale.
 window.__TAURI__.app.getVersion()
-  .then(v => { appVer = v; el("appVersion").textContent = "Sodium Dev v" + v; el("settingsVersion").textContent = "Sodium Dev v" + v; })
+  .then(v => { appVer = v; el("appVersion").textContent = "Dev " + v; el("settingsVersion").textContent = "Sodium Dev v" + v; refreshUpdateDot(); })
   .catch(() => {});
 
 // Unread badge counts from Rust (page-title watcher in each service
@@ -7576,9 +7594,13 @@ function validateImport(snap) {
     if (qs) snap.data["sodium.quickShortcut"] = qs;
     else delete snap.data["sodium.quickShortcut"];
   }
-  if (snap.data["sodium.sidebarMode"] !== undefined) {
-    if (!["ringkas", "lengkap"].includes(snap.data["sodium.sidebarMode"])) delete snap.data["sodium.sidebarMode"];
+  // Impor lama boleh membawa kunci mode sidebar: diabaikan,
+  // bukan ditolak. Pengguna Lengkap dapat catatan sekali.
+  if (snap.data["sodium.sidebarMode"] === "lengkap" || snap.data["sodium.showNames"] === "1") {
+    localStorage.setItem("sodium.sidebarMigrateNote", "1");
   }
+  delete snap.data["sodium.sidebarMode"];
+  delete snap.data["sodium.showNames"];
   if (snap.data["sodium.theme"] !== undefined) {
     if (!THEMES.includes(snap.data["sodium.theme"])) delete snap.data["sodium.theme"];
   }
@@ -7790,10 +7812,7 @@ async function reloadImportedState(oldUrls, oldPinned) {
   disabled = store.disabled();
   loadGroups();
   reloadSplitPrefs();
-  showNames = localStorage.getItem("sodium.showNames") === "1";
-  sidebarMode = localStorage.getItem("sodium.sidebarMode");
-  if (sidebarMode !== "ringkas" && sidebarMode !== "lengkap") sidebarMode = showNames ? "lengkap" : "ringkas";
-  showNames = sidebarMode === "lengkap";
+  migrateSidebarKeys();
   iconSize = parseInt(localStorage.getItem("sodium.iconSize") || "48", 10) || 48;
   applyIconSize();
   theme = localStorage.getItem("sodium.theme") || "obsidian";
@@ -7802,7 +7821,7 @@ async function reloadImportedState(oldUrls, oldPinned) {
   try { zoomByService = JSON.parse(localStorage.getItem("sodium.zoomByService") || "{}"); } catch { zoomByService = {}; }
   try { downloads = JSON.parse(localStorage.getItem("sodium.downloads") || "[]"); } catch { downloads = []; }
   renderDlBtn();
-  el("sidebarModeSel").value = sidebarMode;
+  paintSidebarMigrateNote();
   el("themeSel").value = theme;
   el("maxAlive").value = localStorage.getItem("sodium.maxAlive") || "1";
 
@@ -8185,20 +8204,14 @@ async function applyConfigFromRust() {
     disabled = store.disabled();
     loadGroups();
     reloadSplitPrefs();
-    showNames = localStorage.getItem("sodium.showNames") === "1";
-  sidebarMode = localStorage.getItem("sodium.sidebarMode");
-  if (sidebarMode !== "ringkas" && sidebarMode !== "lengkap") sidebarMode = showNames ? "lengkap" : "ringkas";
-  showNames = sidebarMode === "lengkap";
-    sidebarMode = localStorage.getItem("sodium.sidebarMode");
-    if (sidebarMode !== "ringkas" && sidebarMode !== "lengkap") sidebarMode = showNames ? "lengkap" : "ringkas";
-    showNames = sidebarMode === "lengkap";
+    migrateSidebarKeys();
     iconSize = parseInt(localStorage.getItem("sodium.iconSize") || "48", 10) || 48;
     applyIconSize();
     theme = localStorage.getItem("sodium.theme") || "obsidian";
     if (!THEMES.includes(theme)) theme = "obsidian";
     applyTheme();
     try { zoomByService = JSON.parse(localStorage.getItem("sodium.zoomByService") || "{}"); } catch { zoomByService = {}; }
-    el("sidebarModeSel").value = sidebarMode;
+    paintSidebarMigrateNote();
     el("themeSel").value = theme;
   } catch { applyingConfig = false; }
 }
