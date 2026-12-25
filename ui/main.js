@@ -156,7 +156,7 @@ function healDuplicateIds(list) {
 // checkYtAdblock(); the on/off switch (sodium.ytAdblock) and its
 // version metadata (sodium.ytAdblockInfo, no script content) stay
 // in CFG_KEYS as ordinary settings.
-const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.inboxPinned", "sodium.mute", "sodium.lockAuto", "sodium.lockTrigger", "sodium.theme", "sodium.quickShortcut"];
+const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.inboxPinned", "sodium.mute", "sodium.lockAuto", "sodium.lockTrigger", "sodium.theme", "sodium.customTheme", "sodium.quickShortcut"];
 let cfgRev = parseInt(localStorage.getItem("sodium.cfgRev") || "0", 10) || 0;
 let cfgTimer = null;
 let applyingConfig = false;
@@ -433,11 +433,228 @@ applyIconSize();
 // the layered Glass; legacy obsidian stays Obsidian Gelap.
 const THEMES = ["obsidian", "obsidian-light", "graphite", "glass"];
 let theme = localStorage.getItem("sodium.theme") || "obsidian";
-if (!THEMES.includes(theme)) theme = "obsidian";
+if (!THEMES.includes(theme) && theme !== "custom") theme = "obsidian";
+// Custom theme (v0.22.0): satu tema aktif, file JSON token
+// saja dari galeri website. Tema adalah data bukan program:
+// daftar kunci diizinkan, nilai warna divalidasi, token
+// diterapkan setProperty satu per satu. Geometri rail,
+// topbar, float-gap, panel, ikon tidak dibuka.
+const CUSTOM_THEME_MAX_BYTES = 64 * 1024;
+const CUSTOM_THEME_COLOR_TOKENS = {
+  bg: "--bg", chrome: "--chrome", panel: "--panel", raised: "--raised",
+  hover: "--hover", pressed: "--pressed", border: "--border",
+  borderStrong: "--border-strong", borderDash: "--border-dash",
+  text: "--text", text2: "--text-2", muted: "--muted", faint: "--faint",
+  accent: "--accent", accentDim: "--accent-dim", accentText: "--accent-text",
+  focusRing: "--focus-ring", dangerBg: "--danger-bg",
+  dangerBgHover: "--danger-bg-hover", dangerText: "--danger-text",
+  accentHover: "--accent-hover", accentPress: "--accent-press",
+  onAccent: "--on-accent", badge: "--badge",
+};
+const CUSTOM_THEME_REQUIRED = ["bg","chrome","panel","raised","hover","pressed","border","borderStrong","borderDash","text","text2","muted","faint","accent","accentDim","accentText","focusRing","dangerBg","dangerBgHover","dangerText","radiusS","radiusM","radiusL","radiusXl","blur"];
+const CUSTOM_THEME_RADIUS = { radiusS: "--radius-s", radiusM: "--radius-m", radiusL: "--radius-l", radiusXl: "--radius-xl" };
+function parseThemeColor(value) {
+  if (typeof value !== "string") return null;
+  const v = value.trim().toLowerCase();
+  if (/url|expression|;|{|}|<|>|\\|var\(|calc\(/.test(v)) return null;
+  let m = v.match(/^#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/);
+  if (m) {
+    let h = m[1];
+    if (h.length <= 4) h = [...h].map(c => c + c).join("");
+    return { r: parseInt(h.slice(0,2),16), g: parseInt(h.slice(2,4),16), b: parseInt(h.slice(4,6),16),
+      a: h.length === 8 ? parseInt(h.slice(6,8),16) / 255 : 1 };
+  }
+  m = v.match(/^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*(0|1|0?\.\d+))?\s*\)$/);
+  if (m) {
+    const r = +m[1], g = +m[2], b = +m[3], a = m[4] === undefined ? 1 : +m[4];
+    if (r > 255 || g > 255 || b > 255 || a > 1) return null;
+    if (v.startsWith("rgba") !== (m[4] !== undefined)) return null;
+    return { r, g, b, a };
+  }
+  m = v.match(/^hsla?\(\s*(\d{1,3}(?:\.\d+)?)\s*,\s*(\d{1,3}(?:\.\d+)?)%\s*,\s*(\d{1,3}(?:\.\d+)?)%(?:\s*,\s*(0|1|0?\.\d+))?\s*\)$/);
+  if (m) {
+    const h = +m[1] % 360, s = +m[2] / 100, l = +m[3] / 100, a = m[4] === undefined ? 1 : +m[4];
+    if (+m[1] > 360 || s > 1 || l > 1 || a > 1) return null;
+    if (v.startsWith("hsla") !== (m[4] !== undefined)) return null;
+    const c = (1 - Math.abs(2*l - 1)) * s, x = c * (1 - Math.abs((h/60) % 2 - 1)), mm = l - c/2;
+    let rgb = h < 60 ? [c,x,0] : h < 120 ? [x,c,0] : h < 180 ? [0,c,x] : h < 240 ? [0,x,c] : h < 300 ? [x,0,c] : [c,0,x];
+    return { r: Math.round((rgb[0]+mm)*255), g: Math.round((rgb[1]+mm)*255), b: Math.round((rgb[2]+mm)*255), a };
+  }
+  return null;
+}
+function themeColorCss(c) { return "rgba(" + c.r + "," + c.g + "," + c.b + "," + c.a + ")"; }
+function compositeOver(fg, bg) {
+  return { r: fg.r*fg.a + bg.r*(1-fg.a), g: fg.g*fg.a + bg.g*(1-fg.a), b: fg.b*fg.a + bg.b*(1-fg.a), a: 1 };
+}
+function luminance(c) {
+  const f = (v) => { v /= 255; return v <= 0.03928 ? v/12.92 : Math.pow((v+0.055)/1.055, 2.4); };
+  return 0.2126*f(c.r) + 0.7152*f(c.g) + 0.0722*f(c.b);
+}
+function contrastRatio(a, b) {
+  const x = luminance(a), y = luminance(b);
+  return (Math.max(x,y) + 0.05) / (Math.min(x,y) + 0.05);
+}
+function validateCustomTheme(obj) {
+  const fail = (msg) => { throw new Error(msg); };
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) fail("File tema bukan objek JSON.");
+  for (const k of Object.keys(obj)) {
+    if (["__proto__","constructor","prototype"].includes(k)) fail("Kunci berbahaya ditolak: " + k);
+    if (!["schemaVersion","name","author","baseTheme","tokens"].includes(k)) fail("Kunci tidak dikenal: " + k);
+  }
+  if (obj.schemaVersion !== 1) fail(obj.schemaVersion > 1
+    ? "File tema ini dari versi skema yang lebih baru. Perbarui Sodium dulu."
+    : "schemaVersion tema harus 1.");
+  if (!THEMES.includes(obj.baseTheme)) fail("baseTheme harus obsidian, obsidian-light, graphite, atau glass.");
+  const name = typeof obj.name === "string" ? obj.name.trim() : "";
+  if (!name || name.length > 60) fail("Nama tema wajib diisi, maksimal 60 karakter.");
+  const author = obj.author === undefined ? "" : (typeof obj.author === "string" ? obj.author.trim() : null);
+  if (author === null || author.length > 60) fail("Penulis tema maksimal 60 karakter teks.");
+  const t = obj.tokens;
+  if (!t || typeof t !== "object" || Array.isArray(t)) fail("Token tema hilang.");
+  const allowed = new Set([...Object.keys(CUSTOM_THEME_COLOR_TOKENS), ...Object.keys(CUSTOM_THEME_RADIUS), "blur", "shadow"]);
+  for (const k of Object.keys(t)) {
+    if (["__proto__","constructor","prototype"].includes(k)) fail("Kunci token berbahaya ditolak: " + k);
+    if (!allowed.has(k)) fail("Token tidak dikenal: " + k);
+  }
+  for (const k of CUSTOM_THEME_REQUIRED) if (!(k in t)) fail("Token wajib hilang: " + k);
+  const colors = {};
+  for (const k of Object.keys(CUSTOM_THEME_COLOR_TOKENS)) {
+    if (k in t) {
+      colors[k] = parseThemeColor(t[k]);
+      if (!colors[k]) fail("Warna token " + k + " tidak sah.");
+    }
+  }
+  for (const k of Object.keys(CUSTOM_THEME_RADIUS)) {
+    if (typeof t[k] !== "number" || !Number.isFinite(t[k]) || t[k] < 0 || t[k] > 28) fail("Radius " + k + " harus angka 0 sampai 28.");
+  }
+  if (typeof t.blur !== "number" || !Number.isFinite(t.blur) || t.blur < 0 || t.blur > 24) fail("Blur harus angka 0 sampai 24.");
+  if (t.blur > 0) for (const k of ["chrome","panel","raised"]) {
+    if (colors[k].a < 0.55) fail("Permukaan " + k + " terlalu tembus untuk blur, alpha minimal 0,55.");
+  }
+  let shadow = null;
+  if (t.shadow !== undefined) {
+    const sh = t.shadow;
+    if (!sh || typeof sh !== "object" || Array.isArray(sh)) fail("Bayangan harus objek terstruktur.");
+    for (const k of Object.keys(sh)) if (!["x","y","blur","color"].includes(k)) fail("Kunci bayangan tidak dikenal: " + k);
+    if (![sh.x, sh.y, sh.blur].every(v => typeof v === "number" && Number.isFinite(v))) fail("Bayangan x, y, blur harus angka.");
+    if (Math.abs(sh.x) > 32 || Math.abs(sh.y) > 32 || sh.blur < 0 || sh.blur > 64) fail("Bayangan di luar rentang aman.");
+    const sc = parseThemeColor(sh.color);
+    if (!sc) fail("Warna bayangan tidak sah.");
+    shadow = { x: sh.x, y: sh.y, blur: sh.blur, color: themeColorCss(sc) };
+  }
+  // Kontras: peringatan di bawah target, blokir hanya bila
+  // aplikasi tidak bisa dipakai.
+  const bg = compositeOver(colors.bg, { r:0,g:0,b:0,a:1 });
+  const surf = {};
+  for (const k of ["chrome","panel","raised","hover","pressed"]) surf[k] = compositeOver(colors[k], bg);
+  const warnings = [];
+  const pair = (fgKey, bgColor, bgName, target, label) => {
+    const fg = compositeOver(colors[fgKey], bgColor);
+    const ratio = contrastRatio(fg, bgColor);
+    if (ratio < target) warnings.push(label + " di atas " + bgName + " kontrasnya " + ratio.toFixed(2).replace(".", ",") + " banding 1, target " + String(target).replace(".", ",") + ".");
+    return ratio;
+  };
+  let textMin = 99;
+  for (const [c, n] of [[bg,"latar"],[surf.chrome,"chrome"],[surf.panel,"panel"],[surf.raised,"kartu"]]) {
+    textMin = Math.min(textMin, pair("text", c, n, 4.5, "Teks utama"));
+    pair("text2", c, n, 4.5, "Teks kedua");
+    pair("muted", c, n, 4.5, "Teks redup");
+    pair("faint", c, n, 4.5, "Teks paling redup");
+  }
+  pair("accentText", surf.panel, "panel", 4.5, "Teks aksen");
+  pair("dangerText", compositeOver(colors.dangerBg, surf.panel), "panel bahaya", 4.5, "Teks bahaya");
+  const badgeColor = colors.badge ? compositeOver(colors.badge, bg) : { r:214,g:58,b:64,a:1 };
+  const badgeRatio = contrastRatio({ r:255,g:255,b:255,a:1 }, badgeColor);
+  if (badgeRatio < 4.5) warnings.push("Angka badge putih kontrasnya " + badgeRatio.toFixed(2).replace(".", ",") + " banding 1, target 4,5.");
+  let focusMax = 0;
+  for (const [c, n] of [[bg,"latar"],[surf.chrome,"chrome"],[surf.panel,"panel"]]) {
+    focusMax = Math.max(focusMax, pair("focusRing", c, n, 3, "Cincin fokus"));
+  }
+  if (textMin <= 1.2) fail("Tema ditolak: teks utama hampir sama dengan latar, aplikasi tidak bisa dibaca.");
+  if (focusMax <= 1.5) fail("Tema ditolak: cincin fokus keyboard tidak terlihat.");
+  const dText = compositeOver(colors.dangerText, surf.panel);
+  const pText = compositeOver(colors.text, surf.panel);
+  const dist = Math.hypot(dText.r-pText.r, dText.g-pText.g, dText.b-pText.b);
+  if (dist < 30) fail("Tema ditolak: teks bahaya tidak beda dari teks biasa.");
+  const tokens = {};
+  for (const k of Object.keys(t)) tokens[k] = k === "shadow" ? shadow : t[k];
+  return { schemaVersion: 1, name, author, baseTheme: obj.baseTheme, tokens, warnings };
+}
+function loadStoredCustomTheme() {
+  try {
+    const raw = localStorage.getItem("sodium.customTheme");
+    if (!raw) return null;
+    const parsed = validateCustomTheme(JSON.parse(raw));
+    delete parsed.warnings;
+    return parsed;
+  } catch { return null; }
+}
+let customTheme = loadStoredCustomTheme();
+let previewCustomTheme = null;
+const CUSTOM_THEME_VARS = [...Object.values(CUSTOM_THEME_COLOR_TOKENS), ...Object.values(CUSTOM_THEME_RADIUS), "--custom-blur", "--shadow"];
+function clearCustomThemeVars() {
+  const root = document.documentElement;
+  for (const v of CUSTOM_THEME_VARS) root.style.removeProperty(v);
+  if (document.body) delete document.body.dataset.customTheme;
+}
+function shadeColor(c, f) {
+  return { r: Math.max(0,Math.min(255,Math.round(c.r*f))), g: Math.max(0,Math.min(255,Math.round(c.g*f))), b: Math.max(0,Math.min(255,Math.round(c.b*f))), a: c.a };
+}
+function applyCustomThemeVars(ct) {
+  clearCustomThemeVars();
+  const root = document.documentElement;
+  for (const [k, cssVar] of Object.entries(CUSTOM_THEME_COLOR_TOKENS)) {
+    if (k in ct.tokens) root.style.setProperty(cssVar, themeColorCss(parseThemeColor(ct.tokens[k])));
+  }
+  const accent = parseThemeColor(ct.tokens.accent);
+  if (!("accentHover" in ct.tokens)) root.style.setProperty("--accent-hover", themeColorCss(shadeColor(accent, 1.12)));
+  if (!("accentPress" in ct.tokens)) root.style.setProperty("--accent-press", themeColorCss(shadeColor(accent, 0.88)));
+  if (!("onAccent" in ct.tokens)) {
+    const black = { r:20,g:22,b:26,a:1 }, white = { r:255,g:255,b:255,a:1 };
+    root.style.setProperty("--on-accent", contrastRatio(black, accent) >= contrastRatio(white, accent) ? "#14161a" : "#ffffff");
+  }
+  for (const [k, cssVar] of Object.entries(CUSTOM_THEME_RADIUS)) root.style.setProperty(cssVar, ct.tokens[k] + "px");
+  root.style.setProperty("--custom-blur", ct.tokens.blur + "px");
+  if (ct.tokens.shadow) {
+    const sh = ct.tokens.shadow;
+    root.style.setProperty("--shadow", sh.x + "px " + sh.y + "px " + sh.blur + "px " + sh.color);
+  }
+  if (document.body) document.body.dataset.customTheme = "1";
+}
+function paintCustomThemeUi() {
+  const nameEl = document.getElementById("customThemeName");
+  if (!nameEl) return;
+  const active = theme === "custom" && customTheme;
+  nameEl.textContent = active ? customTheme.name + (customTheme.author ? " oleh " + customTheme.author : "") : (customTheme ? customTheme.name + " (tidak aktif)" : "Belum ada");
+  document.getElementById("themeExportBtn").disabled = !customTheme;
+  document.getElementById("themeDeleteBtn").disabled = !customTheme;
+  const sel = document.getElementById("themeSel");
+  let opt = sel.querySelector('option[value="custom"]');
+  if (customTheme && !opt) {
+    opt = document.createElement("option");
+    opt.value = "custom";
+    sel.appendChild(opt);
+  }
+  if (opt) {
+    if (customTheme) opt.textContent = "Custom: " + customTheme.name;
+    else opt.remove();
+  }
+  sel.value = theme;
+}
+if (theme === "custom" && !customTheme) theme = "obsidian";
 function applyTheme() {
-  document.documentElement.setAttribute("data-theme", theme);
+  const ct = previewCustomTheme || (theme === "custom" ? customTheme : null);
+  if (ct) {
+    document.documentElement.setAttribute("data-theme", ct.baseTheme);
+    applyCustomThemeVars(ct);
+  } else {
+    if (theme === "custom") theme = "obsidian";
+    document.documentElement.setAttribute("data-theme", theme);
+    clearCustomThemeVars();
+  }
   const note = document.getElementById("glassMigrateNote");
-  if (note) note.hidden = theme !== "glass";
+  if (note) note.hidden = document.documentElement.getAttribute("data-theme") !== "glass" || !!ct;
+  paintCustomThemeUi();
 }
 applyTheme();
 
@@ -3313,7 +3530,7 @@ const SETTINGS_INDEX = [
   { title: "Mode Senyap dan Jadwal Tenang", section: "umum", group: "senyap", target: "#muteSchedOn", keys: "senyap jangan ganggu jadwal tenang notifikasi bisu diam" },
   { title: "Kunci Aplikasi dan PIN", section: "keamanan", group: "kunci", target: "#lockOnToggle", keys: "kunci pin sidik jari keamanan hello wajah password" },
   { title: "Ukuran ikon sidebar", section: "tampilan", group: null, target: "#iconSizeSel", keys: "nama ikon sidebar tooltip rel ukuran" },
-  { title: "Tema", section: "tampilan", group: null, target: "#themeSel", keys: "tema terang gelap obsidian graphite glass warna tampilan" },
+  { title: "Tema", section: "tampilan", group: null, target: "#themeSel", keys: "tema terang gelap obsidian graphite glass warna tampilan custom impor galeri website unduh" },
   { title: "Pemblokir iklan", section: "adblock", group: null, target: "#adblockToggle", keys: "iklan blokir adblock youtube" },
   { title: "Pembaruan", section: "data", group: "pembaruan", target: "#settingsUpdateBtn", keys: "pembaruan update versi cek" },
   { title: "Ekspor, impor, dan pulihkan cadangan", section: "data", group: "konfigurasi", target: "#exportBtn", keys: "cadangan ekspor impor pulihkan backup konfigurasi data" },
@@ -3598,7 +3815,10 @@ el("iconSizeSel").addEventListener("change", () => {
   render();
 });
 el("themeSel").addEventListener("change", () => {
-  theme = THEMES.includes(el("themeSel").value) ? el("themeSel").value : "obsidian";
+  previewCustomTheme = null;
+  document.getElementById("themePreviewBox").hidden = true;
+  const v = el("themeSel").value;
+  theme = THEMES.includes(v) || (v === "custom" && customTheme) ? v : "obsidian";
   localStorage.setItem("sodium.theme", theme); scheduleConfigSave();
   applyTheme();
   el("themeSel").focus({ preventScroll: true });
@@ -3610,6 +3830,97 @@ el("glassBackBtn").addEventListener("click", () => {
   applyTheme();
   el("themeSel").focus({ preventScroll: true });
 });
+// Custom theme UI (v0.22.0): galeri di website resmi alamat
+// tetap, impor file lokal, pratinjau, satu tema aktif.
+const THEME_GALLERY_URL = "https://aindranto.github.io/sodium-website/tema/";
+el("themeGalleryBtn").addEventListener("click", () => {
+  invoke("open_external", { url: THEME_GALLERY_URL }).catch(() => showToast("Galeri tema tidak bisa dibuka. Periksa koneksi internet."));
+});
+el("themeImportBtn").addEventListener("click", async () => {
+  let text;
+  try { text = await invoke("import_theme_file"); }
+  catch (e) { showToast(String(e || "File tema tidak bisa dibaca.")); return; }
+  if (!text) return;
+  if (new Blob([text]).size > CUSTOM_THEME_MAX_BYTES) { showToast("File tema terlalu besar, maksimal 64 KB."); return; }
+  let parsed;
+  try { parsed = validateCustomTheme(JSON.parse(text)); }
+  catch (e) { showToast(e && e.message ? e.message : "File tema tidak valid."); return; }
+  previewCustomTheme = parsed;
+  applyTheme();
+  el("themePreviewTitle").textContent = "Pratinjau tema " + parsed.name + " (basis " + parsed.baseTheme + ")";
+  el("themePreviewName").value = parsed.name;
+  const warn = el("themePreviewWarn");
+  warn.innerHTML = "";
+  for (const w of parsed.warnings) {
+    const li = document.createElement("li");
+    li.textContent = w;
+    warn.appendChild(li);
+  }
+  el("themePreviewBox").hidden = false;
+  el("themePreviewUse").focus({ preventScroll: true });
+});
+el("themePreviewCancel").addEventListener("click", () => {
+  previewCustomTheme = null;
+  el("themePreviewBox").hidden = true;
+  applyTheme();
+  el("themeImportBtn").focus({ preventScroll: true });
+});
+el("themePreviewUse").addEventListener("click", () => {
+  if (!previewCustomTheme) return;
+  const name = el("themePreviewName").value.trim();
+  if (!name || name.length > 60) { showToast("Nama tema wajib diisi, maksimal 60 karakter."); return; }
+  const { warnings, ...saved } = previewCustomTheme;
+  saved.name = name;
+  customTheme = saved;
+  previewCustomTheme = null;
+  theme = "custom";
+  localStorage.setItem("sodium.customTheme", JSON.stringify(saved));
+  localStorage.setItem("sodium.theme", theme);
+  scheduleConfigSave();
+  el("themePreviewBox").hidden = true;
+  applyTheme();
+  showToast("Tema custom " + name + " dipakai.");
+  el("themeSel").focus({ preventScroll: true });
+});
+el("themeExportBtn").addEventListener("click", async () => {
+  if (!customTheme) return;
+  const slug = customTheme.name.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "custom";
+  try {
+    const done = await invoke("export_theme_file", { data: JSON.stringify(customTheme, null, 2), fileName: slug + ".sodium-theme.json" });
+    if (done) showToast("Tema custom diekspor.");
+  } catch { showToast("Gagal mengekspor tema custom."); }
+});
+el("themeDeleteBtn").addEventListener("click", () => {
+  if (!customTheme) return;
+  openConfirm({
+    title: "Hapus tema custom",
+    body: "Tema custom " + customTheme.name + " dihapus dan tampilan kembali ke tema dasarnya. File tema di website atau folder unduhan tidak berubah. Lanjutkan?",
+    okLabel: "Hapus",
+    returnTo: settingsPanel,
+    onOk: () => {
+      const base = customTheme.baseTheme;
+      customTheme = null;
+      previewCustomTheme = null;
+      localStorage.removeItem("sodium.customTheme");
+      if (theme === "custom") theme = THEMES.includes(base) ? base : "obsidian";
+      localStorage.setItem("sodium.theme", theme);
+      scheduleConfigSave();
+      el("themePreviewBox").hidden = true;
+      applyTheme();
+      showToast("Tema custom dihapus.");
+    },
+  });
+});
+el("themeResetBtn").addEventListener("click", () => {
+  previewCustomTheme = null;
+  theme = "obsidian";
+  localStorage.setItem("sodium.theme", theme);
+  scheduleConfigSave();
+  el("themePreviewBox").hidden = true;
+  applyTheme();
+  el("themeSel").focus({ preventScroll: true });
+});
+paintCustomThemeUi();
 
 const MG_ICONS = {
   edit: '<path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/>',
@@ -7630,8 +7941,16 @@ function validateImport(snap) {
   }
   delete snap.data["sodium.sidebarMode"];
   delete snap.data["sodium.showNames"];
+  if (snap.data["sodium.customTheme"] !== undefined) {
+    try {
+      const ct = validateCustomTheme(JSON.parse(snap.data["sodium.customTheme"]));
+      delete ct.warnings;
+      snap.data["sodium.customTheme"] = JSON.stringify(ct);
+    } catch { delete snap.data["sodium.customTheme"]; }
+  }
   if (snap.data["sodium.theme"] !== undefined) {
-    if (!THEMES.includes(snap.data["sodium.theme"])) delete snap.data["sodium.theme"];
+    const tv = snap.data["sodium.theme"];
+    if (!THEMES.includes(tv) && !(tv === "custom" && snap.data["sodium.customTheme"])) delete snap.data["sodium.theme"];
   }
   // S5 (v0.17.2): lock settings never ride an import — the
   // user's own lock stays exactly as it is. Overwrite with
@@ -7844,8 +8163,10 @@ async function reloadImportedState(oldUrls, oldPinned) {
   migrateSidebarKeys();
   iconSize = parseInt(localStorage.getItem("sodium.iconSize") || "48", 10) || 48;
   applyIconSize();
+  customTheme = loadStoredCustomTheme();
+  previewCustomTheme = null;
   theme = localStorage.getItem("sodium.theme") || "obsidian";
-  if (!THEMES.includes(theme)) theme = "obsidian";
+  if (!THEMES.includes(theme) && !(theme === "custom" && customTheme)) theme = "obsidian";
   applyTheme();
   try { zoomByService = JSON.parse(localStorage.getItem("sodium.zoomByService") || "{}"); } catch { zoomByService = {}; }
   try { downloads = JSON.parse(localStorage.getItem("sodium.downloads") || "[]"); } catch { downloads = []; }
@@ -8238,8 +8559,10 @@ async function applyConfigFromRust() {
     migrateSidebarKeys();
     iconSize = parseInt(localStorage.getItem("sodium.iconSize") || "48", 10) || 48;
     applyIconSize();
+    customTheme = loadStoredCustomTheme();
+    previewCustomTheme = null;
     theme = localStorage.getItem("sodium.theme") || "obsidian";
-    if (!THEMES.includes(theme)) theme = "obsidian";
+    if (!THEMES.includes(theme) && !(theme === "custom" && customTheme)) theme = "obsidian";
     applyTheme();
     try { zoomByService = JSON.parse(localStorage.getItem("sodium.zoomByService") || "{}"); } catch { zoomByService = {}; }
     paintSidebarMigrateNote();

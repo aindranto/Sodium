@@ -7464,6 +7464,54 @@ fn import_config() -> Result<Option<String>, String> {
     Ok(Some(text))
 }
 
+
+/// Import one custom theme file (v0.22.0). The UI validates
+/// the JSON token schema; Rust only caps the size at 64 KB
+/// and reads text, mirroring import_config.
+#[tauri::command]
+fn import_theme_file() -> Result<Option<String>, String> {
+    let Some(path) = rfd::FileDialog::new()
+        .add_filter("Tema Sodium", &["json"])
+        .pick_file()
+    else {
+        return Ok(None);
+    };
+    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    if size > 64 * 1024 {
+        return Err("File tema terlalu besar, maksimal 64 KB.".to_string());
+    }
+    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    Ok(Some(text))
+}
+
+/// Export the active custom theme. The suggested file name is
+/// sanitised to a plain basename before the save dialog.
+#[tauri::command]
+fn export_theme_file(data: String, file_name: String) -> Result<bool, String> {
+    if data.len() > 64 * 1024 {
+        return Err("Tema terlalu besar untuk diekspor.".to_string());
+    }
+    let safe: String = file_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(80)
+        .collect();
+    let safe = if safe.is_empty() || safe.starts_with('.') {
+        "custom.sodium-theme.json".to_string()
+    } else {
+        safe
+    };
+    let Some(path) = rfd::FileDialog::new()
+        .set_file_name(&safe)
+        .add_filter("Tema Sodium", &["json"])
+        .save_file()
+    else {
+        return Ok(false);
+    };
+    std::fs::write(&path, data).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -7691,6 +7739,8 @@ pub fn run() {
             save_config,
             export_config,
             import_config,
+            export_theme_file,
+            import_theme_file,
             set_adblock_script,
             set_adblock_enabled,
             notifications_list,
