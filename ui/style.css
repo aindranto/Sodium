@@ -1175,3 +1175,27 @@ body.drawerOccupied #welcome{margin-right:min(360px,calc(100vw - var(--rail-w) -
 .themePreviewWarn:empty{display:none}
 body[data-custom-theme="1"] .drawer,body[data-custom-theme="1"] .picker,body[data-custom-theme="1"] .popMenu,body[data-custom-theme="1"] #toast{backdrop-filter:blur(var(--custom-blur,0px)) saturate(1.3);-webkit-backdrop-filter:blur(var(--custom-blur,0px)) saturate(1.3)}
 @media (forced-colors:active){body[data-custom-theme="1"] .drawer,body[data-custom-theme="1"] .picker,body[data-custom-theme="1"] .popMenu,body[data-custom-theme="1"] #toast{backdrop-filter:none;-webkit-backdrop-filter:none}}
+
+/* v0.23.1 rel kanan ramping tetap pilihan Agung: ikon saja
+   selalu terlihat, panel membuka di kiri rel. Layanan selalu
+   menyusut 52, panel terbuka menambah strip 360. */
+:root{--right-rail-w:52px}
+#rightRail{position:fixed;right:0;top:0;bottom:0;width:var(--right-rail-w);background:var(--chrome);border-left:1px solid var(--border);display:flex;flex-direction:column;align-items:center;padding:52px 0 10px;gap:4px;z-index:11}
+.rightRailBtn{position:relative;width:44px;min-width:44px;height:44px;border-radius:12px;flex:none}
+.rightRailBtn[aria-expanded="true"]{color:var(--text)}
+.rightRailBtn[aria-expanded="true"]::before{content:"";position:absolute;left:-4px;top:10px;bottom:10px;width:3px;border-radius:2px;background:var(--accent)}
+:root[data-theme="obsidian-light"] .rightRailBtn[aria-expanded="true"]::before{background:#6e5200}
+#topbar{right:var(--right-rail-w)}
+#crashPanel,#linkBar,#scrim{right:var(--right-rail-w)}
+#welcome{margin-right:var(--right-rail-w)}
+.drawer{right:var(--right-rail-w);width:min(360px,calc(100vw - var(--rail-w) - var(--right-rail-w) - 32px))}
+body.drawerOccupied #linkBar{right:calc(var(--right-rail-w) + min(360px,calc(100vw - var(--rail-w) - var(--right-rail-w) - 32px)))}
+body.drawerOccupied #welcome{margin-right:calc(var(--right-rail-w) + min(360px,calc(100vw - var(--rail-w) - var(--right-rail-w) - 32px)))}
+:root[data-theme="graphite"] #rightRail,:root[data-theme="glass"] #rightRail{top:var(--float-gap);bottom:var(--float-gap);right:var(--float-gap);width:calc(var(--right-rail-w) - var(--float-gap));border:1px solid var(--border);border-radius:var(--radius-xl);box-shadow:var(--shadow)}
+:root[data-theme="graphite"] #topbar,:root[data-theme="glass"] #topbar{right:calc(var(--right-rail-w) + var(--float-gap))}
+:root[data-theme="graphite"] .drawer,:root[data-theme="glass"] .drawer{right:calc(var(--right-rail-w) + var(--float-gap));width:calc(min(360px,calc(100vw - var(--rail-w) - var(--right-rail-w) - 32px)) - var(--float-gap) * 2)}
+:root[data-theme="glass"] #rightRail{background-image:linear-gradient(160deg,rgba(255,255,255,.14),rgba(90,120,180,.18) 60%,rgba(245,197,24,.10));box-shadow:inset 0 1px 0 rgba(255,255,255,.35),inset -1px 0 0 rgba(255,255,255,.14),var(--shadow)}
+:root[data-theme="graphite"] .rightRailBtn,:root[data-theme="glass"] .rightRailBtn{background:transparent;border-color:transparent}
+:root[data-theme="graphite"] .rightRailBtn:hover,:root[data-theme="glass"] .rightRailBtn:hover,:root[data-theme="graphite"] .rightRailBtn:focus-visible,:root[data-theme="glass"] .rightRailBtn:focus-visible{background:var(--hover);border-color:var(--border-strong)}
+body[data-custom-theme="1"] #rightRail{backdrop-filter:blur(var(--custom-blur,0px)) saturate(1.3);-webkit-backdrop-filter:blur(var(--custom-blur,0px)) saturate(1.3)}
+@media (forced-colors:active){body[data-custom-theme="1"] #rightRail{backdrop-filter:none;-webkit-backdrop-filter:none}.rightRailBtn[aria-expanded="true"]::before{background:Highlight}}

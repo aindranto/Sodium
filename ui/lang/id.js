@@ -73,6 +73,7 @@ window.SODIUM_LANG_ID = {
   "topbar.zoomResetAria": "Reset zoom ke 100%",
   "topbar.zoomInAria": "Perbesar zoom",
   "quiet.title": "Mode Senyap",
+  "rightRail.aria": "Panel kanan",
   "topbar.allNotifications": "Notifikasi semua layanan",
   "topbar.openNotifPanel": "Buka panel notifikasi semua layanan",
   "topbar.openDownloadsPanel": "Buka panel unduhan",

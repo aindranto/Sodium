@@ -1154,9 +1154,10 @@ function drawerStripOccupied() {
     !drawerLocked &&
     !(inboxPinnedPref && window.innerWidth < INBOX_PIN_MIN_W);
 }
+const RIGHT_RAIL_W = 52;
 function drawerWidthPx() {
   return drawerStripOccupied()
-    ? Math.min(360, Math.max(0, window.innerWidth - 108))
+    ? Math.min(360, Math.max(0, window.innerWidth - railWidthFor() - RIGHT_RAIL_W - 32))
     : 0;
 }
 function reloadSplitPrefs() {
@@ -1186,7 +1187,7 @@ function saveSplitPrefs() {
 // mirroring split_pane_widths in lib.rs, so both panes shrink
 // beside a pinned panel instead of the companion parking.
 function splitMainW() {
-  const avail = Math.max(0, window.innerWidth - railWidthFor() - drawerWidthPx() - SPLIT_DIVIDER_W);
+  const avail = Math.max(0, window.innerWidth - railWidthFor() - RIGHT_RAIL_W - drawerWidthPx() - SPLIT_DIVIDER_W);
   if (avail <= 0) return 0;
   const minMain = Math.min(SPLIT_MIN_PANE, avail / 2);
   return Math.min(Math.max(avail * splitRatio, minMain), avail - minMain);
@@ -1210,14 +1211,14 @@ function layoutSplitChrome() {
   const mainW = splitMainW();
   div.hidden = false;
   div.style.left = (railWidthFor() + mainW) + "px";
-  const avail = Math.max(1, window.innerWidth - railWidthFor() - drawerWidthPx() - SPLIT_DIVIDER_W);
+  const avail = Math.max(1, window.innerWidth - railWidthFor() - RIGHT_RAIL_W - drawerWidthPx() - SPLIT_DIVIDER_W);
   div.setAttribute("aria-valuenow", String(Math.round(mainW / avail * 100)));
   const rightLeft = railWidthFor() + mainW + SPLIT_DIVIDER_W;
   // The companion strip and picker end where the drawer strip
   // begins (v0.19.0); their CSS right:0 would otherwise slide
   // the Ganti/Tutup buttons under a pinned panel.
-  bar.style.right = drawerWidthPx() + "px";
-  picker.style.right = drawerWidthPx() + "px";
+  bar.style.right = (RIGHT_RAIL_W + drawerWidthPx()) + "px";
+  picker.style.right = (RIGHT_RAIL_W + drawerWidthPx()) + "px";
   if (companionId && !splitPicking) {
     // Companion on display: its header strip owns the top of
     // the right pane (Rust shrinks the webview by the same
@@ -5908,7 +5909,7 @@ function paintLoadBars() {
   const modalOpen = allPanels.some(p => !p.hidden);
   const popupOpen = !el("linkBar").hidden;
   const blocked = modalOpen || appLocked;
-  const contentW = Math.max(0, window.innerWidth - railWidthFor() - drawerWidthPx());
+  const contentW = Math.max(0, window.innerWidth - railWidthFor() - RIGHT_RAIL_W - drawerWidthPx());
   let mainW = contentW;
   let compLeft = 0;
   let compW = 0;
@@ -5922,7 +5923,7 @@ function paintLoadBars() {
   paintLoadSegment(el("loadBarCompanion"), companionId, compLeft, compW,
     !blocked && !popupOpen && splitOn && splitGateOk && !!companionId &&
     !splitPicking && !crashedServices.has(companionId));
-  const popupW = Math.max(0, window.innerWidth - 100 - 24 - drawerWidthPx());
+  const popupW = Math.max(0, window.innerWidth - 100 - 24 - RIGHT_RAIL_W - drawerWidthPx());
   paintLoadSegment(el("loadBarPopup"), "link-popup", 100, popupW,
     !blocked && popupOpen);
 }
@@ -5976,7 +5977,7 @@ function paintCrashPanel() {
   // its width, and in split mode both panes share what the
   // drawer leaves (v0.19.0) at splitRatio with a 6px divider.
   const W = window.innerWidth, H = window.innerHeight;
-  let left = railWidthFor(), top = 44, width = W - railWidthFor(), height = H - 44;
+  let left = railWidthFor(), top = 44, width = W - railWidthFor() - RIGHT_RAIL_W, height = H - 44;
   if (splitOn && splitGateOk) {
     const avail = width - drawerWidthPx() - 6;
     let mainW = avail * splitRatio;
@@ -6669,7 +6670,7 @@ splitDivider.addEventListener("dblclick", async () => {
 splitDivider.addEventListener("keydown", async (e) => {
   if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
   e.preventDefault();
-  const avail = Math.max(1, window.innerWidth - railWidthFor() - drawerWidthPx() - SPLIT_DIVIDER_W);
+  const avail = Math.max(1, window.innerWidth - railWidthFor() - RIGHT_RAIL_W - drawerWidthPx() - SPLIT_DIVIDER_W);
   const cur = splitMainW() / avail;
   const next = Math.min(0.95, Math.max(0.05, cur + (e.key === "ArrowRight" ? 0.02 : -0.02)));
   splitRatio = next;

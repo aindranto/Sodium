@@ -73,6 +73,7 @@ window.SODIUM_LANG_EN = {
   "topbar.zoomResetAria": "Reset zoom to 100%",
   "topbar.zoomInAria": "Zoom in",
   "quiet.title": "Quiet mode",
+  "rightRail.aria": "Right panel",
   "topbar.allNotifications": "Notifications from all services",
   "topbar.openNotifPanel": "Open the all-services notification panel",
   "topbar.openDownloadsPanel": "Open the downloads panel",

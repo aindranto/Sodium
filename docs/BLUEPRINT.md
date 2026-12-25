@@ -2344,3 +2344,10 @@ Perbaikan bug dari laporan pengguna di Threads (diteruskan Agung 3 Des 2026): pi
 - **Uji lokal**: `scripts/cek-bahasa.js` gagal bila kunci, placeholder, atau jamak id/en tidak sepasang, kunci `data-i18n` dan `t()` hilang, glosarium berubah, atau string Indonesia hardcoded belum tercakup kamus/pola dan belum ditinjau sebagai pengecualian. Script yang sama mencetak laporan pseudo-localization Inggris diperpanjang 40 persen: teks terpanjang, label pendek yang jauh lebih panjang, rasio panjang en/id. `node --check` semua JS dan harness logika migrasi, jamak, pola, dan nama yang tidak diterjemahkan lolos lokal. Uji lapangan Windows belum dilakukan, tidak diklaim lolos.
 - **Website minimal**: halaman unduhan dan galeri tema disiapkan dwibahasa di cabang `test/dwibahasa` dengan halaman Inggris sejajar `/en/download/` dan `/en/tema/` plus pemilih bahasa. Judul, tombol, syarat, dan petunjuk impor tema dua bahasa. Build lokal lolos, belum deploy, README Inggris belum dibuat, website penuh menyusul.
 - **Versi dan identitas**: 0.23.0 empat tempat, minor karena dwibahasa kemampuan baru. Identitas Dev `id.sodium.dev` / Sodium Dev, label Dev di judul jendela, tray, welcome, Pengaturan, dan jalur folder data bantuan PIN. Installer NSIS/MSI dwibahasa dan screenshot website Inggris menyusul terpisah.
+
+## 71. Rel kanan ramping tetap (Dev 0.23.1)
+
+- Pilihan Agung 25 Des 2026: rel kanan tetap selalu terlihat lebar 52, ikon saja notifikasi dan unduhan, badge tetap, tombol bilah atas dipindah ke rel tanpa dobel.
+- Klik ikon membuka panel di kiri rel, klik sama menutup, klik lain ganti panel, Escape menutup fokus kembali ikon rel, pin notifikasi tetap.
+- Geometri layanan selalu menyusut 52. Panel terbuka menambah strip 360 di kiri rel, Graphite Glass panel 340 jarak float-gap simetris sudut utuh, Obsidian nempel rel radius 0. Split, welcome, link bar, popup, crash panel mengurangi rel kanan.
+- Aktif garis aksen sisi kiri ikon tanpa frame Graphite Glass, hover fokus frame. Tema custom rel memakai token chrome dan blur custom. Tooltip aria dwibahasa, kamus 698 kunci sepasang.

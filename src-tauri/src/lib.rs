@@ -14,6 +14,7 @@ const SIDEBAR_W: f64 = 76.0;
 /// Height of the top bar rendered by Sodium's own UI (ui/index.html):
 /// active service name, zoom controls and the "Hidup bareng" setting.
 const TOPBAR_H: f64 = 44.0;
+const RIGHT_RAIL_W: f64 = 52.0;
 
 /// Height of the link bar the UI shows above the link popup.
 const LINKBAR_H: f64 = 40.0;
@@ -1654,7 +1655,7 @@ fn service_bounds(window: &tauri::Window, rail_w: f64) -> (LogicalPosition<f64>,
     let h = size.height.max(TOPBAR_H + 100.0);
     (
         LogicalPosition::new(rail_w, TOPBAR_H),
-        LogicalSize::new(w - rail_w, h - TOPBAR_H),
+        LogicalSize::new((w - rail_w - RIGHT_RAIL_W).max(0.0), h - TOPBAR_H),
     )
 }
 
@@ -1905,7 +1906,7 @@ fn layout_order(
 /// overlap.
 fn drawer_width(window: &tauri::Window, rail_w: f64) -> f64 {
     (360.0f64)
-        .min(logical_inner_size(window).width - rail_w - 32.0)
+        .min(logical_inner_size(window).width - rail_w - RIGHT_RAIL_W - 32.0)
         .max(0.0)
 }
 
@@ -2514,7 +2515,7 @@ fn popup_bounds(window: &tauri::Window, drawer_open: bool, rail_w: f64) -> (Logi
     let size = logical_inner_size(window);
     let x = rail_w + 24.0;
     let y = TOPBAR_H + LINKBAR_H + 16.0;
-    let mut w = (size.width - x - 24.0).max(200.0);
+    let mut w = (size.width - x - 24.0 - RIGHT_RAIL_W).max(200.0);
     if drawer_open {
         w = (w - drawer_width(window, rail_w)).max(200.0);
     }
@@ -6424,7 +6425,7 @@ fn split_drag_start(app: tauri::AppHandle, state: State<'_, AppState>) {
             } else {
                 0.0
             };
-            let content_w = size.width - sidebar_w(&state) - drawer_w;
+            let content_w = size.width - sidebar_w(&state) - RIGHT_RAIL_W - drawer_w;
             if content_w <= DIVIDER_W + 2.0 {
                 continue;
             }
