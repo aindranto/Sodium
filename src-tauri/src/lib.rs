@@ -3186,30 +3186,13 @@ fn attach_adblock(
                                 .or_default()
                                 .insert(key)
                         };
-                        if fresh {
-                            if let Ok(deferral) = unsafe { args.GetDeferral() } {
-                                let completed_deferral = deferral.clone();
-                                let completed =
-                                    AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(
-                                        Box::new(move |_error, _id| {
-                                            let _ = unsafe {
-                                                completed_deferral.Complete()
-                                            };
-                                            Ok(())
-                                        }),
-                                    );
-                                let wide = adblock_wide(&script);
-                                if unsafe {
-                                    handler_core.AddScriptToExecuteOnDocumentCreated(
-                                        PCWSTR(wide.as_ptr()),
-                                        &completed,
-                                    )
-                                }
-                                .is_err()
-                                {
-                                    let _ = unsafe { deferral.Complete() };
-                                }
-                            }
+                        // Never defer the main document: a held
+                        // document request blanks the whole
+                        // service. Empty payloads register nothing.
+                        if fresh && (!payload.hide_selectors.is_empty() || !payload.procedural_actions.is_empty() || !payload.injected_script.trim().is_empty()) {
+                            let completed = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |_error,_id|Ok(())));
+                            let wide = adblock_wide(&script);
+                            let _ = unsafe { handler_core.AddScriptToExecuteOnDocumentCreated(PCWSTR(wide.as_ptr()), &completed) };
                         }
                     }
                 }
