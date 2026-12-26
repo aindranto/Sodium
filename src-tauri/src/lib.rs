@@ -149,8 +149,13 @@ struct AppState {
     app_locked: Mutex<bool>,
     /// P1 forgot-PIN permit. Memory only, one use, granted
     /// only by lock_forgot_hello_verify from the lock screen.
-    /// Cleared on lock, success, write failure, and process exit.
-    lock_reset_permit: Mutex<bool>,
+    /// Holds the grant instant: it expires after
+    /// LOCK_RESET_PERMIT_TTL, and lock_reset_pin takes it
+    /// atomically (Option::take) so concurrent resets cannot
+    /// both spend it. Cleared on lock, success, write
+    /// failure, and process exit. Cancelling the form in the
+    /// UI does not touch it.
+    lock_reset_permit: Mutex<Option<Instant>>,
     /// Page notifications recorded by the bridge script
     /// (v0.10.0), surfaced by the v0.11.0 notification panel.
     /// Mirrored to notifications.json in the app data dir
@@ -8479,7 +8484,7 @@ fn lock_setup(
         hello_on: false,
     };
     write_lock_store(&app, Some(&store))?;
-    *state.lock_reset_permit.lock().unwrap() = false;
+    *state.lock_reset_permit.lock().unwrap() = None;
     *state.lock_configured.lock().unwrap() = true;
     refresh_tray_menu(&app, &state);
     Ok(())
@@ -8532,7 +8537,7 @@ fn lock_change(app: tauri::AppHandle, state: State<'_, AppState>, old_pin: Strin
     };
     store.pin = b64_encode(&dpapi_protect(&token, Some(new_pin.as_bytes())).map_err(|e| localize_rust_error(lang_is_en(&state), e))?);
     write_lock_store(&app, Some(&store))?;
-    *state.lock_reset_permit.lock().unwrap() = false;
+    *state.lock_reset_permit.lock().unwrap() = None;
     Ok(true)
 }
 
@@ -8551,7 +8556,7 @@ fn lock_disable(
         return Ok(false);
     }
     write_lock_store(&app, None)?;
-    *state.lock_reset_permit.lock().unwrap() = false;
+    *state.lock_reset_permit.lock().unwrap() = None;
     *state.lock_configured.lock().unwrap() = false;
     *state.app_locked.lock().unwrap() = false;
     refresh_tray_menu(&app, &state);
@@ -8654,7 +8659,7 @@ fn lock_hello_setup(app: tauri::AppHandle, state: State<'_, AppState>, pin: Stri
     store.hello = Some(b64_encode(&dpapi_protect(&token, None).map_err(|e| localize_rust_error(lang_is_en(&state), e))?));
     store.hello_on = true;
     write_lock_store(&app, Some(&store))?;
-    *state.lock_reset_permit.lock().unwrap() = false;
+    *state.lock_reset_permit.lock().unwrap() = None;
     Ok(true)
 }
 
@@ -8737,10 +8742,15 @@ fn lock_hello_verify_inner(app: &tauri::AppHandle, state: &AppState) -> bool {
 fn lock_hello_verify(app: tauri::AppHandle, state: State<'_, AppState>) -> bool {
     let ok = lock_hello_verify_inner(&app, &state);
     if ok {
-        *state.lock_reset_permit.lock().unwrap() = false;
+        *state.lock_reset_permit.lock().unwrap() = None;
     }
     ok
 }
+
+/// How long a forgot-PIN permit stays spendable. Long
+/// enough to type a new PIN calmly, short enough that a
+/// forgotten grant does not linger.
+const LOCK_RESET_PERMIT_TTL: Duration = Duration::from_secs(10 * 60);
 
 /// P1 entry point: only from the locked screen, only through
 /// the deliberate Forgot PIN action. Success grants one
@@ -8751,7 +8761,7 @@ fn lock_forgot_hello_verify(app: tauri::AppHandle, state: State<'_, AppState>) -
         return false;
     }
     let ok = lock_hello_verify_inner(&app, &state);
-    *state.lock_reset_permit.lock().unwrap() = ok;
+    *state.lock_reset_permit.lock().unwrap() = if ok { Some(Instant::now()) } else { None };
     ok
 }
 
@@ -8765,12 +8775,15 @@ fn lock_reset_pin(app: tauri::AppHandle, state: State<'_, AppState>, new_pin: St
     if !valid_pin(&new_pin) {
         return Err(pick(lang_is_en(&state), "PIN baru harus 4–6 digit angka.", "New PIN must be 4–6 digits.").to_string());
     }
-    if !*state.lock_reset_permit.lock().unwrap() {
-        return Ok(false);
+    // Atomic take: exactly one caller can spend the permit,
+    // and an expired grant spends nothing. From here every
+    // failure burns it, because it is already taken.
+    let granted = state.lock_reset_permit.lock().unwrap().take();
+    match granted {
+        Some(at) if at.elapsed() <= LOCK_RESET_PERMIT_TTL => {}
+        _ => return Ok(false),
     }
-    let burn = |state: &AppState| {
-        *state.lock_reset_permit.lock().unwrap() = false;
-    };
+    let burn = |_state: &AppState| {};
     let Some(mut store) = read_lock_store(&app) else {
         burn(&state);
         return Ok(false);
@@ -8821,7 +8834,7 @@ fn set_lock_idle(state: State<'_, AppState>, minutes: u32) {
 #[tauri::command]
 fn set_app_locked(state: State<'_, AppState>, locked: bool) {
     if locked {
-        *state.lock_reset_permit.lock().unwrap() = false;
+        *state.lock_reset_permit.lock().unwrap() = None;
     }
     *state.app_locked.lock().unwrap() = locked;
 }

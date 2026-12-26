@@ -847,6 +847,8 @@ window.SODIUM_LANG_EN = {
   "data.restoreReplace": "Current settings will be replaced with the pre-import backup.",
   "data.closeImpact": "{count} services will close, audio may stop, and unsent drafts may be lost.",
   "data.adblockOffImpact": "The ad blocker will be turned off.",
+  "data.adblockPausedImpact": "The ad blocker will be paused for 15 minutes.",
+  "data.backupFailedStopped": "The backup could not be saved. Import stopped, your previous settings are unchanged.",
   "data.autostartLockUnchanged": "Autostart and lock settings do not change.",
   "data.sessionUnchanged": "Login sessions do not change.",
   "service.name": "Name",

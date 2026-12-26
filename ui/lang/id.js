@@ -847,6 +847,8 @@ window.SODIUM_LANG_ID = {
   "data.restoreReplace": "Pengaturan sekarang diganti dengan cadangan sebelum impor.",
   "data.closeImpact": "{count} layanan akan ditutup, audio bisa berhenti, dan draf belum terkirim bisa hilang.",
   "data.adblockOffImpact": "Pemblokir iklan akan dimatikan.",
+  "data.adblockPausedImpact": "Pemblokir iklan akan dijeda 15 menit.",
+  "data.backupFailedStopped": "Cadangan gagal disimpan. Impor dihentikan, pengaturan lama tetap dipakai.",
   "data.autostartLockUnchanged": "Autostart dan pengaturan kunci tidak berubah.",
   "data.sessionUnchanged": "Sesi login tidak berubah.",
   "service.name": "Nama",

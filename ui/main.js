@@ -8624,7 +8624,8 @@ function paintDataStatus(text) {
 }
 function importSummaryText(snap, failed) {
   const report = snap._report || { rejected: 0, unknown: 0 };
-  const applied = failed ? 0 : Object.keys(snap.data).filter(k => CFG_KEYS.includes(k)).length;
+  const applied = failed ? 0 : (typeof report.applied === "number" ? report.applied
+    : Object.keys(snap.data).filter(k => CFG_KEYS.includes(k)).length);
   let text = t("data.importSummary", { applied, rejected: report.rejected || 0, failed: failed ? 1 : 0 });
   if (report.unknown) text += " " + t("data.unknownRemoved", { count: report.unknown });
   text += " " + t("data.autostartLockNotImported");
@@ -8650,15 +8651,19 @@ async function importImpact(snap, importedServices) {
     const closable = aliveClosableIds().filter(id => !closing.has(id) && !importedPinned.has(id));
     for (const id of closable.slice(0, excess)) closing.add(id);
   }
+  const pausedUntil = Number(snap.data["sodium.adblockPausedUntil"] || "0");
   return {
     closeCount: closing.size,
     adblockOff: fullAdblockEnabled && snap.data["sodium.adblock"] === "0",
+    adblockPaused: fullAdblockEnabled && snap.data["sodium.adblock"] !== "0"
+      && pausedUntil > Date.now() && pausedUntil > adblockPausedUntil,
   };
 }
 function importDialogBody(snap, importedServices, impact, restore) {
   const parts = [restore ? t("data.restoreReplace") : t("data.importReplace", { count: importedServices.length })];
   if (impact.closeCount > 0) parts.push(t("data.closeImpact", { count: impact.closeCount }));
   if (impact.adblockOff) parts.push(t("data.adblockOffImpact"));
+  else if (impact.adblockPaused) parts.push(t("data.adblockPausedImpact"));
   parts.push(restore ? t("data.autostartLockUnchanged") : t("data.autostartLockNotImported"));
   parts.push(t("data.sessionUnchanged"));
   return parts.join(" ");
@@ -8685,10 +8690,17 @@ el("restoreBackupBtn").addEventListener("click", async () => {
     okLabel: "Pulihkan",
     returnTo: settingsPanel,
     onOk: async () => {
-      try { await applyImport(snap); }
-      catch { paintDataStatus(importSummaryText(snap, true)); showToast(t("data.importFailedOld")); return; }
+      // Baca ulang saat Pulihkan ditekan: cadangan bisa sudah
+      // diganti impor lain selagi dialog terbuka.
+      const fresh = readPreImportBackup();
+      if (!fresh) { paintDataStatus(t("data.noBackup")); showToast(t("data.noBackup")); return; }
+      const freshSnap = { schemaVersion: fresh.schemaVersion, rev: fresh.rev, data: { ...fresh.data } };
+      try { validateImport(freshSnap); }
+      catch { paintDataStatus(t("data.fileUnreadable")); showToast(t("data.fileUnreadable")); return; }
+      try { await applyImport(freshSnap, true); }
+      catch { paintDataStatus(importSummaryText(freshSnap, true)); showToast(t("data.importFailedOld")); return; }
       await openSettings("data");
-      paintDataStatus(importSummaryText(snap, false));
+      paintDataStatus(importSummaryText(freshSnap, false));
       showToast("Cadangan sebelum impor dipulihkan.");
     },
   });
@@ -8771,9 +8783,11 @@ function validateImport(snap) {
     if (s.media !== undefined && s.media !== "default" && s.media !== "deny") delete s.media;
     if (s.img !== undefined) {
       const img = String(s.img);
-      const imgOk = (img.startsWith("data:image/") && img.includes(";base64,") && img.length <= 700 * 1024)
-        || /^https:\/\//i.test(img);
-      if (!imgOk) delete s.img;
+      // Hanya data:image dari berkas sendiri. URL https
+      // adalah piksel pelacak tiap render sidebar; favicon
+      // sah diturunkan ulang dari host.
+      const imgOk = img.startsWith("data:image/") && img.includes(";base64,") && img.length <= 700 * 1024;
+      if (!imgOk) { delete s.img; snap._report.rejected++; }
     }
     for (const f of ["icon", "glyph", "slug", "brand"]) {
       if (s[f] !== undefined && (typeof s[f] !== "string" || s[f].length > 80)) { delete s[f]; snap._report.rejected++; }
@@ -8992,8 +9006,9 @@ function validateImport(snap) {
   }
   if (snap.data["sodium.adblockPausedUntil"] !== undefined) {
     const paused = Number(snap.data["sodium.adblockPausedUntil"]);
+    const cap = Date.now() + 15 * 60 * 1000;
     snap.data["sodium.adblockPausedUntil"] = Number.isFinite(paused) && paused > Date.now()
-      ? String(Math.floor(paused))
+      ? String(Math.floor(Math.min(paused, cap)))
       : "0";
   }
   if (snap.data["sodium.adblockInfo"] !== undefined) {
@@ -9013,13 +9028,13 @@ function validateImport(snap) {
       const daysOk = ["everyday","weekdays","weekend","custom"].includes(mute && mute.schedDays);
       const timeOk = v => typeof v === "string" && /^\d{2}:\d{2}$/.test(v);
       if (!mute || typeof mute !== "object" || Array.isArray(mute) || !daysOk || !timeOk(mute.schedStart) || !timeOk(mute.schedEnd)) throw new Error("mute");
-    } catch { delete snap.data["sodium.mute"]; snap._report.rejected++; }
+    } catch { delete snap.data["sodium.mute"]; }
   }
   for (const k of ["sodium.splitOn", "sodium.onboarded", "sodium.ytAdblock"]) {
-    if (snap.data[k] !== undefined && !["0","1"].includes(String(snap.data[k]))) { delete snap.data[k]; snap._report.rejected++; }
+    if (snap.data[k] !== undefined && !["0","1"].includes(String(snap.data[k]))) { delete snap.data[k]; }
   }
   if (snap.data["sodium.lastActive"] !== undefined && !serviceIds.has(String(snap.data["sodium.lastActive"]))) {
-    delete snap.data["sodium.lastActive"]; snap._report.rejected++;
+    delete snap.data["sodium.lastActive"];
   }
   if (snap.data["sodium.customTheme"] === undefined && beforeData["sodium.customTheme"] !== undefined) {
     snap._report.themeRejected = true;
@@ -9037,6 +9052,12 @@ function validateImport(snap) {
   // tidak pernah gagal karena bahasa.
   snap.data["sodium.language"] =
     window.SodiumI18n.normalizePref(snap.data["sodium.language"], true);
+  // Diterapkan = kunci CFG yang dibawa berkas dan lolos.
+  // Kunci kunci ditimpa nilai kini, bahasa suntikan migrasi
+  // tidak dihitung.
+  snap._report.applied = Object.keys(snap.data).filter(k =>
+    CFG_KEYS.includes(k) && k in beforeData
+    && k !== "sodium.lockAuto" && k !== "sodium.lockTrigger").length;
   return list;
 }
 
@@ -9094,7 +9115,10 @@ async function importConfig() {
     returnTo: settingsPanel,
     onOk: async () => {
       if (!backupCurrentConfig()) {
-        showToast("Cadangan konfigurasi gagal disimpan (penyimpanan penuh) — impor tetap lanjut tanpa cadangan.");
+        // Tanpa cadangan tidak ada jalan pulang: berhenti.
+        paintDataStatus(t("data.backupFailedStopped"));
+        showToast(t("data.backupFailedStopped"));
+        return;
       }
       try {
         await applyImport(snap);
@@ -9109,7 +9133,7 @@ async function importConfig() {
   });
 }
 
-async function applyImport(snap) {
+async function applyImport(snap, fullReplace) {
   const oldUrls = new Map(services.map(s => [s.id, s.url]));
   const oldPinned = new Set(pinned);
   // Snapshot the current configuration before touching it
@@ -9122,7 +9146,10 @@ async function applyImport(snap) {
   try {
     for (const k of CFG_KEYS) {
       if (k in snap.data) localStorage.setItem(k, snap.data[k]);
-      else localStorage.removeItem(k);
+      // Berkas ekspor tidak membawa semua CFG: kunci yang
+      // tidak ada tetap, bukan dihapus. Pulihkan cadangan
+      // salinan penuh, di sana tidak ada berarti dulu tidak ada.
+      else if (fullReplace) localStorage.removeItem(k);
     }
     if (typeof snap.rev === "number") cfgRev = snap.rev;
     localStorage.setItem("sodium.cfgRev", String(cfgRev));
