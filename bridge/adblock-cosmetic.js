@@ -14,9 +14,16 @@
 //    scriptlets come only from that pinned bundle.
 //
 // The page is untrusted. Reports are capped here and revalidated
-// in Rust. Turning the blocker off removes the style element and
-// stops procedural work; scriptlets that already ran cannot be
-// undone until the service is reloaded, which the UI states.
+// in Rust. Rust calls __sodiumAdblockSetEnabled whenever the
+// global switch, the pause, or this service's exemption changes
+// (Patch 1): turning the blocker off removes the style element
+// and stops procedural work and generic reporting at once, and
+// Rust cancels the registered document scripts so a reload runs
+// no cosmetic payload or scriptlet either. Turning it back on
+// restores the hide selectors collected so far and rescans for
+// generic reporting. Scriptlets that already ran in this
+// document cannot be undone until the service is reloaded,
+// which the UI states.
 (function () {
   "use strict";
   if (window.__sodiumAdblockCosmetic) return;
@@ -26,6 +33,7 @@
   var genericDisabled = false;
   var styleEl = null;
   var appliedSelectors = Object.create(null);
+  var selectorList = [];
   var proceduralRules = [];
   var proceduralTimer = 0;
   var seenClasses = Object.create(null);
@@ -51,6 +59,18 @@
     return styleEl;
   }
 
+  function insertRules(selectors) {
+    var sheet = ensureStyle().sheet;
+    if (!sheet) return;
+    // Insert one rule at a time: one selector this WebView2
+    // build cannot parse must not drop every other hide rule.
+    for (var j = 0; j < selectors.length; j++) {
+      try {
+        sheet.insertRule(selectors[j] + " { display: none !important; }", sheet.cssRules.length);
+      } catch (e) { /* unsupported selector: skip only this rule */ }
+    }
+  }
+
   function addSelectors(selectors) {
     if (!enabled || !Array.isArray(selectors)) return;
     var fresh = [];
@@ -58,18 +78,10 @@
       var selector = String(selectors[i] || "");
       if (!selector || selector.length > 2000 || appliedSelectors[selector]) continue;
       appliedSelectors[selector] = true;
+      selectorList.push(selector);
       fresh.push(selector);
     }
-    if (!fresh.length) return;
-    var sheet = ensureStyle().sheet;
-    if (!sheet) return;
-    // Insert one rule at a time: one selector this WebView2
-    // build cannot parse must not drop every other hide rule.
-    for (var j = 0; j < fresh.length; j++) {
-      try {
-        sheet.insertRule(fresh[j] + " { display: none !important; }", sheet.cssRules.length);
-      } catch (e) { /* unsupported selector: skip only this rule */ }
-    }
+    if (fresh.length) insertRules(fresh);
   }
 
   function parseRegexArg(arg) {
@@ -260,13 +272,34 @@
   };
 
   window.__sodiumAdblockSetEnabled = function (next) {
+    var was = enabled;
     enabled = next !== false;
-    if (!enabled && styleEl) {
-      styleEl.remove();
-      styleEl = null;
-      appliedSelectors = Object.create(null);
+    if (enabled === was) return;
+    if (!enabled) {
+      // Stop now, not at the next navigation: drop the hide
+      // style, cancel pending procedural work, and drop queued
+      // generic reports. The selector list and procedural
+      // rules are kept so switching back on restores them
+      // without a reload.
+      if (styleEl) {
+        styleEl.remove();
+        styleEl = null;
+      }
+      if (proceduralTimer) {
+        window.clearTimeout(proceduralTimer);
+        proceduralTimer = 0;
+      }
+      pendingClasses = [];
+      pendingIds = [];
+      return;
     }
-    if (enabled) scheduleProcedural();
+    if (selectorList.length) insertRules(selectorList);
+    // Names seen while disabled were dropped, so forget the
+    // seen sets and rescan: generic reporting starts fresh.
+    seenClasses = Object.create(null);
+    seenIds = Object.create(null);
+    if (document.documentElement) scan(document.documentElement);
+    scheduleProcedural();
   };
 
   function queueName(list, seen, name) {

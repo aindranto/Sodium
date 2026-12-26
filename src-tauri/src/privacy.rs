@@ -965,6 +965,45 @@ example.com##+js(set-constant, adblockTest, true)
     }
 
     #[test]
+    fn switch_states_gate_every_service() {
+        // Patch 1, three switch states. service_enabled is
+        // the one gate the network handler, the generic
+        // cosmetic reply, document-script registration, and
+        // apply_adblock_switch all read, so each state must
+        // close it for exactly the services it names.
+        let state = AdblockState::new(true, 0);
+        assert!(state.service_enabled(Some("satu")));
+        assert!(state.service_enabled(Some("dua")));
+        assert!(state.service_enabled(None));
+
+        // Global off closes every service and the popup.
+        // A fresh state avoids set_enabled(true) building
+        // the engine inside this test.
+        let off = AdblockState::new(false, 0);
+        assert!(!off.service_enabled(Some("satu")));
+        assert!(!off.service_enabled(Some("dua")));
+        assert!(!off.service_enabled(None));
+
+        // Pause closes every service until it expires or is
+        // cancelled; an expired pause opens the gate again.
+        state.set_paused_until(now_ms() + 60_000);
+        assert!(!state.service_enabled(Some("satu")));
+        assert!(!state.service_enabled(None));
+        state.set_paused_until(now_ms().saturating_sub(1));
+        assert!(state.service_enabled(Some("satu")));
+        state.set_paused_until(0);
+
+        // Exemption closes only the named service; the other
+        // service and the popup keep blocking.
+        state.set_service_exempt("satu".to_string(), true);
+        assert!(!state.service_enabled(Some("satu")));
+        assert!(state.service_enabled(Some("dua")));
+        assert!(state.service_enabled(None));
+        state.set_service_exempt("satu".to_string(), false);
+        assert!(state.service_enabled(Some("satu")));
+    }
+
+    #[test]
     fn update_validation_rejects_bad_checksum() {
         let spec = &LIST_SPECS[0];
         assert!(validate_list(spec, spec.bundled, Some("00")).is_err());
