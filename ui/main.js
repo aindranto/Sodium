@@ -157,34 +157,25 @@ function healDuplicateIds(list) {
 // version metadata (sodium.ytAdblockInfo, no script content) stay
 // in CFG_KEYS as ordinary settings.
 const t = window.SodiumI18n.t;
-const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.inboxPinned", "sodium.mute", "sodium.lockAuto", "sodium.lockTrigger", "sodium.theme", "sodium.customTheme", "sodium.quickShortcut", "sodium.language", "sodium.dnsMode", "sodium.adblock", "sodium.adblockPausedUntil", "sodium.adblockInfo"];
+const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.inboxPinned", "sodium.mute", "sodium.lockAuto", "sodium.lockTrigger", "sodium.theme", "sodium.customTheme", "sodium.quickShortcut", "sodium.language", "sodium.adblock", "sodium.adblockPausedUntil", "sodium.adblockInfo"];
 let cfgRev = parseInt(localStorage.getItem("sodium.cfgRev") || "0", 10) || 0;
 let cfgTimer = null;
-// DNS terverifikasi terakhir dari config.json (patch DNS tahap
-// 2): selama simpan pilihan DNS berjalan atau gagal, simpan
-// umum menulis nilai ini, bukan pilihan localStorage yang
-// belum terverifikasi.
-let dnsVerifiedConfiguredMode = null;
-let dnsPersistBusy = false;
-let dnsPersistGen = 0;
-let dnsRestartBusy = false;
-let dnsSaveError = false;
-let dnsStatusSettled = false;
+// Pilihan Cloudflare dicabut 26 Des 2026 sesudah uji DoH
+// tidak terbukti di WebView2. Kunci lama dibersihkan supaya
+// config cloudflare lama jatuh ke DNS sistem aman dan tidak
+// ikut tersimpan lagi.
+try { localStorage.removeItem("sodium.dnsMode"); } catch {}
 let applyingConfig = false;
-// Semua tulis config.json lewat satu antrean (patch DNS tahap
-// 3, temuan Aurum T2-F1): timer scheduleConfigSave yang sudah
-// terlanjur jalan tidak boleh mendarat sesudah simpan DNS
-// terverifikasi dan menimpa nilai barunya dengan nilai lama.
-// Data dibangun saat giliran tulis tiba, bukan saat timer
-// dipasang, jadi antrean yang menunggu selalu menulis keadaan
-// localStorage dan nilai terverifikasi terbaru.
+// Semua tulis config.json lewat satu antrean: data dibangun
+// saat giliran tulis tiba, jadi antrean yang menunggu selalu
+// menulis keadaan localStorage terbaru.
 let cfgSaveChain = Promise.resolve();
 function enqueueConfigSave(write) {
   const run = cfgSaveChain.then(write, write);
   cfgSaveChain = run.catch(() => {});
   return run;
 }
-function buildConfigSnapshot(useVerifiedDns) {
+function buildConfigSnapshot() {
   cfgRev += 1;
   storageSet("sodium.cfgRev", String(cfgRev));
   const data = {};
@@ -192,27 +183,14 @@ function buildConfigSnapshot(useVerifiedDns) {
     const v = localStorage.getItem(k);
     if (v !== null) data[k] = v;
   }
-  // Simpan umum selalu menulis nilai terverifikasi terakhir
-  // bila sudah diketahui. Simpan persist DNS sendiri tidak:
-  // dialah yang menulis pilihan baru untuk dibaca balik.
-  if (useVerifiedDns && dnsVerifiedConfiguredMode) {
-    data["sodium.dnsMode"] = dnsVerifiedConfiguredMode;
-  }
   return JSON.stringify({ schemaVersion: 1, rev: cfgRev, data });
 }
 function scheduleConfigSave() {
   if (applyingConfig) return;
   clearTimeout(cfgTimer);
   cfgTimer = setTimeout(() => {
-    // Timer yang jatuh saat persist DNS berjalan jangan antre
-    // di belakang tulis persist: snapshotnya dibangun dari
-    // nilai terverifikasi lama dan bisa mendarat sesudah baca
-    // balik, menimpa pilihan baru sebelum proses berikutnya
-    // membaca config (temuan Aurum T3-F1). Jadwalkan ulang
-    // sampai persist selesai, lalu tulis keadaan terbaru.
-    if (dnsPersistBusy) { scheduleConfigSave(); return; }
     enqueueConfigSave(() =>
-      invoke("save_config", { data: buildConfigSnapshot(true) })
+      invoke("save_config", { data: buildConfigSnapshot() })
     ).then(() => {
       const note = document.getElementById("settingsSavedNote");
       if (note) {
@@ -238,11 +216,9 @@ function scheduleConfigSave() {
 
 async function saveConfigNow() {
   clearTimeout(cfgTimer);
-  // Lewat antrean yang sama: tulis timer yang sudah jalan
-  // selesai dulu, baru pilihan DNS baru ditulis dan dibaca
-  // balik oleh persistDnsMode.
+  // Lewat antrean yang sama dengan simpan terjadwal.
   await enqueueConfigSave(() =>
-    invoke("save_config", { data: buildConfigSnapshot(false) })
+    invoke("save_config", { data: buildConfigSnapshot() })
   );
 }
 
@@ -3544,7 +3520,6 @@ async function openManage() {
 
 function paintSettings() {
   renderManage();
-  paintDnsPanel();
   paintAdblockPanel();
   paintMuteSettings();
   paintLockSettings();
@@ -3594,7 +3569,6 @@ const SETTINGS_INDEX = [
   { title: "Kunci Aplikasi dan PIN", section: "keamanan", group: "kunci", target: "#lockOnToggle", keys: "kunci lock pin sidik jari fingerprint keamanan security hello wajah face password" },
   { title: "Ukuran ikon sidebar", section: "tampilan", group: null, target: "#iconSizeSel", keys: "nama name ikon icon sidebar tooltip rel rail ukuran size" },
   { title: "Tema", section: "tampilan", group: null, target: "#themeSel", keys: "tema theme terang light gelap dark obsidian graphite glass warna colour color tampilan appearance custom impor import galeri gallery website unduh download" },
-  { title: "DNS aman dan jaringan", section: "umum", group: "jaringan", target: "#dnsSel", keys: "dns resolver cloudflare doh jaringan network privasi privacy aman secure 1.1.1.1 sistem system" },
   { title: "Pemblokir iklan, pelacak, dan daftar filter", section: "adblock", group: null, target: "#fullAdblockToggle", keys: "iklan ads blokir blocker adblock tracker pelacak privasi privacy pengecualian exception jeda pause daftar filter list update easylist easyprivacy abpindo youtube" },
   { title: "Pembaruan", section: "data", group: "pembaruan", target: "#settingsUpdateBtn", keys: "pembaruan update versi version cek check" },
   { title: "Ekspor, impor, dan pulihkan cadangan", section: "data", group: "konfigurasi", target: "#exportBtn", keys: "cadangan backup ekspor export impor import pulihkan restore konfigurasi configuration data" },
@@ -3690,7 +3664,6 @@ function repaintLanguageChrome() {
   refreshNotifBtn();
   refreshSplitBtn();
   refreshUpdateDot();
-  paintDnsPanel();
   paintAdblockPanel();
   paintRestoreBackupBtn();
   render();
@@ -7159,192 +7132,20 @@ function scheduleYtAdblockCheck() {
   setTimeout(() => checkYtAdblock(false), 7000);
 }
 
-// DNS aman dan pemblokir iklan (Dev 0.24.0).
+// Pemblokir iklan (Dev 0.24.0).
 //
-// DNS hanya pilihan tersimpan di UI. Rust membaca config.json
-// sebelum webview pertama dan memasang argumen environment
-// WebView2; pilihan baru tidak aktif sebelum restart. Status
-// aktif selalu ditanya ke Rust, bukan ditebak dari select.
-//
-// Pemblokir iklan bawaan nyala, bukan full: 29 domain inti dan 10 host CDN selalu lolos. UI mengunduh tiga daftar resmi
+// Bawaan nyala, bukan full: 29 domain inti dan 10 host CDN selalu lolos. UI mengunduh tiga daftar resmi
 // lewat HTTPS, menghitung SHA-256, lalu mengirimnya ke Rust.
 // Rust memvalidasi ulang ukuran, judul, versi, dan checksum,
 // membangun engine baru, menulis cache atomik, dan baru
 // menukar engine. Daftar filter tidak masuk config, ekspor,
 // atau impor.
-let dnsActiveMode = null;
 let fullAdblockEnabled = localStorage.getItem("sodium.adblock") !== "0";
 let adblockPausedUntil = Number(localStorage.getItem("sodium.adblockPausedUntil") || "0") || 0;
 let adblockStatusCache = null;
 let adblockStatusBusy = false;
 let adblockUpdateBusy = false;
 
-function normalizeDnsMode(value) {
-  return value === "cloudflare" ? "cloudflare" : "system";
-}
-function dnsModeLabel(mode) {
-  if (mode === "cloudflare") return t("dns.cloudflare");
-  if (mode === "system") return t("dns.system");
-  return t("dns.unknown");
-}
-function validDnsMode(value) {
-  return value === "cloudflare" || value === "system" ? value : null;
-}
-async function refreshDnsStatus() {
-  try {
-    const status = await invoke("dns_status");
-    const active = status ? validDnsMode(status.active) : null;
-    if (!active) throw new Error("dns_status active invalid");
-    dnsActiveMode = active;
-    const configured = validDnsMode(status.configured);
-    // Refresh yang mulai sebelum persist DNS bisa kembali
-    // membawa configured lama. Jangan timpa nilai
-    // terverifikasi yang sedang atau baru dibuktikan persist.
-    if (configured && !dnsPersistBusy) dnsVerifiedConfiguredMode = configured;
-    dnsStatusSettled = true;
-    return status;
-  } catch (err) {
-    dnsActiveMode = null;
-    dnsStatusSettled = true;
-    console.warn("dns_status read failed", err);
-    return null;
-  }
-}
-function paintDnsPanelState() {
-  const sel = el("dnsSel");
-  if (!sel) return;
-  const configured = normalizeDnsMode(localStorage.getItem("sodium.dnsMode"));
-  sel.value = configured;
-  const dnsBusy = dnsPersistBusy || dnsRestartBusy;
-  sel.disabled = dnsBusy;
-  el("dnsSystemBtn").disabled = dnsBusy;
-  el("dnsRestartBtn").disabled = dnsBusy;
-  // Before the first status read settles, keep the neutral
-  // dash from the markup instead of flashing Unknown.
-  el("dnsStatus").textContent = dnsStatusSettled ? dnsModeLabel(dnsActiveMode) : "-";
-  const statusNote = el("dnsStatusNote");
-  const restartNeeded = !dnsSaveError && dnsActiveMode !== null && configured !== dnsActiveMode;
-  el("dnsRestartNote").hidden = !restartNeeded;
-  el("dnsRestartBtn").hidden = !restartNeeded;
-  if (dnsSaveError) {
-    statusNote.textContent = t("dns.saveFailed");
-    statusNote.hidden = false;
-  } else if (dnsActiveMode === null && dnsStatusSettled) {
-    statusNote.textContent = t("dns.statusUnknown");
-    statusNote.hidden = false;
-  } else if (dnsActiveMode === "cloudflare" && configured === "cloudflare") {
-    // Applied mode is not proof the resolver uses DoH:
-    // field report showed Active Cloudflare with DoH No.
-    statusNote.textContent = t("dns.notProven");
-    statusNote.hidden = false;
-  } else {
-    statusNote.textContent = "";
-    statusNote.hidden = true;
-  }
-}
-function paintDnsPanel() {
-  if (!el("dnsSel")) return;
-  paintDnsPanelState();
-  refreshDnsStatus().then(() => {
-    if (!settingsPanel.hidden) paintDnsPanelState();
-  });
-}
-async function persistDnsMode(normalized) {
-  if (dnsPersistBusy) return false;
-  dnsPersistBusy = true;
-  const gen = ++dnsPersistGen;
-  try {
-    paintDnsPanelState();
-    // Capture the verified configured value first. If the
-    // write or readback then fails, the choice rolls back to
-    // it, so the dropdown shows the old value and choosing
-    // the new one again fires change. A general config save
-    // in between writes this verified value too.
-    const before = await invoke("dns_status");
-    if (gen !== dnsPersistGen) return false;
-    const previous = before ? validDnsMode(before.configured) : null;
-    if (!previous) throw new Error("dns_status configured invalid");
-    dnsVerifiedConfiguredMode = previous;
-    localStorage.setItem("sodium.dnsMode", normalized);
-    await saveConfigNow();
-    if (gen !== dnsPersistGen) return false;
-    const status = await invoke("dns_status");
-    if (gen !== dnsPersistGen) return false;
-    if (!status || status.configured !== normalized) {
-      throw new Error("dns_status configured mismatch");
-    }
-    dnsVerifiedConfiguredMode = normalized;
-    dnsActiveMode = validDnsMode(status.active);
-    if (dnsActiveMode === null) console.warn("dns_status active invalid", status);
-    dnsStatusSettled = true;
-    dnsSaveError = false;
-    return true;
-  } catch (err) {
-    if (gen !== dnsPersistGen) return false;
-    dnsSaveError = true;
-    dnsStatusSettled = true;
-    if (dnsVerifiedConfiguredMode) {
-      localStorage.setItem("sodium.dnsMode", dnsVerifiedConfiguredMode);
-    }
-    console.warn("dns save verification failed", err);
-    return false;
-  } finally {
-    // Kunci selalu lepas walau paint gagal, supaya penolakan
-    // di finally tidak mengunci panel selamanya (T3-F2).
-    if (gen === dnsPersistGen) dnsPersistBusy = false;
-    try { paintDnsPanelState(); } catch {}
-  }
-}
-async function saveDnsMode(mode, toastKey) {
-  if (dnsPersistBusy || dnsRestartBusy) return false;
-  const normalized = normalizeDnsMode(mode);
-  const saved = await persistDnsMode(normalized);
-  paintDnsPanelState();
-  if (!saved) {
-    showToast(t("dns.saveFailed"));
-    return false;
-  }
-  if (dnsActiveMode !== null && normalized !== dnsActiveMode) showToast(t(toastKey || "dns.savedRestart"));
-  return true;
-}
-el("dnsSel").addEventListener("change", () => saveDnsMode(el("dnsSel").value));
-el("dnsSystemBtn").addEventListener("click", () => saveDnsMode("system", "dns.systemSavedRestart"));
-el("dnsRestartBtn").addEventListener("click", async () => {
-  if (dnsPersistBusy || dnsRestartBusy) return;
-  dnsRestartBusy = true;
-  let restartAccepted = false;
-  try {
-    paintDnsPanelState();
-    const configured = normalizeDnsMode(localStorage.getItem("sodium.dnsMode"));
-    const saved = await persistDnsMode(configured);
-    paintDnsPanelState();
-    if (!saved) {
-      // Simpan gagal: restart tidak dipanggil, kontrol lepas
-      // di finally.
-      showToast(t("dns.saveFailed"));
-      return;
-    }
-    try {
-      await invoke("restart_app");
-      restartAccepted = true;
-      // Restart diterima: proses ini berakhir sesudah flush.
-      // Kontrol tetap terkunci sampai proses berakhir, supaya
-      // pilihan DNS tidak berubah di jendela flush 1,2 detik
-      // dan terbaca proses baru tanpa keterangan.
-    } catch {
-      showToast(t("dns.restartNeeded"));
-    }
-  } finally {
-    if (!restartAccepted) {
-      dnsRestartBusy = false;
-      try { paintDnsPanelState(); } catch {}
-    }
-  }
-});
-el("dnsTestBtn").addEventListener("click", async () => {
-  await closePanels();
-  await openLinkPopupFromUi("https://one.one.one.one/help", activeId || null);
-});
 
 function serviceAdblockExcluded(s) {
   return !!(s && s.adblock === "off");
@@ -7374,7 +7175,6 @@ async function pushPrivacyToRust() {
     adblockStatusCache = await invoke("set_adblock_pause", { pausedUntilMs: adblockPausedUntil });
   } catch { /* older Rust */ }
   for (const s of services) pushServiceAdblock(s);
-  await refreshDnsStatus();
 }
 function adblockSourceLabel(source) {
   if (source === "cache") return t("adblock.sourceCache");
@@ -7568,7 +7368,6 @@ el("adblockReportBtn").addEventListener("click", async () => {
     t("adblock.reportService") + ": " + (service ? service.name : "-"),
     t("adblock.reportHost") + ": " + (service ? hostOf(service.url) : "-"),
     t("adblock.reportVersion") + ": " + (appVer || "-"),
-    t("adblock.reportDns") + ": " + (dnsActiveMode || "unknown"),
     t("adblock.reportLists") + ": " + lists,
     t("adblock.reportGlobal") + ": " + t(fullAdblockEnabled ? "adblock.reportYes" : "adblock.reportNo"),
     t("adblock.reportException") + ": " + t(service && serviceAdblockExcluded(service) ? "adblock.reportYes" : "adblock.reportNo"),
@@ -8552,11 +8351,9 @@ function validateImport(snap) {
       if (!verOk || !checkOk) delete snap.data["sodium.ytAdblockInfo"];
     } catch { delete snap.data["sodium.ytAdblockInfo"]; }
   }
-  // DNS dan pemblokir iklan (Dev 0.24.0): hanya nilai dikenal
-  // yang ikut impor. DNS hasil impor tidak aktif diam-diam;
-  // UI membandingkan pilihan tersimpan dengan mode aktif Rust
-  // dan meminta restart. Daftar filter tidak pernah ikut file.
-  snap.data["sodium.dnsMode"] = normalizeDnsMode(snap.data["sodium.dnsMode"]);
+  // Pilihan Cloudflare dicabut: kunci DNS lama dari impor
+  // dibuang, resolver selalu mengikuti sistem.
+  delete snap.data["sodium.dnsMode"];
   if (snap.data["sodium.adblock"] !== undefined) {
     snap.data["sodium.adblock"] = snap.data["sodium.adblock"] === "0" ? "0" : "1";
   }

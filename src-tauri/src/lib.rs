@@ -329,8 +329,8 @@ struct AppState {
     /// requests are no longer intercepted, so the exit scheduled by
     /// begin_graceful_shutdown can actually proceed.
     shutting_down: std::sync::atomic::AtomicBool,
-    /// True while a Restart now request waits for the graceful
-    /// shutdown flush (patch DNS tahap 2). Claimed once by
+    /// True while a restart request waits for the graceful
+    /// shutdown flush. Claimed once by
     /// restart_app, consumed once by the shutdown thread, which
     /// then restarts into a new process instead of exiting.
     /// Tray quit clears it, so quitting stays quitting.
@@ -344,11 +344,6 @@ struct AppState {
     /// This is the extra YouTube script only; the full network
     /// blocker has its own state below.
     adblock_enabled: Mutex<bool>,
-    /// DNS mode actually applied to WebView2 environments at
-    /// startup (Dev 0.24.0). Changing the setting only takes
-    /// effect after restart, because browser arguments are read
-    /// when an environment is created.
-    dns_mode: Mutex<privacy::DnsMode>,
     /// Adblock state: one shared Brave adblock-rust
     /// engine, global switch, pause, per-service exemptions,
     /// list metadata, cache, and counters.
@@ -2555,12 +2550,12 @@ fn popup_bounds(window: &tauri::Window, drawer_open: bool, rail_w: f64) -> (Logi
     (LogicalPosition::new(x, y), LogicalSize::new(w, h))
 }
 
-/// Apply the startup DNS browser arguments to one builder.
+/// Apply the shared browser arguments to one builder.
 /// Every environment (UI, service, popup) must receive the
 /// same string; WebView2 rejects different arguments for one
 /// user-data folder.
-fn with_dns_args(builder: WebviewBuilder<tauri::Wry>, state: &AppState) -> WebviewBuilder<tauri::Wry> {
-    match state.dns_mode.lock().unwrap().browser_args() {
+fn with_browser_args(builder: WebviewBuilder<tauri::Wry>) -> WebviewBuilder<tauri::Wry> {
+    match privacy::browser_args() {
         Some(args) => builder.additional_browser_args(args),
         None => builder,
     }
@@ -2709,7 +2704,7 @@ fn create_service_webview(
             }
             _ => PermissionResponse::Default,
         });
-    builder = with_dns_args(builder, state);
+    builder = with_browser_args(builder);
     // Bridge (v0.10.0): every service page gets the shared
     // bridge script as an initialization script (main frame).
     // It reports page notifications and a liveness hello back
@@ -5886,8 +5881,7 @@ fn begin_graceful_shutdown(app: &tauri::AppHandle) {
     // Close every webview, UI included: the UI webview holds
     // the WebView2 environment alive, and a restart that only
     // closed services could relaunch onto the old browser
-    // process with the old DNS arguments (field report
-    // 26 Dec 2026, Active Cloudflare but resolver DoH No).
+    // process.
     for wv in app.webviews().values() {
         let _ = wv.close();
     }
@@ -5902,9 +5896,9 @@ fn begin_graceful_shutdown(app: &tauri::AppHandle) {
     let handle = app.clone();
     std::thread::spawn(move || {
         // Wait for the old WebView2 browser process to die
-        // before relaunching, so the new process creates its
-        // environment with the new DNS arguments instead of
-        // attaching to the old one. Poll the webview registry
+        // before relaunching, so the new process creates a
+        // fresh environment instead of attaching to the old
+        // one. Poll the webview registry
         // until empty, bounded so shutdown never hangs.
         for _ in 0..50 {
             if handle.webviews().is_empty() {
@@ -6547,7 +6541,7 @@ async fn open_link_popup(
                     _ => PermissionResponse::Default,
                 }
             });
-        builder = with_dns_args(builder, &state)
+        builder = with_browser_args(builder)
             .initialization_script(cosmetic_init_script(state.adblock.service_enabled(None)));
         let (pos, size) = popup_bounds(&window, *state.drawer_open.lock().unwrap(), sidebar_w(&state));
         // Initial load state before add_child (v0.19.1),
@@ -7787,29 +7781,6 @@ fn set_adblock_enabled(state: State<'_, AppState>, enabled: bool) {
     *state.adblock_enabled.lock().unwrap() = enabled;
 }
 
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct DnsStatus {
-    active: String,
-    configured: String,
-    restart_needed: bool,
-}
-
-#[tauri::command]
-fn dns_status(app: tauri::AppHandle, state: State<'_, AppState>) -> DnsStatus {
-    let active = *state.dns_mode.lock().unwrap();
-    let configured = app
-        .path()
-        .app_data_dir()
-        .map(|dir| privacy::saved_dns_mode(&dir))
-        .unwrap_or(privacy::DnsMode::System);
-    DnsStatus {
-        active: active.as_str().to_string(),
-        configured: configured.as_str().to_string(),
-        restart_needed: active != configured,
-    }
-}
-
 #[tauri::command]
 fn restart_app(app: tauri::AppHandle, state: State<'_, AppState>) {
     // Claim the restart slot, then run the same graceful
@@ -7963,12 +7934,6 @@ fn save_config(app: tauri::AppHandle, data: String) -> Result<(), String> {
     let tmp = dir.join("config.json.tmp");
     std::fs::write(&tmp, &data).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, dir.join("config.json")).map_err(|e| e.to_string())?;
-    // Patch DNS tahap 3: log what actually landed on disk
-    // (rev plus DNS labels only), so an overwritten folder, a
-    // rev going backwards, or a foreign value is visible in
-    // the same dns-diagnostic.log as the startup line.
-    let reading = privacy::dns_config_reading_from_text(Some(&data));
-    privacy::log_dns_event("save", &dir, &reading);
     Ok(())
 }
 
@@ -8829,23 +8794,11 @@ pub fn run() {
                 data_guard_refused_message(saved_language_en(app.handle()));
                 std::process::exit(0);
             }
-            // DNS and adblock seed before the first webview:
-            // browser arguments are environment-creation
-            // settings, and the first service document must
-            // meet a ready engine. Config lama/rusak jatuh ke
-            // Sistem dan adblock nyala.
+            // Adblock seed before the first webview: the first
+            // service document must meet a ready engine.
+            // Config lama/rusak jatuh ke adblock nyala.
             if let Ok(dir) = app.path().app_data_dir() {
                 let state = app.state::<AppState>();
-                // Patch DNS tahap 3: one diagnostic line before
-                // the first webview, so a field report can tell
-                // a config that never saved from a saved mode
-                // the new process did not read, and both from
-                // WebView2 ignoring the DoH arguments. Folder,
-                // raw label, normalized mode, and rev only.
-                let reading = privacy::dns_config_reading(&dir);
-                let runtime = tauri::webview_version().unwrap_or_else(|_| "-".to_string());
-                privacy::log_dns_startup(&dir, &reading, &runtime);
-                *state.dns_mode.lock().unwrap() = reading.normalized;
                 state.adblock.set_data_dir(dir.clone());
                 state
                     .adblock
@@ -8892,10 +8845,10 @@ pub fn run() {
             // The UI webview gets the download handler too (source
             // "sodium-update") so update installers download inside
             // Sodium instead of opening the system browser.
-            let ui_builder = with_dns_args(
-                WebviewBuilder::new(UI_LABEL, WebviewUrl::App("index.html".into())),
-                &state,
-            )
+            let ui_builder = with_browser_args(WebviewBuilder::new(
+                UI_LABEL,
+                WebviewUrl::App("index.html".into()),
+            ))
                 .on_download(make_download_handler(
                     app.handle().clone(),
                     state.download_dir.clone(),
@@ -8994,7 +8947,6 @@ pub fn run() {
             import_theme_file,
             set_adblock_script,
             set_adblock_enabled,
-            dns_status,
             restart_app,
             adblock_status,
             set_full_adblock_enabled,
@@ -9108,7 +9060,7 @@ pub fn run() {
             // true, so it proceeds into the new process.
             if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
                 let state = app.state::<AppState>();
-                // Patch DNS tahap 3: a system exit during the
+                // A system exit during the
                 // Restart now flush cancels the relaunch; only
                 // Tauri's own restart request keeps it.
                 cancel_restart_for_system_exit(&state.restart_pending, code);

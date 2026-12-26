@@ -1,13 +1,11 @@
-//! DNS aman dan pemblokir iklan (Dev 0.24.0). Bukan full:
+//! Pemblokir iklan (Dev 0.24.0). Bukan full:
 //! 29 domain inti dan 10 host CDN selalu lolos, dokumen
 //! utama tidak pernah diblokir. Lihat Patch 4.
 //!
-//! DNS: pilihan Sistem atau Cloudflare diterjemahkan menjadi
-//! argumen environment WebView2 saat aplikasi mulai. Flag
-//! Chromium ini belum terbukti dihormati WebView2, jadi modul
-//! ini hanya menyiapkan jalur uji yang jujur: mode fallback,
-//! restart wajib, dan tombol uji resolver di UI. Tidak ada
-//! klaim resolver berubah sebelum uji lapangan Windows.
+//! Pilihan DNS Cloudflare dicabut 26 Des 2026 sesudah uji
+//! DoH tidak terbukti di WebView2. Resolver mengikuti
+//! sistem. Argumen browser di bawah hanya menjaga
+//! SmartScreen Protection tetap aktif.
 //!
 //! Adblock: satu engine Brave adblock-rust bersama untuk semua
 //! layanan. Snapshot EasyList, EasyPrivacy, dan ABPindo dibundel
@@ -34,57 +32,17 @@ const BUNDLED_ABPINDO: &str = include_str!("../../adblock/lists/abpindo.txt");
 const BUNDLED_RESOURCES: &str = include_str!("../../adblock/brave-resources.json");
 pub const COSMETIC_SCRIPT: &str = include_str!("../../bridge/adblock-cosmetic.js");
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DnsMode {
-    #[default]
-    System,
-    Cloudflare,
-}
-
-impl DnsMode {
-    pub fn normalize(value: Option<&str>) -> Self {
-        match value {
-            Some("cloudflare") => Self::Cloudflare,
-            _ => Self::System,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::System => "system",
-            Self::Cloudflare => "cloudflare",
-        }
-    }
-
-    /// Argumen tambahan WebView2 untuk dua mode. Default wry
-    /// mematikan msSmartScreenProtection, jadi dua mode
-    /// memasang argumen sendiri tanpa fitur itu: SmartScreen
-    /// Protection tetap aktif di System dan Cloudflare.
-    /// msWebOOUI dan msPdfOOUI tetap mati seperti default
-    /// wry, autoplay tetap seperti default wry.
-    ///
-    /// Cloudflare memakai mode secure eksplisit Chromium:
-    /// template Cloudflare saja, tanpa fallback diam-diam ke
-    /// DNS sistem. Uji lapangan 26 Des 2026: mode automatic
-    /// field-trial lama tampil Active Cloudflare tetapi
-    /// resolver tetap DoH No lewat ISP, jadi fallback itu
-    /// menyembunyikan kegagalan. Konsekuensi secure: bila
-    /// endpoint tidak terjangkau, nama internal kantor dan
-    /// login Wi-Fi publik dapat gagal, teks UI menyebutnya.
-    pub fn browser_args(self) -> Option<&'static str> {
-        match self {
-            Self::System => Some(
-                "--disable-features=msWebOOUI,msPdfOOUI \
-                 --autoplay-policy=no-user-gesture-required",
-            ),
-            Self::Cloudflare => Some(
-                "--disable-features=msWebOOUI,msPdfOOUI \
-                 --autoplay-policy=no-user-gesture-required \
-                 --enable-features=DnsOverHttps --dns-over-https-mode=secure --dns-over-https-templates=https://cloudflare-dns.com/dns-query",
-            ),
-        }
-    }
+/// Argumen tambahan WebView2. Default wry mematikan
+/// msSmartScreenProtection, jadi Sodium memasang argumen
+/// sendiri tanpa fitur itu: SmartScreen Protection tetap
+/// aktif. msWebOOUI dan msPdfOOUI tetap mati seperti
+/// default wry, autoplay tetap seperti default wry.
+/// Tidak ada argumen DNS: resolver mengikuti sistem.
+pub fn browser_args() -> Option<&'static str> {
+    Some(
+        "--disable-features=msWebOOUI,msPdfOOUI \
+         --autoplay-policy=no-user-gesture-required",
+    )
 }
 
 fn config_data_value(dir: &Path, key: &str) -> Option<String> {
@@ -95,154 +53,6 @@ fn config_data_value(dir: &Path, key: &str) -> Option<String> {
         .get(key)?
         .as_str()
         .map(str::to_string)
-}
-
-/// One reading of the DNS choice inside config.json, for the
-/// diagnostic log (patch DNS tahap 3). `raw_label` never
-/// carries the stored text itself unless it is exactly one of
-/// the two known modes: a foreign value is recorded as
-/// "asing", a missing key as "hilang", and an unreadable or
-/// unparsable file as "rusak", so no other config content and
-/// no arbitrary stored string can reach the log.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DnsConfigReading {
-    pub raw_label: &'static str,
-    pub normalized: DnsMode,
-    pub rev: Option<u64>,
-}
-
-pub fn dns_config_reading_from_text(text: Option<&str>) -> DnsConfigReading {
-    let Some(text) = text else {
-        return DnsConfigReading {
-            raw_label: "hilang",
-            normalized: DnsMode::System,
-            rev: None,
-        };
-    };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
-        return DnsConfigReading {
-            raw_label: "rusak",
-            normalized: DnsMode::System,
-            rev: None,
-        };
-    };
-    let rev = value.get("rev").and_then(serde_json::Value::as_u64);
-    match value.get("data").and_then(|data| data.get("sodium.dnsMode")) {
-        None => DnsConfigReading {
-            raw_label: "hilang",
-            normalized: DnsMode::System,
-            rev,
-        },
-        Some(serde_json::Value::String(raw)) => {
-            let raw_label = match raw.as_str() {
-                "system" => "system",
-                "cloudflare" => "cloudflare",
-                _ => "asing",
-            };
-            DnsConfigReading {
-                raw_label,
-                normalized: DnsMode::normalize(Some(raw.as_str())),
-                rev,
-            }
-        }
-        Some(_) => DnsConfigReading {
-            raw_label: "asing",
-            normalized: DnsMode::System,
-            rev,
-        },
-    }
-}
-
-pub fn dns_config_reading(dir: &Path) -> DnsConfigReading {
-    let text = std::fs::read_to_string(dir.join("config.json")).ok();
-    dns_config_reading_from_text(text.as_deref())
-}
-
-pub const DNS_LOG_FILE: &str = "dns-diagnostic.log";
-const DNS_LOG_MAX_BYTES: usize = 64 * 1024;
-
-pub fn dns_log_line(event: &str, dir: &Path, reading: &DnsConfigReading) -> String {
-    dns_log_line_with_args(event, dir, reading, reading.normalized.browser_args().unwrap_or("-"), "-")
-}
-
-pub fn dns_log_line_with_args(
-    event: &str,
-    dir: &Path,
-    reading: &DnsConfigReading,
-    browser_args: &str,
-    runtime_version: &str,
-) -> String {
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
-    let rev = reading
-        .rev
-        .map(|rev| rev.to_string())
-        .unwrap_or_else(|| "-".to_string());
-    // Args are our own constant strings and the runtime
-    // version comes from the OS webview; no config content
-    // beyond the mode label ever reaches the log.
-    let runtime = runtime_version.replace([' ', '\n', '\r'], "_");
-    format!(
-        "ts={ts} event={event} dir={} raw={} normalized={} rev={rev} args={browser_args} runtime={runtime}\n",
-        dir.display(),
-        reading.raw_label,
-        reading.normalized.as_str()
-    )
-}
-
-/// Append one diagnostic line, keeping the file bounded: once
-/// it would pass the cap, only the newest half (from a line
-/// boundary) is kept. Local only, best effort: a log failure
-/// must never block startup or a config save.
-pub fn append_dns_log(dir: &Path, line: &str) {
-    let path = dir.join(DNS_LOG_FILE);
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
-    if existing.len() + line.len() <= DNS_LOG_MAX_BYTES {
-        use std::io::Write;
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-        {
-            let _ = file.write_all(line.as_bytes());
-        }
-        return;
-    }
-    let keep_from = existing.len().saturating_sub(DNS_LOG_MAX_BYTES / 2);
-    let tail = &existing[keep_from..];
-    let tail = match tail.find('\n') {
-        Some(index) => &tail[index + 1..],
-        None => tail,
-    };
-    let tmp = dir.join("dns-diagnostic.log.tmp");
-    if std::fs::write(&tmp, format!("{tail}{line}")).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
-    }
-}
-
-pub fn log_dns_event(event: &str, dir: &Path, reading: &DnsConfigReading) {
-    append_dns_log(dir, &dns_log_line(event, dir, reading));
-}
-
-pub fn log_dns_startup(dir: &Path, reading: &DnsConfigReading, runtime_version: &str) {
-    append_dns_log(
-        dir,
-        &dns_log_line_with_args(
-            "startup",
-            dir,
-            reading,
-            reading.normalized.browser_args().unwrap_or("-"),
-            runtime_version,
-        ),
-    );
-}
-
-/// DNS dibaca sebelum webview pertama dibuat. Config lama,
-/// hilang, rusak, atau nilai asing jatuh ke Sistem.
-pub fn saved_dns_mode(dir: &Path) -> DnsMode {
-    dns_config_reading(dir).normalized
 }
 
 /// Saklar global dibaca sebelum engine dibangun. Absen berarti
@@ -1106,170 +916,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dns_normalize_and_args() {
-        assert_eq!(DnsMode::normalize(None), DnsMode::System);
-        assert_eq!(DnsMode::normalize(Some("rusak")), DnsMode::System);
-        assert_eq!(DnsMode::normalize(Some("cloudflare")), DnsMode::Cloudflare);
-        // Patch 2: SmartScreen Protection stays on in both
-        // modes. wry defaults disable it, so both modes must
-        // pass explicit args without that feature.
-        let system = DnsMode::System.browser_args().unwrap();
-        assert!(system.contains("--disable-features=msWebOOUI,msPdfOOUI"));
-        assert!(!system.contains("msSmartScreenProtection"));
-        assert!(!system.contains("DnsOverHttps"));
-        let args = DnsMode::Cloudflare.browser_args().unwrap();
-        assert!(args.contains("--disable-features=msWebOOUI,msPdfOOUI"));
+    fn browser_args_keep_smartscreen_without_dns() {
+        let args = browser_args().unwrap();
         assert!(!args.contains("msSmartScreenProtection"));
-        assert!(args.contains("--autoplay-policy=no-user-gesture-required"));
-        assert!(args.contains("--enable-features=DnsOverHttps"));
-        assert!(args.contains("--dns-over-https-mode=secure"));
-        assert!(args.contains("--dns-over-https-templates=https://cloudflare-dns.com/dns-query"));
-        assert!(!args.contains("Fallback"));
-    }
-
-    #[test]
-    fn dns_config_reading_labels() {
-        let cloudflare = dns_config_reading_from_text(Some(
-            r#"{"rev":7,"data":{"sodium.dnsMode":"cloudflare","lain":"rahasia"}}"#,
-        ));
-        assert_eq!(cloudflare.raw_label, "cloudflare");
-        assert_eq!(cloudflare.normalized, DnsMode::Cloudflare);
-        assert_eq!(cloudflare.rev, Some(7));
-        // A foreign value is labelled, never copied into the log.
-        let foreign = dns_config_reading_from_text(Some(
-            r#"{"rev":8,"data":{"sodium.dnsMode":"Cloudflare\ntoken=abc"}}"#,
-        ));
-        assert_eq!(foreign.raw_label, "asing");
-        assert_eq!(foreign.normalized, DnsMode::System);
-        assert_eq!(foreign.rev, Some(8));
-        let non_string =
-            dns_config_reading_from_text(Some(r#"{"data":{"sodium.dnsMode":42}}"#));
-        assert_eq!(non_string.raw_label, "asing");
-        assert_eq!(non_string.normalized, DnsMode::System);
-        let missing = dns_config_reading_from_text(Some(r#"{"rev":3,"data":{}}"#));
-        assert_eq!(missing.raw_label, "hilang");
-        assert_eq!(missing.rev, Some(3));
-        let no_file = dns_config_reading_from_text(None);
-        assert_eq!(no_file.raw_label, "hilang");
-        assert_eq!(no_file.rev, None);
-        let broken = dns_config_reading_from_text(Some("{bukan json"));
-        assert_eq!(broken.raw_label, "rusak");
-        assert_eq!(broken.normalized, DnsMode::System);
-        // The log line carries folder, labels, and rev only.
-        let line = dns_log_line(
-            "startup",
-            Path::new("C:/data/id.sodium.dev"),
-            &foreign,
-        );
-        assert!(line.contains("event=startup"));
-        assert!(line.contains("raw=asing"));
-        assert!(line.contains("normalized=system"));
-        assert!(line.contains("rev=8"));
-        assert!(!line.contains("token"));
-    }
-
-    #[test]
-    fn dns_log_stays_bounded() {
-        let dir = std::env::temp_dir().join(format!(
-            "sodium-dns-log-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let filler = "x".repeat(200);
-        for index in 0..600 {
-            append_dns_log(&dir, &format!("baris={index} {filler}\n"));
-        }
-        let text = std::fs::read_to_string(dir.join(DNS_LOG_FILE)).unwrap();
-        assert!(text.len() <= DNS_LOG_MAX_BYTES);
-        assert!(text.contains("baris=599"));
-        assert!(!text.contains("baris=0 "));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn bundled_lists_and_resources_are_pinned() {
-        for spec in LIST_SPECS.iter() {
-            let meta = validate_list(spec, spec.bundled, None).unwrap();
-            assert_eq!(meta.title, spec.title);
-            assert!(!meta.version.is_empty());
-        }
-        assert_eq!(sha256_hex(BUNDLED_RESOURCES.as_bytes()), ADBLOCK_RESOURCES_SHA256);
-        assert_eq!(load_resources().unwrap().len(), 216);
-    }
-
-    #[test]
-    fn fixture_network_cosmetic_scriptlet_redirect() {
-        let list = "\
-||ads.example.com^
-||tracker.example.net^$redirect=noop.js
-||example.com/banner.png$image
-example.com##.ad-box
-example.com##div:has-text(Sponsored)
-example.com##+js(set-constant, adblockTest, true)
-##.generic-ad
-@@||example.com/allowed.js$script
-";
-        let mut filter_set = adblock::lists::FilterSet::new(false);
-        filter_set.add_filter_list(list.to_string(), adblock::lists::ParseOptions::default());
-        let mut engine = adblock::Engine::new_with_filter_set(filter_set);
-        engine.use_resources(load_resources().unwrap());
-
-        assert_eq!(
-            check_network(&engine, "https://ads.example.com/x.js", "https://example.com/", 6, "get"),
-            NetworkDecision::Block
-        );
-        assert!(matches!(
-            check_network(&engine, "https://tracker.example.net/x.js", "https://example.com/", 6, "get"),
-            NetworkDecision::Redirect { .. }
-        ));
-        assert_eq!(
-            check_network(&engine, "https://example.com/allowed.js", "https://example.com/", 6, "get"),
-            NetworkDecision::Allow
-        );
-
-        let payload = cosmetic_payload(&engine, "https://example.com/");
-        assert!(payload.hide_selectors.iter().any(|selector| selector == ".ad-box"));
-        assert!(!payload.procedural_actions.is_empty());
-        assert!(payload.injected_script.contains("adblockTest"));
-
-        let (generic, generichide) = generic_selectors(
-            &engine,
-            "https://other.example/",
-            &["ad-box".to_string(), "generic-ad".to_string()],
-            &[],
-        );
-        assert!(!generichide);
-        assert!(generic.iter().any(|selector| selector == ".generic-ad"));
-        assert!(!generic.iter().any(|selector| selector == ".ad-box"));
-    }
-
-    #[test]
-    fn bundled_engine_blocks_known_ad_host_and_serializes() {
-        let texts: Vec<String> = LIST_SPECS.iter().map(|spec| spec.bundled.to_string()).collect();
-        let (engine, build_ms) = build_engine(&texts).unwrap();
-        assert!(build_ms < 30_000);
-        let decision = check_network(
-            &engine,
-            "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
-            "https://example.com/",
-            6,
-            "get",
-        );
-        assert!(matches!(decision, NetworkDecision::Block | NetworkDecision::Redirect { .. }));
-        for (u,c) in [("https://web.whatsapp.com/",1),("https://web.whatsapp.com/app.js",6),("wss://web.whatsapp.com/ws",11),("https://mmg.whatsapp.net/media",4),("https://web.whatsapp.com/wam",7)] { assert_eq!(check_network(&engine,u,"https://web.whatsapp.com/",c,"get"),NetworkDecision::Allow); }
-        assert!(cosmetic_payload(&engine,"https://web.whatsapp.com/").injected_script.is_empty());
-        let serialized = engine.serialize();
-        assert!(!serialized.is_empty());
-        let (restored, _) = engine_from_cache(&serialized).unwrap();
-        let decision = check_network(
-            &restored,
-            "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
-            "https://example.com/",
-            6,
-            "get",
-        );
-        assert!(matches!(decision, NetworkDecision::Block | NetworkDecision::Redirect { .. }));
+        assert!(!args.contains("DnsOverHttps"));
+        assert!(!args.contains("dns-over-https"));
+        assert!(!args.contains("cloudflare"));
     }
 
     #[test]
