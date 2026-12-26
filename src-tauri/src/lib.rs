@@ -5859,6 +5859,22 @@ fn consume_restart_pending(pending: &std::sync::atomic::AtomicBool) -> bool {
     pending.swap(false, std::sync::atomic::Ordering::SeqCst)
 }
 
+/// A system exit (Windows shutdown or logoff, or an ordinary
+/// app.exit) that lands while a Restart now flush is pending
+/// must not relaunch: cancel the restart slot so the shutdown
+/// thread exits instead. Tauri marks its own restart request
+/// with RESTART_EXIT_CODE; that one keeps the slot. Returns
+/// true when a pending restart was cancelled.
+fn cancel_restart_for_system_exit(
+    pending: &std::sync::atomic::AtomicBool,
+    code: Option<i32>,
+) -> bool {
+    if code == Some(tauri::RESTART_EXIT_CODE) {
+        return false;
+    }
+    consume_restart_pending(pending)
+}
+
 fn begin_graceful_shutdown(app: &tauri::AppHandle) {
     let state = app.state::<AppState>();
     if state
@@ -7931,8 +7947,14 @@ fn save_config(app: tauri::AppHandle, data: String) -> Result<(), String> {
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let data = preserve_lock_key(&dir.join("config.json"), data);
     let tmp = dir.join("config.json.tmp");
-    std::fs::write(&tmp, data).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, &data).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, dir.join("config.json")).map_err(|e| e.to_string())?;
+    // Patch DNS tahap 3: log what actually landed on disk
+    // (rev plus DNS labels only), so an overwritten folder, a
+    // rev going backwards, or a foreign value is visible in
+    // the same dns-diagnostic.log as the startup line.
+    let reading = privacy::dns_config_reading_from_text(Some(&data));
+    privacy::log_dns_event("save", &dir, &reading);
     Ok(())
 }
 
@@ -8800,7 +8822,15 @@ pub fn run() {
             // Sistem dan adblock nyala.
             if let Ok(dir) = app.path().app_data_dir() {
                 let state = app.state::<AppState>();
-                *state.dns_mode.lock().unwrap() = privacy::saved_dns_mode(&dir);
+                // Patch DNS tahap 3: one diagnostic line before
+                // the first webview, so a field report can tell
+                // a config that never saved from a saved mode
+                // the new process did not read, and both from
+                // WebView2 ignoring the DoH arguments. Folder,
+                // raw label, normalized mode, and rev only.
+                let reading = privacy::dns_config_reading(&dir);
+                privacy::log_dns_event("startup", &dir, &reading);
+                *state.dns_mode.lock().unwrap() = reading.normalized;
                 state.adblock.set_data_dir(dir.clone());
                 state
                     .adblock
@@ -9061,8 +9091,12 @@ pub fn run() {
             // The restart request at the end of a Restart now
             // shutdown also lands here with shutting_down already
             // true, so it proceeds into the new process.
-            if let tauri::RunEvent::ExitRequested { api, .. } = event {
+            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
                 let state = app.state::<AppState>();
+                // Patch DNS tahap 3: a system exit during the
+                // Restart now flush cancels the relaunch; only
+                // Tauri's own restart request keeps it.
+                cancel_restart_for_system_exit(&state.restart_pending, code);
                 if !state
                     .shutting_down
                     .load(std::sync::atomic::Ordering::SeqCst)
@@ -9080,7 +9114,7 @@ mod tests {
         check_service_url, clamp_split_ratio, companion_rect, crash_action, installer_gate,
         is_loopback_host, layout_order, load_tick, load_transition, lock_verify_decision,
         main_pane_size, modal_park_active, pane_rect_for, parse_unread,
-        claim_restart_pending, consume_restart_pending, data_guard_allows, download_guard_decision, download_guard_should_arm, media_permission_response, record_notification, record_session_download, NotifRecord,
+        cancel_restart_for_system_exit, claim_restart_pending, consume_restart_pending, data_guard_allows, download_guard_decision, download_guard_should_arm, media_permission_response, record_notification, record_session_download, NotifRecord,
         session_download_allowed, PageNotification, split_pane_widths,
         unresponsive_should_mark, valid_id, valid_url, validate_installer_registration,
         CrashAction, InstallerGate, LoadEvent, LoadPhase, LoadState, LockAttempts,
@@ -9781,6 +9815,23 @@ mod tests {
         shutting.store(true, Ordering::SeqCst);
         assert!(!claim_restart_pending(&pending, &shutting));
         assert!(!consume_restart_pending(&pending));
+    }
+
+    #[test]
+    fn system_exit_cancels_pending_restart() {
+        use std::sync::atomic::AtomicBool;
+        let pending = AtomicBool::new(true);
+        // Tauri's own restart request keeps the slot.
+        assert!(!cancel_restart_for_system_exit(
+            &pending,
+            Some(tauri::RESTART_EXIT_CODE)
+        ));
+        assert!(pending.load(std::sync::atomic::Ordering::SeqCst));
+        // A system exit cancels it: exit, never relaunch.
+        assert!(cancel_restart_for_system_exit(&pending, None));
+        assert!(!pending.load(std::sync::atomic::Ordering::SeqCst));
+        // Nothing pending, nothing to cancel.
+        assert!(!cancel_restart_for_system_exit(&pending, Some(0)));
     }
 
     #[test]

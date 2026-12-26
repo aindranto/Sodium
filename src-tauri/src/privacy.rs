@@ -95,10 +95,125 @@ fn config_data_value(dir: &Path, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// One reading of the DNS choice inside config.json, for the
+/// diagnostic log (patch DNS tahap 3). `raw_label` never
+/// carries the stored text itself unless it is exactly one of
+/// the two known modes: a foreign value is recorded as
+/// "asing", a missing key as "hilang", and an unreadable or
+/// unparsable file as "rusak", so no other config content and
+/// no arbitrary stored string can reach the log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DnsConfigReading {
+    pub raw_label: &'static str,
+    pub normalized: DnsMode,
+    pub rev: Option<u64>,
+}
+
+pub fn dns_config_reading_from_text(text: Option<&str>) -> DnsConfigReading {
+    let Some(text) = text else {
+        return DnsConfigReading {
+            raw_label: "hilang",
+            normalized: DnsMode::System,
+            rev: None,
+        };
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+        return DnsConfigReading {
+            raw_label: "rusak",
+            normalized: DnsMode::System,
+            rev: None,
+        };
+    };
+    let rev = value.get("rev").and_then(serde_json::Value::as_u64);
+    match value.get("data").and_then(|data| data.get("sodium.dnsMode")) {
+        None => DnsConfigReading {
+            raw_label: "hilang",
+            normalized: DnsMode::System,
+            rev,
+        },
+        Some(serde_json::Value::String(raw)) => {
+            let raw_label = match raw.as_str() {
+                "system" => "system",
+                "cloudflare" => "cloudflare",
+                _ => "asing",
+            };
+            DnsConfigReading {
+                raw_label,
+                normalized: DnsMode::normalize(Some(raw.as_str())),
+                rev,
+            }
+        }
+        Some(_) => DnsConfigReading {
+            raw_label: "asing",
+            normalized: DnsMode::System,
+            rev,
+        },
+    }
+}
+
+pub fn dns_config_reading(dir: &Path) -> DnsConfigReading {
+    let text = std::fs::read_to_string(dir.join("config.json")).ok();
+    dns_config_reading_from_text(text.as_deref())
+}
+
+pub const DNS_LOG_FILE: &str = "dns-diagnostic.log";
+const DNS_LOG_MAX_BYTES: usize = 64 * 1024;
+
+pub fn dns_log_line(event: &str, dir: &Path, reading: &DnsConfigReading) -> String {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let rev = reading
+        .rev
+        .map(|rev| rev.to_string())
+        .unwrap_or_else(|| "-".to_string());
+    format!(
+        "ts={ts} event={event} dir={} raw={} normalized={} rev={rev}\n",
+        dir.display(),
+        reading.raw_label,
+        reading.normalized.as_str()
+    )
+}
+
+/// Append one diagnostic line, keeping the file bounded: once
+/// it would pass the cap, only the newest half (from a line
+/// boundary) is kept. Local only, best effort: a log failure
+/// must never block startup or a config save.
+pub fn append_dns_log(dir: &Path, line: &str) {
+    let path = dir.join(DNS_LOG_FILE);
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    if existing.len() + line.len() <= DNS_LOG_MAX_BYTES {
+        use std::io::Write;
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let _ = file.write_all(line.as_bytes());
+        }
+        return;
+    }
+    let keep_from = existing.len().saturating_sub(DNS_LOG_MAX_BYTES / 2);
+    let tail = &existing[keep_from..];
+    let tail = match tail.find('\n') {
+        Some(index) => &tail[index + 1..],
+        None => tail,
+    };
+    let tmp = dir.join("dns-diagnostic.log.tmp");
+    if std::fs::write(&tmp, format!("{tail}{line}")).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+pub fn log_dns_event(event: &str, dir: &Path, reading: &DnsConfigReading) {
+    append_dns_log(dir, &dns_log_line(event, dir, reading));
+}
+
 /// DNS dibaca sebelum webview pertama dibuat. Config lama,
 /// hilang, rusak, atau nilai asing jatuh ke Sistem.
 pub fn saved_dns_mode(dir: &Path) -> DnsMode {
-    DnsMode::normalize(config_data_value(dir, "sodium.dnsMode").as_deref())
+    dns_config_reading(dir).normalized
 }
 
 /// Saklar global dibaca sebelum engine dibangun. Absen berarti
@@ -979,6 +1094,66 @@ mod tests {
         assert!(args.contains("--autoplay-policy=no-user-gesture-required"));
         assert!(args.contains("DnsOverHttps:Fallback/true/Templates/https%3A%2F%2Fcloudflare-dns.com%2Fdns-query"));
         assert!(!args.contains("--dns-over-https-mode"));
+    }
+
+    #[test]
+    fn dns_config_reading_labels() {
+        let cloudflare = dns_config_reading_from_text(Some(
+            r#"{"rev":7,"data":{"sodium.dnsMode":"cloudflare","lain":"rahasia"}}"#,
+        ));
+        assert_eq!(cloudflare.raw_label, "cloudflare");
+        assert_eq!(cloudflare.normalized, DnsMode::Cloudflare);
+        assert_eq!(cloudflare.rev, Some(7));
+        // A foreign value is labelled, never copied into the log.
+        let foreign = dns_config_reading_from_text(Some(
+            r#"{"rev":8,"data":{"sodium.dnsMode":"Cloudflare\ntoken=abc"}}"#,
+        ));
+        assert_eq!(foreign.raw_label, "asing");
+        assert_eq!(foreign.normalized, DnsMode::System);
+        assert_eq!(foreign.rev, Some(8));
+        let non_string =
+            dns_config_reading_from_text(Some(r#"{"data":{"sodium.dnsMode":42}}"#));
+        assert_eq!(non_string.raw_label, "asing");
+        assert_eq!(non_string.normalized, DnsMode::System);
+        let missing = dns_config_reading_from_text(Some(r#"{"rev":3,"data":{}}"#));
+        assert_eq!(missing.raw_label, "hilang");
+        assert_eq!(missing.rev, Some(3));
+        let no_file = dns_config_reading_from_text(None);
+        assert_eq!(no_file.raw_label, "hilang");
+        assert_eq!(no_file.rev, None);
+        let broken = dns_config_reading_from_text(Some("{bukan json"));
+        assert_eq!(broken.raw_label, "rusak");
+        assert_eq!(broken.normalized, DnsMode::System);
+        // The log line carries folder, labels, and rev only.
+        let line = dns_log_line(
+            "startup",
+            Path::new("C:/data/id.sodium.dev"),
+            &foreign,
+        );
+        assert!(line.contains("event=startup"));
+        assert!(line.contains("raw=asing"));
+        assert!(line.contains("normalized=system"));
+        assert!(line.contains("rev=8"));
+        assert!(!line.contains("token"));
+    }
+
+    #[test]
+    fn dns_log_stays_bounded() {
+        let dir = std::env::temp_dir().join(format!(
+            "sodium-dns-log-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let filler = "x".repeat(200);
+        for index in 0..600 {
+            append_dns_log(&dir, &format!("baris={index} {filler}\n"));
+        }
+        let text = std::fs::read_to_string(dir.join(DNS_LOG_FILE)).unwrap();
+        assert!(text.len() <= DNS_LOG_MAX_BYTES);
+        assert!(text.contains("baris=599"));
+        assert!(!text.contains("baris=0 "));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

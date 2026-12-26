@@ -171,21 +171,42 @@ let dnsRestartBusy = false;
 let dnsSaveError = false;
 let dnsStatusSettled = false;
 let applyingConfig = false;
+// Semua tulis config.json lewat satu antrean (patch DNS tahap
+// 3, temuan Aurum T2-F1): timer scheduleConfigSave yang sudah
+// terlanjur jalan tidak boleh mendarat sesudah simpan DNS
+// terverifikasi dan menimpa nilai barunya dengan nilai lama.
+// Data dibangun saat giliran tulis tiba, bukan saat timer
+// dipasang, jadi antrean yang menunggu selalu menulis keadaan
+// localStorage dan nilai terverifikasi terbaru.
+let cfgSaveChain = Promise.resolve();
+function enqueueConfigSave(write) {
+  const run = cfgSaveChain.then(write, write);
+  cfgSaveChain = run.catch(() => {});
+  return run;
+}
+function buildConfigSnapshot(useVerifiedDns) {
+  cfgRev += 1;
+  storageSet("sodium.cfgRev", String(cfgRev));
+  const data = {};
+  for (const k of CFG_KEYS) {
+    const v = localStorage.getItem(k);
+    if (v !== null) data[k] = v;
+  }
+  // Simpan umum menulis nilai terverifikasi selama pilihan
+  // DNS belum terbukti. Simpan persist DNS sendiri tidak:
+  // dialah yang menulis pilihan baru untuk dibaca balik.
+  if (useVerifiedDns && (dnsPersistBusy || dnsSaveError) && dnsVerifiedConfiguredMode) {
+    data["sodium.dnsMode"] = dnsVerifiedConfiguredMode;
+  }
+  return JSON.stringify({ schemaVersion: 1, rev: cfgRev, data });
+}
 function scheduleConfigSave() {
   if (applyingConfig) return;
   clearTimeout(cfgTimer);
   cfgTimer = setTimeout(() => {
-    cfgRev += 1;
-    storageSet("sodium.cfgRev", String(cfgRev));
-    const data = {};
-    for (const k of CFG_KEYS) {
-      const v = localStorage.getItem(k);
-      if (v !== null) data[k] = v;
-    }
-    if ((dnsPersistBusy || dnsSaveError) && dnsVerifiedConfiguredMode) {
-      data["sodium.dnsMode"] = dnsVerifiedConfiguredMode;
-    }
-    invoke("save_config", { data: JSON.stringify({ schemaVersion: 1, rev: cfgRev, data }) }).then(() => {
+    enqueueConfigSave(() =>
+      invoke("save_config", { data: buildConfigSnapshot(true) })
+    ).then(() => {
       const note = document.getElementById("settingsSavedNote");
       if (note) {
         note.textContent = "Tersimpan";
@@ -210,14 +231,12 @@ function scheduleConfigSave() {
 
 async function saveConfigNow() {
   clearTimeout(cfgTimer);
-  cfgRev += 1;
-  storageSet("sodium.cfgRev", String(cfgRev));
-  const data = {};
-  for (const k of CFG_KEYS) {
-    const v = localStorage.getItem(k);
-    if (v !== null) data[k] = v;
-  }
-  await invoke("save_config", { data: JSON.stringify({ schemaVersion: 1, rev: cfgRev, data }) });
+  // Lewat antrean yang sama: tulis timer yang sudah jalan
+  // selesai dulu, baru pilihan DNS baru ditulis dan dibaca
+  // balik oleh persistDnsMode.
+  await enqueueConfigSave(() =>
+    invoke("save_config", { data: buildConfigSnapshot(false) })
+  );
 }
 
 // Pintasan ganti cepat custom (v0.19.10 gabungan): kombinasi
@@ -7171,7 +7190,10 @@ async function refreshDnsStatus() {
     if (!active) throw new Error("dns_status active invalid");
     dnsActiveMode = active;
     const configured = validDnsMode(status.configured);
-    if (configured) dnsVerifiedConfiguredMode = configured;
+    // Refresh yang mulai sebelum persist DNS bisa kembali
+    // membawa configured lama. Jangan timpa nilai
+    // terverifikasi yang sedang atau baru dibuktikan persist.
+    if (configured && !dnsPersistBusy) dnsVerifiedConfiguredMode = configured;
     dnsStatusSettled = true;
     return status;
   } catch (err) {
@@ -7277,18 +7299,26 @@ el("dnsRestartBtn").addEventListener("click", async () => {
   if (dnsPersistBusy || dnsRestartBusy) return;
   dnsRestartBusy = true;
   paintDnsPanelState();
-  try {
-    const configured = normalizeDnsMode(localStorage.getItem("sodium.dnsMode"));
-    const saved = await persistDnsMode(configured);
-    paintDnsPanelState();
-    if (!saved) {
-      showToast(t("dns.saveFailed"));
-      return;
-    }
-    try { await invoke("restart_app"); } catch { showToast(t("dns.restartNeeded")); }
-  } finally {
+  const configured = normalizeDnsMode(localStorage.getItem("sodium.dnsMode"));
+  const saved = await persistDnsMode(configured);
+  paintDnsPanelState();
+  if (!saved) {
+    // Simpan gagal: restart tidak dipanggil, kontrol lepas.
     dnsRestartBusy = false;
     paintDnsPanelState();
+    showToast(t("dns.saveFailed"));
+    return;
+  }
+  try {
+    await invoke("restart_app");
+    // Restart diterima: proses ini berakhir sesudah flush.
+    // Kontrol tetap terkunci sampai proses berakhir, supaya
+    // pilihan DNS tidak berubah di jendela flush 1,2 detik
+    // dan terbaca proses baru tanpa keterangan.
+  } catch {
+    dnsRestartBusy = false;
+    paintDnsPanelState();
+    showToast(t("dns.restartNeeded"));
   }
 });
 el("dnsTestBtn").addEventListener("click", async () => {
