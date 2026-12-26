@@ -1179,6 +1179,17 @@ fn download_guard_decision(
         && file_size == Some(total)
 }
 
+/// Final settle gate, pure for unit tests: the State
+/// re-read immediately before settling must still read
+/// IN_PROGRESS (guard proof) or COMPLETED (real signal).
+/// Paused, cancelled and interrupted all read as neither
+/// and abort the settle, so a pause/cancel landing while
+/// the guard checked the file can never settle a partial
+/// download as completed.
+fn download_settle_allows(in_progress: bool, completed: bool) -> bool {
+    in_progress || completed
+}
+
 /// One progress report for the downloads drawer (v0.14.0),
 /// emitted as "download-progress". `total` is -1 when the
 /// server gave no Content-Length (the UI draws an
@@ -5019,6 +5030,71 @@ fn download_watch_check_on_main(
     rx.recv().unwrap_or((false, None))
 }
 
+/// Re-read the operation State immediately before a
+/// settle (race guard): Some(true) only for IN_PROGRESS
+/// or COMPLETED, Some(false) for paused/cancelled/
+/// interrupted, None when the State cannot be read.
+#[cfg(target_os = "windows")]
+fn download_state_allows_settle(
+    op: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2DownloadOperation,
+) -> Option<bool> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
+    };
+    let mut st = Default::default();
+    if unsafe { op.State(&mut st) }.is_err() {
+        return None;
+    }
+    Some(download_settle_allows(
+        st == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
+        st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
+    ))
+}
+
+/// Paused/cancelled/interrupted outcome for one guard/
+/// watch check: report the state, mirror the state
+/// handler's terminal bookkeeping, and say whether the
+/// watcher keeps polling. Shared by the first State read
+/// and the pre-settle re-read, so a pause/cancel landing
+/// mid-check takes exactly this path, never the settle.
+#[cfg(target_os = "windows")]
+fn download_interrupted_outcome(
+    app: &tauri::AppHandle,
+    id: &str,
+    source: &str,
+    path: &str,
+    reason: webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON,
+    can_resume: bool,
+    watch: bool,
+) -> (bool, Option<DownloadGuardSnapshot>) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED,
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED,
+    };
+    let terminal_partial = reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED
+        || (reason != COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED && !can_resume);
+    if terminal_partial {
+        note_download_terminal(app, source, path);
+    }
+    emit_download_progress(app, id, true);
+    if terminal_partial {
+        remove_dl_op(app, id);
+        settle_popup_close(app);
+        return (false, None);
+    }
+    // Paused or resumable: the entry and its eviction
+    // protection stay. The guard stops here (the state
+    // handler owns the rest, and a pause at 100 percent
+    // must never be settled); a watch poller keeps going
+    // because its subscriptions are dead and nothing else
+    // will report the resume.
+    if !watch {
+        clear_download_guard(app, id);
+        return (false, None);
+    }
+    (true, None)
+}
+
 /// One guard/watch check, main thread only (v0.19.8).
 /// COMPLETED settles in full (the Tauri Finished signal
 /// rides the same stuck state change, so history cannot
@@ -5039,8 +5115,6 @@ fn download_watch_check(
 ) -> (bool, Option<DownloadGuardSnapshot>) {
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
-        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED,
-        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED,
     };
     use webview2_com::take_pwstr;
     use windows::core::{BOOL, PWSTR};
@@ -5077,35 +5151,26 @@ fn download_watch_check(
     }
     let path = take_pwstr(raw_path);
     if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
-        settle_download_completed(app, id);
-        return (false, None);
+        // settle_download_completed re-reads State as its
+        // final gate; a refusal (state moved on, or the
+        // entry was already claimed) keeps the watcher
+        // alive for one more look instead of stranding
+        // the row.
+        if settle_download_completed(app, id) {
+            return (false, None);
+        }
+        return (true, armed);
     }
     if st != COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
-        // Paused, cancelled, or interrupted. Report it,
-        // then mirror the state handler's bookkeeping.
-        let terminal_partial = reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED
-            || (reason != COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED
-                && !can.as_bool());
-        if terminal_partial {
-            note_download_terminal(app, &source, &path);
-        }
-        emit_download_progress(app, id, true);
-        if terminal_partial {
-            remove_dl_op(app, id);
-            settle_popup_close(app);
-            return (false, None);
-        }
-        // Paused or resumable: the entry and its eviction
-        // protection stay. The guard stops here (the state
-        // handler owns the rest, and a pause at 100
-        // percent must never be settled); a watch poller
-        // keeps going because its subscriptions are dead
-        // and nothing else will report the resume.
-        if !watch {
-            clear_download_guard(app, id);
-            return (false, None);
-        }
-        return (true, None);
+        return download_interrupted_outcome(
+            app,
+            id,
+            &source,
+            &path,
+            reason,
+            can.as_bool(),
+            watch,
+        );
     }
     // Still IN_PROGRESS. The watch poller doubles as the
     // progress source when its subscriptions failed; the
@@ -5156,8 +5221,50 @@ fn download_watch_check(
             false,
         );
         if known || unknown {
-            settle_download_completed(app, id);
-            return (false, None);
+            // Race guard: State was read once at the top
+            // of this check, before the emit, metadata and
+            // exclusive-open proof. A pause/cancel landing
+            // in that window must abort the settle, never
+            // complete a partial file. Re-read State (and
+            // the interrupt details) right before settling.
+            match download_state_allows_settle(&op) {
+                Some(true) => {
+                    if settle_download_completed(app, id) {
+                        return (false, None);
+                    }
+                    // Final gate inside settle refused or
+                    // the entry was claimed: look again on
+                    // the next poll rather than stranding.
+                    return (true, Some(prev));
+                }
+                Some(false) => {
+                    let mut reason2 = Default::default();
+                    let mut can2 = BOOL::default();
+                    unsafe {
+                        let _ = op.InterruptReason(&mut reason2);
+                        let _ = op.CanResume(&mut can2);
+                    }
+                    return download_interrupted_outcome(
+                        app,
+                        id,
+                        &source,
+                        &path,
+                        reason2,
+                        can2.as_bool(),
+                        watch,
+                    );
+                }
+                None => {
+                    // State unreadable at the gate: do not
+                    // settle on stale proof. Keep watching
+                    // unless this was the guard's last look.
+                    if final_check {
+                        clear_download_guard(app, id);
+                        return (false, None);
+                    }
+                    return (true, Some(prev));
+                }
+            }
         }
     }
     if final_check {
@@ -5214,6 +5321,24 @@ fn settle_download_completed(app: &tauri::AppHandle, id: &str) -> bool {
     use windows::core::PWSTR;
 
     let state = app.state::<AppState>();
+    // Final race gate, immediately before claiming the
+    // entry: re-read State on the live operation. Only
+    // IN_PROGRESS (guard proof) or COMPLETED (real
+    // signal) may settle; paused/cancelled/interrupted
+    // abort with the entry untouched, so the state
+    // handler or watcher still owns the row. An
+    // unreadable State also refuses: never settle a
+    // possibly partial file on stale proof.
+    let op_gate = {
+        let map = state.dl_ops.lock().unwrap();
+        match map.get(id) {
+            Some(e) => e.op.0.clone(),
+            None => return false,
+        }
+    };
+    if download_state_allows_settle(&op_gate) != Some(true) {
+        return false;
+    }
     let entry = state.dl_ops.lock().unwrap().remove(id);
     let Some(entry) = entry else {
         return false;
@@ -9549,7 +9674,7 @@ mod tests {
         check_service_url, clamp_drawer_width, clamp_split_ratio, companion_rect, crash_action, installer_gate,
         is_loopback_host, layout_order, load_tick, load_transition, lock_verify_decision,
         main_pane_size, modal_park_active, pane_rect_for, parse_unread,
-        cancel_restart_for_system_exit, claim_restart_pending, consume_restart_pending, data_guard_allows, download_guard_decision, download_guard_should_arm, download_unknown_total_decision, media_permission_response, record_notification, record_session_download, NotifRecord,
+        cancel_restart_for_system_exit, claim_restart_pending, consume_restart_pending, data_guard_allows, download_guard_decision, download_guard_should_arm, download_settle_allows, download_unknown_total_decision, media_permission_response, record_notification, record_session_download, NotifRecord,
         session_download_allowed, PageNotification, split_pane_widths,
         unresponsive_should_mark, valid_id, valid_url, validate_installer_registration,
         CrashAction, InstallerGate, LoadEvent, LoadPhase, LoadState, LockAttempts,
@@ -10228,6 +10353,13 @@ mod tests {
         assert!(!download_guard_decision(true, 101, 100, 100, Some(100), false));
         // Second settle for the same download: refused.
         assert!(!download_guard_decision(true, 100, 100, 100, Some(100), true));
+        // Pre-settle State re-read (race guard): only
+        // IN_PROGRESS or COMPLETED may settle. A pause,
+        // cancel or interrupt landing mid-check reads as
+        // neither and aborts, never completing a partial.
+        assert!(download_settle_allows(true, false));
+        assert!(download_settle_allows(false, true));
+        assert!(!download_settle_allows(false, false));
         // Arming needs full bytes, a known total, and a
         // free watcher slot.
         assert!(download_guard_should_arm(true, 100, 100, false));
