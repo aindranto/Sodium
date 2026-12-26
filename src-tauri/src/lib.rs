@@ -8,6 +8,7 @@ use tauri::webview::{
 };
 use tauri::{Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewUrl, WindowEvent};
 
+mod autostart;
 mod privacy;
 
 /// Width of the sidebar rendered by Sodium's own UI (ui/index.html).
@@ -5909,7 +5910,15 @@ fn begin_graceful_shutdown(app: &tauri::AppHandle) {
         std::thread::sleep(std::time::Duration::from_millis(1200));
         let state = handle.state::<AppState>();
         if consume_restart_pending(&state.restart_pending) {
-            handle.restart();
+            // Restart never lands in the tray: Tauri restart would
+            // replay --tray, so spawn a waiter that starts normal
+            // once this process is gone (single-instance safe).
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe)
+                    .arg(format!("--restart-after={}", std::process::id()))
+                    .spawn();
+            }
+            handle.exit(0);
         } else {
             handle.exit(0);
         }
@@ -7782,6 +7791,16 @@ fn set_adblock_enabled(state: State<'_, AppState>, enabled: bool) {
 }
 
 #[tauri::command]
+fn autostart_status(app: tauri::AppHandle) -> Result<bool, String> {
+    autostart::status(&app.config().identifier)
+}
+
+#[tauri::command]
+fn set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<bool, String> {
+    autostart::set(&app.config().identifier, enabled)
+}
+
+#[tauri::command]
 fn restart_app(app: tauri::AppHandle, state: State<'_, AppState>) {
     // Claim the restart slot, then run the same graceful
     // shutdown as tray quit. The shutdown thread consumes the
@@ -8701,14 +8720,46 @@ fn export_theme_file(state: State<'_, AppState>, data: String, file_name: String
     Ok(true)
 }
 
+#[cfg(target_os = "windows")]
+fn wait_process_gone(pid: u32) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+    unsafe {
+        if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            let _ = WaitForSingleObject(handle, 30_000);
+            let _ = CloseHandle(handle);
+        }
+    }
+}
+#[cfg(not(target_os = "windows"))]
+fn wait_process_gone(_pid: u32) {
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Restart waiter: hold until the old process exits, then
+    // continue as a normal (window) start.
+    for arg in std::env::args() {
+        if let Some(pid) = arg
+            .strip_prefix("--restart-after=")
+            .and_then(|v| v.parse::<u32>().ok())
+        {
+            wait_process_gone(pid);
+        }
+    }
+    let start_tray = autostart::start_in_tray(&std::env::args().collect::<Vec<_>>());
     tauri::Builder::default()
         // Single instance: a second launch must not fight the first one
         // over the same WebView2 profile folders (they are locked per
         // process). Focus the existing window instead. This plugin has
         // to be registered first.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if autostart::start_in_tray(&args) {
+                return;
+            }
             if let Some(window) = app.get_window("main") {
                 let _ = window.unminimize();
                 let _ = window.show();
@@ -8784,7 +8835,7 @@ pub fn run() {
             notif_save_worker: std::sync::atomic::AtomicBool::new(false),
             ..Default::default()
         })
-        .setup(|app| {
+        .setup(move |app| {
             // Shared data guard (v0.19.5): refuse to start
             // while the other Sodium build runs on the same
             // data folder. Runs after single-instance, so a
@@ -8809,8 +8860,10 @@ pub fn run() {
             // (tauri.conf.json declares no windows) because only `Window`
             // supports `add_child`; a config-created window is a
             // WebviewWindow, which cannot host service webviews.
+            autostart::refresh_path(&app.config().identifier);
             let mut win_builder = tauri::window::WindowBuilder::new(app, "main")
                 .title("Sodium Dev")
+                .visible(!start_tray)
                 .inner_size(1280.0, 800.0)
                 .min_inner_size(900.0, 600.0);
             if let Some(saved) = load_window_state(app.handle()) {
@@ -8869,6 +8922,9 @@ pub fn run() {
                 state
                     .tray_ok
                     .store(true, std::sync::atomic::Ordering::Relaxed);
+            } else if start_tray {
+                // No tray to hide in: never strand a hidden window.
+                show_main_window(app.handle());
             }
             // App lock (v0.15.0): seed the in-memory configured
             // flag from the credential store (the tray menu's
@@ -8948,6 +9004,8 @@ pub fn run() {
             set_adblock_script,
             set_adblock_enabled,
             restart_app,
+            autostart_status,
+            set_autostart,
             adblock_status,
             set_full_adblock_enabled,
             set_adblock_pause,

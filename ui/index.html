@@ -231,6 +231,14 @@
               <p class="setHelp" data-i18n="settings.language.help">Bahasa tampilan Sodium. Ganti langsung tanpa restart. Nama layanan, nama kelompok, nama tema custom, isi notifikasi, dan isi halaman layanan tidak diterjemahkan.</p>
             </div></div>
             </div>
+            <div class="setGroup" data-group="startup" data-open="false">
+              <button type="button" class="setLabel setGroupHead" aria-expanded="false" aria-controls="sgBody-startup"><span class="setGroupChev" aria-hidden="true"></span><span data-i18n="autostart.title">Jalankan saat Windows mulai</span></button>
+              <div class="setGroupBody" id="sgBody-startup"><div class="setGroupInner">
+              <label class="mgSetItem"><span data-i18n="autostart.label">Mulai diam di tray</span><input type="checkbox" id="autostartToggle"/><span class="switchVisual" aria-hidden="true"></span></label>
+              <p class="mgWarn" id="autostartErr" role="alert" hidden></p>
+              <p class="setHelp" data-i18n="autostart.help">Sodium mulai di tray sesudah kamu masuk Windows. Jendela tidak dibuka. Kunci aplikasi tetap berlaku. Bawaan mati.</p>
+            </div></div>
+            </div>
             <div class="setGroup" data-group="hidup" data-open="false">
               <button type="button" class="setLabel setGroupHead" aria-expanded="false" aria-controls="sgBody-hidup"><span class="setGroupChev" aria-hidden="true"></span><span data-i18n="keepAwake.title">Hidup bareng</span></button>
               <div class="setGroupBody" id="sgBody-hidup"><div class="setGroupInner">

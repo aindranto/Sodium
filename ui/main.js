@@ -3518,7 +3518,35 @@ async function openManage() {
   await openSettings("layanan");
 }
 
+let autostartBusy = false;
+async function refreshAutostart() {
+  if (autostartBusy) return;
+  try {
+    el("autostartToggle").checked = !!(await invoke("autostart_status"));
+    el("autostartErr").hidden = true;
+  } catch (_) {
+    el("autostartToggle").checked = false;
+  }
+}
+el("autostartToggle").addEventListener("change", async (e) => {
+  const want = e.target.checked;
+  autostartBusy = true;
+  e.target.disabled = true;
+  try {
+    e.target.checked = !!(await invoke("set_autostart", { enabled: want }));
+    el("autostartErr").hidden = true;
+  } catch (_) {
+    e.target.checked = !want;
+    el("autostartErr").textContent = t("autostart.failed");
+    el("autostartErr").hidden = false;
+    showToast(t("autostart.failed"));
+  } finally {
+    autostartBusy = false;
+    e.target.disabled = false;
+  }
+});
 function paintSettings() {
+  refreshAutostart();
   renderManage();
   paintAdblockPanel();
   paintMuteSettings();
@@ -3561,6 +3589,7 @@ for (const b of settingsPanel.querySelectorAll(".setNavItem")) {
 // seksi, membuka grup, menyorot baris, dan memindahkan fokus.
 const SETTINGS_INDEX = [
   { title: "Bahasa", section: "umum", group: "bahasa", target: "#languageSel", keys: "bahasa language indonesia english inggris locale terjemahan translation" },
+  { title: "Jalankan saat Windows mulai", section: "umum", group: "startup", target: "#autostartToggle", keys: "startup auto mulai windows login tray boot jalankan start" },
   { title: "Hidup bareng", section: "umum", group: "hidup", target: "#maxAlive", keys: "tidur sleep ram hemat hidup bareng keep awake batas limit layanan service memori memory" },
   { title: "Bebaskan RAM", section: "umum", group: "ram", target: "#freeRamBtn", keys: "tidur sleep ram hemat bebaskan free up memori memory tutup close layanan service" },
   { title: "Pintasan ganti cepat", section: "umum", group: "pintasan", target: "#quickShortcutChange", keys: "pintasan hotkey shortcut alt space ganti cepat quick switch keyboard" },
