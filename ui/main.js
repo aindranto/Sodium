@@ -1019,16 +1019,16 @@ function fmtClock(ms) {
   return window.SodiumI18n.formatClock(ms);
 }
 function muteDaysLabel() {
-  if (muteCfg.schedDays === "everyday") return "Setiap hari";
-  if (muteCfg.schedDays === "weekdays") return "Hari kerja";
-  if (muteCfg.schedDays === "weekend") return "Akhir pekan";
-  return "Hari pilihan";
+  if (muteCfg.schedDays === "everyday") return t("quiet.everyDay");
+  if (muteCfg.schedDays === "weekdays") return t("quiet.weekdays");
+  if (muteCfg.schedDays === "weekend") return t("quiet.weekend");
+  return t("quiet.chosenDays");
 }
 function muteStatusText() {
-  if (muteEff.manual) return muteEff.manualEnd ? "Senyap sampai " + fmtClock(muteEff.manualEnd) : "Senyap sampai dimatikan";
-  if (muteEff.sched) return "Jadwal Tenang aktif · " + window.SodiumI18n.formatTimeString(muteCfg.schedStart) + "–" + window.SodiumI18n.formatTimeString(muteCfg.schedEnd);
-  if (muteCfg.schedOn) return "Nonaktif · Jadwal Tenang " + window.SodiumI18n.formatTimeString(muteCfg.schedStart) + "–" + window.SodiumI18n.formatTimeString(muteCfg.schedEnd) + " · " + muteDaysLabel();
-  return "Nonaktif";
+  if (muteEff.manual) return muteEff.manualEnd ? t("quiet.untilStatus", { time: fmtClock(muteEff.manualEnd) }) : t("quiet.untilOffStatus");
+  if (muteEff.sched) return t("quiet.scheduleActiveStatus", { start: window.SodiumI18n.formatTimeString(muteCfg.schedStart), end: window.SodiumI18n.formatTimeString(muteCfg.schedEnd) });
+  if (muteCfg.schedOn) return t("quiet.scheduleOffStatus", { start: window.SodiumI18n.formatTimeString(muteCfg.schedStart), end: window.SodiumI18n.formatTimeString(muteCfg.schedEnd), days: muteDaysLabel() });
+  return t("common.off");
 }
 
 // Recompute the effective state, push the bool to Rust when
@@ -1050,7 +1050,7 @@ function evaluateMute() {
 function paintMuteChrome(stateFlipped) {
   const btn = el("muteBtn");
   btn.classList.toggle("on", muteEff.on);
-  btn.title = muteEff.on ? "Mode Senyap — " + muteStatusText() : "Mode Senyap";
+  btn.title = muteEff.on ? t("quiet.title") + " — " + muteStatusText() : t("quiet.title");
   el("muteStatus").textContent = muteStatusText();
   // S9 (v0.17.2): the pill gets its own active variant, so the
   // state is visible at a glance instead of only in the text.
@@ -6618,7 +6618,7 @@ for (const b of notifMenu.querySelectorAll(".popItem")) {
 // and expiring durations land on time.
 el("muteBtn").addEventListener("click", async () => {
   if (!muteMenu.hidden) { await closePanels(); return; }
-  el("muteMenuTitle").textContent = muteEff.on ? "Mode Senyap — " + muteStatusText() : "Mode Senyap";
+  el("muteMenuTitle").textContent = muteEff.on ? t("quiet.title") + " — " + muteStatusText() : t("quiet.title");
   const endItem = el("muteEndItem");
   endItem.hidden = !muteEff.manual;
   endItem.textContent = muteEff.manual && muteEff.sched ? t("quiet.endManual") : t("quiet.endNow");
@@ -6724,9 +6724,9 @@ function paintMuteSettings() {
   if (warn) {
     let text = "";
     if (muteCfg.schedOn && muteCfg.schedDays === "custom" && !muteCfg.schedCustom.length) {
-      text = "Jadwal Tenang aktif tetapi belum ada hari yang dipilih, jadi jadwal ini tidak akan pernah berjalan. Pilih minimal satu hari.";
+      text = t("quiet.scheduleNoDays");
     } else if (muteCfg.schedOn && muteCfg.schedStart === muteCfg.schedEnd) {
-      text = "Jam mulai sama dengan jam selesai, jadi Jadwal Tenang berjalan 24 jam pada hari yang dipilih.";
+      text = t("quiet.schedule24h");
     }
     warn.textContent = text;
     warn.hidden = !text;
@@ -8694,7 +8694,7 @@ el("restoreBackupBtn").addEventListener("click", async () => {
   });
 });
 
-const EXPORT_KEYS = ["sodium.services","sodium.pinned","sodium.disabled","sodium.groups","sodium.zoom","sodium.zoomByService","sodium.maxAlive","sodium.iconSize","sodium.ytAdblock","sodium.ytAdblockInfo","sodium.inboxPinned","sodium.drawerWidth","sodium.mute","sodium.lockAuto","sodium.theme","sodium.customTheme","sodium.quickShortcut","sodium.language","sodium.adblock","sodium.adblockPausedUntil","sodium.adblockInfo"];
+const EXPORT_KEYS = ["sodium.services","sodium.pinned","sodium.disabled","sodium.groups","sodium.zoom","sodium.zoomByService","sodium.maxAlive","sodium.iconSize","sodium.ytAdblock","sodium.ytAdblockInfo","sodium.inboxPinned","sodium.drawerWidth","sodium.mute","sodium.theme","sodium.customTheme","sodium.quickShortcut","sodium.language","sodium.adblock","sodium.adblockPausedUntil","sodium.adblockInfo"];
 async function exportConfig() {
   const data = {};
   for (const k of EXPORT_KEYS) {
