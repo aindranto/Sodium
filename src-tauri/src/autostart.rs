@@ -1,6 +1,12 @@
 //! Auto startup tray (Windows): HKCU Run, no admin, no plugin.
 //! Status is read from Windows each time, including the Task
 //! Manager StartupApproved state, so the switch never lies.
+//! Reads ask for KEY_READ only and writes for KEY_SET_VALUE
+//! only: asking for both made status fail on ACLs that grant
+//! one right but not the other, and the old code swallowed
+//! that failure as "no entry", so a written Run value could
+//! still read back disabled and the UI reverted a change
+//! that had partly landed.
 
 pub const TRAY_ARG: &str = "--tray";
 
@@ -36,19 +42,74 @@ pub fn approved_enabled(bytes: Option<&[u8]>) -> bool {
     !matches!(bytes, Some([3, ..]))
 }
 
+/// A Run command only counts when it names a program: a quoted
+/// path or a first token ending in .exe. Anything else is a
+/// broken entry, reported as unreadable instead of "off".
+pub fn command_looks_valid(command: &str) -> bool {
+    let c = command.trim().trim_matches('\0').trim();
+    if c.is_empty() {
+        return false;
+    }
+    let first = if let Some(rest) = c.strip_prefix('"') {
+        match rest.find('"') {
+            Some(end) => &rest[..end],
+            None => return false,
+        }
+    } else {
+        c.split_whitespace().next().unwrap_or("")
+    };
+    first.to_ascii_lowercase().ends_with(".exe")
+}
+
+/// Pure readback check for the four switch combinations.
+/// `command` is the raw Run value after the write (None when
+/// the value is gone), `approved` the StartupApproved bytes.
+pub fn verify_set(
+    enabled: bool,
+    tray: bool,
+    command: Option<&str>,
+    expected: Option<&str>,
+    approved: Option<&[u8]>,
+) -> Result<Status, String> {
+    if !enabled {
+        if command.is_some() {
+            return Err("autostart readback mismatch: Run entry still present".into());
+        }
+        return Ok(Status { enabled: false, tray: false });
+    }
+    let Some(cmd) = command else {
+        return Err("autostart readback mismatch: Run entry missing".into());
+    };
+    if let Some(want) = expected {
+        if cmd.trim().trim_matches('\0').trim() != want {
+            return Err("autostart readback mismatch: Run command differs".into());
+        }
+    }
+    if !approved_enabled(approved) {
+        return Err("autostart readback mismatch: Windows still disables it".into());
+    }
+    if tray_from_command(cmd) != tray {
+        return Err("autostart readback mismatch: tray mode differs".into());
+    }
+    Ok(Status { enabled: true, tray })
+}
+
 #[cfg(target_os = "windows")]
 mod win {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::ERROR_SUCCESS;
     use windows::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
-        RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE,
-        REG_SZ,
+        RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE,
+        REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_SZ,
     };
 
     const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     const APPROVED_KEY: &str =
         "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+    // Win32 codes that simply mean "not there".
+    const NOT_FOUND: [u32; 2] = [2, 3]; // ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND
+    const MORE_DATA: u32 = 234; // ERROR_MORE_DATA
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -63,7 +124,10 @@ mod win {
         }
     }
 
-    fn open(path: &str, create: bool) -> Result<Option<Key>, String> {
+    /// Open with exactly the rights the caller needs. A missing
+    /// key is Ok(None); any other failure is an error carrying
+    /// the stage and Win32 code, never silently "absent".
+    fn open(path: &str, access: REG_SAM_FLAGS, create: bool, stage: &str) -> Result<Option<Key>, String> {
         let w = wide(path);
         let mut key = HKEY::default();
         let rc = unsafe {
@@ -74,59 +138,63 @@ mod win {
                     None,
                     None,
                     REG_OPTION_NON_VOLATILE,
-                    KEY_READ | KEY_SET_VALUE,
+                    access,
                     None,
                     &mut key,
                     None,
                 )
             } else {
-                RegOpenKeyExW(
-                    HKEY_CURRENT_USER,
-                    PCWSTR(w.as_ptr()),
-                    None,
-                    KEY_READ | KEY_SET_VALUE,
-                    &mut key,
-                )
+                RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(w.as_ptr()), None, access, &mut key)
             }
         };
         if rc == ERROR_SUCCESS {
             Ok(Some(Key(key)))
-        } else if !create {
+        } else if !create && NOT_FOUND.contains(&rc.0) {
             Ok(None)
         } else {
-            Err(format!("registry open failed: {}", rc.0))
+            Err(format!("{stage} failed (Win32 {})", rc.0))
         }
     }
 
-    fn query(key: &Key, name: &str) -> Option<Vec<u8>> {
+    fn query(key: &Key, name: &str, stage: &str) -> Result<Option<Vec<u8>>, String> {
         let w = wide(name);
-        let mut len: u32 = 0;
-        let rc = unsafe {
-            RegQueryValueExW(key.0, PCWSTR(w.as_ptr()), None, None, None, Some(&mut len))
-        };
-        if rc != ERROR_SUCCESS || len == 0 {
-            return None;
+        for _ in 0..3 {
+            let mut len: u32 = 0;
+            let rc = unsafe {
+                RegQueryValueExW(key.0, PCWSTR(w.as_ptr()), None, None, None, Some(&mut len))
+            };
+            if NOT_FOUND.contains(&rc.0) {
+                return Ok(None);
+            }
+            if rc != ERROR_SUCCESS {
+                return Err(format!("{stage} failed (Win32 {})", rc.0));
+            }
+            if len == 0 {
+                return Ok(Some(Vec::new()));
+            }
+            let mut buf = vec![0u8; len as usize];
+            let rc = unsafe {
+                RegQueryValueExW(
+                    key.0,
+                    PCWSTR(w.as_ptr()),
+                    None,
+                    None,
+                    Some(buf.as_mut_ptr()),
+                    Some(&mut len),
+                )
+            };
+            if rc == ERROR_SUCCESS {
+                buf.truncate(len as usize);
+                return Ok(Some(buf));
+            }
+            if rc.0 != MORE_DATA {
+                return Err(format!("{stage} failed (Win32 {})", rc.0));
+            }
         }
-        let mut buf = vec![0u8; len as usize];
-        let rc = unsafe {
-            RegQueryValueExW(
-                key.0,
-                PCWSTR(w.as_ptr()),
-                None,
-                None,
-                Some(buf.as_mut_ptr()),
-                Some(&mut len),
-            )
-        };
-        if rc == ERROR_SUCCESS {
-            buf.truncate(len as usize);
-            Some(buf)
-        } else {
-            None
-        }
+        Err(format!("{stage} failed (Win32 {MORE_DATA})"))
     }
 
-    fn set_sz(key: &Key, name: &str, value: &str) -> Result<(), String> {
+    fn set_sz(key: &Key, name: &str, value: &str, stage: &str) -> Result<(), String> {
         let wn = wide(name);
         let wv = wide(value);
         let bytes =
@@ -135,50 +203,145 @@ mod win {
         if rc == ERROR_SUCCESS {
             Ok(())
         } else {
-            Err(format!("registry write failed: {}", rc.0))
+            Err(format!("{stage} failed (Win32 {})", rc.0))
         }
     }
 
-    fn delete(key: &Key, name: &str) {
+    /// Checked delete: already gone is fine, anything else is
+    /// reported so a half-applied change cannot look complete.
+    fn delete(key: &Key, name: &str, stage: &str) -> Result<(), String> {
         let w = wide(name);
-        unsafe {
-            let _ = RegDeleteValueW(key.0, PCWSTR(w.as_ptr()));
+        let rc = unsafe { RegDeleteValueW(key.0, PCWSTR(w.as_ptr())) };
+        if rc == ERROR_SUCCESS || NOT_FOUND.contains(&rc.0) {
+            Ok(())
+        } else {
+            Err(format!("{stage} failed (Win32 {})", rc.0))
         }
+    }
+
+    fn decode_command(bytes: &[u8]) -> String {
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+            .trim_matches('\0')
+            .trim()
+            .to_string()
+    }
+
+    /// Raw Run command, None when the entry is absent. Read
+    /// failures are errors, not "off".
+    fn read_command(identifier: &str) -> Result<Option<String>, String> {
+        let Some(run) = open(RUN_KEY, KEY_READ, false, "registry open Run")? else {
+            return Ok(None);
+        };
+        match query(&run, identifier, "registry read Run")? {
+            Some(bytes) => Ok(Some(decode_command(&bytes))),
+            None => Ok(None),
+        }
+    }
+
+    fn read_approved(identifier: &str) -> Result<Option<Vec<u8>>, String> {
+        let Some(key) = open(APPROVED_KEY, KEY_READ, false, "registry open StartupApproved")?
+        else {
+            return Ok(None);
+        };
+        query(&key, identifier, "registry read StartupApproved")
     }
 
     pub fn status(identifier: &str) -> Result<super::Status, String> {
-        let Some(run) = open(RUN_KEY, false)? else {
+        let Some(command) = read_command(identifier)? else {
             return Ok(super::Status { enabled: false, tray: false });
         };
-        let Some(bytes) = query(&run, identifier) else {
-            return Ok(super::Status { enabled: false, tray: false });
-        };
-        let approved = open(APPROVED_KEY, false)?.and_then(|k| query(&k, identifier));
-        let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        let command = String::from_utf16_lossy(&units);
+        if !super::command_looks_valid(&command) {
+            return Err("autostart Run entry is not a program path".into());
+        }
+        let approved = read_approved(identifier)?;
         Ok(super::Status {
             enabled: super::approved_enabled(approved.as_deref()),
             tray: super::tray_from_command(&command),
         })
     }
 
+    /// Restore the Run entry captured before a failed enable,
+    /// so a partial write never leaves a mode nobody chose.
+    fn rollback_run(identifier: &str, previous: Option<&str>) -> Result<(), String> {
+        match previous {
+            Some(command) => {
+                let run = open(RUN_KEY, KEY_SET_VALUE, true, "registry open Run")?
+                    .ok_or("registry open Run failed")?;
+                set_sz(&run, identifier, command, "registry restore Run")
+            }
+            None => match open(RUN_KEY, KEY_SET_VALUE, false, "registry open Run")? {
+                Some(run) => delete(&run, identifier, "registry delete Run"),
+                None => Ok(()),
+            },
+        }
+    }
+
     pub fn set(identifier: &str, enabled: bool, tray: bool) -> Result<super::Status, String> {
         if enabled {
-            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let run = open(RUN_KEY, true)?.ok_or("registry unavailable")?;
-            set_sz(&run, identifier, &super::command_for_mode(&exe, tray))?;
-            if let Some(k) = open(APPROVED_KEY, false)? {
-                delete(&k, identifier);
+            let exe = std::env::current_exe()
+                .map_err(|_| "current program path unavailable".to_string())?;
+            let expected = super::command_for_mode(&exe, tray);
+            let previous = read_command(identifier).ok().flatten();
+            let run = open(RUN_KEY, KEY_SET_VALUE, true, "registry open Run")?
+                .ok_or("registry open Run failed")?;
+            set_sz(&run, identifier, &expected, "registry write Run")?;
+            drop(run);
+            // Clear a Task Manager disable. Missing key or value
+            // already means enabled; a refused delete is real,
+            // because byte 3 would keep the entry disabled.
+            let approved = open(
+                APPROVED_KEY,
+                KEY_SET_VALUE,
+                false,
+                "registry open StartupApproved",
+            )
+            .and_then(|key| match key {
+                Some(key) => delete(&key, identifier, "registry delete StartupApproved"),
+                None => Ok(()),
+            });
+            if let Err(e) = approved {
+                return Err(match rollback_run(identifier, previous.as_deref()) {
+                    Ok(()) => e,
+                    Err(rb) => format!("{e}; rollback also failed: {rb}"),
+                });
+            }
+            let command = read_command(identifier)?;
+            let approved = read_approved(identifier)?;
+            match super::verify_set(true, tray, command.as_deref(), Some(&expected), approved.as_deref()) {
+                Ok(st) => Ok(st),
+                Err(e) => Err(match rollback_run(identifier, previous.as_deref()) {
+                    Ok(()) => e,
+                    Err(rb) => format!("{e}; rollback also failed: {rb}"),
+                }),
             }
         } else {
-            if let Some(run) = open(RUN_KEY, false)? {
-                delete(&run, identifier);
+            // Run first: once it is gone startup is off even if
+            // the StartupApproved cleanup is refused, and that
+            // refusal is still reported to the caller.
+            if let Some(run) = open(RUN_KEY, KEY_SET_VALUE, false, "registry open Run")? {
+                delete(&run, identifier, "registry delete Run")?;
             }
-            if let Some(k) = open(APPROVED_KEY, false)? {
-                delete(&k, identifier);
+            let mut cleanup_err: Option<String> = None;
+            match open(APPROVED_KEY, KEY_SET_VALUE, false, "registry open StartupApproved") {
+                Ok(Some(key)) => {
+                    if let Err(e) = delete(&key, identifier, "registry delete StartupApproved") {
+                        cleanup_err = Some(e);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => cleanup_err = Some(e),
+            }
+            let command = read_command(identifier)?;
+            let st = super::verify_set(false, false, command.as_deref(), None, None)?;
+            match cleanup_err {
+                Some(e) => Err(e),
+                None => Ok(st),
             }
         }
-        status(identifier)
     }
 
     /// After an update moved the exe, refresh the Run path. Only
@@ -238,5 +401,42 @@ mod tests {
         assert!(approved_enabled(None));
         assert!(approved_enabled(Some(&[2, 0, 0])));
         assert!(!approved_enabled(Some(&[3, 0, 0])));
+    }
+    #[test]
+    fn command_validity() {
+        assert!(command_looks_valid("\"C:\\Sodium Dev\\sodium.exe\" --tray"));
+        assert!(command_looks_valid("C:\\Sodium\\sodium.exe"));
+        assert!(!command_looks_valid(""));
+        assert!(!command_looks_valid("   "));
+        assert!(!command_looks_valid("not-a-program"));
+        assert!(!command_looks_valid("\"C:\\Sodium\\sodium.exe"));
+    }
+    #[test]
+    fn four_combinations_readback() {
+        let window = "\"C:\\Sodium\\sodium.exe\"";
+        let tray = "\"C:\\Sodium\\sodium.exe\" --tray";
+        // on + window, on + tray, off (tray choice irrelevant)
+        assert_eq!(
+            verify_set(true, false, Some(window), Some(window), None).unwrap(),
+            Status { enabled: true, tray: false }
+        );
+        assert_eq!(
+            verify_set(true, true, Some(tray), Some(tray), Some(&[2, 0])).unwrap(),
+            Status { enabled: true, tray: true }
+        );
+        assert_eq!(
+            verify_set(false, false, None, None, Some(&[3, 0])).unwrap(),
+            Status { enabled: false, tray: false }
+        );
+        assert_eq!(
+            verify_set(false, true, None, None, None).unwrap(),
+            Status { enabled: false, tray: false }
+        );
+        // The reported bug shape: Run written, StartupApproved
+        // byte 3 left behind, so Windows keeps it disabled.
+        assert!(verify_set(true, true, Some(tray), Some(tray), Some(&[3, 0])).is_err());
+        assert!(verify_set(true, false, Some(tray), Some(window), None).is_err());
+        assert!(verify_set(true, true, None, Some(tray), None).is_err());
+        assert!(verify_set(false, false, Some(window), None, None).is_err());
     }
 }

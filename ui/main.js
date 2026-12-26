@@ -3714,58 +3714,87 @@ async function openManage() {
 
 let autostartBusy = false;
 let autostartState = null; // {enabled,tray} | null = tidak terbaca
+let autostartWant = null; // pilihan terakhir yang gagal, untuk Coba lagi
+let autostartError = "";
 function paintAutostart() {
   const start = el("autostartToggle"), tray = el("autostartTrayToggle");
   const err = el("autostartErr"), retry = el("autostartRetry"), help = el("autostartTrayHelp");
   if (!autostartState) {
     start.disabled = true; tray.disabled = true;
-    err.textContent = t("common.statusUnavailable"); err.hidden = false; retry.hidden = false;
+    err.textContent = autostartError || t("common.statusUnavailable");
+    err.hidden = false; retry.hidden = false;
     return;
   }
-  err.hidden = true; retry.hidden = true;
   start.disabled = autostartBusy;
   start.checked = !!autostartState.enabled;
   tray.checked = !!autostartState.enabled && !!autostartState.tray;
   tray.disabled = autostartBusy || !autostartState.enabled;
   help.textContent = autostartState.enabled ? t("autostart.trayHelp") : t("autostart.trayNeedStart");
+  err.textContent = autostartError;
+  err.hidden = !autostartError;
+  retry.hidden = !autostartError;
+}
+function autostartDetail(e) {
+  const raw = String((e && e.message) || e || "");
+  // Sebab dari Rust berbentuk tahap + kode Win32, atau mismatch
+  // baca ulang. Tampilkan apa adanya, potong supaya ringkas.
+  return raw ? " (" + raw.slice(0, 140) + ")" : "";
 }
 async function refreshAutostart() {
   if (autostartBusy) return;
   try {
     const st = await invoke("autostart_status");
     autostartState = typeof st === "boolean" ? { enabled: st, tray: st } : { enabled: !!st.enabled, tray: !!st.tray };
-  } catch (_) {
+    if (!autostartWant) autostartError = "";
+  } catch (e) {
     autostartState = null;
+    autostartError = t("common.statusUnavailable") + autostartDetail(e);
   }
   paintAutostart();
 }
-async function changeAutostart() {
-  if (autostartBusy || !autostartState) return;
-  const prev = { ...autostartState };
-  const want = { enabled: el("autostartToggle").checked, tray: el("autostartTrayToggle").checked };
+async function applyAutostart(want, focusId) {
+  if (autostartBusy) return;
   if (!want.enabled) want.tray = false;
   autostartBusy = true; paintAutostart();
   try {
     const st = await invoke("set_autostart", want);
-    autostartState = typeof st === "boolean" ? { enabled: st, tray: want.tray && st } : { enabled: !!st.enabled, tray: !!st.tray };
-    if (autostartState.enabled !== want.enabled || (want.enabled && autostartState.tray !== want.tray)) throw new Error("autostart mismatch");
-  } catch (_) {
-    autostartState = prev;
-    el("autostartErr").textContent = t("common.saveFailedReverted") + " " + t("autostart.failed");
-    el("autostartErr").hidden = false;
-    el("autostartRetry").hidden = false;
+    const got = typeof st === "boolean" ? { enabled: st, tray: want.tray && st } : { enabled: !!st.enabled, tray: !!st.tray };
+    if (got.enabled !== want.enabled || (want.enabled && got.tray !== want.tray)) {
+      throw new Error("autostart readback mismatch");
+    }
+    autostartState = got;
+    autostartWant = null;
+    autostartError = "";
+  } catch (e) {
+    // Jangan tampilkan keadaan lama seolah pasti: sebagian
+    // tulisan registry bisa sudah mendarat. Baca keadaan
+    // sebenarnya, saklar mengikuti itu, pilihan gagal disimpan
+    // supaya Coba lagi mengulang perubahan yang sama.
+    autostartWant = { ...want };
+    try {
+      const st = await invoke("autostart_status");
+      autostartState = typeof st === "boolean" ? { enabled: st, tray: st } : { enabled: !!st.enabled, tray: !!st.tray };
+    } catch (_) {
+      autostartState = null;
+    }
+    autostartError = t("autostart.failed") + autostartDetail(e);
   } finally {
     autostartBusy = false; paintAutostart();
-    // paintAutostart menyembunyikan galat; tampilkan lagi bila gagal.
-    if (autostartState && prev.enabled === autostartState.enabled && prev.tray === autostartState.tray && (prev.enabled !== want.enabled || prev.tray !== want.tray)) {
-      el("autostartErr").textContent = t("common.saveFailedReverted") + " " + t("autostart.failed");
-      el("autostartErr").hidden = false; el("autostartRetry").hidden = false;
-    }
+    const focusEl = focusId && el(focusId);
+    if (focusEl && !focusEl.disabled) focusEl.focus({ preventScroll: true });
   }
+}
+function changeAutostart(e) {
+  if (autostartBusy || !autostartState) return;
+  const want = { enabled: el("autostartToggle").checked, tray: el("autostartTrayToggle").checked };
+  applyAutostart(want, e && e.target && e.target.id);
 }
 el("autostartToggle").addEventListener("change", changeAutostart);
 el("autostartTrayToggle").addEventListener("change", changeAutostart);
-el("autostartRetry").addEventListener("click", refreshAutostart);
+el("autostartRetry").addEventListener("click", () => {
+  if (autostartWant && autostartState) applyAutostart({ ...autostartWant }, "autostartToggle");
+  else { autostartWant = null; refreshAutostart(); }
+});
 function paintSettings() {
   refreshAutostart();
   renderManage();
