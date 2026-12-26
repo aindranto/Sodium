@@ -64,12 +64,14 @@ impl DnsMode {
     /// msWebOOUI dan msPdfOOUI tetap mati seperti default
     /// wry, autoplay tetap seperti default wry.
     ///
-    /// Fallback/true berarti mode automatic Chromium: DoH
-    /// Cloudflare dicoba dulu, DNS sistem menjadi cadangan bila
-    /// endpoint tidak terjangkau. Ini menjaga login Wi-Fi
-    /// publik dan nama internal kantor tetap punya jalan,
-    /// dengan konsekuensi label UI tidak boleh menjanjikan
-    /// semua query selalu terenkripsi.
+    /// Cloudflare memakai mode secure eksplisit Chromium:
+    /// template Cloudflare saja, tanpa fallback diam-diam ke
+    /// DNS sistem. Uji lapangan 26 Des 2026: mode automatic
+    /// field-trial lama tampil Active Cloudflare tetapi
+    /// resolver tetap DoH No lewat ISP, jadi fallback itu
+    /// menyembunyikan kegagalan. Konsekuensi secure: bila
+    /// endpoint tidak terjangkau, nama internal kantor dan
+    /// login Wi-Fi publik dapat gagal, teks UI menyebutnya.
     pub fn browser_args(self) -> Option<&'static str> {
         match self {
             Self::System => Some(
@@ -79,7 +81,7 @@ impl DnsMode {
             Self::Cloudflare => Some(
                 "--disable-features=msWebOOUI,msPdfOOUI \
                  --autoplay-policy=no-user-gesture-required \
-                 --enable-features=DnsOverHttps:Fallback/true/Templates/https%3A%2F%2Fcloudflare-dns.com%2Fdns-query",
+                 --enable-features=DnsOverHttps --dns-over-https-mode=secure --dns-over-https-templates=https://cloudflare-dns.com/dns-query",
             ),
         }
     }
@@ -160,6 +162,16 @@ pub const DNS_LOG_FILE: &str = "dns-diagnostic.log";
 const DNS_LOG_MAX_BYTES: usize = 64 * 1024;
 
 pub fn dns_log_line(event: &str, dir: &Path, reading: &DnsConfigReading) -> String {
+    dns_log_line_with_args(event, dir, reading, reading.normalized.browser_args().unwrap_or("-"), "-")
+}
+
+pub fn dns_log_line_with_args(
+    event: &str,
+    dir: &Path,
+    reading: &DnsConfigReading,
+    browser_args: &str,
+    runtime_version: &str,
+) -> String {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
@@ -168,8 +180,12 @@ pub fn dns_log_line(event: &str, dir: &Path, reading: &DnsConfigReading) -> Stri
         .rev
         .map(|rev| rev.to_string())
         .unwrap_or_else(|| "-".to_string());
+    // Args are our own constant strings and the runtime
+    // version comes from the OS webview; no config content
+    // beyond the mode label ever reaches the log.
+    let runtime = runtime_version.replace([' ', '\n', '\r'], "_");
     format!(
-        "ts={ts} event={event} dir={} raw={} normalized={} rev={rev}\n",
+        "ts={ts} event={event} dir={} raw={} normalized={} rev={rev} args={browser_args} runtime={runtime}\n",
         dir.display(),
         reading.raw_label,
         reading.normalized.as_str()
@@ -208,6 +224,19 @@ pub fn append_dns_log(dir: &Path, line: &str) {
 
 pub fn log_dns_event(event: &str, dir: &Path, reading: &DnsConfigReading) {
     append_dns_log(dir, &dns_log_line(event, dir, reading));
+}
+
+pub fn log_dns_startup(dir: &Path, reading: &DnsConfigReading, runtime_version: &str) {
+    append_dns_log(
+        dir,
+        &dns_log_line_with_args(
+            "startup",
+            dir,
+            reading,
+            reading.normalized.browser_args().unwrap_or("-"),
+            runtime_version,
+        ),
+    );
 }
 
 /// DNS dibaca sebelum webview pertama dibuat. Config lama,
@@ -1092,8 +1121,10 @@ mod tests {
         assert!(args.contains("--disable-features=msWebOOUI,msPdfOOUI"));
         assert!(!args.contains("msSmartScreenProtection"));
         assert!(args.contains("--autoplay-policy=no-user-gesture-required"));
-        assert!(args.contains("DnsOverHttps:Fallback/true/Templates/https%3A%2F%2Fcloudflare-dns.com%2Fdns-query"));
-        assert!(!args.contains("--dns-over-https-mode"));
+        assert!(args.contains("--enable-features=DnsOverHttps"));
+        assert!(args.contains("--dns-over-https-mode=secure"));
+        assert!(args.contains("--dns-over-https-templates=https://cloudflare-dns.com/dns-query"));
+        assert!(!args.contains("Fallback"));
     }
 
     #[test]

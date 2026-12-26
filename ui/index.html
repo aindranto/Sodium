@@ -240,8 +240,8 @@
                   <option value="cloudflare" data-i18n="dns.cloudflare">Cloudflare 1.1.1.1</option>
                 </select>
               </label>
-              <div class="setRow"><span data-i18n="dns.activeNow">Aktif sekarang</span><strong id="dnsStatus">-</strong></div>
-              <p class="setHelp" data-i18n="dns.help">Sistem mengikuti jaringan. Cloudflare meminta WebView2 memakai DNS over HTTPS Cloudflare, dengan DNS sistem sebagai cadangan bila Cloudflare tidak terjangkau. Cloudflare dapat melihat nama domain yang ditanyakan. Ini bukan VPN: alamat tujuan dan nama situs tetap dapat terlihat jaringan. Situs internal kantor dan halaman login Wi-Fi publik dapat gagal. Perubahan DNS wajib restart Sodium.</p>
+              <div class="setRow"><span data-i18n="dns.activeNow">Mode diterapkan</span><strong id="dnsStatus">-</strong></div>
+              <p class="setHelp" data-i18n="dns.help">Sistem mengikuti jaringan. Cloudflare meminta WebView2 memakai DNS over HTTPS Cloudflare, tanpa cadangan diam-diam ke DNS sistem, jadi kegagalan terlihat bukan tersembunyi. Cloudflare dapat melihat nama domain yang ditanyakan. Ini bukan VPN: alamat tujuan dan nama situs tetap dapat terlihat jaringan. Situs internal kantor dan halaman login Wi-Fi publik dapat gagal. Perubahan DNS wajib restart Sodium.</p>
               <p class="mgWarn" id="dnsRestartNote" role="status" hidden data-i18n="dns.restartNeeded">Pilihan tersimpan belum aktif. Restart Sodium untuk menerapkannya.</p>
               <p class="mgWarn" id="dnsStatusNote" role="status" hidden></p>
               <div class="setBtnRow">

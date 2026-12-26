@@ -7232,6 +7232,11 @@ function paintDnsPanelState() {
   } else if (dnsActiveMode === null && dnsStatusSettled) {
     statusNote.textContent = t("dns.statusUnknown");
     statusNote.hidden = false;
+  } else if (dnsActiveMode === "cloudflare" && configured === "cloudflare") {
+    // Applied mode is not proof the resolver uses DoH:
+    // field report showed Active Cloudflare with DoH No.
+    statusNote.textContent = t("dns.notProven");
+    statusNote.hidden = false;
   } else {
     statusNote.textContent = "";
     statusNote.hidden = true;

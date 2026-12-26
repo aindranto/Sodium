@@ -5883,10 +5883,13 @@ fn begin_graceful_shutdown(app: &tauri::AppHandle) {
     {
         return;
     }
+    // Close every webview, UI included: the UI webview holds
+    // the WebView2 environment alive, and a restart that only
+    // closed services could relaunch onto the old browser
+    // process with the old DNS arguments (field report
+    // 26 Dec 2026, Active Cloudflare but resolver DoH No).
     for wv in app.webviews().values() {
-        if wv.label().starts_with("service-") || wv.label() == POPUP_LABEL {
-            let _ = wv.close();
-        }
+        let _ = wv.close();
     }
     // Give WebView2 a window to flush the profiles it just closed
     // before the process goes away; ~1.2 s still fits inside the
@@ -5898,6 +5901,17 @@ fn begin_graceful_shutdown(app: &tauri::AppHandle) {
     // skip this flush entirely.
     let handle = app.clone();
     std::thread::spawn(move || {
+        // Wait for the old WebView2 browser process to die
+        // before relaunching, so the new process creates its
+        // environment with the new DNS arguments instead of
+        // attaching to the old one. Poll the webview registry
+        // until empty, bounded so shutdown never hangs.
+        for _ in 0..50 {
+            if handle.webviews().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
         std::thread::sleep(std::time::Duration::from_millis(1200));
         let state = handle.state::<AppState>();
         if consume_restart_pending(&state.restart_pending) {
@@ -8829,7 +8843,8 @@ pub fn run() {
                 // WebView2 ignoring the DoH arguments. Folder,
                 // raw label, normalized mode, and rev only.
                 let reading = privacy::dns_config_reading(&dir);
-                privacy::log_dns_event("startup", &dir, &reading);
+                let runtime = tauri::webview_version().unwrap_or_else(|_| "-".to_string());
+                privacy::log_dns_startup(&dir, &reading, &runtime);
                 *state.dns_mode.lock().unwrap() = reading.normalized;
                 state.adblock.set_data_dir(dir.clone());
                 state
