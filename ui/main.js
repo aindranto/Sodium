@@ -209,7 +209,7 @@ function scheduleConfigSave() {
     // nilai terverifikasi lama dan bisa mendarat sesudah baca
     // balik, menimpa pilihan baru sebelum proses berikutnya
     // membaca config (temuan Aurum T3-F1). Jadwalkan ulang
-    // sampai persist selesai, lalu tulis nilai terbaru.
+    // sampai persist selesai, lalu tulis keadaan terbaru.
     if (dnsPersistBusy) { scheduleConfigSave(); return; }
     enqueueConfigSave(() =>
       invoke("save_config", { data: buildConfigSnapshot(true) })
