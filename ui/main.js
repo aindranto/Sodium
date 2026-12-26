@@ -160,6 +160,16 @@ const t = window.SodiumI18n.t;
 const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.inboxPinned", "sodium.mute", "sodium.lockAuto", "sodium.lockTrigger", "sodium.theme", "sodium.customTheme", "sodium.quickShortcut", "sodium.language", "sodium.dnsMode", "sodium.adblock", "sodium.adblockPausedUntil", "sodium.adblockInfo"];
 let cfgRev = parseInt(localStorage.getItem("sodium.cfgRev") || "0", 10) || 0;
 let cfgTimer = null;
+// DNS terverifikasi terakhir dari config.json (patch DNS tahap
+// 2): selama simpan pilihan DNS berjalan atau gagal, simpan
+// umum menulis nilai ini, bukan pilihan localStorage yang
+// belum terverifikasi.
+let dnsVerifiedConfiguredMode = null;
+let dnsPersistBusy = false;
+let dnsPersistGen = 0;
+let dnsRestartBusy = false;
+let dnsSaveError = false;
+let dnsStatusSettled = false;
 let applyingConfig = false;
 function scheduleConfigSave() {
   if (applyingConfig) return;
@@ -171,6 +181,9 @@ function scheduleConfigSave() {
     for (const k of CFG_KEYS) {
       const v = localStorage.getItem(k);
       if (v !== null) data[k] = v;
+    }
+    if ((dnsPersistBusy || dnsSaveError) && dnsVerifiedConfiguredMode) {
+      data["sodium.dnsMode"] = dnsVerifiedConfiguredMode;
     }
     invoke("save_config", { data: JSON.stringify({ schemaVersion: 1, rev: cfgRev, data }) }).then(() => {
       const note = document.getElementById("settingsSavedNote");
@@ -7134,7 +7147,6 @@ function scheduleYtAdblockCheck() {
 // menukar engine. Daftar filter tidak masuk config, ekspor,
 // atau impor.
 let dnsActiveMode = null;
-let dnsSaveError = false;
 let fullAdblockEnabled = localStorage.getItem("sodium.adblock") !== "0";
 let adblockPausedUntil = Number(localStorage.getItem("sodium.adblockPausedUntil") || "0") || 0;
 let adblockStatusCache = null;
@@ -7158,9 +7170,13 @@ async function refreshDnsStatus() {
     const active = status ? validDnsMode(status.active) : null;
     if (!active) throw new Error("dns_status active invalid");
     dnsActiveMode = active;
+    const configured = validDnsMode(status.configured);
+    if (configured) dnsVerifiedConfiguredMode = configured;
+    dnsStatusSettled = true;
     return status;
   } catch (err) {
     dnsActiveMode = null;
+    dnsStatusSettled = true;
     console.warn("dns_status read failed", err);
     return null;
   }
@@ -7170,7 +7186,13 @@ function paintDnsPanelState() {
   if (!sel) return;
   const configured = normalizeDnsMode(localStorage.getItem("sodium.dnsMode"));
   sel.value = configured;
-  el("dnsStatus").textContent = dnsModeLabel(dnsActiveMode);
+  const dnsBusy = dnsPersistBusy || dnsRestartBusy;
+  sel.disabled = dnsBusy;
+  el("dnsSystemBtn").disabled = dnsBusy;
+  el("dnsRestartBtn").disabled = dnsBusy;
+  // Before the first status read settles, keep the neutral
+  // dash from the markup instead of flashing Unknown.
+  el("dnsStatus").textContent = dnsStatusSettled ? dnsModeLabel(dnsActiveMode) : "-";
   const statusNote = el("dnsStatusNote");
   const restartNeeded = !dnsSaveError && dnsActiveMode !== null && configured !== dnsActiveMode;
   el("dnsRestartNote").hidden = !restartNeeded;
@@ -7178,7 +7200,7 @@ function paintDnsPanelState() {
   if (dnsSaveError) {
     statusNote.textContent = t("dns.saveFailed");
     statusNote.hidden = false;
-  } else if (dnsActiveMode === null) {
+  } else if (dnsActiveMode === null && dnsStatusSettled) {
     statusNote.textContent = t("dns.statusUnknown");
     statusNote.hidden = false;
   } else {
@@ -7194,24 +7216,51 @@ function paintDnsPanel() {
   });
 }
 async function persistDnsMode(normalized) {
+  if (dnsPersistBusy) return false;
+  dnsPersistBusy = true;
+  const gen = ++dnsPersistGen;
+  paintDnsPanelState();
   try {
+    // Capture the verified configured value first. If the
+    // write or readback then fails, the choice rolls back to
+    // it, so the dropdown shows the old value and choosing
+    // the new one again fires change. A general config save
+    // in between writes this verified value too.
+    const before = await invoke("dns_status");
+    if (gen !== dnsPersistGen) return false;
+    const previous = before ? validDnsMode(before.configured) : null;
+    if (!previous) throw new Error("dns_status configured invalid");
+    dnsVerifiedConfiguredMode = previous;
     localStorage.setItem("sodium.dnsMode", normalized);
     await saveConfigNow();
+    if (gen !== dnsPersistGen) return false;
     const status = await invoke("dns_status");
+    if (gen !== dnsPersistGen) return false;
     if (!status || status.configured !== normalized) {
       throw new Error("dns_status configured mismatch");
     }
+    dnsVerifiedConfiguredMode = normalized;
     dnsActiveMode = validDnsMode(status.active);
     if (dnsActiveMode === null) console.warn("dns_status active invalid", status);
+    dnsStatusSettled = true;
     dnsSaveError = false;
     return true;
   } catch (err) {
+    if (gen !== dnsPersistGen) return false;
     dnsSaveError = true;
+    dnsStatusSettled = true;
+    if (dnsVerifiedConfiguredMode) {
+      localStorage.setItem("sodium.dnsMode", dnsVerifiedConfiguredMode);
+    }
     console.warn("dns save verification failed", err);
     return false;
+  } finally {
+    if (gen === dnsPersistGen) dnsPersistBusy = false;
+    paintDnsPanelState();
   }
 }
 async function saveDnsMode(mode, toastKey) {
+  if (dnsPersistBusy || dnsRestartBusy) return false;
   const normalized = normalizeDnsMode(mode);
   const saved = await persistDnsMode(normalized);
   paintDnsPanelState();
@@ -7219,20 +7268,28 @@ async function saveDnsMode(mode, toastKey) {
     showToast(t("dns.saveFailed"));
     return false;
   }
-  if (normalized !== dnsActiveMode) showToast(t(toastKey || "dns.savedRestart"));
+  if (dnsActiveMode !== null && normalized !== dnsActiveMode) showToast(t(toastKey || "dns.savedRestart"));
   return true;
 }
 el("dnsSel").addEventListener("change", () => saveDnsMode(el("dnsSel").value));
 el("dnsSystemBtn").addEventListener("click", () => saveDnsMode("system", "dns.systemSavedRestart"));
 el("dnsRestartBtn").addEventListener("click", async () => {
-  const configured = normalizeDnsMode(localStorage.getItem("sodium.dnsMode"));
-  const saved = await persistDnsMode(configured);
+  if (dnsPersistBusy || dnsRestartBusy) return;
+  dnsRestartBusy = true;
   paintDnsPanelState();
-  if (!saved) {
-    showToast(t("dns.saveFailed"));
-    return;
+  try {
+    const configured = normalizeDnsMode(localStorage.getItem("sodium.dnsMode"));
+    const saved = await persistDnsMode(configured);
+    paintDnsPanelState();
+    if (!saved) {
+      showToast(t("dns.saveFailed"));
+      return;
+    }
+    try { await invoke("restart_app"); } catch { showToast(t("dns.restartNeeded")); }
+  } finally {
+    dnsRestartBusy = false;
+    paintDnsPanelState();
   }
-  try { await invoke("restart_app"); } catch { showToast(t("dns.restartNeeded")); }
 });
 el("dnsTestBtn").addEventListener("click", async () => {
   await closePanels();

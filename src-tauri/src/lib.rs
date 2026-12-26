@@ -329,6 +329,12 @@ struct AppState {
     /// requests are no longer intercepted, so the exit scheduled by
     /// begin_graceful_shutdown can actually proceed.
     shutting_down: std::sync::atomic::AtomicBool,
+    /// True while a Restart now request waits for the graceful
+    /// shutdown flush (patch DNS tahap 2). Claimed once by
+    /// restart_app, consumed once by the shutdown thread, which
+    /// then restarts into a new process instead of exiting.
+    /// Tray quit clears it, so quitting stays quitting.
+    restart_pending: std::sync::atomic::AtomicBool,
     /// The active YouTube adblock script: the newest copy the UI
     /// downloaded from the repo, or the bundled fallback. Injected
     /// into YouTube service webviews when they are created.
@@ -5831,6 +5837,28 @@ fn show_main_window(app: &tauri::AppHandle) {
 /// across several stores, so the mixed old/new state a hard kill
 /// leaves behind makes it reject the session on the next run and
 /// demand a fresh QR scan.
+/// Claim the one restart slot. False when a restart is already
+/// pending or a shutdown is already under way, so a double
+/// Restart now click and a restart after tray quit both do
+/// nothing extra.
+fn claim_restart_pending(
+    pending: &std::sync::atomic::AtomicBool,
+    shutting_down: &std::sync::atomic::AtomicBool,
+) -> bool {
+    if shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+        return false;
+    }
+    !pending.swap(true, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Consume the restart slot exactly once. The shutdown thread
+/// calls this after the flush: true means restart into a new
+/// process, false means exit for real. A consumed or cancelled
+/// slot can never relaunch a later ordinary quit.
+fn consume_restart_pending(pending: &std::sync::atomic::AtomicBool) -> bool {
+    pending.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
 fn begin_graceful_shutdown(app: &tauri::AppHandle) {
     let state = app.state::<AppState>();
     if state
@@ -5847,10 +5875,20 @@ fn begin_graceful_shutdown(app: &tauri::AppHandle) {
     // Give WebView2 a window to flush the profiles it just closed
     // before the process goes away; ~1.2 s still fits inside the
     // grace Windows grants apps while the machine shuts down.
+    // A pending restart is consumed here, after the flush, so
+    // Restart now also closes service webviews gracefully and
+    // only then starts the new process. Tauri's restart request
+    // cannot be prevented, so calling app.restart() first would
+    // skip this flush entirely.
     let handle = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(1200));
-        handle.exit(0);
+        let state = handle.state::<AppState>();
+        if consume_restart_pending(&state.restart_pending) {
+            handle.restart();
+        } else {
+            handle.exit(0);
+        }
     });
 }
 
@@ -5934,7 +5972,14 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
             "tray-free-ram" => {
                 let _ = app.emit_to(UI_LABEL, "free-ram", ());
             }
-            "tray-quit" => begin_graceful_shutdown(app),
+            // Tray quit is an ordinary exit, never a relaunch:
+            // clear any restart still waiting for its flush.
+            "tray-quit" => {
+                app.state::<AppState>()
+                    .restart_pending
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                begin_graceful_shutdown(app);
+            }
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -7736,8 +7781,17 @@ fn dns_status(app: tauri::AppHandle, state: State<'_, AppState>) -> DnsStatus {
 }
 
 #[tauri::command]
-fn restart_app(app: tauri::AppHandle) {
-    app.restart();
+fn restart_app(app: tauri::AppHandle, state: State<'_, AppState>) {
+    // Claim the restart slot, then run the same graceful
+    // shutdown as tray quit. The shutdown thread consumes the
+    // slot after closing service webviews and flushing, and
+    // only then restarts into a new process. Calling
+    // app.restart() here would exit at once: Tauri ignores
+    // prevent_exit for restart requests, so the ExitRequested
+    // handler could not hold it for the flush.
+    if claim_restart_pending(&state.restart_pending, &state.shutting_down) {
+        begin_graceful_shutdown(&app);
+    }
 }
 
 #[tauri::command]
@@ -9004,6 +9058,9 @@ pub fn run() {
             // their profiles are flushed — see
             // begin_graceful_shutdown. Once a graceful shutdown is
             // under way, let its scheduled exit proceed untouched.
+            // The restart request at the end of a Restart now
+            // shutdown also lands here with shutting_down already
+            // true, so it proceeds into the new process.
             if let tauri::RunEvent::ExitRequested { api, .. } = event {
                 let state = app.state::<AppState>();
                 if !state
@@ -9023,7 +9080,7 @@ mod tests {
         check_service_url, clamp_split_ratio, companion_rect, crash_action, installer_gate,
         is_loopback_host, layout_order, load_tick, load_transition, lock_verify_decision,
         main_pane_size, modal_park_active, pane_rect_for, parse_unread,
-        data_guard_allows, download_guard_decision, download_guard_should_arm, media_permission_response, record_notification, record_session_download, NotifRecord,
+        claim_restart_pending, consume_restart_pending, data_guard_allows, download_guard_decision, download_guard_should_arm, media_permission_response, record_notification, record_session_download, NotifRecord,
         session_download_allowed, PageNotification, split_pane_widths,
         unresponsive_should_mark, valid_id, valid_url, validate_installer_registration,
         CrashAction, InstallerGate, LoadEvent, LoadPhase, LoadState, LockAttempts,
@@ -9699,6 +9756,31 @@ mod tests {
         assert!(!download_guard_should_arm(true, 100, -1, false));
         assert!(!download_guard_should_arm(false, 100, 100, false));
         assert!(!download_guard_should_arm(true, 100, 100, true));
+    }
+
+    #[test]
+    fn restart_pending_claimed_and_consumed_once() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let pending = AtomicBool::new(false);
+        let shutting = AtomicBool::new(false);
+        // First Restart now claims the slot, a double click
+        // does not claim it again.
+        assert!(claim_restart_pending(&pending, &shutting));
+        assert!(!claim_restart_pending(&pending, &shutting));
+        // The shutdown thread consumes it once: restart.
+        assert!(consume_restart_pending(&pending));
+        // Consumed means an ordinary quit afterwards exits,
+        // never relaunches.
+        assert!(!consume_restart_pending(&pending));
+        // Tray quit clears a waiting restart before the
+        // shutdown thread reads it.
+        assert!(claim_restart_pending(&pending, &shutting));
+        pending.store(false, Ordering::SeqCst);
+        assert!(!consume_restart_pending(&pending));
+        // No restart claim once a shutdown is under way.
+        shutting.store(true, Ordering::SeqCst);
+        assert!(!claim_restart_pending(&pending, &shutting));
+        assert!(!consume_restart_pending(&pending));
     }
 
     #[test]
