@@ -3167,8 +3167,9 @@ fn attach_adblock(
     };
     use webview2_com::{
         take_pwstr, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
-        ExecuteScriptCompletedHandler, FrameCreatedEventHandler,
-        WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
+        DOMContentLoadedEventHandler, ExecuteScriptCompletedHandler,
+        FrameCreatedEventHandler, WebMessageReceivedEventHandler,
+        WebResourceRequestedEventHandler,
     };
     use windows::core::{Interface, PCWSTR, PWSTR};
 
@@ -3254,6 +3255,58 @@ fn attach_adblock(
             ));
             let mut token = Default::default();
             let _ = unsafe { core.add_WebMessageReceived(&handler, &mut token) };
+        }
+
+        // Patch 5: late first document retry, once per
+        // navigation at DOMContentLoaded. Registration
+        // during the document request can miss the first
+        // document; this executes the same guarded script
+        // in the live page. The per-payload guard in
+        // document_script makes a duplicate a no-op, the
+        // hostname check keeps it out of other sites, and
+        // the switch gate is read again here. The main
+        // document is never held for this.
+        if let Ok(core2) = core.cast::<ICoreWebView2_2>() {
+            let dom_app = app.clone();
+            let dom_fixed = fixed_service_id.clone();
+            let dom_handler =
+                DOMContentLoadedEventHandler::create(Box::new(move |sender, _args| {
+                    let Some(sender) = sender else {
+                        return Ok(());
+                    };
+                    let state = dom_app.state::<AppState>();
+                    let service_id = adblock_effective_id(&dom_app, &dom_fixed);
+                    if !state.adblock.service_enabled(service_id.as_deref()) {
+                        return Ok(());
+                    }
+                    let mut raw = PWSTR::null();
+                    if unsafe { sender.Source(&mut raw) }.is_err() {
+                        return Ok(());
+                    }
+                    let url = take_pwstr(raw);
+                    if url.is_empty() || url.len() > 8192 {
+                        return Ok(());
+                    }
+                    let Ok(engine) = state.adblock.ensure_engine() else {
+                        return Ok(());
+                    };
+                    let payload = privacy::cosmetic_payload(&engine, &url);
+                    if !privacy::payload_has_content(&payload) {
+                        return Ok(());
+                    }
+                    if let Some(script) = privacy::document_script(&url, &payload) {
+                        let wide = adblock_wide(&script);
+                        let completed = ExecuteScriptCompletedHandler::create(Box::new(
+                            |_error, _result| Ok(()),
+                        ));
+                        let _ = unsafe {
+                            sender.ExecuteScript(PCWSTR(wide.as_ptr()), &completed)
+                        };
+                    }
+                    Ok(())
+                }));
+            let mut token = Default::default();
+            let _ = unsafe { core2.add_DOMContentLoaded(&dom_handler, &mut token) };
         }
 
         // Child frames get their own message and DOM doors.
@@ -3376,7 +3429,7 @@ fn attach_adblock(
                         // Never defer the main document: a held
                         // document request blanks the whole
                         // service. Empty payloads register nothing.
-                        if fresh && (!payload.hide_selectors.is_empty() || !payload.procedural_actions.is_empty() || !payload.injected_script.trim().is_empty()) {
+                        if fresh && privacy::payload_has_content(&payload) {
                             // Keep the registration id (Patch 1):
                             // a switch change removes the script
                             // by id instead of leaving it running
@@ -3390,8 +3443,20 @@ fn attach_adblock(
                             let done_label = handler_label.clone();
                             let done_fixed = handler_fixed.clone();
                             let done_core = handler_core.clone();
+                            let done_key = key.clone();
                             let completed = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |error, id_text| {
-                                if error.is_ok() && !id_text.is_empty() {
+                                if error.is_err() || id_text.is_empty() {
+                                    // Patch 5: failed registration
+                                    // drops the dedup key, so the
+                                    // next document retries once
+                                    // instead of never.
+                                    let state = done_app.state::<AppState>();
+                                    let mut map =
+                                        state.adblock_scripts.lock().unwrap();
+                                    if let Some(keys) = map.get_mut(&done_label) {
+                                        keys.remove(&done_key);
+                                    }
+                                } else if error.is_ok() && !id_text.is_empty() {
                                     {
                                         let state = done_app.state::<AppState>();
                                         let service_id =
@@ -3421,7 +3486,7 @@ fn attach_adblock(
                                                 .unwrap()
                                                 .get_mut(&done_label)
                                             {
-                                                keys.remove(&key);
+                                                keys.remove(&done_key);
                                             }
                                         }
                                     }
@@ -3429,7 +3494,16 @@ fn attach_adblock(
                                 Ok(())
                             }));
                             let wide = adblock_wide(&script);
-                            let _ = unsafe { handler_core.AddScriptToExecuteOnDocumentCreated(PCWSTR(wide.as_ptr()), &completed) };
+                            if unsafe { handler_core.AddScriptToExecuteOnDocumentCreated(PCWSTR(wide.as_ptr()), &completed) }.is_err() {
+                                if let Some(keys) = state
+                                    .adblock_scripts
+                                    .lock()
+                                    .unwrap()
+                                    .get_mut(&handler_label)
+                                {
+                                    keys.remove(&key);
+                                }
+                            }
                         }
                     }
                 }

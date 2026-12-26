@@ -909,6 +909,15 @@ pub fn generic_selectors(
     (selectors, false)
 }
 
+/// Patch 5: a CSP-only payload is real content and must
+/// register like any other payload.
+pub fn payload_has_content(payload: &CosmeticPayload) -> bool {
+    !payload.hide_selectors.is_empty()
+        || !payload.procedural_actions.is_empty()
+        || !payload.injected_script.trim().is_empty()
+        || payload.csp.as_deref().is_some_and(|csp| !csp.trim().is_empty())
+}
+
 /// Skrip document-start untuk satu host. Payload hanya jalan
 /// bila hostname dokumen sama persis dengan host yang dihitung
 /// Rust, jadi registrasi lama tidak bocor ke situs lain.
@@ -922,10 +931,19 @@ pub fn document_script(url: &str, payload: &CosmeticPayload) -> Option<String> {
         "csp": payload.csp,
     }))
     .ok()?;
+    // Patch 5: one guard per host plus payload, so the
+    // DOMContentLoaded retry for a late first document can
+    // never install the same scriptlet twice in one page.
+    let guard = sha256_hex(
+        format!("{host}:{payload_json}:{}", payload.injected_script).as_bytes(),
+    );
     let mut script = String::new();
     script.push_str("(function(){try{");
     script.push_str(&format!(
         "if(location.hostname!=={host_json})return;"
+    ));
+    script.push_str(&format!(
+        "window.__sodiumAdblockDoc=window.__sodiumAdblockDoc||{{}};if(window.__sodiumAdblockDoc['{guard}'])return;window.__sodiumAdblockDoc['{guard}']=true;"
     ));
     script.push_str(COSMETIC_SCRIPT);
     script.push_str(&format!(
@@ -1126,6 +1144,27 @@ example.com##+js(set-constant, adblockTest, true)
         assert_eq!(ALWAYS_ALLOWED_CDN_HOSTS.len(), 10);
         assert!(protected_core_host("https://web.whatsapp.com/"));
         assert!(!protected_core_host("https://ads.example.com/"));
+    }
+
+
+    #[test]
+    fn csp_only_payload_registers_and_document_guard_present() {
+        let mut payload = CosmeticPayload {
+            hide_selectors: vec![],
+            procedural_actions: vec![],
+            injected_script: String::new(),
+            generichide: false,
+            exceptions: HashSet::new(),
+            csp: Some("script-src 'none'".to_string()),
+        };
+        assert!(payload_has_content(&payload));
+        payload.csp = None;
+        assert!(!payload_has_content(&payload));
+        payload.csp = Some("script-src 'none'".to_string());
+        let script = document_script("https://example.com/", &payload).unwrap();
+        assert!(script.contains("script-src"));
+        assert!(script.contains("__sodiumAdblockDoc"));
+        assert!(script.contains("location.hostname"));
     }
 
     #[test]
