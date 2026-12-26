@@ -3025,6 +3025,13 @@ async function deleteService(id) {
   }
   if (localStorage.getItem("sodium.lastActive") === id) localStorage.removeItem("sodium.lastActive"); scheduleConfigSave();
   await invoke("close_webview", { id });
+  // Deleting a service also deletes its stored notification
+  // history, in memory and in notifications.json. The login
+  // profile stays, as the delete copy promises.
+  await invoke("notifications_delete_service", { serviceId: id }).catch(() => {});
+  inboxItems = inboxItems.filter(x => x.service_id !== id);
+  renderInboxBadge(false);
+  if (!inboxPanel.hidden) renderInbox();
   render();
 }
 
@@ -5575,10 +5582,12 @@ function inboxDayLabel(ms) {
 // q arrives trimmed and lowercased; an empty q matches all.
 // The tag and the relative time are never searched: neither
 // is text the user reads as content.
-function inboxFilterMatch(n, svcName, q, hideBody) {
+function inboxFilterMatch(n, svcName, q, hideContent) {
   if (!q) return true;
-  if ((n.title || "").toLowerCase().includes(q)) return true;
-  if (!hideBody && (n.body || "").toLowerCase().includes(q)) return true;
+  // Mode Senyap hides title and body alike: neither may leak
+  // through search. Only the service name stays searchable.
+  if (!hideContent && (n.title || "").toLowerCase().includes(q)) return true;
+  if (!hideContent && (n.body || "").toLowerCase().includes(q)) return true;
   return (svcName || "").toLowerCase().includes(q);
 }
 
@@ -5604,8 +5613,17 @@ setInterval(() => refreshInboxTimes(), 30000);
 // menyembunyikan isi: bacaan ditutup dan teksnya dibersihkan.
 let inboxPeekItem = null;
 let inboxPeekReturn = null;
+function setInboxPeekInert(on) {
+  // The peek covers the whole drawer and traps Tab, so it is
+  // modal within the panel: the drawer behind it goes inert
+  // while it is open, matching aria-modal="true".
+  for (const node of inboxPanel.children) {
+    if (node.id !== "inboxPeek") node.inert = on;
+  }
+}
 function closeInboxPeek(restoreFocus) {
   const peek = el("inboxPeek");
+  setInboxPeekInert(false);
   if (!peek || peek.hidden) { inboxPeekItem = null; return; }
   peek.hidden = true;
   el("inboxPeekTitle").textContent = "";
@@ -5628,6 +5646,7 @@ function openInboxPeek(n, svc, btn) {
   el("inboxPeekBody").textContent = n.body || "";
   el("inboxPeekOpen").hidden = !(svc && !disabled.has(svc.id));
   el("inboxPeek").hidden = false;
+  setInboxPeekInert(true);
   el("inboxPeekBody").scrollTop = 0;
   el("inboxPeekClose").focus();
 }
@@ -5760,9 +5779,21 @@ function renderInboxInner() {
     main.className = "inboxMain";
     const head = document.createElement("div");
     head.className = "inboxHead";
-    const svc = document.createElement("span");
-    svc.className = "inboxSvc";
+    const canOpen = !!(s && !disabled.has(s.id));
+    const quiet = muteOnNow();
+    // The open control is its own button, sibling of Baca
+    // notifikasi: a role=button row wrapping a real button
+    // is nested interactive content. Its label never carries
+    // the notification title, quiet or not.
+    const svc = document.createElement(canOpen ? "button" : "span");
+    svc.className = "inboxSvc" + (canOpen ? " inboxOpenBtn" : "");
     svc.textContent = s ? s.name : n.service_id;
+    if (canOpen) {
+      svc.type = "button";
+      svc.title = "Buka " + s.name;
+      svc.setAttribute("aria-label", "Buka " + s.name);
+      svc.addEventListener("click", (e) => { e.stopPropagation(); switchTo(s); });
+    }
     const time = document.createElement("span");
     time.className = "inboxTime";
     time.dataset.atMs = String(n.at_ms);
@@ -5775,15 +5806,12 @@ function renderInboxInner() {
       head.appendChild(dot);
     }
     const title = document.createElement("div");
-    title.className = "inboxTitle";
-    title.textContent = n.title || "(tanpa judul)";
+    title.className = "inboxTitle" + (quiet ? " inboxBodyHidden" : "");
+    // Quiet hides the title too, not only the body: a chat
+    // title often carries the sender and the message itself.
+    title.textContent = quiet ? t("inbox.hiddenQuiet") : (n.title || t("inbox.noTitle"));
     main.append(head, title);
-    if (n.body && muteOnNow()) {
-      const body = document.createElement("div");
-      body.className = "inboxBody inboxBodyHidden";
-      body.textContent = t("inbox.hiddenQuiet");
-      main.appendChild(body);
-    } else if (n.body || (n.title || "").length > 40) {
+    if (!quiet && (n.body || (n.title || "").length > 40)) {
       if (n.body) {
         const body = document.createElement("div");
         body.className = "inboxBody";
@@ -5802,15 +5830,9 @@ function renderInboxInner() {
       main.appendChild(readBtn);
     }
     row.append(ic, main);
-    if (s && !disabled.has(s.id)) {
+    if (canOpen) {
       row.classList.add("clickable");
       row.title = "Buka " + s.name;
-      row.tabIndex = 0;
-      row.setAttribute("role", "button");
-      row.setAttribute("aria-label", "Buka " + s.name + ": " + (n.title || "notifikasi"));
-      row.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); switchTo(s); }
-      });
       // The same path as a sidebar click: switchTo carries
       // the split-swap semantics and closes the panels (which
       // restores the service rect the drawer pushed).

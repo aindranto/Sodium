@@ -3753,9 +3753,12 @@ fn attach_bridge(app: &tauri::AppHandle, wv: &tauri::Webview, id: &str) {
         // notifications the page hook cannot reach. Field
         // proof showed native catches everything and the
         // hook only a subset, so the hook report no longer
-        // records. The event is never marked handled, so
-        // the toast and its click behave exactly as
-        // before.
+        // records. The event is marked handled only while
+        // Mode Senyap, the app lock, or a per-service deny
+        // must hold the toast back (a permission granted
+        // earlier cannot be revoked, so Deny on the next
+        // request alone never silenced WhatsApp); otherwise
+        // the toast and its click behave exactly as before.
         {
             use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_24;
             use webview2_com::NotificationReceivedEventHandler;
@@ -3768,6 +3771,27 @@ fn attach_bridge(app: &tauri::AppHandle, wv: &tauri::Webview, id: &str) {
                         let Some(args) = args else {
                             return Ok(());
                         };
+                        let (quiet, denied) = {
+                            let state = native_app.state::<AppState>();
+                            let quiet = *state.global_mute.lock().unwrap()
+                                || *state.app_locked.lock().unwrap();
+                            let denied = state
+                                .notif_policy
+                                .lock()
+                                .unwrap()
+                                .get(&native_id)
+                                .map(String::as_str)
+                                == Some("deny");
+                            (quiet, denied)
+                        };
+                        if quiet || denied {
+                            let _ = unsafe { args.SetHandled(true) };
+                        }
+                        if denied {
+                            // A denied service keeps no history
+                            // either: nothing is recorded.
+                            return Ok(());
+                        }
                         let Ok(notif) = (unsafe { args.Notification() }) else {
                             return Ok(());
                         };
@@ -5785,6 +5809,28 @@ fn notifications_delete(
         }
     };
     if removed {
+        state.notif_save_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        persist_notifications(&app);
+    }
+    removed
+}
+
+/// Delete every stored notification of one service (service
+/// deleted in the UI). Persists immediately like clear, so a
+/// restart cannot resurrect the history.
+#[tauri::command]
+fn notifications_delete_service(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    service_id: String,
+) -> usize {
+    let removed = {
+        let mut list = state.page_notifications.lock().unwrap();
+        let before = list.len();
+        list.retain(|n| n.service_id != service_id);
+        before - list.len()
+    };
+    if removed > 0 {
         state.notif_save_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         persist_notifications(&app);
     }
@@ -9135,6 +9181,7 @@ pub fn run() {
             notifications_list,
             notifications_clear,
             notifications_delete,
+            notifications_delete_service,
             lock_status,
             lock_setup,
             lock_verify,
