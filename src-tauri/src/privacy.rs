@@ -56,10 +56,12 @@ impl DnsMode {
         }
     }
 
-    /// Argumen tambahan WebView2. Sistem mengembalikan None
-    /// supaya default wry tetap persis seperti sebelum fitur
-    /// ini. Cloudflare membawa kembali default wry yang hilang
-    /// begitu argumen custom dipasang, termasuk autoplay.
+    /// Argumen tambahan WebView2 untuk dua mode. Default wry
+    /// mematikan msSmartScreenProtection, jadi dua mode
+    /// memasang argumen sendiri tanpa fitur itu: SmartScreen
+    /// Protection tetap aktif di System dan Cloudflare.
+    /// msWebOOUI dan msPdfOOUI tetap mati seperti default
+    /// wry, autoplay tetap seperti default wry.
     ///
     /// Fallback/true berarti mode automatic Chromium: DoH
     /// Cloudflare dicoba dulu, DNS sistem menjadi cadangan bila
@@ -69,9 +71,12 @@ impl DnsMode {
     /// semua query selalu terenkripsi.
     pub fn browser_args(self) -> Option<&'static str> {
         match self {
-            Self::System => None,
+            Self::System => Some(
+                "--disable-features=msWebOOUI,msPdfOOUI \
+                 --autoplay-policy=no-user-gesture-required",
+            ),
             Self::Cloudflare => Some(
-                "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
+                "--disable-features=msWebOOUI,msPdfOOUI \
                  --autoplay-policy=no-user-gesture-required \
                  --enable-features=DnsOverHttps:Fallback/true/Templates/https%3A%2F%2Fcloudflare-dns.com%2Fdns-query",
             ),
@@ -871,9 +876,16 @@ mod tests {
         assert_eq!(DnsMode::normalize(None), DnsMode::System);
         assert_eq!(DnsMode::normalize(Some("rusak")), DnsMode::System);
         assert_eq!(DnsMode::normalize(Some("cloudflare")), DnsMode::Cloudflare);
-        assert!(DnsMode::System.browser_args().is_none());
+        // Patch 2: SmartScreen Protection stays on in both
+        // modes. wry defaults disable it, so both modes must
+        // pass explicit args without that feature.
+        let system = DnsMode::System.browser_args().unwrap();
+        assert!(system.contains("--disable-features=msWebOOUI,msPdfOOUI"));
+        assert!(!system.contains("msSmartScreenProtection"));
+        assert!(!system.contains("DnsOverHttps"));
         let args = DnsMode::Cloudflare.browser_args().unwrap();
-        assert!(args.contains("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection"));
+        assert!(args.contains("--disable-features=msWebOOUI,msPdfOOUI"));
+        assert!(!args.contains("msSmartScreenProtection"));
         assert!(args.contains("--autoplay-policy=no-user-gesture-required"));
         assert!(args.contains("DnsOverHttps:Fallback/true/Templates/https%3A%2F%2Fcloudflare-dns.com%2Fdns-query"));
         assert!(!args.contains("--dns-over-https-mode"));
