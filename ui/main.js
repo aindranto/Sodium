@@ -7133,7 +7133,8 @@ function scheduleYtAdblockCheck() {
 // membangun engine baru, menulis cache atomik, dan baru
 // menukar engine. Daftar filter tidak masuk config, ekspor,
 // atau impor.
-let dnsActiveMode = "system";
+let dnsActiveMode = null;
+let dnsSaveError = false;
 let fullAdblockEnabled = localStorage.getItem("sodium.adblock") !== "0";
 let adblockPausedUntil = Number(localStorage.getItem("sodium.adblockPausedUntil") || "0") || 0;
 let adblockStatusCache = null;
@@ -7144,44 +7145,93 @@ function normalizeDnsMode(value) {
   return value === "cloudflare" ? "cloudflare" : "system";
 }
 function dnsModeLabel(mode) {
-  return t(mode === "cloudflare" ? "dns.cloudflare" : "dns.system");
+  if (mode === "cloudflare") return t("dns.cloudflare");
+  if (mode === "system") return t("dns.system");
+  return t("dns.unknown");
+}
+function validDnsMode(value) {
+  return value === "cloudflare" || value === "system" ? value : null;
 }
 async function refreshDnsStatus() {
   try {
     const status = await invoke("dns_status");
-    if (status && typeof status.active === "string") dnsActiveMode = normalizeDnsMode(status.active);
-  } catch { /* Rust lama: aktif dianggap Sistem */ }
-  return dnsActiveMode;
+    const active = status ? validDnsMode(status.active) : null;
+    if (!active) throw new Error("dns_status active invalid");
+    dnsActiveMode = active;
+    return status;
+  } catch (err) {
+    dnsActiveMode = null;
+    console.warn("dns_status read failed", err);
+    return null;
+  }
 }
-function paintDnsPanel() {
+function paintDnsPanelState() {
   const sel = el("dnsSel");
   if (!sel) return;
   const configured = normalizeDnsMode(localStorage.getItem("sodium.dnsMode"));
   sel.value = configured;
   el("dnsStatus").textContent = dnsModeLabel(dnsActiveMode);
-  const restartNeeded = configured !== dnsActiveMode;
+  const statusNote = el("dnsStatusNote");
+  const restartNeeded = !dnsSaveError && dnsActiveMode !== null && configured !== dnsActiveMode;
   el("dnsRestartNote").hidden = !restartNeeded;
   el("dnsRestartBtn").hidden = !restartNeeded;
+  if (dnsSaveError) {
+    statusNote.textContent = t("dns.saveFailed");
+    statusNote.hidden = false;
+  } else if (dnsActiveMode === null) {
+    statusNote.textContent = t("dns.statusUnknown");
+    statusNote.hidden = false;
+  } else {
+    statusNote.textContent = "";
+    statusNote.hidden = true;
+  }
+}
+function paintDnsPanel() {
+  if (!el("dnsSel")) return;
+  paintDnsPanelState();
   refreshDnsStatus().then(() => {
-    if (!settingsPanel.hidden) {
-      const nowConfigured = normalizeDnsMode(localStorage.getItem("sodium.dnsMode"));
-      el("dnsStatus").textContent = dnsModeLabel(dnsActiveMode);
-      el("dnsRestartNote").hidden = nowConfigured === dnsActiveMode;
-      el("dnsRestartBtn").hidden = nowConfigured === dnsActiveMode;
-    }
+    if (!settingsPanel.hidden) paintDnsPanelState();
   });
+}
+async function persistDnsMode(normalized) {
+  try {
+    localStorage.setItem("sodium.dnsMode", normalized);
+    await saveConfigNow();
+    const status = await invoke("dns_status");
+    if (!status || status.configured !== normalized) {
+      throw new Error("dns_status configured mismatch");
+    }
+    dnsActiveMode = validDnsMode(status.active);
+    if (dnsActiveMode === null) console.warn("dns_status active invalid", status);
+    dnsSaveError = false;
+    return true;
+  } catch (err) {
+    dnsSaveError = true;
+    console.warn("dns save verification failed", err);
+    return false;
+  }
 }
 async function saveDnsMode(mode, toastKey) {
   const normalized = normalizeDnsMode(mode);
-  try { localStorage.setItem("sodium.dnsMode", normalized); } catch {}
-  await saveConfigNow().catch(() => scheduleConfigSave());
-  paintDnsPanel();
+  const saved = await persistDnsMode(normalized);
+  paintDnsPanelState();
+  if (!saved) {
+    showToast(t("dns.saveFailed"));
+    return false;
+  }
   if (normalized !== dnsActiveMode) showToast(t(toastKey || "dns.savedRestart"));
+  return true;
 }
 el("dnsSel").addEventListener("change", () => saveDnsMode(el("dnsSel").value));
 el("dnsSystemBtn").addEventListener("click", () => saveDnsMode("system", "dns.systemSavedRestart"));
 el("dnsRestartBtn").addEventListener("click", async () => {
-  await saveConfigNow().catch(() => {});
+  const configured = normalizeDnsMode(localStorage.getItem("sodium.dnsMode"));
+  const saved = await persistDnsMode(configured);
+  paintDnsPanelState();
+  if (!saved) {
+    showToast(t("dns.saveFailed"));
+    return;
+  }
   try { await invoke("restart_app"); } catch { showToast(t("dns.restartNeeded")); }
 });
 el("dnsTestBtn").addEventListener("click", async () => {
@@ -7411,7 +7461,7 @@ el("adblockReportBtn").addEventListener("click", async () => {
     t("adblock.reportService") + ": " + (service ? service.name : "-"),
     t("adblock.reportHost") + ": " + (service ? hostOf(service.url) : "-"),
     t("adblock.reportVersion") + ": " + (appVer || "-"),
-    t("adblock.reportDns") + ": " + dnsActiveMode,
+    t("adblock.reportDns") + ": " + (dnsActiveMode || "unknown"),
     t("adblock.reportLists") + ": " + lists,
     t("adblock.reportGlobal") + ": " + t(fullAdblockEnabled ? "adblock.reportYes" : "adblock.reportNo"),
     t("adblock.reportException") + ": " + t(service && serviceAdblockExcluded(service) ? "adblock.reportYes" : "adblock.reportNo"),
