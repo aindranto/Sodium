@@ -1216,3 +1216,51 @@ body.drawerResizing *{cursor:ew-resize!important}
 .inboxOpenBtn{background:none;border:0;padding:0;font:inherit;text-align:left;cursor:pointer}
 .inboxOpenBtn:hover{color:var(--text)}
 .inboxOpenBtn:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:4px}
+
+/* Pengaturan delapan seksi: dropdown sempit, kartu tema,
+   segmentasi, lipatan, baris layanan Aktif/Nonaktif. */
+.settingsSectionPick{display:none}
+.settingsContent{max-width:720px}
+.setDetails{margin:8px 0}
+.setDetails summary{cursor:pointer;font-size:13px;font-weight:600;color:var(--text);padding:6px 0}
+.setDetails summary:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
+.lockForgotSteps{text-align:left;margin:8px 0;padding-left:20px;line-height:1.55}
+.segRow{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
+.segRow button{min-height:36px;padding:7px 12px;border-radius:8px;border:1px solid var(--border-strong);background:var(--raised);color:var(--text);font:inherit;font-size:13px;cursor:pointer}
+.segRow button.sel{background:var(--accent-dim);color:var(--accent-text);border-color:var(--accent-text);font-weight:700}
+.themeCards{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:10px;margin:6px 0 14px}
+.themeCard{display:flex;flex-direction:column;align-items:flex-start;gap:5px;min-height:96px;padding:12px;border-radius:12px;border:1px solid var(--border-strong);background:var(--raised);color:var(--text);font:inherit;text-align:left;cursor:pointer}
+.themeCard span{font-size:12px;color:var(--muted)}
+.themeCard.sel{outline:2px solid var(--focus-ring);outline-offset:1px;background:var(--accent-dim)}
+.themeCard:disabled{opacity:.5;cursor:not-allowed}
+.themeSwatch{width:100%;height:34px;border-radius:8px;border:1px solid var(--border-strong)}
+.swObsidian{background:linear-gradient(135deg,#14161a,#262a33)}
+.swLight{background:linear-gradient(135deg,#fbfaf6,#e7e3d8)}
+.swGraphite{background:linear-gradient(135deg,#17191e,#2b2f38)}
+.swGlass{background:linear-gradient(135deg,rgba(245,197,24,.45),rgba(90,120,180,.55))}
+.swCustom{background:linear-gradient(135deg,var(--accent-dim),var(--raised))}
+.mgStatusHead{margin:16px 0 8px;font-size:13px;color:var(--muted)}
+.mgStatusHead:first-child{margin-top:4px}
+.mgActiveSwitch{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted)}
+.btnDangerText{color:var(--danger-text)}
+#settingsPanel .setRow{flex-wrap:wrap}
+#settingsPanel select,#settingsPanel input[type="time"]{max-width:100%}
+@media (max-width:640px){
+  #settingsPanel{width:calc(100vw - 16px);height:min(680px,calc(100vh - 24px));padding:14px}
+  .settingsNav{display:none}
+  .settingsSectionPick{display:block;padding:10px 0 0}
+  .settingsSectionPick select{width:100%;min-height:40px;padding:8px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg);color:var(--text);font:inherit}
+  .settingsBody{flex-direction:column}
+  .setSection{padding:12px 0 0}
+  .setRow,.mgSetItem{flex-wrap:wrap}
+  .mgRow{grid-template-columns:20px 32px 1fr;gap:8px}
+  .mgRow .mgStatusSlot{grid-column:3}
+  .mgRow .mgActs{grid-column:3;justify-content:flex-start;flex-wrap:wrap}
+  .pickerHead{flex-wrap:wrap}
+  .settingsSearch{order:3;flex-basis:100%;margin:8px 0 0}
+  .themeCards{grid-template-columns:repeat(auto-fit,minmax(104px,1fr))}
+}
+@media (prefers-reduced-motion:reduce){
+  .picker:not([hidden]),.picker.closing{animation:none}
+  *{scroll-behavior:auto!important}
+}

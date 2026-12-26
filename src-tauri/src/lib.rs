@@ -147,6 +147,10 @@ struct AppState {
     /// idle watcher does not re-fire the lock event at a UI
     /// that is already showing the lock screen.
     app_locked: Mutex<bool>,
+    /// P1 forgot-PIN permit. Memory only, one use, granted
+    /// only by lock_forgot_hello_verify from the lock screen.
+    /// Cleared on lock, success, write failure, and process exit.
+    lock_reset_permit: Mutex<bool>,
     /// Page notifications recorded by the bridge script
     /// (v0.10.0), surfaced by the v0.11.0 notification panel.
     /// Mirrored to notifications.json in the app data dir
@@ -7952,13 +7956,13 @@ fn set_adblock_enabled(state: State<'_, AppState>, enabled: bool) {
 }
 
 #[tauri::command]
-fn autostart_status(app: tauri::AppHandle) -> Result<bool, String> {
+fn autostart_status(app: tauri::AppHandle) -> Result<autostart::Status, String> {
     autostart::status(&app.config().identifier)
 }
 
 #[tauri::command]
-fn set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<bool, String> {
-    autostart::set(&app.config().identifier, enabled)
+fn set_autostart(app: tauri::AppHandle, enabled: bool, tray: bool) -> Result<autostart::Status, String> {
+    autostart::set(&app.config().identifier, enabled, tray)
 }
 
 #[tauri::command]
@@ -8475,6 +8479,7 @@ fn lock_setup(
         hello_on: false,
     };
     write_lock_store(&app, Some(&store))?;
+    *state.lock_reset_permit.lock().unwrap() = false;
     *state.lock_configured.lock().unwrap() = true;
     refresh_tray_menu(&app, &state);
     Ok(())
@@ -8527,6 +8532,7 @@ fn lock_change(app: tauri::AppHandle, state: State<'_, AppState>, old_pin: Strin
     };
     store.pin = b64_encode(&dpapi_protect(&token, Some(new_pin.as_bytes())).map_err(|e| localize_rust_error(lang_is_en(&state), e))?);
     write_lock_store(&app, Some(&store))?;
+    *state.lock_reset_permit.lock().unwrap() = false;
     Ok(true)
 }
 
@@ -8545,6 +8551,7 @@ fn lock_disable(
         return Ok(false);
     }
     write_lock_store(&app, None)?;
+    *state.lock_reset_permit.lock().unwrap() = false;
     *state.lock_configured.lock().unwrap() = false;
     *state.app_locked.lock().unwrap() = false;
     refresh_tray_menu(&app, &state);
@@ -8647,6 +8654,7 @@ fn lock_hello_setup(app: tauri::AppHandle, state: State<'_, AppState>, pin: Stri
     store.hello = Some(b64_encode(&dpapi_protect(&token, None).map_err(|e| localize_rust_error(lang_is_en(&state), e))?));
     store.hello_on = true;
     write_lock_store(&app, Some(&store))?;
+    *state.lock_reset_permit.lock().unwrap() = false;
     Ok(true)
 }
 
@@ -8666,9 +8674,8 @@ fn lock_hello_disable(app: tauri::AppHandle) -> Result<(), String> {
 /// Open via Windows Hello: the system verification must
 /// succeed AND the no-entropy blob must decrypt to the token —
 /// either one alone is not enough.
-#[tauri::command]
-fn lock_hello_verify(app: tauri::AppHandle, state: State<'_, AppState>) -> bool {
-    let Some(store) = read_lock_store(&app) else {
+fn lock_hello_verify_inner(app: &tauri::AppHandle, state: &AppState) -> bool {
+    let Some(store) = read_lock_store(app) else {
         return false;
     };
     if !store.hello_on {
@@ -8691,7 +8698,7 @@ fn lock_hello_verify(app: tauri::AppHandle, state: State<'_, AppState>) -> bool 
         // value as a usize and rebuild the HWND inside the
         // closure (the standard pattern for HWND + threads).
         let hwnd_raw = hwnd.0 as usize;
-        let en = lang_is_en(&state);
+        let en = lang_is_en(state);
         let verified = run_on_com_thread(move || {
             hello_verify_blocking(
                 windows::Win32::Foundation::HWND(hwnd_raw as *mut std::ffi::c_void),
@@ -8725,6 +8732,82 @@ fn lock_hello_verify(app: tauri::AppHandle, state: State<'_, AppState>) -> bool 
     ok
 }
 
+/// Ordinary Hello unlock. It never grants the P1 permit.
+#[tauri::command]
+fn lock_hello_verify(app: tauri::AppHandle, state: State<'_, AppState>) -> bool {
+    let ok = lock_hello_verify_inner(&app, &state);
+    if ok {
+        *state.lock_reset_permit.lock().unwrap() = false;
+    }
+    ok
+}
+
+/// P1 entry point: only from the locked screen, only through
+/// the deliberate Forgot PIN action. Success grants one
+/// in-memory permit to set a new PIN without the old PIN.
+#[tauri::command]
+fn lock_forgot_hello_verify(app: tauri::AppHandle, state: State<'_, AppState>) -> bool {
+    if !*state.app_locked.lock().unwrap() {
+        return false;
+    }
+    let ok = lock_hello_verify_inner(&app, &state);
+    *state.lock_reset_permit.lock().unwrap() = ok;
+    ok
+}
+
+/// Spend the P1 permit. A malformed new PIN is rejected
+/// before the permit is touched, like a confirmation typo in
+/// the UI. Any failure to protect or write the new PIN burns
+/// the permit; success burns it too. The Hello blob wraps the
+/// same token, so Hello stays armed after the reset.
+#[tauri::command]
+fn lock_reset_pin(app: tauri::AppHandle, state: State<'_, AppState>, new_pin: String) -> Result<bool, String> {
+    if !valid_pin(&new_pin) {
+        return Err(pick(lang_is_en(&state), "PIN baru harus 4–6 digit angka.", "New PIN must be 4–6 digits.").to_string());
+    }
+    if !*state.lock_reset_permit.lock().unwrap() {
+        return Ok(false);
+    }
+    let burn = |state: &AppState| {
+        *state.lock_reset_permit.lock().unwrap() = false;
+    };
+    let Some(mut store) = read_lock_store(&app) else {
+        burn(&state);
+        return Ok(false);
+    };
+    let Some(blob_b64) = store.hello.clone() else {
+        burn(&state);
+        return Ok(false);
+    };
+    let Some(blob) = b64_decode(&blob_b64) else {
+        burn(&state);
+        return Ok(false);
+    };
+    let token = match dpapi_unprotect(&blob, None) {
+        Ok(token) if token.len() == 32 => token,
+        _ => {
+            burn(&state);
+            return Ok(false);
+        }
+    };
+    let protected = match dpapi_protect(&token, Some(new_pin.as_bytes())) {
+        Ok(protected) => protected,
+        Err(e) => {
+            burn(&state);
+            return Err(localize_rust_error(lang_is_en(&state), e));
+        }
+    };
+    store.pin = b64_encode(&protected);
+    if let Err(e) = write_lock_store(&app, Some(&store)) {
+        burn(&state);
+        return Err(e);
+    }
+    burn(&state);
+    *state.lock_configured.lock().unwrap() = true;
+    refresh_tray_menu(&app, &state);
+    Ok(true)
+}
+
 /// The UI pushes the auto-lock delay (minutes, 0 = off) at
 /// startup and on every change — the idle watcher thread
 /// reads it from here.
@@ -8737,6 +8820,9 @@ fn set_lock_idle(state: State<'_, AppState>, minutes: u32) {
 /// not re-fire the lock event at a locked UI.
 #[tauri::command]
 fn set_app_locked(state: State<'_, AppState>, locked: bool) {
+    if locked {
+        *state.lock_reset_permit.lock().unwrap() = false;
+    }
     *state.app_locked.lock().unwrap() = locked;
 }
 
@@ -9191,6 +9277,8 @@ pub fn run() {
             lock_hello_setup,
             lock_hello_disable,
             lock_hello_verify,
+            lock_forgot_hello_verify,
+            lock_reset_pin,
             set_lock_idle,
             set_app_locked
         ])

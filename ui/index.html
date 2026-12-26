@@ -52,7 +52,7 @@
     <span id="linkUrlText"></span>
     <div class="linkBtns">
       <button id="linkCopy" data-i18n="common.copyLink">Salin link</button>
-      <button id="linkExternal" data-i18n="common.openInBrowser">Buka di browser</button>
+      <button id="linkExternal" data-i18n="update.openRelease">Buka halaman rilis</button>
       <button id="linkClose" title="Tutup popup" aria-label="Tutup popup" data-i18n-title="link.closePopup" data-i18n-aria-label="link.closePopup">✕</button>
     </div>
   </div>
@@ -180,7 +180,7 @@
     <button class="popItem" role="menuitem" data-mute-dur="120" data-i18n="quiet.hours2">2 jam</button>
     <button class="popItem" role="menuitem" data-mute-dur="morning" data-i18n="quiet.untilMorning">Sampai besok pagi (07.00)</button>
     <button class="popItem" role="menuitem" data-mute-dur="on" data-i18n="quiet.untilOff">Sampai dimatikan</button>
-    <button class="popItem" role="menuitem" id="muteEndItem" hidden>Akhiri sekarang</button>
+    <button class="popItem" role="menuitem" id="muteEndItem" hidden>Akhiri Mode Senyap</button>
   </div>
 
   <div id="settingsPanel" class="picker" hidden role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
@@ -198,11 +198,14 @@
       <div class="settingsNav" role="tablist" aria-label="Seksi pengaturan" aria-orientation="vertical" data-i18n-aria-label="settings.sectionsAria">
         <button type="button" class="setNavItem" role="tab" id="setTab-layanan" data-section="layanan" aria-controls="secLayanan" aria-selected="false" tabindex="-1"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg><span data-i18n="settings.sectionServices">Layanan</span></button>
         <button type="button" class="setNavItem" role="tab" id="setTab-umum" data-section="umum" aria-controls="secUmum" aria-selected="false" tabindex="-1"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg><span data-i18n="settings.sectionGeneral">Umum</span></button>
-        <button type="button" class="setNavItem" role="tab" id="setTab-keamanan" data-section="keamanan" aria-controls="secKeamanan" aria-selected="false" tabindex="-1"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg><span data-i18n="settings.sectionSecurity">Keamanan</span></button>
+        <button type="button" class="setNavItem" role="tab" id="setTab-notifikasi" data-section="notifikasi" aria-controls="secNotifikasi" aria-selected="false" tabindex="-1"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg><span data-i18n="settings.sectionNotifications">Notifikasi</span></button>
+        <button type="button" class="setNavItem" role="tab" id="setTab-performa" data-section="performa" aria-controls="secPerforma" aria-selected="false" tabindex="-1"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20a8 8 0 1 1 8-8"/><path d="M12 12l4-4"/><circle cx="12" cy="12" r="1"/></svg><span data-i18n="settings.sectionPerformance">Performa</span></button>
         <button type="button" class="setNavItem" role="tab" id="setTab-tampilan" data-section="tampilan" aria-controls="secTampilan" aria-selected="false" tabindex="-1"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg><span data-i18n="settings.sectionAppearance">Tampilan</span></button>
+        <button type="button" class="setNavItem" role="tab" id="setTab-keamanan" data-section="keamanan" aria-controls="secKeamanan" aria-selected="false" tabindex="-1"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg><span data-i18n="settings.sectionSecurity">Keamanan</span></button>
         <button type="button" class="setNavItem" role="tab" id="setTab-adblock" data-section="adblock" aria-controls="secAdblock" aria-selected="false" tabindex="-1"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg><span data-i18n="settings.sectionAdblock">Pemblokir iklan</span></button>
-        <button type="button" class="setNavItem" role="tab" id="setTab-data" data-section="data" aria-controls="secData" aria-selected="false" tabindex="-1"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg><span data-i18n="settings.sectionData">Data &amp; Tentang</span></button>
+        <button type="button" class="setNavItem" role="tab" id="setTab-data" data-section="data" aria-controls="secData" aria-selected="false" tabindex="-1"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg><span data-i18n="settings.sectionData">Data dan Tentang</span></button>
       </div>
+      <div class="settingsSectionPick"><label class="srOnly" for="settingsSectionSel" data-i18n="settings.sectionsAria">Seksi pengaturan</label><select id="settingsSectionSel" aria-label="Seksi pengaturan" data-i18n-aria-label="settings.sectionsAria"></select></div>
       <div class="settingsContent">
         <section id="secLayanan" class="setSection" data-section="layanan" role="tabpanel" aria-labelledby="setTab-layanan" hidden>
           <div class="setSecHead">
@@ -212,6 +215,7 @@
           <div class="mgFilterRow">
             <input id="manageFilter" placeholder="Saring layanan…" aria-label="Saring daftar layanan" data-i18n-aria-label="settings.filterServicesAria" data-i18n-placeholder="settings.filterServicesPlaceholder"/>
             <span id="manageFilterCount" class="mgFilterCount" aria-live="polite"></span>
+            <button id="manageFilterClear" class="btnGhost" type="button" hidden data-i18n="settings.clearFilter">Hapus saringan</button>
           </div>
           <div id="manageList" class="manageList"></div>
         </section>
@@ -232,37 +236,18 @@
             </div></div>
             </div>
             <div class="setGroup" data-group="startup" data-open="false">
-              <button type="button" class="setLabel setGroupHead" aria-expanded="false" aria-controls="sgBody-startup"><span class="setGroupChev" aria-hidden="true"></span><span data-i18n="autostart.title">Jalankan saat Windows mulai</span></button>
+              <button type="button" class="setLabel setGroupHead" aria-expanded="false" aria-controls="sgBody-startup"><span class="setGroupChev" aria-hidden="true"></span><span data-i18n="settings.startup">Startup</span></button>
               <div class="setGroupBody" id="sgBody-startup"><div class="setGroupInner">
-              <label class="mgSetItem"><span data-i18n="autostart.label">Mulai diam di tray</span><input type="checkbox" id="autostartToggle"/><span class="switchVisual" aria-hidden="true"></span></label>
+              <label class="mgSetItem"><span data-i18n="autostart.title">Jalankan saat Windows mulai</span><input type="checkbox" id="autostartToggle"/><span class="switchVisual" aria-hidden="true"></span></label>
+              <label class="mgSetItem"><span data-i18n="autostart.label">Mulai diam di tray</span><input type="checkbox" id="autostartTrayToggle" disabled/><span class="switchVisual" aria-hidden="true"></span></label>
+              <p class="setHelp" id="autostartTrayHelp" data-i18n="autostart.trayNeedStart">Nyalakan Jalankan saat Windows mulai dulu.</p>
               <p class="mgWarn" id="autostartErr" role="alert" hidden></p>
-              <p class="setHelp" data-i18n="autostart.help">Sodium mulai di tray sesudah kamu masuk Windows. Jendela tidak dibuka. Kunci aplikasi tetap berlaku. Bawaan mati.</p>
+              <button id="autostartRetry" class="btnGhost" type="button" hidden data-i18n="common.retry">Coba lagi</button>
+              <p class="setHelp" data-i18n="autostart.help">Jendela tidak dibuka saat startup bila Mulai diam di tray nyala. Kunci aplikasi tetap berlaku. Bawaan mati.</p>
             </div></div>
             </div>
-            <div class="setGroup" data-group="hidup" data-open="false">
-              <button type="button" class="setLabel setGroupHead" aria-expanded="false" aria-controls="sgBody-hidup"><span class="setGroupChev" aria-hidden="true"></span><span data-i18n="keepAwake.title">Hidup bareng</span></button>
-              <div class="setGroupBody" id="sgBody-hidup"><div class="setGroupInner">
-              <label class="setRow">
-                <select id="maxAlive" aria-label="Jumlah layanan yang boleh hidup bersamaan" data-i18n-aria-label="keepAwake.aria">
-                  <option value="1">1</option>
-                  <option value="2">2</option>
-                  <option value="3">3</option>
-                  <option value="5">5</option>
-                  <option value="0">∞</option>
-                </select>
-              </label>
-              <p class="setHelp" data-i18n="keepAwake.help">Menurunkan batas akan langsung menutup layanan yang melebihi batas — termasuk yang sedang memutar audio atau punya draf pesan yang belum terkirim.</p>
-            </div></div>
-            </div>
-            <div class="setGroup" data-group="ram" data-open="false">
-              <button type="button" class="setLabel setGroupHead" aria-expanded="false" aria-controls="sgBody-ram"><span class="setGroupChev" aria-hidden="true"></span><span data-i18n="freeRam.title">Bebaskan RAM</span></button>
-              <div class="setGroupBody" id="sgBody-ram"><div class="setGroupInner">
-              <div class="setRow">
-                <button id="freeRamBtn" class="btnGhost" data-i18n="freeRam.title">Bebaskan RAM</button>
-              </div>
-              <p class="setHelp" data-i18n="freeRam.help">Menutup semua layanan yang hidup kecuali yang sedang dibuka, yang di-pin, yang sedang mengunduh, dan pasangan split. Sesi login tetap tersimpan; layanan yang ditutup dibuka lagi dalam 1-3 detik saat dipilih.</p>
-            </div></div>
-            </div>
+            
+            
             <div class="setGroup" data-group="pintasan" data-open="false">
               <button type="button" class="setLabel setGroupHead" aria-expanded="false" aria-controls="sgBody-pintasan"><span class="setGroupChev" aria-hidden="true"></span><span data-i18n="hotkey.title">Pintasan ganti cepat</span></button>
               <div class="setGroupBody" id="sgBody-pintasan"><div class="setGroupInner">
@@ -276,31 +261,18 @@
               <p class="setHelp" data-i18n="hotkey.help">Klik Ubah lalu tekan kombinasi baru. Wajib ada Ctrl, Alt, atau Shift. Bila kombinasi sudah dipakai aplikasi lain, Sodium memberi tahu dan kombinasi lama tetap berlaku.</p>
             </div></div>
             </div>
-            <div class="setGroup" data-group="zoom" data-open="false">
-              <button type="button" class="setLabel setGroupHead" aria-expanded="false" aria-controls="sgBody-zoom"><span class="setGroupChev" aria-hidden="true"></span><span data-i18n="zoom.defaultTitle">Zoom bawaan</span></button>
-              <div class="setGroupBody" id="sgBody-zoom"><div class="setGroupInner">
-              <p class="setHelp" data-i18n="zoom.defaultHelp">Layanan yang zoom-nya sudah diatur lewat kontrol zoom di bar atas tidak berubah.</p>
-              <label class="setRow">
-                <select id="defaultZoomSel" aria-label="Zoom bawaan untuk layanan baru" data-i18n-aria-label="zoom.defaultAria">
-                  <option value="0.5">50%</option>
-                  <option value="0.6">60%</option>
-                  <option value="0.7">70%</option>
-                  <option value="0.8">80%</option>
-                  <option value="0.9">90%</option>
-                  <option value="1">100%</option>
-                  <option value="1.1">110%</option>
-                  <option value="1.25">125%</option>
-                  <option value="1.5">150%</option>
-                  <option value="1.75">175%</option>
-                  <option value="2">200%</option>
-                </select>
-              </label>
-            </div></div>
-            </div>
+            
+            
+          </div>
+        </section>
+        <section id="secNotifikasi" class="setSection" data-section="notifikasi" role="tabpanel" aria-labelledby="setTab-notifikasi" hidden>
+          <h3 data-i18n="settings.sectionNotifications">Notifikasi</h3>
+          <div class="setScroll">
             <div class="setGroup" data-group="senyap" data-open="false">
               <button type="button" class="setLabel setGroupHead" aria-expanded="false" aria-controls="sgBody-senyap"><span class="setGroupChev" aria-hidden="true"></span><span data-i18n="quiet.title">Mode Senyap</span></button>
               <div class="setGroupBody" id="sgBody-senyap"><div class="setGroupInner">
               <p class="statusPill" id="muteStatus">Nonaktif</p>
+              <p class="setHelp" data-i18n="quiet.help">Senyapkan notifikasi sekarang untuk durasi yang dipilih.</p>
               <div class="setRow muteRow">
                 <select id="muteDurSel" aria-label="Durasi Mode Senyap manual" data-i18n-aria-label="quiet.manualDurationAria">
                   <option value="30" data-i18n="quiet.minutes30">30 menit</option>
@@ -310,14 +282,17 @@
                   <option value="on" data-i18n="quiet.untilOff">Sampai dimatikan</option>
                 </select>
                 <button id="muteStartBtn" class="btnGhost" data-i18n="quiet.silence">Senyapkan</button>
-                <button id="muteStopBtn" class="btnGhost" hidden data-i18n="quiet.endNow">Akhiri sekarang</button>
+                <button id="muteStopBtn" class="btnGhost" hidden data-i18n="quiet.endNow">Akhiri Mode Senyap</button>
               </div>
               <div class="muteSched">
                 <label class="mgSetItem"><span data-i18n="quiet.scheduleTitle">Jadwal Tenang</span><input type="checkbox" id="muteSchedOn"/><span class="switchVisual" aria-hidden="true"></span></label>
                 <div class="setRow muteRow">
+                  <label for="muteSchedStart" data-i18n="quiet.startTime">Jam mulai</label>
                   <input type="time" id="muteSchedStart" aria-label="Jam mulai Jadwal Tenang" data-i18n-aria-label="quiet.scheduleStartAria"/>
                   <span class="muteTimeSep">–</span>
+                  <label for="muteSchedEnd" data-i18n="quiet.endTime">Jam selesai</label>
                   <input type="time" id="muteSchedEnd" aria-label="Jam selesai Jadwal Tenang" data-i18n-aria-label="quiet.scheduleEndAria"/>
+                  <label for="muteSchedDays" data-i18n="quiet.days">Hari</label>
                   <select id="muteSchedDays" aria-label="Hari Jadwal Tenang" data-i18n-aria-label="quiet.scheduleDaysAria">
                     <option value="everyday" data-i18n="quiet.everyDay">Setiap hari</option>
                     <option value="weekdays" data-i18n="quiet.weekdays">Hari kerja</option>
@@ -336,20 +311,142 @@
                 </div>
               </div>
               <p class="mgWarn" id="muteSchedWarn" role="alert" hidden></p>
-              <p class="setHelp" data-i18n="quiet.scheduleHelp">Jadwal Tenang menyenyapkan notifikasi otomatis pada jam dan hari yang dipilih, tanpa perlu menyalakan Mode Senyap manual.</p>
-              <p class="muted muteNote" data-i18n="quiet.noteGranted">Catatan: layanan yang izin notifikasinya sudah terlanjur diberikan — misalnya WhatsApp — bisa tetap memunculkan pemberitahuan Windows sampai layanannya dimuat ulang.</p>
+              <p class="setHelp" data-i18n="quiet.scheduleHelp">Senyapkan notifikasi otomatis pada jam dan hari yang dipilih.</p>
+              <p class="muted muteNote" data-i18n="quiet.noteGranted">Layanan yang sudah diberi izin notifikasi, misalnya WhatsApp, bisa tetap memunculkan pemberitahuan Windows sampai dimuat ulang.</p>
+            </div></div>
+            </div>
+            <div class="setBtnRow"><button id="notifPerServiceBtn" class="btnGhost" type="button" data-i18n="quiet.perService">Atur notifikasi per layanan</button></div>
+          </div>
+        </section>
+        <section id="secPerforma" class="setSection" data-section="performa" role="tabpanel" aria-labelledby="setTab-performa" hidden>
+          <h3 data-i18n="settings.sectionPerformance">Performa</h3>
+          <div class="setScroll">
+            <div class="setGroup" data-group="hidup" data-open="false">
+              <button type="button" class="setLabel setGroupHead" aria-expanded="false" aria-controls="sgBody-hidup"><span class="setGroupChev" aria-hidden="true"></span><span data-i18n="keepAwake.title">Batas layanan hidup</span></button>
+              <div class="setGroupBody" id="sgBody-hidup"><div class="setGroupInner">
+              <label class="setRow">
+                <select id="maxAlive" aria-label="Batas layanan hidup" data-i18n-aria-label="keepAwake.aria">
+                  <option value="1">1</option>
+                  <option value="2">2</option>
+                  <option value="3">3</option>
+                  <option value="5">5</option>
+                  <option value="0" data-i18n="keepAwake.unlimited">Tak terbatas</option>
+                </select>
+              </label>
+              <p class="statusPill" id="perfStatus" role="status"></p>
+              <div class="segRow" id="maxAliveSeg" role="radiogroup" aria-label="Batas layanan hidup" data-i18n-aria-label="keepAwake.title">
+                <button type="button" role="radio" data-v="1">1</button><button type="button" role="radio" data-v="2">2</button><button type="button" role="radio" data-v="3">3</button><button type="button" role="radio" data-v="5">5</button><button type="button" role="radio" data-v="0" data-i18n="keepAwake.unlimited">Tak terbatas</button>
+              </div>
+              <p class="mgWarn" id="perfErr" role="alert" hidden></p>
+              <button id="perfRetry" class="btnGhost" type="button" hidden data-i18n="common.retry">Coba lagi</button>
+              <p class="setHelp" data-i18n="keepAwake.help">Hanya menghitung layanan non-pin.</p>
+              <details class="setDetails"><summary data-i18n="common.learnMore">Pelajari</summary><p class="setHelp" data-i18n="perf.learn">Yang tidak ditutup: layanan yang sedang dibuka, di-pin, sedang mengunduh, dan pasangan split. Layanan lain yang ditutup dimuat ulang saat dipilih. Sesi login tetap tersimpan.</p></details>
+            </div></div>
+            </div>
+            <div class="setGroup" data-group="ram" data-open="false">
+              <button type="button" class="setLabel setGroupHead" aria-expanded="false" aria-controls="sgBody-ram"><span class="setGroupChev" aria-hidden="true"></span><span data-i18n="freeRam.title">Bebaskan RAM</span></button>
+              <div class="setGroupBody" id="sgBody-ram"><div class="setGroupInner">
+              <div class="setRow">
+                <button id="freeRamBtn" class="btnGhost" data-i18n="freeRam.title">Bebaskan RAM</button>
+              </div>
+              <p class="setHelp" data-i18n="freeRam.help">Menutup layanan yang tidak sedang dipakai.</p>
+              <p class="setHelp" id="freeRamStatus" role="status" hidden></p>
+              <details class="setDetails"><summary data-i18n="common.learnMore">Pelajari</summary><p class="setHelp" data-i18n="perf.learn">Yang tidak ditutup: layanan yang sedang dibuka, di-pin, sedang mengunduh, dan pasangan split. Layanan lain yang ditutup dimuat ulang saat dipilih. Sesi login tetap tersimpan.</p></details>
             </div></div>
             </div>
           </div>
         </section>
-        <section id="secKeamanan" class="setSection" data-section="keamanan" role="tabpanel" aria-labelledby="setTab-keamanan" hidden>
+        
+        <section id="secTampilan" class="setSection" data-section="tampilan" role="tabpanel" aria-labelledby="setTab-tampilan" hidden>
+          <h3 data-i18n="settings.sectionAppearance">Tampilan</h3>
+          <div class="setScroll">
+            <div class="setCard">
+            <div class="mgSettings">
+              <label class="mgSetItem"><span data-i18n="appearance.iconSize">Ukuran ikon sidebar</span>
+                <select id="iconSizeSel" aria-label="Ukuran ikon sidebar" data-i18n-aria-label="appearance.iconSizeAria">
+                  <option value="32" data-i18n="appearance.sizeTiny">Sangat kecil</option>
+                  <option value="40" data-i18n="appearance.sizeSmall">Kecil</option>
+                  <option value="48" data-i18n="appearance.sizeMedium">Sedang</option>
+                  <option value="56" data-i18n="appearance.sizeLarge">Besar</option>
+                </select>
+              </label>
+              <div class="themeCards" id="themeCards" role="radiogroup" aria-label="Tema" data-i18n-aria-label="common.theme">
+                <button type="button" class="themeCard" role="radio" data-theme="obsidian"><span class="themeSwatch swObsidian"></span><strong data-i18n="theme.obsidianDarkShort">Obsidian Gelap</strong><span>Basic</span></button>
+                <button type="button" class="themeCard" role="radio" data-theme="obsidian-light"><span class="themeSwatch swLight"></span><strong data-i18n="theme.obsidianLightShort">Obsidian Terang</strong><span>Basic</span></button>
+                <button type="button" class="themeCard" role="radio" data-theme="graphite"><span class="themeSwatch swGraphite"></span><strong>Graphite</strong><span>Medium</span></button>
+                <button type="button" class="themeCard" role="radio" data-theme="glass"><span class="themeSwatch swGlass"></span><strong>Glass</strong><span>High</span></button>
+                <button type="button" class="themeCard" role="radio" data-theme="custom" id="themeCustomCard"><span class="themeSwatch swCustom"></span><strong data-i18n="theme.custom">Tema custom</strong><span id="themeCustomCardName" data-i18n="theme.customNone">Belum ada tema custom.</span></button>
+              </div>
+              <label class="mgSetItem srOnly"><span data-i18n="common.theme">Tema</span>
+                <select id="themeSel" aria-label="Tema tampilan" data-i18n-aria-label="appearance.themeAria">
+                  <option value="obsidian" data-i18n="theme.obsidianDark">Obsidian Gelap (Basic, datar dan ringan)</option>
+                  <option value="obsidian-light" data-i18n="theme.obsidianLight">Obsidian Terang (Basic, datar dan ringan)</option>
+                  <option value="graphite" data-i18n="theme.graphite">Graphite (Medium, panel melayang)</option>
+                  <option value="glass" data-i18n="theme.glass">Glass (High, kaca dan blur panel)</option>
+                </select>
+              </label>
+            </div>
+            <div class="customThemeBox">
+              <div class="setRow"><span data-i18n="theme.customActive">Tema custom aktif</span><strong id="customThemeName">Belum ada</strong></div>
+              <p class="setHelp" data-i18n="theme.customHelp">Galeri tema ada di website Sodium. Unduh file tema di sana, lalu impor di sini. Impor baru menggantikan satu tema custom aktif sesudah pratinjau disetujui.</p>
+              <div class="setBtnRow customThemeBtns">
+                <button id="themeGalleryBtn" class="btnGhost" type="button" data-i18n="theme.viewGallery">Galeri tema di website</button>
+                <button id="themeImportBtn" class="btnGhost" type="button" data-i18n="theme.import">Impor tema</button>
+                <button id="themeExportBtn" class="btnGhost" type="button" disabled data-i18n="theme.exportActive">Ekspor tema</button>
+                <button id="themeDeleteBtn" class="btnGhost" type="button" disabled data-i18n="theme.deleteCustom">Hapus tema</button>
+                <button id="themeResetBtn" class="btnGhost" type="button" data-i18n="theme.backObsidianDark">Kembali ke Obsidian Gelap</button>
+              </div>
+              <div id="themePreviewBox" class="themePreviewBox" hidden>
+                <strong id="themePreviewTitle">Pratinjau tema</strong>
+                <label class="mgSetItem"><span data-i18n="theme.nameLabel">Nama tema</span><input id="themePreviewName" maxlength="60" autocomplete="off"/></label>
+                <ul id="themePreviewWarn" class="themePreviewWarn"></ul>
+                <div class="setBtnRow">
+                  <button id="themePreviewUse" class="btnPrimary" type="button" data-i18n="theme.useAndSave">Pakai tema</button>
+                  <button id="themePreviewCancel" class="btnGhost" type="button" data-i18n="common.cancel">Batal</button>
+                </div>
+              </div>
+            </div>
+<div class="setGroup" data-group="zoom" data-open="false">
+              <button type="button" class="setLabel setGroupHead" aria-expanded="false" aria-controls="sgBody-zoom"><span class="setGroupChev" aria-hidden="true"></span><span data-i18n="zoom.defaultTitle">Zoom bawaan</span></button>
+              <div class="setGroupBody" id="sgBody-zoom"><div class="setGroupInner">
+              <p class="setHelp" data-i18n="zoom.defaultHelp">Layanan dengan zoom sendiri tidak berubah.</p>
+              <label class="setRow">
+                <select id="defaultZoomSel" aria-label="Zoom bawaan untuk layanan baru" data-i18n-aria-label="zoom.defaultAria">
+                  <option value="0.5">50%</option>
+                  <option value="0.6">60%</option>
+                  <option value="0.7">70%</option>
+                  <option value="0.8">80%</option>
+                  <option value="0.9">90%</option>
+                  <option value="1">100%</option>
+                  <option value="1.1">110%</option>
+                  <option value="1.25">125%</option>
+                  <option value="1.5">150%</option>
+                  <option value="1.75">175%</option>
+                  <option value="2">200%</option>
+                </select>
+              </label>
+            </div></div>
+            </div>
+            <p class="setHelp" data-i18n="appearance.sidebarHelp">Sidebar ikon saja. Nama layanan tampil di tooltip saat kursor berhenti di ikon atau ikon difokuskan keyboard. Ukuran Sangat kecil membuat rel ikut menyusut. Basic datar dan ringan, Medium panel melayang, High kaca dengan blur di panel kecil.</p>
+            <div id="sidebarMigrateNote" class="glassMigrateNote" hidden>
+              <span data-i18n="appearance.sidebarMigrateNote">Mode sidebar Lengkap sudah dibuang. Sidebar sekarang ikon saja, nama layanan ada di tooltip.</span>
+              <button id="sidebarMigrateOk" class="btnGhost" type="button" data-i18n="common.understand">Mengerti</button>
+            </div>
+            <div id="glassMigrateNote" class="glassMigrateNote" hidden>
+              <span data-i18n="appearance.glassMigrateNote">Glass sekarang berlapis dengan blur panel yang lebih terasa. Pengguna Glass lama otomatis pindah ke sini.</span>
+              <button id="glassBackBtn" class="btnGhost" type="button" data-i18n="theme.backObsidianDark">Kembali ke Obsidian Gelap</button>
+            </div>
+            </div>
+          </div>
+        </section>
+<section id="secKeamanan" class="setSection" data-section="keamanan" role="tabpanel" aria-labelledby="setTab-keamanan" hidden>
           <h3 data-i18n="settings.sectionSecurity">Keamanan</h3>
           <div class="setScroll">
             <div class="setGroup" data-group="kunci" data-open="false" id="lockGroup">
               <button type="button" class="setLabel setGroupHead" aria-expanded="false" aria-controls="sgBody-kunci"><span class="setGroupChev" aria-hidden="true"></span><span data-i18n="lock.title">Kunci Aplikasi</span></button>
               <div class="setGroupBody" id="sgBody-kunci"><div class="setGroupInner">
-              <p class="setHelp" data-i18n="lock.help">PIN mengunci tampilan Sodium saat ditinggal. Sesi login layanan tetap tersimpan di perangkat ini.</p>
-              <label class="mgSetItem"><span data-i18n="lock.withPin">Kunci aplikasi dengan PIN</span><input type="checkbox" id="lockOnToggle"/><span class="switchVisual" aria-hidden="true"></span></label>
+              <p class="setHelp" data-i18n="lock.notEncryption">PIN bukan enkripsi. Orang yang punya akses ke berkas PC ini tetap bisa membaca data sesi login.</p>
+              <label class="mgSetItem"><span data-i18n="lock.withPin">Kunci Aplikasi dengan PIN</span><input type="checkbox" id="lockOnToggle"/><span class="switchVisual" aria-hidden="true"></span></label>
               <div id="lockControls" hidden>
                 <div class="setRow lockBtnRow">
                   <button id="lockChangeBtn" class="btnGhost" data-i18n="lock.changePin">Ubah PIN</button>
@@ -365,7 +462,8 @@
                     <option value="60" data-i18n="lock.minutes60">60 menit</option>
                   </select>
                 </label>
-                <label class="mgSetItem"><span data-i18n="lock.onOpenTitle">Kunci saat aplikasi dibuka</span>
+                <label class="mgSetItem"><span data-i18n="lock.onOpenTitle">Kunci saat aplikasi dibuka</span><input type="checkbox" id="lockTriggerToggle"/><span class="switchVisual" aria-hidden="true"></span></label>
+                <label class="mgSetItem srOnly"><span data-i18n="lock.onOpenTitle">Kunci saat aplikasi dibuka</span>
                   <select id="lockTriggerSel" aria-label="Kunci saat aplikasi dibuka" data-i18n-aria-label="lock.onOpenTitle">
                     <option value="startup" data-i18n="common.yes">Ya</option>
                     <option value="idle" data-i18n="lock.onOpenNo">Tidak, cukup kunci otomatis</option>
@@ -374,8 +472,17 @@
                 <p class="setHelp" id="lockTriggerNote" hidden></p>
                 <p class="setHelp" data-i18n="lock.autoHelp">Kunci otomatis mengunci Sodium sesudah tidak aktif selama waktu yang dipilih. Windows Hello membuka kunci dengan wajah, sidik jari, atau PIN Windows.</p>
                 <label class="mgSetItem"><span data-i18n="lock.helloTitle">Buka dengan Windows Hello</span><input type="checkbox" id="lockHelloToggle"/><span class="switchVisual" aria-hidden="true"></span></label>
+                <p class="setHelp" data-i18n="lock.helloHelp">Wajah, sidik jari, atau PIN Windows.</p>
                 <p class="setHelp" id="lockHelloNote" hidden></p>
-                <p class="setHelp">Lupa PIN? Bila Windows Hello aktif, buka kunci dengan Hello lalu atur PIN baru di sini. Bila tidak, satu-satunya jalan adalah mengatur ulang dari luar aplikasi: tutup Sodium, buka berkas <b>config.json</b> di folder data aplikasi (<b>%APPDATA%\id.sodium.dev</b>), hapus kunci <b>sodium.lock</b>, lalu buka Sodium lagi — kunci menjadi nonaktif dan sesi login semua layanan tetap utuh, karena sesi tersimpan di folder profil masing-masing, bukan di berkas itu.</p>
+                <details class="setDetails" id="lockForgotDetails"><summary data-i18n="lock.forgotPin">Lupa PIN</summary>
+                  <p class="setHelp" data-i18n="lock.forgotHello">Di layar kunci, pilih Lupa PIN, lalu buka dengan Windows Hello. Atur PIN baru di Pengaturan, Keamanan, tanpa PIN lama.</p>
+                  <ol class="setHelp lockForgotSteps">
+                    <li data-i18n="lock.forgotStep1">Keluar sepenuhnya dari Sodium, termasuk dari tray.</li>
+                    <li data-i18n="lock.forgotStep2">Buat salinan config.json di folder data aplikasi, lalu buka file aslinya. Salah edit bisa merusak pengaturan lain.</li>
+                    <li data-i18n="lock.forgotStep3">Hapus kunci sodium.lock, lalu simpan.</li>
+                    <li data-i18n="lock.forgotStep4">Buka Sodium lagi. Kunci nonaktif dan sesi login tetap utuh.</li>
+                  </ol>
+                </details>
               </div>
               <div id="lockPinForm" class="pinFormBox" hidden>
                 <div class="setRow lockPinRow">
@@ -389,62 +496,7 @@
                   <button id="lockFormCancel" class="btnGhost" data-i18n="common.cancel">Batal</button>
                 </div>
               </div>
-              <p class="muted lockNote" data-i18n="lock.notEncryption">Ini bukan enkripsi — sesi login tiap layanan tersimpan di folder profil di perangkat ini dan tetap bisa dibaca siapa pun yang punya akses ke berkas PC. PIN tidak pernah disimpan.</p>
             </div></div>
-            </div>
-          </div>
-        </section>
-        <section id="secTampilan" class="setSection" data-section="tampilan" role="tabpanel" aria-labelledby="setTab-tampilan" hidden>
-          <h3 data-i18n="settings.sectionAppearance">Tampilan</h3>
-          <div class="setScroll">
-            <div class="setCard">
-            <div class="mgSettings">
-              <label class="mgSetItem"><span data-i18n="appearance.iconSize">Ukuran ikon</span>
-                <select id="iconSizeSel" aria-label="Ukuran ikon sidebar" data-i18n-aria-label="appearance.iconSizeAria">
-                  <option value="32" data-i18n="appearance.sizeTiny">Sangat kecil</option>
-                  <option value="40" data-i18n="appearance.sizeSmall">Kecil</option>
-                  <option value="48" data-i18n="appearance.sizeMedium">Sedang</option>
-                  <option value="56" data-i18n="appearance.sizeLarge">Besar</option>
-                </select>
-              </label>
-              <label class="mgSetItem"><span data-i18n="common.theme">Tema</span>
-                <select id="themeSel" aria-label="Tema tampilan" data-i18n-aria-label="appearance.themeAria">
-                  <option value="obsidian" data-i18n="theme.obsidianDark">Obsidian Gelap (Basic, datar dan ringan)</option>
-                  <option value="obsidian-light" data-i18n="theme.obsidianLight">Obsidian Terang (Basic, datar dan ringan)</option>
-                  <option value="graphite" data-i18n="theme.graphite">Graphite (Medium, panel melayang)</option>
-                  <option value="glass" data-i18n="theme.glass">Glass (High, kaca dan blur panel)</option>
-                </select>
-              </label>
-            </div>
-            <div class="customThemeBox">
-              <div class="setRow"><span data-i18n="theme.customActive">Tema custom aktif</span><strong id="customThemeName">Belum ada</strong></div>
-              <p class="setHelp" data-i18n="theme.customHelp">Galeri tema ada di website Sodium. Unduh file tema di sana, lalu impor di sini. Impor baru menggantikan satu tema custom aktif sesudah pratinjau disetujui.</p>
-              <div class="setBtnRow customThemeBtns">
-                <button id="themeGalleryBtn" class="btnGhost" type="button" data-i18n="theme.viewGallery">Lihat galeri tema (website)</button>
-                <button id="themeImportBtn" class="btnGhost" type="button" data-i18n="theme.import">Impor tema</button>
-                <button id="themeExportBtn" class="btnGhost" type="button" disabled data-i18n="theme.exportActive">Ekspor tema aktif</button>
-                <button id="themeDeleteBtn" class="btnGhost" type="button" disabled data-i18n="theme.deleteCustom">Hapus tema custom</button>
-                <button id="themeResetBtn" class="btnGhost" type="button" data-i18n="theme.backObsidianDark">Kembali ke Obsidian Gelap</button>
-              </div>
-              <div id="themePreviewBox" class="themePreviewBox" hidden>
-                <strong id="themePreviewTitle">Pratinjau tema</strong>
-                <label class="mgSetItem"><span data-i18n="theme.nameLabel">Nama tema</span><input id="themePreviewName" maxlength="60" autocomplete="off"/></label>
-                <ul id="themePreviewWarn" class="themePreviewWarn"></ul>
-                <div class="setBtnRow">
-                  <button id="themePreviewUse" class="btnPrimary" type="button" data-i18n="theme.useAndSave">Pakai dan Simpan</button>
-                  <button id="themePreviewCancel" class="btnGhost" type="button" data-i18n="common.cancel">Batal</button>
-                </div>
-              </div>
-            </div>
-            <p class="setHelp" data-i18n="appearance.sidebarHelp">Sidebar ikon saja. Nama layanan tampil di tooltip saat kursor berhenti di ikon atau ikon difokuskan keyboard. Ukuran Sangat kecil membuat rel ikut menyusut. Basic datar dan ringan, Medium panel melayang, High kaca dengan blur di panel kecil.</p>
-            <div id="sidebarMigrateNote" class="glassMigrateNote" hidden>
-              <span data-i18n="appearance.sidebarMigrateNote">Mode sidebar Lengkap sudah dibuang. Sidebar sekarang ikon saja, nama layanan ada di tooltip.</span>
-              <button id="sidebarMigrateOk" class="btnGhost" type="button" data-i18n="common.understand">Mengerti</button>
-            </div>
-            <div id="glassMigrateNote" class="glassMigrateNote" hidden>
-              <span data-i18n="appearance.glassMigrateNote">Glass sekarang berlapis dengan blur panel yang lebih terasa. Pengguna Glass lama otomatis pindah ke sini.</span>
-              <button id="glassBackBtn" class="btnGhost" type="button" data-i18n="theme.backObsidianDark">Kembali ke Obsidian Gelap</button>
-            </div>
             </div>
           </div>
         </section>
@@ -452,13 +504,15 @@
           <h3 data-i18n="settings.sectionAdblock">Pemblokir iklan</h3>
           <div class="setScroll">
             <div class="setCard">
-            <label class="mgSetItem adblockToggleRow"><input type="checkbox" id="fullAdblockToggle"/><span data-i18n="adblock.activeAll">Pemblokir iklan aktif untuk semua layanan</span><span class="switchVisual" aria-hidden="true"></span></label>
+            <label class="mgSetItem adblockToggleRow"><input type="checkbox" id="fullAdblockToggle"/><span data-i18n="adblock.activeAll">Blokir iklan di semua layanan</span><span class="switchVisual" aria-hidden="true"></span></label>
             <p class="setHelp" data-i18n="adblock.help">Bawaan nyala. Mesin Brave adblock-rust memakai EasyList, EasyPrivacy, dan ABPindo untuk blokir jaringan, sembunyi elemen, scriptlet, dan resource pengganti. Pengecualian per layanan ada di menu klik kanan dan dialog edit layanan. Perubahan jaringan berlaku langsung; elemen dan scriptlet yang sudah jalan perlu muat ulang layanan untuk hasil penuh.</p>
+            <div class="setBtnRow"><button id="adblockExceptionsBtn" class="btnGhost" type="button" data-i18n="adblock.exceptions">Atur pengecualian</button></div>
             <div class="setRow"><span data-i18n="adblock.engineStatus">Status mesin</span><strong id="adblockStatusText">-</strong></div>
+            <button id="adblockRetry" class="btnGhost" type="button" hidden data-i18n="common.retry">Coba lagi</button>
             <div class="setRow"><span data-i18n="adblock.listSource">Sumber daftar</span><strong id="adblockSource">-</strong></div>
             <div id="adblockLists"></div>
-            <div class="setRow"><span data-i18n="adblock.lastUpdated">Daftar terakhir diperbarui</span><strong id="adblockUpdated">-</strong></div>
-            <div class="setRow"><span data-i18n="adblock.lastCheckedLists">Daftar terakhir dicek</span><strong id="adblockListsChecked">-</strong></div>
+            <div class="setRow"><span data-i18n="adblock.lastUpdated">Terakhir diperbarui</span><strong id="adblockUpdated">-</strong></div>
+            <div class="setRow"><span data-i18n="adblock.lastCheckedLists">Terakhir dicek</span><strong id="adblockListsChecked">-</strong></div>
             <div class="setRow"><span data-i18n="adblock.sessionStats">Sesi ini</span><strong id="adblockStats">-</strong></div>
             <p class="mgWarn" id="adblockError" role="status" hidden></p>
             <div class="setBtnRow">
@@ -466,26 +520,28 @@
               <button id="adblockResumeBtn" class="btnGhost" type="button" hidden data-i18n="adblock.resume">Lanjutkan</button>
               <button id="adblockUpdateBtn" class="btnGhost" type="button" data-i18n="adblock.updateLists">Perbarui daftar</button>
               <button id="adblockRollbackBtn" class="btnGhost" type="button" data-i18n="adblock.rollback">Kembali ke daftar sebelumnya</button>
-              <button id="adblockReportBtn" class="btnGhost" type="button" data-i18n="adblock.reportBroken">Laporkan rusak</button>
+              <button id="adblockReportBtn" class="btnGhost" type="button" data-i18n="adblock.reportBroken">Laporkan situs rusak</button>
             </div>
+            <p class="setHelp" data-i18n="adblock.reportHelp">Membuka laporan GitHub dengan nama layanan, host, versi Sodium, dan versi daftar. Isi halaman tidak dikirim.</p>
+            <details class="setDetails"><summary data-i18n="adblock.sourcesLicenses">Sumber dan lisensi</summary>
             <p class="muted" data-i18n="adblock.attribution">Atribusi: mesin Brave adblock-rust 0.14.0 (MPL-2.0). EasyList dan EasyPrivacy oleh The EasyList authors (https://easylist.to/), ABPindo oleh The ABPindo authors; daftar berlisensi ganda GPLv3 atau lebih baru dan Creative Commons Attribution-ShareAlike 3.0 atau lebih baru. Resource scriptlet dan pengganti dari Brave adblock-rust commit c69c8156, turunan resource uBlock Origin.</p>
             <div class="setBtnRow">
               <button id="adblockLicenseBtn" class="btnGhost" type="button" data-i18n="adblock.sourcesLicenses">Sumber dan lisensi</button>
-            </div>
+            </div></details>
             </div>
             <div class="setCard">
-            <label class="mgSetItem adblockToggleRow"><input type="checkbox" id="adblockToggle"/><span data-i18n="adblock.activeYoutube">Skrip ekstra YouTube aktif</span><span class="switchVisual" aria-hidden="true"></span></label>
-            <div class="setRow"><span data-i18n="adblock.scriptVersion">Versi skrip YouTube</span><strong id="adblockVersion">-</strong></div>
-            <div class="setRow"><span data-i18n="adblock.lastChecked">Skrip terakhir dicek</span><strong id="adblockChecked">-</strong></div>
+            <label class="mgSetItem adblockToggleRow"><input type="checkbox" id="adblockToggle"/><span data-i18n="adblock.activeYoutube">Skrip ekstra YouTube</span><span class="switchVisual" aria-hidden="true"></span></label>
+            <div class="setRow"><span data-i18n="adblock.scriptVersion">Versi skrip</span><strong id="adblockVersion">-</strong></div>
+            <div class="setRow"><span data-i18n="adblock.lastChecked">Terakhir dicek</span><strong id="adblockChecked">-</strong></div>
             <p class="muted" data-i18n="adblock.note">Skrip lama khusus YouTube tetap sebagai tambahan di bawah pemblokir utama. Tidak 100%: sebagian iklan datang dari domain yang sama dengan videonya. Perubahan berlaku untuk layanan YouTube yang dibuka setelah ini.</p>
             <div class="setBtnRow">
-              <button id="adblockCheckBtn" class="btnGhost" data-i18n="adblock.checkYoutube">Cek skrip YouTube</button>
+              <button id="adblockCheckBtn" class="btnGhost" data-i18n="adblock.checkYoutube">Cek skrip</button>
             </div>
             </div>
           </div>
         </section>
         <section id="secData" class="setSection" data-section="data" role="tabpanel" aria-labelledby="setTab-data" hidden>
-          <h3>Data &amp; Tentang</h3>
+          <h3 data-i18n="settings.sectionData">Data dan Tentang</h3>
           <div class="setScroll">
             <div class="dataRow"><span data-i18n="common.version">Versi</span><strong id="settingsVersion">Sodium Dev</strong></div>
             <div class="setGroup" data-group="pembaruan" data-open="false">
@@ -494,6 +550,7 @@
               <div class="setBtnRow">
                 <button id="settingsUpdateBtn" class="btnGhost" data-i18n="update.check">Cek pembaruan</button>
               </div>
+              <p class="setHelp" id="updateStatus" role="status" hidden></p>
             </div></div>
             </div>
             <div class="setGroup" data-group="konfigurasi" data-open="false">
@@ -501,20 +558,30 @@
               <div class="setGroupBody" id="sgBody-konfigurasi"><div class="setGroupInner">
               <p class="setHelp" data-i18n="data.configHelp">Sesi login di tiap layanan tidak ikut — login tersimpan di folder profil masing-masing layanan di perangkat ini.</p>
               <div class="setBtnRow">
-                <button id="exportBtn" class="btnGhost" data-i18n="data.export">Ekspor</button>
-                <button id="importBtn" class="btnGhost" data-i18n="data.import">Impor</button>
-                <button id="restoreBackupBtn" class="btnGhost" data-i18n="data.restoreBackup">Pulihkan cadangan sebelum impor</button>
+                <button id="exportBtn" class="btnGhost" data-i18n="data.export">Ekspor konfigurasi</button>
+                <button id="importBtn" class="btnGhost" data-i18n="data.import">Impor konfigurasi</button>
+                <button id="restoreBackupBtn" class="btnGhost btnDangerText" data-i18n="data.restoreBackup">Pulihkan cadangan sebelum impor</button>
               </div>
+              <p class="setHelp" data-i18n="data.exportWarn">Berkas ini memuat nama layanan, kelompok, jadwal, dan alamat web. Simpan di tempat aman.</p>
+              <p class="setHelp" data-i18n="data.exportNameWarn">Anda memilih nama berkas. Jangan taruh informasi rahasia di namanya.</p>
+              <p class="setHelp" data-i18n="data.exportNoPin">PIN dan sesi login tidak ikut.</p>
+              <p class="setHelp" id="restoreBackupNote" hidden data-i18n="data.noBackup">Belum ada cadangan.</p>
+              <p class="setHelp" id="dataStatus" role="status" hidden></p>
             </div></div>
             </div>
+            <h4 data-i18n="data.about">Tentang Sodium</h4>
+            <details class="setDetails"><summary data-i18n="data.licenses">Lisensi dan merek dagang</summary>
             <p class="setHelp" data-i18n="data.trademark">Sodium adalah aplikasi independen. WhatsApp, YouTube, dan nama serta logo layanan lain adalah merek dagang pemiliknya masing-masing dan tidak berafiliasi dengan Sodium.</p>
+            </details>
           </div>
         </section>
       </div>
     </div>
     <div class="settingsFoot">
       <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
-      <span id="settingsSavedNote">Semua perubahan tersimpan otomatis</span>
+      <span id="settingsSavedNote" data-i18n="common.allChangesSaved">Perubahan tersimpan otomatis</span>
+      <span id="settingsSaveErr" class="mgWarn" role="alert" hidden></span>
+      <button id="settingsSaveRetry" class="btnGhost" type="button" hidden data-i18n="common.retry">Coba lagi</button>
     </div>
   </div>
 
@@ -571,10 +638,10 @@
     <div id="updateBody" class="updateBody"></div>
     <div id="updateNote" class="setHelp" hidden></div>
     <div class="pickerFoot">
-      <button id="updateBrowser" class="btnGhost" data-i18n="common.openInBrowser">Buka di browser</button>
+      <button id="updateBrowser" class="btnGhost" data-i18n="update.openRelease">Buka halaman rilis</button>
       <button id="updateLater" class="btnGhost" data-i18n="update.later">Nanti saja</button>
       <button id="updateDownload" class="btnPrimary" data-i18n="update.downloadInstaller">Unduh installer</button>
-      <button id="updateInstall" class="btnPrimary" hidden data-i18n="update.runInstaller">Jalankan installer</button>
+      <button id="updateInstall" class="btnPrimary" hidden data-i18n="update.runInstaller">Instal</button>
     </div>
   </div>
 
@@ -592,7 +659,7 @@
 
   <div id="groupPanel" class="picker" role="dialog" aria-modal="true" aria-labelledby="groupTitle" hidden>
     <h2 id="groupTitle">Kelompok</h2>
-    <p class="muted" data-i18n="group.startHelp">Hidupkan semua layanan dalam kelompok ini sekaligus. Batas "Hidup bareng" tetap berlaku seperti biasa.</p>
+    <p class="muted" data-i18n="group.startHelp">Hidupkan semua layanan dalam kelompok ini sekaligus. Batas layanan hidup tetap berlaku seperti biasa.</p>
     <div class="pickerFoot">
       <button id="groupCancel" class="btnGhost" data-i18n="common.cancel">Batal</button>
       <button id="groupStart" class="btnPrimary" data-i18n="group.startAll">Mulai semua</button>
@@ -606,9 +673,9 @@
     </div>
     <div class="editScroll">
       <div class="mgFormGrid">
-        <label>Nama layanan <input id="editName" maxlength="40" aria-describedby="editErr"/></label>
-        <label>URL <input id="editUrl" type="url" spellcheck="false" aria-describedby="editErr"/></label>
-        <label>Kelompok <input id="editGroup" maxlength="30" list="groupNames" placeholder="mis. Kerja (boleh kosong)" aria-describedby="editErr" data-i18n-placeholder="edit.groupPlaceholder"/></label>
+        <label><span data-i18n="service.name">Nama</span> <input id="editName" maxlength="40" aria-describedby="editErr"/></label>
+        <label><span data-i18n="service.address">Alamat</span> <input id="editUrl" type="url" spellcheck="false" aria-describedby="editErr"/></label>
+        <label><span data-i18n="common.group">Kelompok</span> <input id="editGroup" maxlength="30" list="groupNames" placeholder="mis. Kerja (boleh kosong)" aria-describedby="editErr" data-i18n-placeholder="edit.groupPlaceholder"/></label>
       </div>
       <p id="editErr" class="mgWarn" role="alert" hidden></p>
       <p id="editWarn" class="mgWarn" hidden></p>
@@ -645,7 +712,8 @@
         <div id="editLogoPalette" class="swatches"></div>
       </div>
       <div class="editToggles">
-        <label class="mgSetItem"><input type="checkbox" id="editPin"/><span class="switchVisual" aria-hidden="true"></span><span data-i18n="ctx.pin">Pin (tetap hidup buat notif)</span></label>
+        <label class="mgSetItem"><input type="checkbox" id="editPin"/><span class="switchVisual" aria-hidden="true"></span><span data-i18n="ctx.pin">Pin</span></label>
+        <p class="setHelp" data-i18n="service.pinHelp">Di luar hitungan batas, tidak ditutup batas atau Bebaskan RAM.</p>
         <label class="mgSetItem"><input type="checkbox" id="editDisabled"/><span class="switchVisual" aria-hidden="true"></span><span data-i18n="ctx.disableTemp">Nonaktifkan sementara</span></label>
         <label class="mgSetItem"><span data-i18n="common.notifications">Notifikasi</span>
           <select id="editNotif" aria-label="Izin notifikasi layanan ini" data-i18n-aria-label="edit.notifPermAria">
@@ -662,13 +730,21 @@
           </select>
         </label>
       </div>
-      <label class="mgSetItem"><span data-i18n="adblock.perService">Pemblokir iklan layanan ini</span>
+      <label class="mgSetItem"><span data-i18n="service.blockAds">Blokir iklan di layanan ini</span>
           <select id="editAdblock" aria-label="Pemblokir iklan layanan ini" data-i18n-aria-label="adblock.perService">
             <option value="global" data-i18n="adblock.followGlobal">Ikut global</option>
             <option value="off" data-i18n="adblock.excluded">Dikecualikan</option>
           </select>
         </label>
+      <label class="mgSetItem"><span data-i18n="zoom.title">Zoom</span>
+        <select id="editZoom" aria-label="Zoom" data-i18n-aria-label="zoom.title">
+          <option value="" data-i18n="service.zoomDefault">Ikuti zoom bawaan</option>
+          <option value="0.5">50%</option><option value="0.6">60%</option><option value="0.7">70%</option><option value="0.8">80%</option><option value="0.9">90%</option><option value="1">100%</option><option value="1.1">110%</option><option value="1.25">125%</option><option value="1.5">150%</option><option value="1.75">175%</option><option value="2">200%</option>
+        </select>
+      </label>
+      <p class="setHelp" data-i18n="service.zoomHelp">Zoom yang diatur di sini tidak ikut zoom bawaan.</p>
       <button id="editAdblockBtn" class="btnGhost" data-i18n="settings.sectionAdblock">Pemblokir iklan</button>
+      <button id="editDelete" class="btnDanger" type="button" data-i18n="service.remove">Hapus layanan</button>
     </div>
     <div class="pickerFoot">
       <button id="editDuplicate" class="btnGhost footLeft" data-i18n="edit.duplicate">Duplikat</button>
@@ -759,7 +835,15 @@
       <button id="lockUnlockBtn" class="btnPrimary" data-i18n="lock.unlock">Buka</button>
       <button id="lockHelloBtn" class="btnGhost" hidden data-i18n="lock.helloTitle">Buka dengan Windows Hello</button>
       <button id="lockForgot" class="lockLink" data-i18n="lock.forgotPin">Lupa PIN</button>
-      <p class="lockForgotText" id="lockForgotText" hidden data-i18n="lock.forgotText">Buka dengan Windows Hello bila aktif. Bila tidak, kunci hanya bisa diatur ulang dari luar aplikasi — petunjuk lengkapnya ada di Pengaturan → Keamanan, bagian Kunci Aplikasi. Sesi login kamu tidak hilang.</p>
+      <div class="lockForgotText" id="lockForgotText" hidden>
+        <p data-i18n="lock.forgotHello">Di layar kunci, pilih Lupa PIN, lalu buka dengan Windows Hello. Atur PIN baru di Pengaturan, Keamanan, tanpa PIN lama.</p>
+        <ol class="lockForgotSteps">
+          <li data-i18n="lock.forgotStep1">Keluar sepenuhnya dari Sodium, termasuk dari tray.</li>
+          <li data-i18n="lock.forgotStep2">Buat salinan config.json di folder data aplikasi, lalu buka file aslinya. Salah edit bisa merusak pengaturan lain.</li>
+          <li data-i18n="lock.forgotStep3">Hapus kunci sodium.lock, lalu simpan.</li>
+          <li data-i18n="lock.forgotStep4">Buka Sodium lagi. Kunci nonaktif dan sesi login tetap utuh.</li>
+        </ol>
+      </div>
     </div>
   </div>
 

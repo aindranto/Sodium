@@ -9,7 +9,25 @@ pub fn start_in_tray(args: &[String]) -> bool {
 }
 
 pub fn command_for(exe: &std::path::Path) -> String {
-    format!("\"{}\" {}", exe.display(), TRAY_ARG)
+    command_for_mode(exe, true)
+}
+
+pub fn command_for_mode(exe: &std::path::Path, tray: bool) -> String {
+    if tray {
+        format!("\"{}\" {}", exe.display(), TRAY_ARG)
+    } else {
+        format!("\"{}\"", exe.display())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Status {
+    pub enabled: bool,
+    pub tray: bool,
+}
+
+pub fn tray_from_command(command: &str) -> bool {
+    command.split_whitespace().any(|part| part.trim_matches('"') == TRAY_ARG)
 }
 
 /// StartupApproved first byte: 2 = enabled, 3 = disabled by the
@@ -128,22 +146,27 @@ mod win {
         }
     }
 
-    pub fn status(identifier: &str) -> Result<bool, String> {
+    pub fn status(identifier: &str) -> Result<super::Status, String> {
         let Some(run) = open(RUN_KEY, false)? else {
-            return Ok(false);
+            return Ok(super::Status { enabled: false, tray: false });
         };
-        if query(&run, identifier).is_none() {
-            return Ok(false);
-        }
+        let Some(bytes) = query(&run, identifier) else {
+            return Ok(super::Status { enabled: false, tray: false });
+        };
         let approved = open(APPROVED_KEY, false)?.and_then(|k| query(&k, identifier));
-        Ok(super::approved_enabled(approved.as_deref()))
+        let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let command = String::from_utf16_lossy(&units);
+        Ok(super::Status {
+            enabled: super::approved_enabled(approved.as_deref()),
+            tray: super::tray_from_command(&command),
+        })
     }
 
-    pub fn set(identifier: &str, enabled: bool) -> Result<bool, String> {
+    pub fn set(identifier: &str, enabled: bool, tray: bool) -> Result<super::Status, String> {
         if enabled {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             let run = open(RUN_KEY, true)?.ok_or("registry unavailable")?;
-            set_sz(&run, identifier, &super::command_for(&exe))?;
+            set_sz(&run, identifier, &super::command_for_mode(&exe, tray))?;
             if let Some(k) = open(APPROVED_KEY, false)? {
                 delete(&k, identifier);
             }
@@ -161,26 +184,28 @@ mod win {
     /// After an update moved the exe, refresh the Run path. Only
     /// when the entry exists and Windows has not disabled it.
     pub fn refresh_path(identifier: &str) {
-        if status(identifier) == Ok(true) {
-            let _ = set(identifier, true);
+        if let Ok(current) = status(identifier) {
+            if current.enabled {
+                let _ = set(identifier, true, current.tray);
+            }
         }
     }
 }
 
 #[cfg(target_os = "windows")]
-pub fn status(identifier: &str) -> Result<bool, String> {
+pub fn status(identifier: &str) -> Result<Status, String> {
     win::status(identifier)
 }
 #[cfg(not(target_os = "windows"))]
-pub fn status(_identifier: &str) -> Result<bool, String> {
+pub fn status(_identifier: &str) -> Result<Status, String> {
     Err("auto startup is Windows only".into())
 }
 #[cfg(target_os = "windows")]
-pub fn set(identifier: &str, enabled: bool) -> Result<bool, String> {
-    win::set(identifier, enabled)
+pub fn set(identifier: &str, enabled: bool, tray: bool) -> Result<Status, String> {
+    win::set(identifier, enabled, tray)
 }
 #[cfg(not(target_os = "windows"))]
-pub fn set(_identifier: &str, _enabled: bool) -> Result<bool, String> {
+pub fn set(_identifier: &str, _enabled: bool, _tray: bool) -> Result<Status, String> {
     Err("auto startup is Windows only".into())
 }
 #[cfg(target_os = "windows")]
@@ -201,6 +226,12 @@ mod tests {
             command_for(std::path::Path::new("C:\\Program Files\\Sodium Dev\\sodium.exe")),
             "\"C:\\Program Files\\Sodium Dev\\sodium.exe\" --tray"
         );
+        assert_eq!(
+            command_for_mode(std::path::Path::new("C:\\Sodium\\sodium.exe"), false),
+            "\"C:\\Sodium\\sodium.exe\""
+        );
+        assert!(tray_from_command("\"C:\\Sodium\\sodium.exe\" --tray"));
+        assert!(!tray_from_command("\"C:\\Sodium\\sodium.exe\""));
     }
     #[test]
     fn approved_states() {
