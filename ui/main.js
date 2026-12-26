@@ -1960,14 +1960,6 @@ function iconVisual(s, px) {
   return sp;
 }
 
-// True for the YouTube service (and any custom service on a YouTube
-// host): those get the extra "Adblock YouTube" menu item / dialog
-// button, and their webviews get the adblock script injected.
-function isYouTubeService(s) {
-  const h = hostOf(s.url);
-  return h === "youtube.com" || h.endsWith(".youtube.com");
-}
-
 // The right-click menu is a panel like the others: opening it
 // hides the service webviews; it shows as a centred modal.
 let ctxFromParked = false;

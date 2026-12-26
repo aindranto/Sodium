@@ -100,15 +100,9 @@ body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--
 .mgAct[disabled]:hover{background:transparent;color:var(--muted)}
 .mgAct.on{background:var(--accent-dim);color:var(--accent-text)}
 .mgAct.warn.on{background:var(--danger-bg);color:var(--danger-text)}
-.mgForm{grid-column:1/-1;border-top:1px solid var(--border-strong);padding-top:10px;margin-top:2px}
 .mgFormGrid{display:grid;grid-template-columns:minmax(130px,1fr) minmax(190px,1.6fr);gap:12px}
 @media (max-width:580px){.mgFormGrid{grid-template-columns:1fr}}
-.mgForm label{display:block;font-size:12px;color:var(--muted);margin:0}
-.mgForm input{display:block;width:100%;margin-top:4px;padding:8px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg);color:var(--text)}
 .mgWarn{font-size:12px;color:var(--danger-text);line-height:1.45;margin:8px 0 0}
-.mgFormBtns{display:flex;justify-content:space-between;gap:8px;margin-top:12px;flex-wrap:wrap}
-.mgFormBtnsSide{display:flex;gap:8px;flex-wrap:wrap}
-.mgFormBtns button{padding:7px 12px;border-radius:8px;border:0;font-weight:600;cursor:pointer;font-size:12px}
 #topbar{position:fixed;left:var(--rail);top:0;right:0;height:44px;background:var(--chrome);border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:flex-start;gap:12px;padding:0 14px;z-index:9}
 /* Loading bar (v0.19.1): a 3px accent line on the bottom edge
    of the chrome that owns the pane (topbar, companion header,
@@ -215,7 +209,6 @@ body.drawerOccupied #welcome{margin-right:min(360px,calc(100vw - 108px))}
 .dlNameLink:hover{color:var(--accent-text);text-decoration:underline;text-underline-offset:2px}
 .dlRow.stale{opacity:.55}
 .dlStatusFail{color:var(--danger-text)}
-.dlStatusMuted{color:var(--muted)}
 #inboxBtn{position:relative}
 .inboxBadge{position:absolute;top:-3px;right:-3px;min-width:17px;height:17px;border-radius:9px;background:var(--badge);color:#fff;font-size:10px;font-weight:700;font-variant-numeric:tabular-nums;display:flex;align-items:center;justify-content:center;padding:0 4px;pointer-events:none;transition:transform .15s var(--ease-out)}
 .inboxBadge.pop{transform:scale(1.25)}
@@ -451,8 +444,8 @@ body.drawerOccupied #welcome{margin-right:min(360px,calc(100vw - 108px))}
    so the six sidebar/topbar controls below also darken to --pressed
    on :active — the same pattern .btnGhost:active already uses.
    Scale is kept; the background-color transition above covers it. */
-.svc,.tile,.toolBtn,.btnGhost,.btnPrimary,.btnDanger,.mgAct,.mgFormBtns button,.zoomCtl button,.linkBtns button,.compBtn,#addBtn,#parkedBtn,#settingsBtn,#lockBtn,.swatch,.glyphBtn,.pickerFoot button,.customRow button,.imgRow button,.dlActBtn,.dlIconBtn,.popItem,.qRow,.iconModes button,.permSeg button,.mgAddGroup,.setNavItem,.inboxRow.clickable{transition:background-color .12s ease,color .12s ease,border-color .12s ease,transform .12s ease}
-.svc:active,.tile:active,.toolBtn:active,.compBtn:active,#addBtn:active,#parkedBtn:active,#settingsBtn:active,#lockBtn:active,.zoomCtl button:active,.linkBtns button:active,.pickerFoot button:active,.mgAct:active,.mgFormBtns button:active,.customRow button:active,.glyphBtn:active,.dlActBtn:active,.dlIconBtn:active,.popItem:active,.qRow:active,.iconModes button:active,.permSeg button:active,.mgAddGroup:active,.setNavItem:active,.inboxRow.clickable:active,.swatch:active,.imgRow button:active{transform:scale(.98)}
+.svc,.tile,.toolBtn,.btnGhost,.btnPrimary,.btnDanger,.mgAct,.zoomCtl button,.linkBtns button,.compBtn,#addBtn,#parkedBtn,#settingsBtn,#lockBtn,.swatch,.glyphBtn,.pickerFoot button,.customRow button,.imgRow button,.dlActBtn,.dlIconBtn,.popItem,.qRow,.iconModes button,.permSeg button,.mgAddGroup,.setNavItem,.inboxRow.clickable{transition:background-color .12s ease,color .12s ease,border-color .12s ease,transform .12s ease}
+.svc:active,.tile:active,.toolBtn:active,.compBtn:active,#addBtn:active,#parkedBtn:active,#settingsBtn:active,#lockBtn:active,.zoomCtl button:active,.linkBtns button:active,.pickerFoot button:active,.mgAct:active,.customRow button:active,.glyphBtn:active,.dlActBtn:active,.dlIconBtn:active,.popItem:active,.qRow:active,.iconModes button:active,.permSeg button:active,.mgAddGroup:active,.setNavItem:active,.inboxRow.clickable:active,.swatch:active,.imgRow button:active{transform:scale(.98)}
 .svc:active,#addBtn:active,#parkedBtn:active,#settingsBtn:active,#lockBtn:active,.toolBtn:active,.zoomCtl button:active,.linkBtns button:active{background:var(--pressed)}
 /* Exit states (v0.8.6): closePanels() adds .closing for one short
    beat before [hidden] lands, so dismissal is faster than entry
@@ -670,10 +663,6 @@ body.drawerOccupied #welcome{margin-right:min(360px,calc(100vw - 108px))}
 .setSection .mgSetItem input[type="checkbox"]:disabled ~ .switchVisual,.editToggles .mgSetItem input[type="checkbox"]:disabled ~ .switchVisual{opacity:.45;cursor:not-allowed}
 .setSection .mgSetItem{font-size:13px}
 .setSection .manageList{margin-bottom:2px}
-.comingSoon{border:1px solid var(--border);border-radius:12px;padding:12px 14px}
-.soonRow{display:flex;flex-direction:column;gap:2px;padding:9px 0 2px;border-top:1px solid var(--border);margin-top:9px}
-.soonName{font-size:13px;font-weight:600;color:var(--text-2);display:flex;align-items:center;gap:8px}
-.soonDesc{font-size:12px;color:var(--muted);line-height:1.5}
 .dataRow{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:2px 0 10px;border-bottom:1px solid var(--border);font-size:13px;margin-bottom:16px}
 .dataRow span{color:var(--muted)}
 .settingsFoot{margin-top:12px;padding-top:10px;border-top:1px solid var(--border);font-size:12px;color:var(--muted);display:flex;align-items:center;gap:8px;flex:none}

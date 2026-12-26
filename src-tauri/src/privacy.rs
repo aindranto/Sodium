@@ -27,7 +27,6 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 pub const ADBLOCK_ENGINE_VERSION: &str = "0.14.0";
 pub const ADBLOCK_RESOURCES_SHA256: &str =
     "3c4f944e8a312f8fac8966532700658161e08245c6aa2eaa55f346cb94c595ce";
-pub const ADBLOCK_RESOURCES_COMMIT: &str = "c69c8156e8eaa3bdf66545127e3c1915fe7dd7a9";
 
 const BUNDLED_EASYLIST: &str = include_str!("../../adblock/lists/easylist.txt");
 const BUNDLED_EASYPRIVACY: &str = include_str!("../../adblock/lists/easyprivacy.txt");
