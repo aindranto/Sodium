@@ -157,7 +157,7 @@ function healDuplicateIds(list) {
 // version metadata (sodium.ytAdblockInfo, no script content) stay
 // in CFG_KEYS as ordinary settings.
 const t = window.SodiumI18n.t;
-const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.inboxPinned", "sodium.mute", "sodium.lockAuto", "sodium.lockTrigger", "sodium.theme", "sodium.customTheme", "sodium.quickShortcut", "sodium.language", "sodium.adblock", "sodium.adblockPausedUntil", "sodium.adblockInfo"];
+const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.inboxPinned", "sodium.drawerWidth", "sodium.mute", "sodium.lockAuto", "sodium.lockTrigger", "sodium.theme", "sodium.customTheme", "sodium.quickShortcut", "sodium.language", "sodium.adblock", "sodium.adblockPausedUntil", "sodium.adblockInfo"];
 let cfgRev = parseInt(localStorage.getItem("sodium.cfgRev") || "0", 10) || 0;
 let cfgTimer = null;
 // Pilihan Cloudflare dicabut 26 Des 2026 sesudah uji DoH
@@ -989,6 +989,9 @@ function paintMuteChrome(stateFlipped) {
     // badge repaints itself, the sidebar tiles need a render.
     renderInboxBadge(false);
     render();
+    // Isi notifikasi ikut tersembunyi selama Senyap.
+    if (muteEff.on) closeInboxPeek(false);
+    if (!inboxPanel.hidden) renderInbox();
   }
 }
 // After config.json or an import replaced the stored
@@ -1182,10 +1185,46 @@ function drawerStripOccupied() {
     !(inboxPinnedPref && window.innerWidth < INBOX_PIN_MIN_W);
 }
 const RIGHT_RAIL_W = 52;
+// Panel geser: satu lebar strip bersama untuk notifikasi dan
+// unduhan, terakhir diubah diikuti keduanya. Maksimal 360
+// (ukuran sebelum fitur ini, panel melayang 340), minimal 280
+// supaya tombol dan teks panel tetap utuh.
+const DRAWER_W_MIN = 280;
+const DRAWER_W_MAX = 360;
+function normalizeDrawerWidth(raw) {
+  const w = parseFloat(raw);
+  if (!Number.isFinite(w)) return DRAWER_W_MAX;
+  return Math.min(DRAWER_W_MAX, Math.max(DRAWER_W_MIN, Math.round(w)));
+}
+let drawerWidthPref = normalizeDrawerWidth(localStorage.getItem("sodium.drawerWidth"));
 function drawerWidthPx() {
   return drawerStripOccupied()
-    ? Math.min(360, Math.max(0, window.innerWidth - railWidthFor() - RIGHT_RAIL_W - 32))
+    ? Math.min(drawerWidthPref, Math.max(0, window.innerWidth - railWidthFor() - RIGHT_RAIL_W - 32))
     : 0;
+}
+function paintDrawerWidth() {
+  document.documentElement.style.setProperty("--drawer-w", drawerWidthPref + "px");
+  for (const h of document.querySelectorAll(".drawerResize")) {
+    h.setAttribute("aria-valuenow", String(drawerWidthPref));
+  }
+}
+function applyDrawerWidth(w, opts) {
+  const o = opts || {};
+  drawerWidthPref = normalizeDrawerWidth(w);
+  paintDrawerWidth();
+  if (o.push !== false) invoke("set_drawer_width", { width: drawerWidthPref }).catch(() => {});
+  if (o.persist) {
+    localStorage.setItem("sodium.drawerWidth", String(drawerWidthPref));
+    scheduleConfigSave();
+  }
+  layoutSplitChrome();
+  paintCrashPanel();
+  paintLoadBars();
+}
+// Sesudah config.json, impor, atau rollback mengganti
+// localStorage: baca ulang lebar tersimpan dan dorong ke Rust.
+function applyDrawerWidthPref() {
+  applyDrawerWidth(localStorage.getItem("sodium.drawerWidth"), {});
 }
 function reloadSplitPrefs() {
   const r = parseFloat(localStorage.getItem("sodium.splitRatio") || "0.5");
@@ -1656,7 +1695,7 @@ function paintDrawer() {
   const vis = drawerVisible();
   const showInbox = vis && (drawerState === "inbox" || drawerState === "inboxPinned");
   const showDl = vis && (drawerState === "downloads" || drawerState === "downloadsOverPin");
-  if (!showInbox) hideInboxMenu();
+  if (!showInbox) { hideInboxMenu(); closeInboxPeek(false); }
   if (!showDl) hideDlMenu();
   inboxPanel.hidden = !showInbox;
   dlPanel.hidden = !showDl;
@@ -1683,6 +1722,63 @@ async function syncDrawerStrip() {
   paintLoadBars();
   paintAliveMarkers();
 }
+// Pegangan geser panel: ada di kedua panel, satu lebar
+// bersama. Seret memakai polling kursor Rust (webview layanan
+// native menelan pointer saat melebar), pointer lokal jadi
+// cadangan. Panah kiri melebar, kanan menyempit, Home
+// tersempit, End terlebar, klik dua kali bawaan 360.
+for (const handle of document.querySelectorAll(".drawerResize")) {
+  let dragStartX = null;
+  let dragStartW = DRAWER_W_MAX;
+  handle.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 && e.pointerType === "mouse") return;
+    e.preventDefault();
+    dragStartX = e.clientX;
+    dragStartW = drawerWidthPref;
+    handle.classList.add("dragging");
+    document.body.classList.add("drawerResizing");
+    try { handle.setPointerCapture(e.pointerId); } catch {}
+    const grab = drawerWidthPref - (window.innerWidth - RIGHT_RAIL_W - e.clientX);
+    invoke("drawer_drag_start", { grabOffset: grab }).catch(() => {});
+  });
+  handle.addEventListener("pointermove", (e) => {
+    if (dragStartX === null) return;
+    applyDrawerWidth(dragStartW - (e.clientX - dragStartX), {});
+  });
+  const endDrag = () => {
+    if (dragStartX === null) return;
+    dragStartX = null;
+    handle.classList.remove("dragging");
+    document.body.classList.remove("drawerResizing");
+    invoke("drawer_drag_stop").catch(() => {});
+    applyDrawerWidth(drawerWidthPref, { persist: true });
+  };
+  handle.addEventListener("pointerup", endDrag);
+  handle.addEventListener("pointercancel", endDrag);
+  handle.addEventListener("dblclick", () => applyDrawerWidth(DRAWER_W_MAX, { persist: true }));
+  handle.addEventListener("keydown", (e) => {
+    const step = e.shiftKey ? 1 : 10;
+    let w = null;
+    if (e.key === "ArrowLeft") w = drawerWidthPref + step;
+    else if (e.key === "ArrowRight") w = drawerWidthPref - step;
+    else if (e.key === "Home") w = DRAWER_W_MIN;
+    else if (e.key === "End") w = DRAWER_W_MAX;
+    if (w === null) return;
+    e.preventDefault();
+    applyDrawerWidth(w, { persist: true });
+  });
+}
+window.__TAURI__.event.listen("drawer-width", (e) => {
+  const w = Number(e.payload);
+  if (Number.isFinite(w)) applyDrawerWidth(w, { push: false });
+});
+window.__TAURI__.event.listen("drawer-drag-end", (e) => {
+  const w = Number(e.payload);
+  document.body.classList.remove("drawerResizing");
+  for (const h of document.querySelectorAll(".drawerResize")) h.classList.remove("dragging");
+  if (Number.isFinite(w)) applyDrawerWidth(w, { push: false, persist: true });
+});
+
 // Show a drawer state. `animate` is false for content swaps
 // (notifications <-> downloads over the pin) and for panels
 // returning from suspension, so the slide-in never replays
@@ -1747,6 +1843,7 @@ function clearInboxSearch() {
 // the expanding service cannot cover it mid-slide — the same
 // order the old panel machinery used.
 async function closeDrawer() {
+  closeInboxPeek(false);
   hideInboxMenu();
   hideDlMenu();
   if (drawerState === "closed" && !drawerClosing) { paintDrawer(); return; }
@@ -5478,10 +5575,10 @@ function inboxDayLabel(ms) {
 // q arrives trimmed and lowercased; an empty q matches all.
 // The tag and the relative time are never searched: neither
 // is text the user reads as content.
-function inboxFilterMatch(n, svcName, q) {
+function inboxFilterMatch(n, svcName, q, hideBody) {
   if (!q) return true;
   if ((n.title || "").toLowerCase().includes(q)) return true;
-  if ((n.body || "").toLowerCase().includes(q)) return true;
+  if (!hideBody && (n.body || "").toLowerCase().includes(q)) return true;
   return (svcName || "").toLowerCase().includes(q);
 }
 
@@ -5499,6 +5596,74 @@ function refreshInboxTimes(now) {
 }
 setInterval(() => refreshInboxTimes(), 30000);
 
+// Intip notifikasi: membaca isi tersimpan (judul maks 300,
+// isi maks 1000 karakter dari pencatatan native) di dalam
+// panel. Teks polos lewat textContent, tautan tidak aktif,
+// tidak pindah layanan, tidak menandai chat terbaca, tidak
+// membaca halaman layanan. Mode Senyap dan kunci aplikasi
+// menyembunyikan isi: bacaan ditutup dan teksnya dibersihkan.
+let inboxPeekItem = null;
+let inboxPeekReturn = null;
+function closeInboxPeek(restoreFocus) {
+  const peek = el("inboxPeek");
+  if (!peek || peek.hidden) { inboxPeekItem = null; return; }
+  peek.hidden = true;
+  el("inboxPeekTitle").textContent = "";
+  el("inboxPeekBody").textContent = "";
+  el("inboxPeekSvc").textContent = "";
+  el("inboxPeekTime").textContent = "";
+  inboxPeekItem = null;
+  if (restoreFocus && inboxPeekReturn && document.contains(inboxPeekReturn)) {
+    inboxPeekReturn.focus();
+  }
+  inboxPeekReturn = null;
+}
+function openInboxPeek(n, svc, btn) {
+  if (appLocked || muteOnNow()) return;
+  inboxPeekItem = n;
+  inboxPeekReturn = btn || null;
+  el("inboxPeekSvc").textContent = svc ? svc.name : n.service_id;
+  el("inboxPeekTime").textContent = relTimeNotif(n.at_ms);
+  el("inboxPeekTitle").textContent = n.title || t("inbox.noTitle");
+  el("inboxPeekBody").textContent = n.body || "";
+  el("inboxPeekOpen").hidden = !(svc && !disabled.has(svc.id));
+  el("inboxPeek").hidden = false;
+  el("inboxPeekBody").scrollTop = 0;
+  el("inboxPeekClose").focus();
+}
+el("inboxPeekClose").addEventListener("click", () => closeInboxPeek(true));
+el("inboxPeek").addEventListener("keydown", (e) => {
+  if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeInboxPeek(true); return; }
+  if (e.key !== "Tab") return;
+  const items = trapCandidates(el("inboxPeek"));
+  if (!items.length) return;
+  const first = items[0], last = items[items.length - 1];
+  if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+});
+el("inboxPeekOpen").addEventListener("click", () => {
+  const n = inboxPeekItem;
+  if (!n) return;
+  const svc = services.find(x => x.id === n.service_id);
+  closeInboxPeek(false);
+  if (svc && !disabled.has(svc.id)) switchTo(svc);
+});
+el("inboxPeekDelete").addEventListener("click", async () => {
+  const n = inboxPeekItem;
+  if (!n) return;
+  closeInboxPeek(false);
+  const ok = await invoke("notifications_delete", {
+    serviceId: n.service_id, atMs: n.at_ms, tag: n.tag || "",
+    title: n.title || "", body: n.body || "",
+  }).catch(() => false);
+  if (ok) {
+    inboxItems = inboxItems.filter(x => x !== n);
+    renderInboxBadge(false);
+    renderInbox();
+    showToast(t("inbox.deletedOne"));
+  }
+});
+
 function renderInbox() {
   const box = el("inboxList");
   const saved = captureFocus(box);
@@ -5514,7 +5679,7 @@ function renderInboxInner() {
   const shownItems = filtering
     ? inboxItems.filter(n => {
         const s = services.find(x => x.id === n.service_id);
-        return inboxFilterMatch(n, s ? s.name : n.service_id, q);
+        return inboxFilterMatch(n, s ? s.name : n.service_id, q, muteOnNow());
       })
     : inboxItems;
   const count = el("inboxSearchCount");
@@ -5613,11 +5778,28 @@ function renderInboxInner() {
     title.className = "inboxTitle";
     title.textContent = n.title || "(tanpa judul)";
     main.append(head, title);
-    if (n.body) {
+    if (n.body && muteOnNow()) {
       const body = document.createElement("div");
-      body.className = "inboxBody";
-      body.textContent = n.body;
+      body.className = "inboxBody inboxBodyHidden";
+      body.textContent = t("inbox.hiddenQuiet");
       main.appendChild(body);
+    } else if (n.body || (n.title || "").length > 40) {
+      if (n.body) {
+        const body = document.createElement("div");
+        body.className = "inboxBody";
+        body.textContent = n.body;
+        main.appendChild(body);
+      }
+      const readBtn = document.createElement("button");
+      readBtn.type = "button";
+      readBtn.className = "inboxReadBtn";
+      readBtn.textContent = t("inbox.read");
+      readBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openInboxPeek(n, s, readBtn);
+      });
+      readBtn.addEventListener("keydown", (e) => e.stopPropagation());
+      main.appendChild(readBtn);
     }
     row.append(ic, main);
     if (s && !disabled.has(s.id)) {
@@ -5760,6 +5942,7 @@ el("inboxClear").addEventListener("click", () => {
     okLabel: "Bersihkan",
     returnTo: inboxPanel,
     onOk: async () => {
+      closeInboxPeek(false);
       await invoke("notifications_clear").catch(() => {});
       inboxItems = [];
       renderInboxBadge(false);
@@ -5814,6 +5997,8 @@ invoke("notifications_list").then((list) => {
 // panel reopens from the preference once boot restore
 // finishes (applyInboxPinnedPref), not from here.
 invoke("set_drawer_open", { open: false }).catch(() => {});
+paintDrawerWidth();
+invoke("set_drawer_width", { width: drawerWidthPref }).catch(() => {});
 el("reloadBtn").addEventListener("click", () => { invoke("reload_service").catch(() => {}); });
 
 // Back / forward / copy-address (v0.18.3). The buttons paint
@@ -6363,6 +6548,7 @@ async function lockApp() {
   // and the pinned panel itself waits behind the lock screen
   // with its preference untouched.
   drawerLocked = true;
+  closeInboxPeek(false);
   if (drawerState === "inbox" || drawerState === "downloads") drawerState = "closed";
   if (drawerState === "downloadsOverPin") drawerState = "inboxPinned";
   paintDrawer();
@@ -8270,6 +8456,13 @@ function validateImport(snap) {
       && snap.data["sodium.inboxPinned"] !== "1") {
     delete snap.data["sodium.inboxPinned"];
   }
+  // Lebar panel bersama: nilai rusak dibuang (jatuh bawaan
+  // 360), nilai sah dijepit 280 sampai 360.
+  if (snap.data["sodium.drawerWidth"] !== undefined) {
+    const dw = parseFloat(snap.data["sodium.drawerWidth"]);
+    if (Number.isFinite(dw)) snap.data["sodium.drawerWidth"] = String(normalizeDrawerWidth(dw));
+    else delete snap.data["sodium.drawerWidth"];
+  }
   const splitR = parseFloat(snap.data["sodium.splitRatio"]);
   if (snap.data["sodium.splitRatio"] !== undefined && !(Number.isFinite(splitR) && splitR > 0 && splitR < 1)) {
     delete snap.data["sodium.splitRatio"];
@@ -8560,6 +8753,7 @@ async function reloadImportedState(oldUrls, oldPinned) {
   disabled = store.disabled();
   loadGroups();
   reloadSplitPrefs();
+  applyDrawerWidthPref();
   migrateSidebarKeys();
   iconSize = parseInt(localStorage.getItem("sodium.iconSize") || "48", 10) || 48;
   applyIconSize();
@@ -8674,6 +8868,7 @@ window.addEventListener("keydown", async (e) => {
   if (e.key === "Escape") {
     // Replace-picking has its own Esc: back to the companion
     // that is parked behind the picker (v0.9.1).
+    if (!el("inboxPeek").hidden) { closeInboxPeek(true); return; }
     if (splitPicking) { await cancelSplitPick(); return; }
     if (!groupMenu.hidden) { hideGroupMenu(); return; }
     if (!inboxMenu.hidden) { hideInboxMenu(); return; }
@@ -8964,6 +9159,7 @@ async function applyConfigFromRust() {
     disabled = store.disabled();
     loadGroups();
     reloadSplitPrefs();
+    applyDrawerWidthPref();
     migrateSidebarKeys();
     iconSize = parseInt(localStorage.getItem("sodium.iconSize") || "48", 10) || 48;
     applyIconSize();

@@ -279,6 +279,11 @@ struct AppState {
     /// drawer — a UI reload resets it. One flag for both
     /// drawers: the UI never shows two at once.
     drawer_open: Mutex<bool>,
+    /// Shared strip width for both drawers (panel geser):
+    /// last resize wins for notifications and downloads.
+    /// Clamped 280..=360, 360 is the pre-feature maximum.
+    drawer_w: Mutex<f64>,
+    drawer_dragging: std::sync::atomic::AtomicBool,
     /// Sidebar rail width pushed by the UI (v0.19.10): 60 in the
     /// Sangat kecil icon mode, 76 otherwise. Zero (Default) reads
     /// as 76 through sidebar_w().
@@ -1842,7 +1847,7 @@ fn initial_service_size(
     let (cpos, csize) = service_bounds(window, sidebar_w(state));
     let split = *state.split_mode.lock().unwrap() && *state.gate_ok.lock().unwrap();
     let drawer_w = if *state.drawer_open.lock().unwrap() {
-        drawer_width(window, sidebar_w(state))
+        drawer_width(window, sidebar_w(state), *state.drawer_w.lock().unwrap())
     } else {
         0.0
     };
@@ -1932,8 +1937,13 @@ fn layout_order(
 /// the active service by exactly this much while a drawer
 /// is open, so the HTML drawer and the native service never
 /// overlap.
-fn drawer_width(window: &tauri::Window, rail_w: f64) -> f64 {
-    (360.0f64)
+const DRAWER_W_MIN: f64 = 280.0;
+const DRAWER_W_MAX: f64 = 360.0;
+fn clamp_drawer_width(w: f64) -> f64 {
+    if w.is_finite() { w.clamp(DRAWER_W_MIN, DRAWER_W_MAX) } else { DRAWER_W_MAX }
+}
+fn drawer_width(window: &tauri::Window, rail_w: f64, pref_w: f64) -> f64 {
+    clamp_drawer_width(pref_w)
         .min(logical_inner_size(window).width - rail_w - RIGHT_RAIL_W - 32.0)
         .max(0.0)
 }
@@ -2044,14 +2054,14 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
     // whatever slot they hold: the UI's recovery panel owns
     // their pane until a reload succeeds.
     let crashed = state.crashed.lock().unwrap().clone();
-    let drawer_w = if drawer { drawer_width(window, sidebar_w(state)) } else { 0.0 };
+    let drawer_w = if drawer { drawer_width(window, sidebar_w(state), *state.drawer_w.lock().unwrap()) } else { 0.0 };
     let ratio = *state.split_ratio.lock().unwrap();
     // The link popup is sized here, in the same pass the
     // drawer toggle reaches through set_drawer_open
     // (v0.18.2): bounds only, never hidden or shown, and
     // one set_bounds so it cannot flash at a half size.
     if let Some(wv) = app.get_webview(POPUP_LABEL) {
-        let (ppos, psize) = popup_bounds(window, drawer, sidebar_w(state));
+        let (ppos, psize) = popup_bounds(window, drawer, sidebar_w(state), *state.drawer_w.lock().unwrap());
         set_bounds_logical(&wv, ppos, psize);
     }
     // Final rects for the visible panes. A drawer pushes
@@ -2539,13 +2549,13 @@ fn save_window_state(app: &tauri::AppHandle, window: &tauri::Window) {
 /// the drawer's width, like the active service (v0.11.1): the popup
 /// is a native webview above the UI webview, so at full width it
 /// would cover the drawer. Position, height, and margins unchanged.
-fn popup_bounds(window: &tauri::Window, drawer_open: bool, rail_w: f64) -> (LogicalPosition<f64>, LogicalSize<f64>) {
+fn popup_bounds(window: &tauri::Window, drawer_open: bool, rail_w: f64, drawer_pref_w: f64) -> (LogicalPosition<f64>, LogicalSize<f64>) {
     let size = logical_inner_size(window);
     let x = rail_w + 24.0;
     let y = TOPBAR_H + LINKBAR_H + 16.0;
     let mut w = (size.width - x - 24.0 - RIGHT_RAIL_W).max(200.0);
     if drawer_open {
-        w = (w - drawer_width(window, rail_w)).max(200.0);
+        w = (w - drawer_width(window, rail_w, drawer_pref_w)).max(200.0);
     }
     let h = (size.height - y - 24.0).max(200.0);
     (LogicalPosition::new(x, y), LogicalSize::new(w, h))
@@ -5751,6 +5761,36 @@ fn notifications_clear(app: tauri::AppHandle, state: State<'_, AppState>) {
     persist_notifications(&app);
 }
 
+/// Delete one stored notification (intip notifikasi). Exact
+/// identity match; persists immediately like clear.
+#[tauri::command]
+fn notifications_delete(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    service_id: String,
+    at_ms: u64,
+    tag: String,
+    title: String,
+    body: String,
+) -> bool {
+    let removed = {
+        let mut list = state.page_notifications.lock().unwrap();
+        let pos = list.iter().rposition(|n| {
+            n.service_id == service_id && n.at_ms == at_ms && n.tag == tag
+                && n.title == title && n.body == body
+        });
+        match pos {
+            Some(i) => { list.remove(i); true }
+            None => false,
+        }
+    };
+    if removed {
+        state.notif_save_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        persist_notifications(&app);
+    }
+    removed
+}
+
 /// Forget a service's per-webview bridge state (its webview
 /// is gone): the registration mark and the contact record go
 /// with it, so liveness never describes a dead webview as
@@ -6325,6 +6365,81 @@ fn set_drawer_open(app: tauri::AppHandle, state: State<'_, AppState>, open: bool
     }
 }
 
+/// Set the shared drawer strip width (panel geser). The UI
+/// persists the preference; Rust only clamps and relayouts so
+/// the active service widens as the panel narrows.
+#[tauri::command]
+fn set_drawer_width(app: tauri::AppHandle, state: State<'_, AppState>, width: f64) {
+    let w = clamp_drawer_width(width);
+    let changed = {
+        let mut cur = state.drawer_w.lock().unwrap();
+        let changed = (*cur - w).abs() > 0.5;
+        *cur = w;
+        changed
+    };
+    if changed {
+        if let Some(window) = state.main_window.lock().unwrap().clone() {
+            layout_services(&app, &state, &window);
+        }
+    }
+}
+
+/// Begin a drawer resize drag. Same cursor polling as the
+/// split divider: widening drags the cursor over the native
+/// service webview, which swallows UI pointer events. Width
+/// is measured from the strip's right edge (window inner
+/// right minus the right rail) to the cursor, plus the grab
+/// offset inside the handle so the edge does not jump.
+#[tauri::command]
+fn drawer_drag_start(app: tauri::AppHandle, state: State<'_, AppState>, grab_offset: f64) {
+    if state.drawer_dragging.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let grab = if grab_offset.is_finite() { grab_offset.clamp(0.0, 24.0) } else { 0.0 };
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(16));
+            let state = app.state::<AppState>();
+            let stop = !state.drawer_dragging.load(std::sync::atomic::Ordering::SeqCst)
+                || !left_button_down()
+                || !*state.drawer_open.lock().unwrap()
+                || std::time::Instant::now() > deadline;
+            if stop {
+                state.drawer_dragging.store(false, std::sync::atomic::Ordering::SeqCst);
+                let w = *state.drawer_w.lock().unwrap();
+                let _ = app.emit_to(UI_LABEL, "drawer-drag-end", w);
+                return;
+            }
+            let window = match state.main_window.lock().unwrap().clone() {
+                Some(w) => w,
+                None => continue,
+            };
+            let Ok(pos) = window.cursor_position() else { continue };
+            let scale = window.scale_factor().unwrap_or(1.0);
+            if scale <= 0.0 { continue; }
+            let size = logical_inner_size(&window);
+            let x = pos.x / scale;
+            let w = clamp_drawer_width(size.width - RIGHT_RAIL_W - x + grab);
+            let changed = {
+                let mut cur = state.drawer_w.lock().unwrap();
+                let changed = (*cur - w).abs() > 0.5;
+                if changed { *cur = w; }
+                changed
+            };
+            if changed {
+                layout_services(&app, &state, &window);
+                let _ = app.emit_to(UI_LABEL, "drawer-width", w);
+            }
+        }
+    });
+}
+
+#[tauri::command]
+fn drawer_drag_stop(state: State<'_, AppState>) {
+    state.drawer_dragging.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Rail width from the UI sidebar mode (v0.20.0): 60 for
 /// Ringkas Sangat kecil, 76 for Ringkas, 184 for Lengkap.
 /// Anything else is ignored so native bounds match the rail.
@@ -6458,7 +6573,7 @@ async fn open_link_popup(
         attach_adblock(&app, &wv, POPUP_LABEL, None, None);
         attach_popup_watchers(&app, &wv, incarnation);
         let _ = wv.navigate(parsed);
-        let (pos, size) = popup_bounds(&window, *state.drawer_open.lock().unwrap(), sidebar_w(&state));
+        let (pos, size) = popup_bounds(&window, *state.drawer_open.lock().unwrap(), sidebar_w(&state), *state.drawer_w.lock().unwrap());
         set_bounds_logical(&wv, pos, size);
         let _ = wv.show();
     } else {
@@ -6552,7 +6667,7 @@ async fn open_link_popup(
             });
         builder = with_browser_args(builder)
             .initialization_script(cosmetic_init_script(state.adblock.service_enabled(None)));
-        let (pos, size) = popup_bounds(&window, *state.drawer_open.lock().unwrap(), sidebar_w(&state));
+        let (pos, size) = popup_bounds(&window, *state.drawer_open.lock().unwrap(), sidebar_w(&state), *state.drawer_w.lock().unwrap());
         // Initial load state before add_child (v0.19.1),
         // like services: the first NavigationStarting may
         // fire before the watchers attach.
@@ -7405,7 +7520,7 @@ fn split_drag_start(app: tauri::AppHandle, state: State<'_, AppState>) {
             // against the full width and the panes would jump
             // when the drawer closed.
             let drawer_w = if *state.drawer_open.lock().unwrap() {
-                drawer_width(&window, sidebar_w(&state))
+                drawer_width(&window, sidebar_w(&state), *state.drawer_w.lock().unwrap())
             } else {
                 0.0
             };
@@ -8825,6 +8940,7 @@ pub fn run() {
             max_alive: Mutex::new(1),
             quick_shortcut: Mutex::new("Alt+Space".to_string()),
             split_ratio: Mutex::new(0.5),
+            drawer_w: Mutex::new(DRAWER_W_MAX),
             zoom: Mutex::new(HashMap::new()),
             adblock_script: Mutex::new(BUNDLED_YT_ADBLOCK.to_string()),
             adblock_enabled: Mutex::new(true),
@@ -8953,6 +9069,9 @@ pub fn run() {
             set_services_visible,
             set_services_parked,
             set_drawer_open,
+            set_drawer_width,
+            drawer_drag_start,
+            drawer_drag_stop,
             set_sidebar_width,
             set_quick_shortcut,
             close_service,
@@ -9015,6 +9134,7 @@ pub fn run() {
             adblock_rollback,
             notifications_list,
             notifications_clear,
+            notifications_delete,
             lock_status,
             lock_setup,
             lock_verify,
@@ -9136,7 +9256,7 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        check_service_url, clamp_split_ratio, companion_rect, crash_action, installer_gate,
+        check_service_url, clamp_drawer_width, clamp_split_ratio, companion_rect, crash_action, installer_gate,
         is_loopback_host, layout_order, load_tick, load_transition, lock_verify_decision,
         main_pane_size, modal_park_active, pane_rect_for, parse_unread,
         cancel_restart_for_system_exit, claim_restart_pending, consume_restart_pending, data_guard_allows, download_guard_decision, download_guard_should_arm, media_permission_response, record_notification, record_session_download, NotifRecord,
@@ -9216,6 +9336,16 @@ mod tests {
         assert_eq!(split_pane_widths(606.0, 0.0, 0.9), (300.0, 300.0));
         assert_eq!(split_pane_widths(300.0, 380.0, 0.5), (0.0, 0.0));
         assert_eq!(clamp_split_ratio(0.5, 6.0), 0.5);
+    }
+
+    #[test]
+    fn drawer_width_clamps_to_panel_range() {
+        assert_eq!(clamp_drawer_width(360.0), 360.0);
+        assert_eq!(clamp_drawer_width(999.0), 360.0);
+        assert_eq!(clamp_drawer_width(280.0), 280.0);
+        assert_eq!(clamp_drawer_width(100.0), 280.0);
+        assert_eq!(clamp_drawer_width(f64::NAN), 360.0);
+        assert_eq!(clamp_drawer_width(f64::INFINITY), 360.0);
     }
 
     #[test]

@@ -142,8 +142,8 @@ body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--
 .crashBtns button{padding:9px 16px;border-radius:8px;border:0;font-weight:600;cursor:pointer;font-size:13px}
 #linkBar{position:fixed;left:var(--rail);right:0;top:44px;height:40px;background:var(--panel);border-bottom:1px solid var(--border-strong);display:flex;align-items:center;gap:12px;padding:0 12px;z-index:9}
 #linkBar[hidden]{display:none}
-body.drawerOccupied #linkBar{right:min(360px,calc(100vw - 108px))}
-body.drawerOccupied #welcome{margin-right:min(360px,calc(100vw - 108px))}
+body.drawerOccupied #linkBar{right:min(var(--drawer-w,360px),calc(100vw - 108px))}
+body.drawerOccupied #welcome{margin-right:min(var(--drawer-w,360px),calc(100vw - 108px))}
 #linkUrlText{flex:1;font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .linkBtns{display:flex;gap:6px}
 .linkBtns button{background:var(--raised);color:var(--text);border:1px solid var(--border-strong);border-radius:8px;padding:5px 10px;font-size:12px;font-weight:600;cursor:pointer}
@@ -221,7 +221,7 @@ body.drawerOccupied #welcome{margin-right:min(360px,calc(100vw - 108px))}
    is mirrored in Rust (drawer_width, shared with the
    downloads drawer since v0.14.0) — keep the two in step.
    The header stays fixed; only the list scrolls. */
-.drawer{position:fixed;top:44px;right:0;bottom:0;width:min(360px,calc(100vw - 108px));background:var(--panel);color:var(--text);border-left:1px solid var(--border-strong);z-index:30;display:flex;flex-direction:column;box-shadow:var(--shadow)}
+.drawer{position:fixed;top:44px;right:0;bottom:0;width:min(var(--drawer-w,360px),calc(100vw - 108px));background:var(--panel);color:var(--text);border-left:1px solid var(--border-strong);z-index:30;display:flex;flex-direction:column;box-shadow:var(--shadow)}
 .drawer[hidden]{display:none}
 .drawer:not([hidden]){animation:drawerIn .18s var(--ease-out)}
 .drawer.noDrawerAnim:not([hidden]){animation:none}
@@ -822,9 +822,9 @@ body.drawerOccupied #welcome{margin-right:min(360px,calc(100vw - 108px))}
 /* Jendela kecil dan skala 150 persen */
 #settingsPanel{width:min(720px,calc(100vw - var(--rail-w) - 24px));max-width:calc(100vw - 16px)}
 .picker{width:min(620px,calc(100vw - var(--rail-w) - 24px))}
-.drawer{width:min(360px,calc(100vw - var(--rail-w) - 32px))}
-body.drawerOccupied #linkBar{right:min(360px,calc(100vw - var(--rail-w) - 32px))}
-body.drawerOccupied #welcome{margin-right:min(360px,calc(100vw - var(--rail-w) - 32px))}
+.drawer{width:min(var(--drawer-w,360px),calc(100vw - var(--rail-w) - 32px))}
+body.drawerOccupied #linkBar{right:min(var(--drawer-w,360px),calc(100vw - var(--rail-w) - 32px))}
+body.drawerOccupied #welcome{margin-right:min(var(--drawer-w,360px),calc(100vw - var(--rail-w) - 32px))}
 #welcome{overflow-y:auto;justify-content:safe center}
 @media (max-width:900px){
   .topTools{gap:8px}
@@ -1048,7 +1048,7 @@ body.drawerOccupied #welcome{margin-right:min(360px,calc(100vw - var(--rail-w) -
 .drawer{
   top:calc(var(--topbar-h) + var(--float-gap));
   right:var(--float-gap);bottom:var(--float-gap);
-  width:min(360px,calc(100vw - var(--rail-w) - 32px));
+  width:min(var(--drawer-w,360px),calc(100vw - var(--rail-w) - 32px));
   border:1px solid var(--border-strong);border-radius:var(--radius-xl);
   overflow:hidden;
 }
@@ -1148,7 +1148,7 @@ body.drawerOccupied #welcome{margin-right:min(360px,calc(100vw - var(--rail-w) -
    panel menyesuaikan. Obsidian tetap nempel radius 0. */
 :root[data-theme="graphite"] .drawer,
 :root[data-theme="glass"] .drawer{
-  width:calc(min(360px,calc(100vw - var(--rail-w) - 32px)) - var(--float-gap) * 2);
+  width:calc(min(var(--drawer-w,360px),calc(100vw - var(--rail-w) - 32px)) - var(--float-gap) * 2);
   /* Bayangan luar digeser kanan dan sebaran dikecilkan,
      tepi kiri hanya float-gap dari webview layanan,
      bayangan besar terpotong strip terlihat garis keras. */
@@ -1177,14 +1177,39 @@ body[data-custom-theme="1"] .drawer,body[data-custom-theme="1"] .picker,body[dat
 #topbar{right:var(--right-rail-w)}
 #crashPanel,#linkBar,#scrim{right:var(--right-rail-w)}
 #welcome{margin-right:var(--right-rail-w)}
-.drawer{right:var(--right-rail-w);width:min(360px,calc(100vw - var(--rail-w) - var(--right-rail-w) - 32px))}
-body.drawerOccupied #linkBar{right:calc(var(--right-rail-w) + min(360px,calc(100vw - var(--rail-w) - var(--right-rail-w) - 32px)))}
-body.drawerOccupied #welcome{margin-right:calc(var(--right-rail-w) + min(360px,calc(100vw - var(--rail-w) - var(--right-rail-w) - 32px)))}
+.drawer{right:var(--right-rail-w);width:min(var(--drawer-w,360px),calc(100vw - var(--rail-w) - var(--right-rail-w) - 32px))}
+body.drawerOccupied #linkBar{right:calc(var(--right-rail-w) + min(var(--drawer-w,360px),calc(100vw - var(--rail-w) - var(--right-rail-w) - 32px)))}
+body.drawerOccupied #welcome{margin-right:calc(var(--right-rail-w) + min(var(--drawer-w,360px),calc(100vw - var(--rail-w) - var(--right-rail-w) - 32px)))}
 :root[data-theme="graphite"] #rightRail,:root[data-theme="glass"] #rightRail{top:var(--float-gap);bottom:var(--float-gap);right:var(--float-gap);width:calc(var(--right-rail-w) - var(--float-gap));border:1px solid var(--border);border-radius:var(--radius-xl);box-shadow:var(--shadow)}
 :root[data-theme="graphite"] #topbar,:root[data-theme="glass"] #topbar{right:calc(var(--right-rail-w) + var(--float-gap))}
-:root[data-theme="graphite"] .drawer,:root[data-theme="glass"] .drawer{right:calc(var(--right-rail-w) + var(--float-gap));width:calc(min(360px,calc(100vw - var(--rail-w) - var(--right-rail-w) - 32px)) - var(--float-gap) * 2)}
+:root[data-theme="graphite"] .drawer,:root[data-theme="glass"] .drawer{right:calc(var(--right-rail-w) + var(--float-gap));width:calc(min(var(--drawer-w,360px),calc(100vw - var(--rail-w) - var(--right-rail-w) - 32px)) - var(--float-gap) * 2)}
 :root[data-theme="glass"] #rightRail{background-image:linear-gradient(160deg,rgba(255,255,255,.14),rgba(90,120,180,.18) 60%,rgba(245,197,24,.10));box-shadow:inset 0 1px 0 rgba(255,255,255,.35),inset -1px 0 0 rgba(255,255,255,.14),var(--shadow)}
 :root[data-theme="graphite"] .rightRailBtn,:root[data-theme="glass"] .rightRailBtn{background:transparent;border-color:transparent}
 :root[data-theme="graphite"] .rightRailBtn:hover,:root[data-theme="glass"] .rightRailBtn:hover,:root[data-theme="graphite"] .rightRailBtn:focus-visible,:root[data-theme="glass"] .rightRailBtn:focus-visible{background:var(--hover);border-color:var(--border-strong)}
 body[data-custom-theme="1"] #rightRail{backdrop-filter:blur(var(--custom-blur,0px)) saturate(1.3);-webkit-backdrop-filter:blur(var(--custom-blur,0px)) saturate(1.3)}
 @media (forced-colors:active){body[data-custom-theme="1"] #rightRail{backdrop-filter:none;-webkit-backdrop-filter:none}.rightRailBtn[aria-expanded="true"]::before{background:Highlight}}
+
+/* Panel geser: satu lebar bersama notifikasi dan unduhan.
+   --drawer-w adalah lebar strip (maks 360, panel melayang
+   340 sesudah float-gap dua sisi). Pegangan di tepi kiri. */
+.drawerResize{position:absolute;left:0;top:0;bottom:0;width:12px;cursor:ew-resize;touch-action:none;z-index:6}
+.drawerResize::after{content:"";position:absolute;left:3px;top:50%;width:3px;height:44px;transform:translateY(-50%);border-radius:2px;background:var(--border-strong);opacity:0;transition:opacity .15s}
+.drawerResize:hover::after,.drawerResize:focus-visible::after,.drawerResize.dragging::after{opacity:1;background:var(--accent)}
+.drawerResize:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+body.drawerResizing{cursor:ew-resize}
+body.drawerResizing *{cursor:ew-resize!important}
+/* Intip notifikasi: bacaan isi tersimpan di dalam panel. */
+.inboxPeek{position:absolute;inset:0;z-index:7;background:var(--panel);color:var(--text);display:flex;flex-direction:column;padding:14px 16px;gap:10px}
+.inboxPeek[hidden]{display:none}
+.inboxPeekHead{display:flex;align-items:center;gap:8px}
+.inboxPeekMeta{flex:1;min-width:0;display:flex;gap:8px;font-size:11px;color:var(--muted);font-weight:600}
+.inboxPeekMeta span:first-child{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.inboxPeek h3{margin:0;font-size:15px;line-height:1.4;overflow-wrap:anywhere}
+.inboxPeekBody{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13.5px;line-height:1.6;color:var(--text-2);-webkit-user-select:text;user-select:text;padding-right:4px}
+.inboxPeekNote{margin:0;font-size:11.5px;line-height:1.5;color:var(--muted)}
+.inboxPeekBtns{display:flex;justify-content:space-between;gap:8px}
+.inboxPeekBtns button{padding:8px 14px;border-radius:8px;border:1px solid var(--border-strong);font:inherit;font-size:13px;cursor:pointer}
+.inboxReadBtn{margin-top:6px;padding:4px 10px;border-radius:99px;border:1px solid var(--border-strong);background:transparent;color:var(--text-2);font:inherit;font-size:11.5px;cursor:pointer}
+.inboxReadBtn:hover{border-color:var(--muted);color:var(--text)}
+.inboxBodyHidden{font-style:italic}
+@media (forced-colors:active){.drawerResize:hover::after,.drawerResize:focus-visible::after{background:Highlight}}
