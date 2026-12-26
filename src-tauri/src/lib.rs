@@ -343,7 +343,7 @@ struct AppState {
     /// effect after restart, because browser arguments are read
     /// when an environment is created.
     dns_mode: Mutex<privacy::DnsMode>,
-    /// Full adblock state: one shared Brave adblock-rust
+    /// Adblock state: one shared Brave adblock-rust
     /// engine, global switch, pause, per-service exemptions,
     /// list metadata, cache, and counters.
     adblock: std::sync::Arc<privacy::AdblockState>,
@@ -2787,7 +2787,7 @@ fn create_service_webview(
     Ok(())
 }
 
-/// Full adblock WebView2 door (Dev 0.24.0).
+/// Adblock WebView2 door (Dev 0.24.0).
 ///
 /// New service and popup webviews start on about:blank. This
 /// function queues one with_webview closure that registers the

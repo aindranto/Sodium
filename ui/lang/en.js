@@ -717,7 +717,7 @@ window.SODIUM_LANG_EN = {
   "adblock.contextOn": "Ad blocker: on for this service",
   "adblock.contextOff": "Ad blocker: excluded for this service",
   "adblock.activeAll": "Ad blocker on for all services",
-  "adblock.help": "On by default. The Brave adblock-rust engine uses EasyList, EasyPrivacy, and ABPindo for network blocking, element hiding, scriptlets, and replacement resources. Per-service exceptions are in the right-click menu and the service edit dialog. Network changes apply immediately; elements and scriptlets that already ran need a service reload for the full result.",
+  "adblock.help": "On by default. The Brave adblock-rust engine uses EasyList, EasyPrivacy, and ABPindo for network blocking, element hiding, scriptlets, and replacement resources. Per-service exceptions are in the right-click menu and the service edit dialog. This is not full blocking: main documents are never blocked, and 29 core service domains plus 10 CDN hosts always pass so main services do not break, so ads served from those domains themselves may still show. Network changes apply immediately; elements and scriptlets that already ran need a service reload for the full result.",
   "adblock.engineStatus": "Engine status",
   "adblock.listSource": "Filter list source",
   "adblock.lastUpdated": "Lists last updated",

@@ -7128,14 +7128,14 @@ function scheduleYtAdblockCheck() {
   setTimeout(() => checkYtAdblock(false), 7000);
 }
 
-// DNS aman dan adblock full (Dev 0.24.0).
+// DNS aman dan pemblokir iklan (Dev 0.24.0).
 //
 // DNS hanya pilihan tersimpan di UI. Rust membaca config.json
 // sebelum webview pertama dan memasang argumen environment
 // WebView2; pilihan baru tidak aktif sebelum restart. Status
 // aktif selalu ditanya ke Rust, bukan ditebak dari select.
 //
-// Adblock full bawaan nyala. UI mengunduh tiga daftar resmi
+// Pemblokir iklan bawaan nyala, bukan full: 29 domain inti dan 10 host CDN selalu lolos. UI mengunduh tiga daftar resmi
 // lewat HTTPS, menghitung SHA-256, lalu mengirimnya ke Rust.
 // Rust memvalidasi ulang ukuran, judul, versi, dan checksum,
 // membangun engine baru, menulis cache atomik, dan baru
@@ -8403,7 +8403,7 @@ function validateImport(snap) {
       if (!verOk || !checkOk) delete snap.data["sodium.ytAdblockInfo"];
     } catch { delete snap.data["sodium.ytAdblockInfo"]; }
   }
-  // DNS dan adblock full (Dev 0.24.0): hanya nilai dikenal
+  // DNS dan pemblokir iklan (Dev 0.24.0): hanya nilai dikenal
   // yang ikut impor. DNS hasil impor tidak aktif diam-diam;
   // UI membandingkan pilihan tersimpan dengan mode aktif Rust
   // dan meminta restart. Daftar filter tidak pernah ikut file.

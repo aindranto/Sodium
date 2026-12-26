@@ -717,7 +717,7 @@ window.SODIUM_LANG_ID = {
   "adblock.contextOn": "Pemblokir iklan: nyala untuk layanan ini",
   "adblock.contextOff": "Pemblokir iklan: dikecualikan untuk layanan ini",
   "adblock.activeAll": "Pemblokir iklan aktif untuk semua layanan",
-  "adblock.help": "Bawaan nyala. Mesin Brave adblock-rust memakai EasyList, EasyPrivacy, dan ABPindo untuk blokir jaringan, sembunyi elemen, scriptlet, dan resource pengganti. Pengecualian per layanan ada di menu klik kanan dan dialog edit layanan. Perubahan jaringan berlaku langsung; elemen dan scriptlet yang sudah jalan perlu muat ulang layanan untuk hasil penuh.",
+  "adblock.help": "Bawaan nyala. Mesin Brave adblock-rust memakai EasyList, EasyPrivacy, dan ABPindo untuk blokir jaringan, sembunyi elemen, scriptlet, dan resource pengganti. Pengecualian per layanan ada di menu klik kanan dan dialog edit layanan. Bukan pemblokiran penuh: dokumen utama tidak pernah diblokir, 29 domain layanan inti dan 10 host CDN selalu lolos agar layanan utama tidak rusak, jadi iklan dari domain itu sendiri dapat tetap tampil. Perubahan jaringan berlaku langsung; elemen dan scriptlet yang sudah jalan perlu muat ulang layanan untuk hasil penuh.",
   "adblock.engineStatus": "Status mesin",
   "adblock.listSource": "Sumber daftar",
   "adblock.lastUpdated": "Daftar terakhir diperbarui",

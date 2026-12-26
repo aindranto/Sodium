@@ -1,4 +1,6 @@
-//! DNS aman dan adblock full (Dev 0.24.0).
+//! DNS aman dan pemblokir iklan (Dev 0.24.0). Bukan full:
+//! 29 domain inti dan 10 host CDN selalu lolos, dokumen
+//! utama tidak pernah diblokir. Lihat Patch 4.
 //!
 //! DNS: pilihan Sistem atau Cloudflare diterjemahkan menjadi
 //! argumen environment WebView2 saat aplikasi mulai. Flag
@@ -796,7 +798,15 @@ fn decode_redirect(data_url: &str) -> Option<(String, Vec<u8>)> {
     Some((mime.to_string(), body))
 }
 
-pub fn protected_core_host(url:&str)->bool{let Ok(u)=tauri::Url::parse(url) else{return false};let Some(h)=u.host_str() else{return false};let h=h.to_ascii_lowercase();["whatsapp.com","whatsapp.net","telegram.org","instagram.com","messenger.com","discord.com","google.com","facebook.com","tiktok.com","youtube.com","x.com","slack.com","microsoft.com","spotify.com","github.com","linkedin.com","reddit.com","pinterest.com","netflix.com","tokopedia.com","shopee.co.id","lazada.co.id","blibli.com","bukalapak.com","threads.net","chatgpt.com","claude.ai","notion.so","zoom.us"].iter().any(|d|h==*d||h.ends_with(&format!(".{d}")))}
+/// Patch 4: pengecualian ditulis terang dan dihitung uji.
+/// 29 domain inti ini selalu lolos jaringan dan cosmetic
+/// supaya layanan utama tidak blank. Iklan dari domain ini
+/// sendiri tidak terblokir, itu batas yang diakui UI.
+pub const PROTECTED_CORE_DOMAINS: [&str; 29] = ["whatsapp.com","whatsapp.net","telegram.org","instagram.com","messenger.com","discord.com","google.com","facebook.com","tiktok.com","youtube.com","x.com","slack.com","microsoft.com","spotify.com","github.com","linkedin.com","reddit.com","pinterest.com","netflix.com","tokopedia.com","shopee.co.id","lazada.co.id","blibli.com","bukalapak.com","threads.net","chatgpt.com","claude.ai","notion.so","zoom.us"];
+/// 10 host CDN dan aset aplikasi ini selalu lolos jaringan.
+/// Audit awal menyebut 4, hitungan kode sebenarnya 10.
+pub const ALWAYS_ALLOWED_CDN_HOSTS: [&str; 10] = ["gstatic.com","googleusercontent.com","ttcdn.com","byteoversea.com","fbcdn.net","akamaihd.net","cloudfront.net","cloudflare.com","jsdelivr.net","unpkg.com"];
+pub fn protected_core_host(url:&str)->bool{let Ok(u)=tauri::Url::parse(url) else{return false};let Some(h)=u.host_str() else{return false};let h=h.to_ascii_lowercase();PROTECTED_CORE_DOMAINS.iter().any(|d|h==*d||h.ends_with(&format!(".{d}")))}
 fn clear_ad_path(url:&str)->bool{let u=url.to_ascii_lowercase();["/pagead/","adsbygoogle","doubleclick","/adserver","/ads/","adservice"].iter().any(|x|u.contains(x))}
 pub fn check_network(
     engine: &adblock::Engine,
@@ -816,7 +826,7 @@ pub fn check_network(
     let (rh,sh)=(host(url),host(source_url));
     let reg=|h:&str|{let p:Vec<&str>=h.split('.').collect();if p.len()>=3&&["co","com","net","org"].contains(&p[p.len()-2]){p[p.len()-3..].join(".")}else if p.len()>=2{p[p.len()-2..].join(".")}else{h.to_string()}};
     if protected_core_host(source_url)&&!sh.is_empty()&&reg(&rh)==reg(&sh){return NetworkDecision::Allow;}
-    if ["gstatic.com","googleusercontent.com","ttcdn.com","byteoversea.com","fbcdn.net","akamaihd.net","cloudfront.net","cloudflare.com","jsdelivr.net","unpkg.com"].iter().any(|d|rh==*d||rh.ends_with(&format!(".{d}"))){return NetworkDecision::Allow;}
+    if ALWAYS_ALLOWED_CDN_HOSTS.iter().any(|d|rh==*d||rh.ends_with(&format!(".{d}"))){return NetworkDecision::Allow;}
     let source = if source_url.is_empty() { url } else { source_url };
     let Ok(request) = adblock::request::Request::new(
         url,
@@ -1104,6 +1114,18 @@ example.com##+js(set-constant, adblockTest, true)
         assert_eq!(*read_recover(&rw), 7);
         *write_recover(&rw) = 8;
         assert_eq!(*read_recover(&rw), 8);
+    }
+
+
+    #[test]
+    fn exception_counts_match_ui_claim() {
+        // Patch 4: UI and README say 29 core domains and
+        // 10 CDN hosts. Changing a list must change the
+        // text in the same commit, so pin the counts.
+        assert_eq!(PROTECTED_CORE_DOMAINS.len(), 29);
+        assert_eq!(ALWAYS_ALLOWED_CDN_HOSTS.len(), 10);
+        assert!(protected_core_host("https://web.whatsapp.com/"));
+        assert!(!protected_core_host("https://ads.example.com/"));
     }
 
     #[test]
