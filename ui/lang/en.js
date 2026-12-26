@@ -706,7 +706,7 @@ window.SODIUM_LANG_EN = {
   "dns.system": "System (default)",
   "dns.cloudflare": "Cloudflare 1.1.1.1",
   "dns.activeNow": "Active now",
-  "dns.help": "System follows your network. Cloudflare asks WebView2 to use Cloudflare DNS over HTTPS, with system DNS as a fallback if Cloudflare cannot be reached. Cloudflare can see the domain names being asked. This is not a VPN: destination addresses and site names can still be visible to the network. Internal office sites and public Wi-Fi login pages may fail. DNS changes require restarting Sodium.",
+  "dns.help": "System follows your network. Cloudflare asks WebView2 to use Cloudflare DNS over HTTPS, with system DNS as a fallback if Cloudflare cannot be reached. Cloudflare can see the domain names being asked. This is not a VPN: destination addresses and site names can still be visible to the network. Internal office sites and public Wi-Fi login pages may fail. SmartScreen Protection stays on in both modes. DNS changes require restarting Sodium.",
   "dns.restartNeeded": "The saved choice is not active yet. Restart Sodium to apply it.",
   "dns.test": "Test resolver",
   "dns.backSystem": "Back to System",

@@ -706,7 +706,7 @@ window.SODIUM_LANG_ID = {
   "dns.system": "Sistem (bawaan)",
   "dns.cloudflare": "Cloudflare 1.1.1.1",
   "dns.activeNow": "Aktif sekarang",
-  "dns.help": "Sistem mengikuti jaringan. Cloudflare meminta WebView2 memakai DNS over HTTPS Cloudflare, dengan DNS sistem sebagai cadangan bila Cloudflare tidak terjangkau. Cloudflare dapat melihat nama domain yang ditanyakan. Ini bukan VPN: alamat tujuan dan nama situs tetap dapat terlihat jaringan. Situs internal kantor dan halaman login Wi-Fi publik dapat gagal. Perubahan DNS wajib restart Sodium.",
+  "dns.help": "Sistem mengikuti jaringan. Cloudflare meminta WebView2 memakai DNS over HTTPS Cloudflare, dengan DNS sistem sebagai cadangan bila Cloudflare tidak terjangkau. Cloudflare dapat melihat nama domain yang ditanyakan. Ini bukan VPN: alamat tujuan dan nama situs tetap dapat terlihat jaringan. Situs internal kantor dan halaman login Wi-Fi publik dapat gagal. SmartScreen Protection tetap aktif di dua mode. Perubahan DNS wajib restart Sodium.",
   "dns.restartNeeded": "Pilihan tersimpan belum aktif. Restart Sodium untuk menerapkannya.",
   "dns.test": "Uji resolver",
   "dns.backSystem": "Kembali ke Sistem",
