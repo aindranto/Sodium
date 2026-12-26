@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const ADBLOCK_ENGINE_VERSION: &str = "0.14.0";
@@ -328,6 +328,64 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+
+/// Patch 3: a poisoned lock must never panic production.
+/// The guarded data is plain state (engine pointer, meta,
+/// exemption map, build serialisation), so recovering the
+/// inner value is safe and keeps the old engine running.
+fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+fn read_recover<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+fn write_recover<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Patch 3: production gate for a newly built engine.
+/// Returns Err instead of asserting, so a bad list update
+/// is rejected and the old engine and files stay in place.
+/// Core-service requests must stay allowed, the cosmetic
+/// payload for a core service must stay empty, and a known
+/// ad host must still be blocked or redirected, so a list
+/// that silently stops blocking is rejected too.
+fn validate_engine_core(engine: &adblock::Engine) -> Result<(), String> {
+    for (url, context) in [
+        ("https://web.whatsapp.com/", 1),
+        ("https://web.whatsapp.com/app.js", 6),
+        ("wss://web.whatsapp.com/ws", 11),
+        ("https://mmg.whatsapp.net/media", 4),
+        ("https://web.whatsapp.com/wam", 7),
+    ] {
+        if check_network(engine, url, "https://web.whatsapp.com/", context, "get")
+            != NetworkDecision::Allow
+        {
+            return Err(format!("filter lists would break a core service: {url}"));
+        }
+    }
+    if !cosmetic_payload(engine, "https://web.whatsapp.com/")
+        .injected_script
+        .is_empty()
+    {
+        return Err("filter lists would inject scriptlets into a core service".to_string());
+    }
+    let ad = check_network(
+        engine,
+        "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
+        "https://example.com/",
+        6,
+        "get",
+    );
+    if !matches!(ad, NetworkDecision::Block | NetworkDecision::Redirect { .. }) {
+        return Err("filter lists no longer block a known ad host".to_string());
+    }
+    if engine.serialize().is_empty() {
+        return Err("filter list engine serialised empty".to_string());
+    }
+    Ok(())
+}
+
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
@@ -389,11 +447,11 @@ impl AdblockState {
     }
 
     pub fn set_data_dir(&self, dir: PathBuf) {
-        *self.data_dir.lock().unwrap() = Some(dir.join("adblock"));
+        *lock_recover(&self.data_dir) = Some(dir.join("adblock"));
     }
 
     fn cache_dir(&self) -> Option<PathBuf> {
-        self.data_dir.lock().unwrap().clone()
+        lock_recover(&self.data_dir).clone()
     }
 
     pub fn set_enabled(&self, enabled: bool) {
@@ -416,7 +474,7 @@ impl AdblockState {
     }
 
     pub fn set_service_exempt(&self, id: String, exempt: bool) {
-        let mut map = self.exempt.lock().unwrap();
+        let mut map = lock_recover(&self.exempt);
         if exempt {
             map.insert(id, true);
         } else {
@@ -429,7 +487,7 @@ impl AdblockState {
             return false;
         }
         match id {
-            Some(id) => !self.exempt.lock().unwrap().get(id).copied().unwrap_or(false),
+            Some(id) => !lock_recover(&self.exempt).get(id).copied().unwrap_or(false),
             None => true,
         }
     }
@@ -438,25 +496,25 @@ impl AdblockState {
         AdblockStatus {
             enabled: self.enabled(),
             paused_until_ms: self.paused_until(),
-            ready: self.engine.read().unwrap().is_some(),
+            ready: read_recover(&self.engine).is_some(),
             blocked: self.blocked.load(Ordering::Relaxed),
             redirected: self.redirected.load(Ordering::Relaxed),
             rewritten: self.rewritten.load(Ordering::Relaxed),
             documents: self.documents.load(Ordering::Relaxed),
-            meta: self.meta.read().unwrap().clone(),
+            meta: read_recover(&self.meta).clone(),
         }
     }
 
     fn set_meta_error(&self, error: String) {
-        self.meta.write().unwrap().error = error;
+        write_recover(&self.meta).error = error;
     }
 
     fn install_engine(&self, engine: adblock::Engine, mut meta: AdblockMeta, build_ms: u64) {
         meta.engine_bytes = engine.serialize().len();
         meta.build_ms = build_ms;
         meta.error.clear();
-        *self.engine.write().unwrap() = Some(Arc::new(engine));
-        *self.meta.write().unwrap() = meta;
+        *write_recover(&self.engine) = Some(Arc::new(engine));
+        *write_recover(&self.meta) = meta;
     }
 
     fn read_cached_lists(&self, suffix: &str) -> Option<(Vec<String>, Vec<FilterListMeta>, AdblockMeta)> {
@@ -511,8 +569,7 @@ impl AdblockState {
         };
         meta.lists = metas;
         meta.source = if suffix.is_empty() { "cache" } else { "rollback" }.to_string();
-        for (u,c) in [("https://web.whatsapp.com/",1),("https://web.whatsapp.com/app.js",6),("wss://web.whatsapp.com/ws",11),("https://mmg.whatsapp.net/media",4),("https://web.whatsapp.com/wam",7)] { assert_eq!(check_network(&engine,u,"https://web.whatsapp.com/",c,"get"),NetworkDecision::Allow); }
-        assert!(cosmetic_payload(&engine,"https://web.whatsapp.com/").injected_script.is_empty());
+        validate_engine_core(&engine)?;
         let serialized = engine.serialize();
         let _ = atomic_write(&cache_path, &serialized);
         self.install_engine(engine, meta, build_ms);
@@ -524,11 +581,11 @@ impl AdblockState {
     /// Kegagalan cache tidak pernah mengosongkan engine yang
     /// sudah jalan.
     pub fn ensure_engine(&self) -> Result<Arc<adblock::Engine>, String> {
-        if let Some(engine) = self.engine.read().unwrap().clone() {
+        if let Some(engine) = read_recover(&self.engine).clone() {
             return Ok(engine);
         }
-        let _guard = self.build_lock.lock().unwrap();
-        if let Some(engine) = self.engine.read().unwrap().clone() {
+        let _guard = lock_recover(&self.build_lock);
+        if let Some(engine) = read_recover(&self.engine).clone() {
             return Ok(engine);
         }
         match self.load_from_cache("") {
@@ -572,7 +629,7 @@ impl AdblockState {
     /// Sesudah itu file lama dicadangkan, daftar baru ditulis
     /// atomik per file, metadata terakhir, engine ditukar.
     pub fn update_lists(&self, downloaded: Vec<DownloadedList>) -> Result<AdblockStatus, String> {
-        let _guard = self.build_lock.lock().unwrap();
+        let _guard = lock_recover(&self.build_lock);
         if downloaded.len() != LIST_SPECS.len() {
             return Err("filter list count mismatch".to_string());
         }
@@ -590,8 +647,10 @@ impl AdblockState {
             texts.push(list.text);
         }
         let (engine, build_ms) = build_engine(&texts)?;
-        for (u,c) in [("https://web.whatsapp.com/",1),("https://web.whatsapp.com/app.js",6),("wss://web.whatsapp.com/ws",11),("https://mmg.whatsapp.net/media",4),("https://web.whatsapp.com/wam",7)] { assert_eq!(check_network(&engine,u,"https://web.whatsapp.com/",c,"get"),NetworkDecision::Allow); }
-        assert!(cosmetic_payload(&engine,"https://web.whatsapp.com/").injected_script.is_empty());
+        if let Err(error) = validate_engine_core(&engine) {
+            self.set_meta_error(error.clone());
+            return Err(error);
+        }
         let serialized = engine.serialize();
         let dir = self.cache_dir().ok_or("adblock cache dir missing")?;
         std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
@@ -647,7 +706,7 @@ impl AdblockState {
     }
 
     pub fn mark_checked(&self, error: Option<String>) {
-        let mut meta = self.meta.write().unwrap();
+        let mut meta = write_recover(&self.meta);
         meta.last_check_ms = now_ms();
         if let Some(error) = error {
             meta.error = error;
@@ -657,11 +716,15 @@ impl AdblockState {
     /// Rollback manual ke daftar baik sebelumnya. Engine lama
     /// tetap jalan bila cadangan tidak ada atau rusak.
     pub fn rollback(&self) -> Result<AdblockStatus, String> {
-        let _guard = self.build_lock.lock().unwrap();
+        let _guard = lock_recover(&self.build_lock);
         let Some((texts, metas, mut meta)) = self.read_cached_lists(".bak") else {
             return Err("no previous filter lists".to_string());
         };
         let (engine, build_ms) = build_engine(&texts)?;
+        if let Err(error) = validate_engine_core(&engine) {
+            self.set_meta_error(error.clone());
+            return Err(error);
+        }
         let dir = self.cache_dir().ok_or("adblock cache dir missing")?;
         for spec in LIST_SPECS.iter() {
             restore_backup(&dir.join(spec.file));
@@ -1013,6 +1076,34 @@ example.com##+js(set-constant, adblockTest, true)
         assert!(state.service_enabled(None));
         state.set_service_exempt("satu".to_string(), false);
         assert!(state.service_enabled(Some("satu")));
+    }
+
+
+    #[test]
+    fn engine_gate_rejects_broken_lists_without_panic() {
+        let empty = adblock::Engine::default();
+        assert!(validate_engine_core(&empty).is_err());
+        let texts: Vec<String> = LIST_SPECS.iter().map(|spec| spec.bundled.to_string()).collect();
+        let (engine, _) = build_engine(&texts).unwrap();
+        assert!(validate_engine_core(&engine).is_ok());
+    }
+
+    #[test]
+    fn poisoned_lock_recovers_instead_of_panicking() {
+        let mutex = Arc::new(Mutex::new(41));
+        let clone = Arc::clone(&mutex);
+        let _ = std::thread::spawn(move || {
+            let _guard = clone.lock().unwrap();
+            panic!("poison on purpose");
+        })
+        .join();
+        assert!(mutex.is_poisoned());
+        *lock_recover(&mutex) += 1;
+        assert_eq!(*lock_recover(&mutex), 42);
+        let rw = RwLock::new(7);
+        assert_eq!(*read_recover(&rw), 7);
+        *write_recover(&rw) = 8;
+        assert_eq!(*read_recover(&rw), 8);
     }
 
     #[test]
