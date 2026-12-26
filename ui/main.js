@@ -192,10 +192,10 @@ function buildConfigSnapshot(useVerifiedDns) {
     const v = localStorage.getItem(k);
     if (v !== null) data[k] = v;
   }
-  // Simpan umum menulis nilai terverifikasi selama pilihan
-  // DNS belum terbukti. Simpan persist DNS sendiri tidak:
+  // Simpan umum selalu menulis nilai terverifikasi terakhir
+  // bila sudah diketahui. Simpan persist DNS sendiri tidak:
   // dialah yang menulis pilihan baru untuk dibaca balik.
-  if (useVerifiedDns && (dnsPersistBusy || dnsSaveError) && dnsVerifiedConfiguredMode) {
+  if (useVerifiedDns && dnsVerifiedConfiguredMode) {
     data["sodium.dnsMode"] = dnsVerifiedConfiguredMode;
   }
   return JSON.stringify({ schemaVersion: 1, rev: cfgRev, data });
@@ -204,6 +204,13 @@ function scheduleConfigSave() {
   if (applyingConfig) return;
   clearTimeout(cfgTimer);
   cfgTimer = setTimeout(() => {
+    // Timer yang jatuh saat persist DNS berjalan jangan antre
+    // di belakang tulis persist: snapshotnya dibangun dari
+    // nilai terverifikasi lama dan bisa mendarat sesudah baca
+    // balik, menimpa pilihan baru sebelum proses berikutnya
+    // membaca config (temuan Aurum T3-F1). Jadwalkan ulang
+    // sampai persist selesai, lalu tulis nilai terbaru.
+    if (dnsPersistBusy) { scheduleConfigSave(); return; }
     enqueueConfigSave(() =>
       invoke("save_config", { data: buildConfigSnapshot(true) })
     ).then(() => {
@@ -7241,8 +7248,8 @@ async function persistDnsMode(normalized) {
   if (dnsPersistBusy) return false;
   dnsPersistBusy = true;
   const gen = ++dnsPersistGen;
-  paintDnsPanelState();
   try {
+    paintDnsPanelState();
     // Capture the verified configured value first. If the
     // write or readback then fails, the choice rolls back to
     // it, so the dropdown shows the old value and choosing
@@ -7277,8 +7284,10 @@ async function persistDnsMode(normalized) {
     console.warn("dns save verification failed", err);
     return false;
   } finally {
+    // Kunci selalu lepas walau paint gagal, supaya penolakan
+    // di finally tidak mengunci panel selamanya (T3-F2).
     if (gen === dnsPersistGen) dnsPersistBusy = false;
-    paintDnsPanelState();
+    try { paintDnsPanelState(); } catch {}
   }
 }
 async function saveDnsMode(mode, toastKey) {
@@ -7298,27 +7307,33 @@ el("dnsSystemBtn").addEventListener("click", () => saveDnsMode("system", "dns.sy
 el("dnsRestartBtn").addEventListener("click", async () => {
   if (dnsPersistBusy || dnsRestartBusy) return;
   dnsRestartBusy = true;
-  paintDnsPanelState();
-  const configured = normalizeDnsMode(localStorage.getItem("sodium.dnsMode"));
-  const saved = await persistDnsMode(configured);
-  paintDnsPanelState();
-  if (!saved) {
-    // Simpan gagal: restart tidak dipanggil, kontrol lepas.
-    dnsRestartBusy = false;
-    paintDnsPanelState();
-    showToast(t("dns.saveFailed"));
-    return;
-  }
+  let restartAccepted = false;
   try {
-    await invoke("restart_app");
-    // Restart diterima: proses ini berakhir sesudah flush.
-    // Kontrol tetap terkunci sampai proses berakhir, supaya
-    // pilihan DNS tidak berubah di jendela flush 1,2 detik
-    // dan terbaca proses baru tanpa keterangan.
-  } catch {
-    dnsRestartBusy = false;
     paintDnsPanelState();
-    showToast(t("dns.restartNeeded"));
+    const configured = normalizeDnsMode(localStorage.getItem("sodium.dnsMode"));
+    const saved = await persistDnsMode(configured);
+    paintDnsPanelState();
+    if (!saved) {
+      // Simpan gagal: restart tidak dipanggil, kontrol lepas
+      // di finally.
+      showToast(t("dns.saveFailed"));
+      return;
+    }
+    try {
+      await invoke("restart_app");
+      restartAccepted = true;
+      // Restart diterima: proses ini berakhir sesudah flush.
+      // Kontrol tetap terkunci sampai proses berakhir, supaya
+      // pilihan DNS tidak berubah di jendela flush 1,2 detik
+      // dan terbaca proses baru tanpa keterangan.
+    } catch {
+      showToast(t("dns.restartNeeded"));
+    }
+  } finally {
+    if (!restartAccepted) {
+      dnsRestartBusy = false;
+      try { paintDnsPanelState(); } catch {}
+    }
   }
 });
 el("dnsTestBtn").addEventListener("click", async () => {
