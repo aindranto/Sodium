@@ -1089,18 +1089,70 @@ struct DlOp {
     guard_armed: bool,
 }
 
-/// Whether a full-byte progress report should arm the
-/// stuck-download guard (v0.19.8): the operation claims
-/// every byte arrived, the total is known, and no watcher
-/// owns the entry yet. An unknown total (-1) never arms:
-/// without it there is no proof the bytes are complete.
+/// Whether a progress report should arm the stuck-download
+/// guard (v0.19.8): full bytes with a known total, or any
+/// bytes with an unknown total (no Content-Length). The
+/// unknown-total watcher never settles on silence alone; it
+/// needs the exclusive-file proof below.
 fn download_guard_should_arm(
     in_progress: bool,
     received: i64,
     total: i64,
     already_armed: bool,
 ) -> bool {
-    in_progress && total > 0 && received >= total && !already_armed
+    in_progress
+        && !already_armed
+        && ((total > 0 && received >= total) || (total <= 0 && received > 0))
+}
+
+/// One guard observation, carried between checks so the
+/// settle decision compares two readings, never one.
+#[derive(Clone, Copy)]
+struct DownloadGuardSnapshot {
+    received: i64,
+    total: i64,
+    file_size: Option<i64>,
+    mtime_ms: Option<i64>,
+    exclusive: bool,
+    temp_present: bool,
+}
+
+/// Unknown-total settle decision, pure for unit tests.
+/// Silence is not proof: a slow network, a paused server
+/// or an antivirus scan can all hold bytes still. Settle
+/// only when two checks agree on received bytes, file size
+/// equals received, mtime is unchanged, no temporary
+/// sibling file remains, and the file opened exclusively
+/// (share_mode 0) both times, which means the writer has
+/// closed its handle. Pause/cancel/interrupted read as
+/// not-in-progress and never settle here.
+#[allow(clippy::too_many_arguments)]
+fn download_unknown_total_decision(
+    in_progress: bool,
+    total: i64,
+    received: i64,
+    prev_received: i64,
+    file_size: Option<i64>,
+    prev_file_size: Option<i64>,
+    mtime_ms: Option<i64>,
+    prev_mtime_ms: Option<i64>,
+    exclusive: bool,
+    prev_exclusive: bool,
+    temp_present: bool,
+    already_settled: bool,
+) -> bool {
+    !already_settled
+        && in_progress
+        && total <= 0
+        && received > 0
+        && received == prev_received
+        && file_size == Some(received)
+        && prev_file_size == Some(received)
+        && mtime_ms.is_some()
+        && mtime_ms == prev_mtime_ms
+        && exclusive
+        && prev_exclusive
+        && !temp_present
 }
 
 /// The guard's settle decision (v0.19.8), pure so it can
@@ -4878,10 +4930,30 @@ fn clear_download_guard(app: &tauri::AppHandle, id: &str) {
 /// wins. The caller has already claimed the watcher slot
 /// in emit_download_progress.
 #[cfg(target_os = "windows")]
-fn spawn_download_guard(app: &tauri::AppHandle, id: &str, armed: (i64, i64)) {
+fn spawn_download_guard(app: &tauri::AppHandle, id: &str, armed: DownloadGuardSnapshot) {
     let app = app.clone();
     let id = id.to_string();
     std::thread::spawn(move || {
+        if armed.total <= 0 {
+            // Unknown total: poll until the exclusive-file
+            // proof holds twice, the state moves on, or an
+            // hour passes. Giving up after two checks would
+            // strand exactly the finished-but-unreported
+            // download this guard exists for, because no
+            // further progress event may ever arrive.
+            let mut snapshot = Some(armed);
+            for _ in 0..720 {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                let (keep, next) =
+                    download_watch_check_on_main(&app, &id, snapshot, false, false);
+                if !keep {
+                    return;
+                }
+                snapshot = next;
+            }
+            clear_download_guard(&app, &id);
+            return;
+        }
         std::thread::sleep(std::time::Duration::from_secs(5));
         let (keep, _) = download_watch_check_on_main(&app, &id, Some(armed), false, false);
         if keep {
@@ -4906,7 +4978,7 @@ fn spawn_download_watch(app: &tauri::AppHandle, id: &str) {
     let app = app.clone();
     let id = id.to_string();
     std::thread::spawn(move || {
-        let mut armed: Option<(i64, i64)> = None;
+        let mut armed: Option<DownloadGuardSnapshot> = None;
         for _ in 0..720 {
             std::thread::sleep(std::time::Duration::from_secs(5));
             let (keep, full) = download_watch_check_on_main(&app, &id, armed, false, true);
@@ -4929,10 +5001,10 @@ fn spawn_download_watch(app: &tauri::AppHandle, id: &str) {
 fn download_watch_check_on_main(
     app: &tauri::AppHandle,
     id: &str,
-    armed: Option<(i64, i64)>,
+    armed: Option<DownloadGuardSnapshot>,
     final_check: bool,
     watch: bool,
-) -> (bool, Option<(i64, i64)>) {
+) -> (bool, Option<DownloadGuardSnapshot>) {
     let (tx, rx) = std::sync::mpsc::channel();
     let app2 = app.clone();
     let id2 = id.to_string();
@@ -4961,10 +5033,10 @@ fn download_watch_check_on_main(
 fn download_watch_check(
     app: &tauri::AppHandle,
     id: &str,
-    armed: Option<(i64, i64)>,
+    armed: Option<DownloadGuardSnapshot>,
     final_check: bool,
     watch: bool,
-) -> (bool, Option<(i64, i64)>) {
+) -> (bool, Option<DownloadGuardSnapshot>) {
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
         COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED,
@@ -5039,11 +5111,51 @@ fn download_watch_check(
     // progress source when its subscriptions failed; the
     // emit is throttled and cannot re-arm (slot claimed).
     emit_download_progress(app, id, false);
-    let file_size = std::fs::metadata(&path)
-        .ok()
+    let metadata = std::fs::metadata(&path).ok();
+    let file_size = metadata
+        .as_ref()
         .and_then(|m| i64::try_from(m.len()).ok());
-    if let Some((armed_received, _armed_total)) = armed {
-        if download_guard_decision(true, received, total, armed_received, file_size, false) {
+    let mtime_ms = metadata
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|d| i64::try_from(d.as_millis()).ok());
+    let temp_present = !path.is_empty()
+        && std::path::Path::new(&format!("{path}.crdownload")).exists();
+    // Exclusive-open proof, unknown total only, and only
+    // once the file already matches the received count:
+    // share_mode(0) succeeds only when no other handle
+    // (the WebView2 writer, an antivirus scanner) holds
+    // the file. The handle closes at once.
+    let exclusive = total <= 0
+        && received > 0
+        && file_size == Some(received)
+        && !temp_present
+        && download_file_exclusive(&path);
+    if let Some(prev) = armed {
+        let known = download_guard_decision(
+            true,
+            received,
+            total,
+            prev.received,
+            file_size,
+            false,
+        );
+        let unknown = download_unknown_total_decision(
+            true,
+            total,
+            received,
+            prev.received,
+            file_size,
+            prev.file_size,
+            mtime_ms,
+            prev.mtime_ms,
+            exclusive,
+            prev.exclusive,
+            temp_present,
+            false,
+        );
+        if known || unknown {
             settle_download_completed(app, id);
             return (false, None);
         }
@@ -5052,12 +5164,35 @@ fn download_watch_check(
         clear_download_guard(app, id);
         return (false, None);
     }
-    let full = if total > 0 && received >= total {
-        Some((received, total))
+    let full = if (total > 0 && received >= total) || (total <= 0 && received > 0) {
+        Some(DownloadGuardSnapshot {
+            received,
+            total,
+            file_size,
+            mtime_ms,
+            exclusive,
+            temp_present,
+        })
     } else {
         None
     };
     (true, full)
+}
+
+/// True when the file opens with share_mode(0) on
+/// Windows: no writer or scanner handle remains. Read
+/// access only, closed immediately, never truncates.
+#[cfg(target_os = "windows")]
+fn download_file_exclusive(path: &str) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    if path.is_empty() {
+        return false;
+    }
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(path)
+        .is_ok()
 }
 
 /// Settle one download as completed exactly once
@@ -5265,7 +5400,7 @@ fn emit_download_progress(app: &tauri::AppHandle, id: &str, force: bool) {
         "interrupted"
     };
     let now = unix_ms();
-    let mut guard_snapshot: Option<(i64, i64)> = None;
+    let mut guard_snapshot: Option<DownloadGuardSnapshot> = None;
     {
         let mut map = state.dl_ops.lock().unwrap();
         let Some(entry) = map.get_mut(id) else {
@@ -5287,7 +5422,14 @@ fn emit_download_progress(app: &tauri::AppHandle, id: &str, force: bool) {
             entry.guard_armed,
         ) {
             entry.guard_armed = true;
-            guard_snapshot = Some((received, total));
+            guard_snapshot = Some(DownloadGuardSnapshot {
+                received,
+                total,
+                file_size: None,
+                mtime_ms: None,
+                exclusive: false,
+                temp_present: false,
+            });
         }
     }
     let name = std::path::Path::new(&path)
@@ -9407,7 +9549,7 @@ mod tests {
         check_service_url, clamp_drawer_width, clamp_split_ratio, companion_rect, crash_action, installer_gate,
         is_loopback_host, layout_order, load_tick, load_transition, lock_verify_decision,
         main_pane_size, modal_park_active, pane_rect_for, parse_unread,
-        cancel_restart_for_system_exit, claim_restart_pending, consume_restart_pending, data_guard_allows, download_guard_decision, download_guard_should_arm, media_permission_response, record_notification, record_session_download, NotifRecord,
+        cancel_restart_for_system_exit, claim_restart_pending, consume_restart_pending, data_guard_allows, download_guard_decision, download_guard_should_arm, download_unknown_total_decision, media_permission_response, record_notification, record_session_download, NotifRecord,
         session_download_allowed, PageNotification, split_pane_widths,
         unresponsive_should_mark, valid_id, valid_url, validate_installer_registration,
         CrashAction, InstallerGate, LoadEvent, LoadPhase, LoadState, LockAttempts,
@@ -10090,9 +10232,61 @@ mod tests {
         // free watcher slot.
         assert!(download_guard_should_arm(true, 100, 100, false));
         assert!(!download_guard_should_arm(true, 99, 100, false));
-        assert!(!download_guard_should_arm(true, 100, -1, false));
+        assert!(download_guard_should_arm(true, 100, -1, false));
+        assert!(!download_guard_should_arm(true, 0, -1, false));
         assert!(!download_guard_should_arm(false, 100, 100, false));
         assert!(!download_guard_should_arm(true, 100, 100, true));
+        // Unknown total: two exclusive, stable, whole-file
+        // readings settle; silence alone never does.
+        let ok = |exclusive, prev_exclusive| {
+            download_unknown_total_decision(
+                true,
+                -1,
+                100,
+                100,
+                Some(100),
+                Some(100),
+                Some(42),
+                Some(42),
+                exclusive,
+                prev_exclusive,
+                false,
+                false,
+            )
+        };
+        assert!(ok(true, true));
+        assert!(!ok(false, true));
+        assert!(!ok(true, false));
+        // Paused/cancelled/interrupted: never settle.
+        assert!(!download_unknown_total_decision(
+            false, -1, 100, 100, Some(100), Some(100), Some(42), Some(42), true, true, false,
+            false
+        ));
+        // Bytes moved, file short, mtime moved, temporary
+        // sibling present, zero bytes, already settled.
+        assert!(!download_unknown_total_decision(
+            true, -1, 101, 100, Some(101), Some(100), Some(42), Some(42), true, true, false,
+            false
+        ));
+        assert!(!download_unknown_total_decision(
+            true, -1, 100, 100, Some(99), Some(99), Some(42), Some(42), true, true, false,
+            false
+        ));
+        assert!(!download_unknown_total_decision(
+            true, -1, 100, 100, Some(100), Some(100), Some(43), Some(42), true, true, false,
+            false
+        ));
+        assert!(!download_unknown_total_decision(
+            true, -1, 100, 100, Some(100), Some(100), Some(42), Some(42), true, true, true,
+            false
+        ));
+        assert!(!download_unknown_total_decision(
+            true, -1, 0, 0, Some(0), Some(0), Some(42), Some(42), true, true, false, false
+        ));
+        assert!(!download_unknown_total_decision(
+            true, -1, 100, 100, Some(100), Some(100), Some(42), Some(42), true, true, false,
+            true
+        ));
     }
 
     #[test]
