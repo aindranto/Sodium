@@ -1903,40 +1903,114 @@ async function syncDrawerStrip() {
   paintAliveMarkers();
 }
 // Pegangan geser panel: ada di kedua panel, satu lebar
-// bersama. Seret memakai polling kursor Rust (webview layanan
-// native menelan pointer saat melebar), pointer lokal jadi
-// cadangan. Panah kiri melebar, kanan menyempit, Home
-// tersempit, End terlebar, klik dua kali bawaan 360.
+// bersama. Rust satu-satunya pemilik drag: polling kursor
+// native tetap jalan saat kursor menyeberangi webview
+// layanan, lalu lebar terbaru dikirim balik sebagai event.
+// UI tidak invoke layout native dari pointermove; dua
+// penggerak bersamaan membuat antrean set_drawer_width dan
+// layout penuh menumpuk sampai Sodium not responding.
+// Panah kiri melebar, kanan menyempit, Home tersempit,
+// End terlebar, klik dua kali bawaan 360, Esc membatalkan
+// drag dan kembali ke lebar awal.
+let drawerDrag = null;
+let drawerPaintPending = null;
+let drawerPaintFrame = 0;
+function scheduleDrawerPaint(w) {
+  // Event lebar dari Rust digabung ke frame berikutnya:
+  // hanya lebar terbaru yang dicat, tidak ada antrean paint.
+  drawerPaintPending = w;
+  if (drawerPaintFrame) return;
+  drawerPaintFrame = requestAnimationFrame(() => {
+    drawerPaintFrame = 0;
+    const latest = drawerPaintPending;
+    drawerPaintPending = null;
+    if (latest !== null && Number.isFinite(latest)) {
+      applyDrawerWidth(latest, { push: false });
+    }
+  });
+}
+function cancelDrawerPaint() {
+  drawerPaintPending = null;
+  if (drawerPaintFrame) cancelAnimationFrame(drawerPaintFrame);
+  drawerPaintFrame = 0;
+}
+function clearDrawerDragChrome() {
+  document.body.classList.remove("drawerResizing");
+  for (const h of document.querySelectorAll(".drawerResize")) {
+    h.classList.remove("dragging");
+  }
+}
+function armDrawerDragWatchdog() {
+  if (!drawerDrag) return;
+  clearTimeout(drawerDrag.watchdog);
+  // Watchdog hanya untuk sesi yang macet tanpa event akhir.
+  // Rust normalnya mengakhiri drag saat tombol dilepas;
+  // 15 detik tanpa kabar berarti sesi dianggap selesai dan
+  // lebar terakhir disimpan sekali lewat drawer-drag-end
+  // atau, bila event itu pun hilang, dari lebar UI kini.
+  drawerDrag.watchdog = setTimeout(() => {
+    if (!drawerDrag) return;
+    const stuck = drawerDrag;
+    drawerDrag = null;
+    clearDrawerDragChrome();
+    invoke("drawer_drag_stop", { cancel: false }).catch(() => {});
+    cancelDrawerPaint();
+    applyDrawerWidth(drawerWidthPref, { push: false, persist: true });
+    try { stuck.handle.releasePointerCapture(stuck.pointerId); } catch {}
+  }, 15000);
+}
+function finishDrawerDrag(cancel) {
+  if (!drawerDrag) return;
+  const drag = drawerDrag;
+  // Kelas dan watchdog dibersihkan saat event akhir Rust
+  // tiba. Bila invoke gagal, watchdog tetap jadi jalan
+  // keluar supaya UI tidak terkunci di keadaan drag.
+  invoke("drawer_drag_stop", { cancel: !!cancel }).catch(() => {
+    if (drawerDrag === drag) {
+      drawerDrag = null;
+      clearTimeout(drag.watchdog);
+      clearDrawerDragChrome();
+      cancelDrawerPaint();
+      applyDrawerWidth(cancel ? drag.startW : drawerWidthPref, {
+        push: true,
+        persist: true,
+      });
+    }
+  });
+}
 for (const handle of document.querySelectorAll(".drawerResize")) {
-  let dragStartX = null;
-  let dragStartW = DRAWER_W_MAX;
   handle.addEventListener("pointerdown", (e) => {
+    if (drawerDrag) return;
     if (e.button !== 0 && e.pointerType === "mouse") return;
     e.preventDefault();
-    dragStartX = e.clientX;
-    dragStartW = drawerWidthPref;
+    drawerDrag = {
+      handle,
+      pointerId: e.pointerId,
+      startW: drawerWidthPref,
+      watchdog: 0,
+    };
     handle.classList.add("dragging");
     document.body.classList.add("drawerResizing");
     try { handle.setPointerCapture(e.pointerId); } catch {}
     const grab = drawerWidthPref - (window.innerWidth - RIGHT_RAIL_W - e.clientX);
-    invoke("drawer_drag_start", { grabOffset: grab }).catch(() => {});
+    armDrawerDragWatchdog();
+    invoke("drawer_drag_start", { grabOffset: grab }).catch(() => {
+      finishDrawerDrag(true);
+    });
   });
-  handle.addEventListener("pointermove", (e) => {
-    if (dragStartX === null) return;
-    applyDrawerWidth(dragStartW - (e.clientX - dragStartX), {});
+  // Sengaja tanpa pointermove: lebar datang dari Rust saja.
+  handle.addEventListener("pointerup", () => finishDrawerDrag(false));
+  handle.addEventListener("pointercancel", () => finishDrawerDrag(true));
+  handle.addEventListener("dblclick", () => {
+    if (!drawerDrag) applyDrawerWidth(DRAWER_W_MAX, { persist: true });
   });
-  const endDrag = () => {
-    if (dragStartX === null) return;
-    dragStartX = null;
-    handle.classList.remove("dragging");
-    document.body.classList.remove("drawerResizing");
-    invoke("drawer_drag_stop").catch(() => {});
-    applyDrawerWidth(drawerWidthPref, { persist: true });
-  };
-  handle.addEventListener("pointerup", endDrag);
-  handle.addEventListener("pointercancel", endDrag);
-  handle.addEventListener("dblclick", () => applyDrawerWidth(DRAWER_W_MAX, { persist: true }));
   handle.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && drawerDrag) {
+      e.preventDefault();
+      e.stopPropagation();
+      finishDrawerDrag(true);
+      return;
+    }
     const step = e.shiftKey ? 1 : 10;
     let w = null;
     if (e.key === "ArrowLeft") w = drawerWidthPref + step;
@@ -1948,17 +2022,27 @@ for (const handle of document.querySelectorAll(".drawerResize")) {
     applyDrawerWidth(w, { persist: true });
   });
 }
+window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && drawerDrag) {
+    e.preventDefault();
+    e.stopPropagation();
+    finishDrawerDrag(true);
+  }
+}, true);
 window.__TAURI__.event.listen("drawer-width", (e) => {
   const w = Number(e.payload);
-  if (Number.isFinite(w)) applyDrawerWidth(w, { push: false });
+  if (!Number.isFinite(w)) return;
+  armDrawerDragWatchdog();
+  scheduleDrawerPaint(w);
 });
 window.__TAURI__.event.listen("drawer-drag-end", (e) => {
   const w = Number(e.payload);
-  document.body.classList.remove("drawerResizing");
-  for (const h of document.querySelectorAll(".drawerResize")) h.classList.remove("dragging");
+  if (drawerDrag) clearTimeout(drawerDrag.watchdog);
+  drawerDrag = null;
+  clearDrawerDragChrome();
+  cancelDrawerPaint();
   if (Number.isFinite(w)) applyDrawerWidth(w, { push: false, persist: true });
 });
-
 // Show a drawer state. `animate` is false for content swaps
 // (notifications <-> downloads over the pin) and for panels
 // returning from suspension, so the slide-in never replays

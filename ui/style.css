@@ -1070,8 +1070,13 @@ body.drawerOccupied #welcome{margin-right:min(var(--drawer-w,360px),calc(100vw -
   border:1px solid var(--border-strong);border-radius:var(--radius-xl);
   overflow:hidden;
 }
+/* Obsidian menempel ke rel kanan, bukan tepi jendela.
+   Nilai kanan nol lama menang specificity atas .drawer generik,
+   sedangkan Rust menyusutkan layanan strip + rel 52,
+   jadi tersisa celah 52. Custom berbasis Obsidian ikut
+   aturan ini karena data-theme memakai tema dasarnya. */
 :root[data-theme="obsidian"] .drawer,
-:root[data-theme="obsidian-light"] .drawer{top:44px;right:0;bottom:0;border-radius:0;border-right:0;border-bottom:0}
+:root[data-theme="obsidian-light"] .drawer{top:44px;right:var(--right-rail-w);bottom:0;border-radius:0;border-right:0;border-bottom:0}
 @media (prefers-reduced-transparency: reduce){
   :root[data-theme="glass"] #sidebar,
   :root[data-theme="glass"] #topbar,

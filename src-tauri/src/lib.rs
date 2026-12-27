@@ -293,6 +293,11 @@ struct AppState {
     /// Clamped 280..=360, 360 is the pre-feature maximum.
     drawer_w: Mutex<f64>,
     drawer_dragging: std::sync::atomic::AtomicBool,
+    /// Lebar saat drag panel mulai, untuk Esc/pointercancel.
+    drawer_drag_start_w: Mutex<f64>,
+    /// Diisi drawer_drag_stop(cancel=true); thread polling
+    /// mengembalikan lebar awal sebelum layout penuh akhir.
+    drawer_drag_cancel: std::sync::atomic::AtomicBool,
     /// Sidebar rail width pushed by the UI (v0.19.10): 60 in the
     /// Sangat kecil icon mode, 76 otherwise. Zero (Default) reads
     /// as 76 through sidebar_w().
@@ -1831,6 +1836,12 @@ impl PaneRect {
     fn size(&self) -> LogicalSize<f64> {
         LogicalSize::new(self.w, self.h)
     }
+    fn close_to(&self, other: &PaneRect) -> bool {
+        (self.x - other.x).abs() <= 0.5
+            && (self.y - other.y).abs() <= 0.5
+            && (self.w - other.w).abs() <= 0.5
+            && (self.h - other.h).abs() <= 0.5
+    }
 }
 
 /// Whether the modal park is the layout's governing state
@@ -2014,6 +2025,15 @@ const DRAWER_W_MAX: f64 = 360.0;
 fn clamp_drawer_width(w: f64) -> f64 {
     if w.is_finite() { w.clamp(DRAWER_W_MIN, DRAWER_W_MAX) } else { DRAWER_W_MAX }
 }
+/// Lebar drag berikutnya dari posisi kursor. Dibulatkan ke
+/// piksel logis utuh dan None bila sama dengan lebar kini,
+/// jadi polling tidak memicu layout untuk gerakan subpiksel
+/// atau kursor diam. Polling membaca posisi terbaru saja:
+/// tidak ada antrean lebar lama yang harus dikejar.
+fn drawer_drag_next_width(current: f64, window_w: f64, cursor_x: f64, grab: f64) -> Option<f64> {
+    let w = clamp_drawer_width(window_w - RIGHT_RAIL_W - cursor_x + grab).round();
+    if (w - current).abs() > 0.5 { Some(w) } else { None }
+}
 fn drawer_width(window: &tauri::Window, rail_w: f64, pref_w: f64) -> f64 {
     clamp_drawer_width(pref_w)
         .min(logical_inner_size(window).width - rail_w - RIGHT_RAIL_W - 32.0)
@@ -2099,6 +2119,27 @@ fn apply_window_layout(app: &tauri::AppHandle, window: &tauri::Window) {
 /// bounds are set here — never hidden or shown; link_open
 /// owns its visibility.
 fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Window) {
+    layout_services_inner(app, state, window, false);
+}
+
+/// Layout pratinjau selama drag lebar panel: hanya pane
+/// terlihat (layanan utama dan companion split) plus popup
+/// yang diubah bounds-nya. Webview parkir tidak di-resize
+/// dan tidak di-show berulang; ukuran parkirnya disusul
+/// layout penuh sekali saat drag lepas. Bila keadaan berubah
+/// di tengah drag (layanan berganti, kunci, modal, popup
+/// menyembunyikan layanan), pratinjau menyerah ke layout
+/// penuh supaya tidak ada pane basi yang tertinggal.
+fn layout_services_drag_preview(app: &tauri::AppHandle, state: &AppState, window: &tauri::Window) {
+    layout_services_inner(app, state, window, true);
+}
+
+fn layout_services_inner(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    window: &tauri::Window,
+    drag_preview: bool,
+) {
     // v0.18.0: never lay out at a degenerate size — this
     // function is also reached from refresh_split_gate (the
     // gate flips when a window shrinks) and from switches,
@@ -2158,24 +2199,44 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
             }
         }
     }
+    let was_visible = state.layout_visible.lock().unwrap().clone();
+    let last_rects = state.layout_rects.lock().unwrap().clone();
+    // Pratinjau hanya aman bila pane terlihat tidak berubah
+    // dan tidak ada keadaan sembunyi/parkir modal. Selain
+    // itu layout penuh yang memutuskan.
+    let preview = drag_preview
+        && !blocked
+        && !park_blocked
+        && desired.iter().map(|(label, _)| label.clone()).collect::<HashSet<String>>()
+            == was_visible;
     // Every alive service webview, by label. The map is
     // only a lookup here; layout_order decides the
     // sequence, so HashMap order never reaches the screen.
-    let webviews: HashMap<String, tauri::Webview> = app
-        .webviews()
-        .into_iter()
-        .filter(|(label, _)| label.starts_with("service-"))
-        .collect();
+    // Pratinjau drag cukup mengambil pane terlihat; webview
+    // parkir tidak disentuh sama sekali.
+    let webviews: HashMap<String, tauri::Webview> = if preview {
+        desired
+            .iter()
+            .filter_map(|(label, _)| app.get_webview(label).map(|wv| (label.clone(), wv)))
+            .collect()
+    } else {
+        app.webviews()
+            .into_iter()
+            .filter(|(label, _)| label.starts_with("service-"))
+            .collect()
+    };
     desired.retain(|(label, _)| webviews.contains_key(label));
     let desired_labels: HashSet<String> =
         desired.iter().map(|(label, _)| label.clone()).collect();
-    let parked: Vec<String> = webviews
-        .keys()
-        .filter(|label| !desired_labels.contains(*label))
-        .cloned()
-        .collect();
-    let was_visible = state.layout_visible.lock().unwrap().clone();
-    let last_rects = state.layout_rects.lock().unwrap().clone();
+    let parked: Vec<String> = if preview {
+        Vec::new()
+    } else {
+        webviews
+            .keys()
+            .filter(|label| !desired_labels.contains(*label))
+            .cloned()
+            .collect()
+    };
     let (parked_first, panes, parked_last) =
         layout_order(&desired, &parked, &was_visible, &last_rects);
     // Parked size = main-pane size (v0.19.1), so the next
@@ -2189,9 +2250,26 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
         w: main_size.width,
         h: main_size.height,
     };
-    let mut applied: HashMap<String, PaneRect> = HashMap::new();
+    // Pratinjau mempertahankan rect parkir terakhir apa
+    // adanya; layout penuh saat lepas yang menyusul ukuran
+    // parkir ke lebar panel akhir.
+    let mut applied: HashMap<String, PaneRect> = if preview {
+        last_rects.clone()
+    } else {
+        HashMap::new()
+    };
     let park = |label: &str, move_first: bool, applied: &mut HashMap<String, PaneRect>| {
         if let Some(wv) = webviews.get(label) {
+            // Sudah parkir di rect yang sama dan tidak
+            // terhalang kunci/popup: bounds dan show ulang
+            // hanya membebani WebView2 tanpa mengubah layar.
+            if !blocked
+                && !was_visible.contains(label)
+                && last_rects.get(label).map(|r| r.close_to(&park_rect)).unwrap_or(false)
+            {
+                applied.insert(label.to_string(), park_rect);
+                return;
+            }
             if move_first {
                 // The outgoing service: leave the screen at
                 // its current size first, resize only once
@@ -2217,11 +2295,17 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
             // final size (v0.19.2); the move back on close
             // changes position only.
             let rect = pane_rect_for(*rect, park_blocked);
-            set_bounds_logical(wv, rect.pos(), rect.size());
-            if blocked {
-                let _ = wv.hide();
-            } else {
-                let _ = wv.show();
+            let unchanged = !blocked
+                && !park_blocked
+                && was_visible.contains(label)
+                && last_rects.get(label).map(|r| r.close_to(&rect)).unwrap_or(false);
+            if !unchanged {
+                set_bounds_logical(wv, rect.pos(), rect.size());
+                if blocked {
+                    let _ = wv.hide();
+                } else {
+                    let _ = wv.show();
+                }
             }
             applied.insert(label.clone(), rect);
         }
@@ -6692,7 +6776,12 @@ fn set_drawer_open(app: tauri::AppHandle, state: State<'_, AppState>, open: bool
 /// the active service widens as the panel narrows.
 #[tauri::command]
 fn set_drawer_width(app: tauri::AppHandle, state: State<'_, AppState>, width: f64) {
-    let w = clamp_drawer_width(width);
+    // Selama drag, thread polling Rust pemilik lebar.
+    // Perintah lain tidak ikut antre layout native.
+    if state.drawer_dragging.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let w = clamp_drawer_width(width).round();
     let changed = {
         let mut cur = state.drawer_w.lock().unwrap();
         let changed = (*cur - w).abs() > 0.5;
@@ -6706,17 +6795,30 @@ fn set_drawer_width(app: tauri::AppHandle, state: State<'_, AppState>, width: f6
     }
 }
 
-/// Begin a drawer resize drag. Same cursor polling as the
-/// split divider: widening drags the cursor over the native
-/// service webview, which swallows UI pointer events. Width
-/// is measured from the strip's right edge (window inner
-/// right minus the right rail) to the cursor, plus the grab
-/// offset inside the handle so the edge does not jump.
+/// Begin a drawer resize drag. Rust is the single drag
+/// owner: the UI pointermove path no longer invokes layout,
+/// because two drivers queued full layouts faster than
+/// WebView2 could apply them and the app went not
+/// responding. This thread polls the cursor about once per
+/// frame, reads only the latest position (no queue of stale
+/// widths), ignores unchanged widths, and runs the preview
+/// layout that touches visible panes and the popup only.
+/// The full layout runs once when the drag ends, so parked
+/// webviews catch up to the final parked size exactly once.
+/// Width is measured from the strip's right edge (window
+/// inner right minus the right rail) to the cursor, plus
+/// the grab offset inside the handle so the edge does not
+/// jump. Esc/pointercancel arrive through
+/// drawer_drag_stop(cancel=true) and restore the start width.
 #[tauri::command]
 fn drawer_drag_start(app: tauri::AppHandle, state: State<'_, AppState>, grab_offset: f64) {
     if state.drawer_dragging.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
+    state
+        .drawer_drag_cancel
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    *state.drawer_drag_start_w.lock().unwrap() = *state.drawer_w.lock().unwrap();
     let grab = if grab_offset.is_finite() { grab_offset.clamp(0.0, 24.0) } else { 0.0 };
     std::thread::spawn(move || {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
@@ -6729,7 +6831,19 @@ fn drawer_drag_start(app: tauri::AppHandle, state: State<'_, AppState>, grab_off
                 || std::time::Instant::now() > deadline;
             if stop {
                 state.drawer_dragging.store(false, std::sync::atomic::Ordering::SeqCst);
+                if state
+                    .drawer_drag_cancel
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    *state.drawer_w.lock().unwrap() =
+                        clamp_drawer_width(*state.drawer_drag_start_w.lock().unwrap());
+                }
                 let w = *state.drawer_w.lock().unwrap();
+                // Layout penuh sekali di akhir: webview parkir
+                // menyusul ukuran akhir, pane terlihat final.
+                if let Some(window) = state.main_window.lock().unwrap().clone() {
+                    layout_services(&app, &state, &window);
+                }
                 let _ = app.emit_to(UI_LABEL, "drawer-drag-end", w);
                 return;
             }
@@ -6742,15 +6856,10 @@ fn drawer_drag_start(app: tauri::AppHandle, state: State<'_, AppState>, grab_off
             if scale <= 0.0 { continue; }
             let size = logical_inner_size(&window);
             let x = pos.x / scale;
-            let w = clamp_drawer_width(size.width - RIGHT_RAIL_W - x + grab);
-            let changed = {
-                let mut cur = state.drawer_w.lock().unwrap();
-                let changed = (*cur - w).abs() > 0.5;
-                if changed { *cur = w; }
-                changed
-            };
-            if changed {
-                layout_services(&app, &state, &window);
+            let current = *state.drawer_w.lock().unwrap();
+            if let Some(w) = drawer_drag_next_width(current, size.width, x, grab) {
+                *state.drawer_w.lock().unwrap() = w;
+                layout_services_drag_preview(&app, &state, &window);
                 let _ = app.emit_to(UI_LABEL, "drawer-width", w);
             }
         }
@@ -6758,10 +6867,14 @@ fn drawer_drag_start(app: tauri::AppHandle, state: State<'_, AppState>, grab_off
 }
 
 #[tauri::command]
-fn drawer_drag_stop(state: State<'_, AppState>) {
+fn drawer_drag_stop(state: State<'_, AppState>, cancel: bool) {
+    if cancel {
+        state
+            .drawer_drag_cancel
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
     state.drawer_dragging.store(false, std::sync::atomic::Ordering::SeqCst);
 }
-
 /// Rail width from the UI sidebar mode (v0.20.0): 60 for
 /// Ringkas Sangat kecil, 76 for Ringkas, 184 for Lengkap.
 /// Anything else is ignored so native bounds match the rail.
@@ -9671,7 +9784,7 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        check_service_url, clamp_drawer_width, clamp_split_ratio, companion_rect, crash_action, installer_gate,
+        check_service_url, clamp_drawer_width, clamp_split_ratio, companion_rect, crash_action, drawer_drag_next_width, installer_gate,
         is_loopback_host, layout_order, load_tick, load_transition, lock_verify_decision,
         main_pane_size, modal_park_active, pane_rect_for, parse_unread,
         cancel_restart_for_system_exit, claim_restart_pending, consume_restart_pending, data_guard_allows, download_guard_decision, download_guard_should_arm, download_settle_allows, download_unknown_total_decision, media_permission_response, record_notification, record_session_download, NotifRecord,
@@ -9751,6 +9864,23 @@ mod tests {
         assert_eq!(split_pane_widths(606.0, 0.0, 0.9), (300.0, 300.0));
         assert_eq!(split_pane_widths(300.0, 380.0, 0.5), (0.0, 0.0));
         assert_eq!(clamp_split_ratio(0.5, 6.0), 0.5);
+    }
+
+    #[test]
+    fn drawer_drag_width_coalesces_to_latest_rounded_change() {
+        // Window 1600, rel kanan 52: kursor 1248 -> lebar 300.
+        assert_eq!(drawer_drag_next_width(360.0, 1600.0, 1248.0, 0.0), Some(300.0));
+        // Sama atau subpiksel: tidak ada layout baru.
+        assert_eq!(drawer_drag_next_width(300.0, 1600.0, 1248.0, 0.0), None);
+        assert_eq!(drawer_drag_next_width(300.0, 1600.0, 1248.4, 0.0), None);
+        // Grab offset ikut, hasil dibulatkan, clamp tetap.
+        assert_eq!(drawer_drag_next_width(300.0, 1600.0, 1240.0, 4.0), Some(312.0));
+        assert_eq!(drawer_drag_next_width(300.0, 1600.0, 100.0, 0.0), Some(360.0));
+        assert_eq!(drawer_drag_next_width(300.0, 1600.0, 1500.0, 0.0), Some(280.0));
+        // Rect sama tidak perlu bounds/show ulang.
+        let a = PaneRect { x: 76.0, y: 44.0, w: 900.0, h: 700.0 };
+        assert!(a.close_to(&PaneRect { w: 900.4, ..a }));
+        assert!(!a.close_to(&PaneRect { w: 901.0, ..a }));
     }
 
     #[test]
