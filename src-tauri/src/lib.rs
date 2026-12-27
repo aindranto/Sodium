@@ -6822,6 +6822,13 @@ fn drawer_drag_start(app: tauri::AppHandle, state: State<'_, AppState>, grab_off
     let grab = if grab_offset.is_finite() { grab_offset.clamp(0.0, 24.0) } else { 0.0 };
     std::thread::spawn(move || {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        // Denyut sesi untuk watchdog UI: event lebar hanya
+        // dikirim saat lebar berubah, jadi drag sah yang
+        // ditahan diam tanpa denyut akan dibunuh watchdog
+        // 15 detik di UI. Denyut hanya jalan selama tombol
+        // masih ditahan dan panel masih terbuka, karena
+        // keadaan stop di bawah mengakhiri thread lebih dulu.
+        let mut last_alive = std::time::Instant::now();
         loop {
             std::thread::sleep(std::time::Duration::from_millis(16));
             let state = app.state::<AppState>();
@@ -6861,6 +6868,10 @@ fn drawer_drag_start(app: tauri::AppHandle, state: State<'_, AppState>, grab_off
                 *state.drawer_w.lock().unwrap() = w;
                 layout_services_drag_preview(&app, &state, &window);
                 let _ = app.emit_to(UI_LABEL, "drawer-width", w);
+                last_alive = std::time::Instant::now();
+            } else if last_alive.elapsed() >= std::time::Duration::from_secs(5) {
+                let _ = app.emit_to(UI_LABEL, "drawer-drag-alive", current);
+                last_alive = std::time::Instant::now();
             }
         }
     });

@@ -615,13 +615,18 @@ function contrastRatio(a, b) {
 
 const THEME_STICKER_SLOTS = ["sidebar","settings","notifications","downloads"];
 const THEME_SVG_TAGS = new Set(["svg","g","defs","linearGradient","radialGradient","stop","path","circle","ellipse","rect","line","polyline","polygon"]);
-const THEME_SVG_ATTRS = new Set(["viewBox","width","height","focusable","aria-hidden","d","cx","cy","r","rx","ry","x","y","x1","y1","x2","y2","points","fill","stroke","stroke-width","stroke-linecap","stroke-linejoin","stroke-dasharray","opacity","fill-opacity","stroke-opacity","transform","id","offset","stop-color","stop-opacity","gradientUnits","gradientTransform","spreadMethod"]);
+// Atribut id sengaja TIDAK diizinkan: stiker dirender lewat
+// innerHTML di chrome aplikasi, jadi id paket (mis. lockScreen)
+// bisa menimpa elemen aplikasi dan menyembunyikan layar kunci
+// atau panel. class/style/href/event/tabindex juga tidak ada
+// di daftar ini. aria-hidden/focusable dipaksa di root saja.
+const THEME_SVG_ATTRS = new Set(["viewBox","width","height","d","cx","cy","r","rx","ry","x","y","x1","y1","x2","y2","points","fill","stroke","stroke-width","stroke-linecap","stroke-linejoin","stroke-dasharray","opacity","fill-opacity","stroke-opacity","transform","offset","stop-color","stop-opacity","gradientUnits","gradientTransform","spreadMethod"]);
 function sanitizeThemeSvg(svg, slot) {
   const fail = (m) => { throw new Error(t("theme.packageInvalid", { slot })); };
   if (typeof svg !== "string" || !svg.trim()) fail("invalid-svg");
   if (new Blob([svg]).size > 16 * 1024) fail("invalid-svg");
   if (/<!|<\?|&[a-z#][^;]*;|url\s*\(|@import|javascript:|data:|https?:/i.test(svg)) fail("invalid-svg");
-  const ids = new Set(); let nodes = 0; const stack = []; let out = ""; let pos = 0; let rootSeen = false;
+  let nodes = 0; const stack = []; let out = ""; let pos = 0; let rootSeen = false;
   const esc = (v) => v.replace(/&/g,"&amp;").replace(/"/g,"&quot;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
   while (pos < svg.length) {
     const lt = svg.indexOf("<", pos);
@@ -645,18 +650,27 @@ function sanitizeThemeSvg(svg, slot) {
     if (!rootSeen) { if (tag !== "svg") fail("invalid-svg"); rootSeen = true; }
     else if (tag === "svg") fail("invalid-svg");
     if (stack.length > 8) fail("invalid-svg");
-    let rest = m[2]; const attrs = [];
+    let rest = m[2]; const attrs = []; const seenAttrs = new Set();
     while (rest.trim()) {
       const am = rest.match(/^\s+([A-Za-z][A-Za-z0-9-]*)\s*=\s*"([^"]*)"/);
       if (!am) fail("invalid-svg");
       const name = am[1], value = am[2]; rest = rest.slice(am[0].length);
-      if (!THEME_SVG_ATTRS.has(name) || /^on/i.test(name) || /href|style|class/i.test(name)) fail("atribut " + name + " ditolak.");
+      if (!THEME_SVG_ATTRS.has(name) || /^on/i.test(name) || /^(id|class|style|href|tabindex|role)$/i.test(name) || /href/i.test(name)) fail("atribut " + name + " ditolak.");
+      if (seenAttrs.has(name)) fail("invalid-svg");
+      seenAttrs.add(name);
       if (/[<>"'`\\]/.test(value)) fail("invalid-svg");
-      if (["fill","stroke","stop-color"].includes(name) && !/^(none|currentColor|#[0-9a-fA-F]{3,8}|rgba?\([\d\s.,%]+\)|url\(#[A-Za-z][\w-]*\))$/.test(value)) fail("invalid-svg");
+      if (["fill","stroke","stop-color"].includes(name) && !/^(none|currentColor|#[0-9a-fA-F]{3,8}|rgba?\([\d\s.,%]+\))$/.test(value)) fail("invalid-svg");
+      if (["width","height","r","rx","ry","stroke-width"].includes(name) && !/^\d+(?:\.\d+)?%?$/.test(value)) fail("invalid-svg");
+      if (["cx","cy","x","y","x1","y1","x2","y2"].includes(name) && !/^-?\d+(?:\.\d+)?%?$/.test(value)) fail("invalid-svg");
+      if (["opacity","fill-opacity","stroke-opacity","stop-opacity","offset"].includes(name) && !/^(?:0|1|0?\.\d+|\d{1,3}%)$/.test(value)) fail("invalid-svg");
+      if (name === "stroke-linecap" && !/^(butt|round|square)$/.test(value)) fail("invalid-svg");
+      if (name === "stroke-linejoin" && !/^(miter|round|bevel)$/.test(value)) fail("invalid-svg");
+      if (name === "stroke-dasharray" && !/^(none|[0-9\s.,%+-]+)$/.test(value)) fail("invalid-svg");
+      if (name === "gradientUnits" && !/^(userSpaceOnUse|objectBoundingBox)$/.test(value)) fail("invalid-svg");
+      if (name === "spreadMethod" && !/^(pad|reflect|repeat)$/.test(value)) fail("invalid-svg");
       if (name === "d" && (value.length > 4000 || !/^[MmLlHhVvCcSsQqTtAaZz0-9\s.,+-]+$/.test(value))) fail("invalid-svg");
       if (name === "points" && (value.length > 2000 || !/^[0-9\s.,+-]+$/.test(value))) fail("invalid-svg");
-      if (name === "transform" && !/^(translate|scale|rotate|matrix)\([0-9\s.,+-]+\)$/.test(value)) fail("invalid-svg");
-      if (name === "id") { if (!/^[A-Za-z][\w-]*$/.test(value) || ids.has(value)) fail("invalid-svg"); ids.add(value); }
+      if ((name === "transform" || name === "gradientTransform") && !/^(translate|scale|rotate|matrix)\([0-9\s.,+-]+\)$/.test(value)) fail("invalid-svg");
       if (name === "viewBox" && !/^-?\d+(?:\.\d+)?(?:\s+-?\d+(?:\.\d+)?){3}$/.test(value)) fail("invalid-svg");
       attrs.push(name + '="' + esc(value) + '"');
     }
@@ -668,7 +682,6 @@ function sanitizeThemeSvg(svg, slot) {
     if (!selfClose) stack.push(tag);
   }
   if (!rootSeen || stack.length) fail("invalid-svg");
-  for (const ref of out.matchAll(/url\(#([\w-]+)\)/g)) if (!ids.has(ref[1])) fail("invalid-svg");
   return out;
 }
 function validateThemeStickers(obj) {
@@ -1953,15 +1966,25 @@ function armDrawerDragWatchdog() {
     const stuck = drawerDrag;
     drawerDrag = null;
     clearDrawerDragChrome();
-    invoke("drawer_drag_stop", { cancel: false }).catch(() => {});
     cancelDrawerPaint();
-    applyDrawerWidth(drawerWidthPref, { push: false, persist: true });
+    // Reset klik dua yang tiba saat sesi macet tetap
+    // dijalankan sesudah Rust berhenti, supaya lebar native
+    // ikut 360 dan bukan hanya lebar UI.
+    invoke("drawer_drag_stop", { cancel: false }).catch(() => {}).then(() => {
+      applyDrawerWidth(stuck.resetOnEnd ? DRAWER_W_MAX : drawerWidthPref, {
+        push: !!stuck.resetOnEnd,
+        persist: true,
+      });
+    });
     try { stuck.handle.releasePointerCapture(stuck.pointerId); } catch {}
   }, 15000);
 }
 function finishDrawerDrag(cancel) {
   if (!drawerDrag) return;
   const drag = drawerDrag;
+  // Esc/pointercancel menang atas reset klik dua yang
+  // sempat tertandai: batal berarti kembali lebar awal.
+  if (cancel) drag.resetOnEnd = false;
   // Kelas dan watchdog dibersihkan saat event akhir Rust
   // tiba. Bila invoke gagal, watchdog tetap jadi jalan
   // keluar supaya UI tidak terkunci di keadaan drag.
@@ -1971,7 +1994,7 @@ function finishDrawerDrag(cancel) {
       clearTimeout(drag.watchdog);
       clearDrawerDragChrome();
       cancelDrawerPaint();
-      applyDrawerWidth(cancel ? drag.startW : drawerWidthPref, {
+      applyDrawerWidth(drag.resetOnEnd && !cancel ? DRAWER_W_MAX : cancel ? drag.startW : drawerWidthPref, {
         push: true,
         persist: true,
       });
@@ -1988,6 +2011,7 @@ for (const handle of document.querySelectorAll(".drawerResize")) {
       pointerId: e.pointerId,
       startW: drawerWidthPref,
       watchdog: 0,
+      resetOnEnd: false,
     };
     handle.classList.add("dragging");
     document.body.classList.add("drawerResizing");
@@ -2002,7 +2026,11 @@ for (const handle of document.querySelectorAll(".drawerResize")) {
   handle.addEventListener("pointerup", () => finishDrawerDrag(false));
   handle.addEventListener("pointercancel", () => finishDrawerDrag(true));
   handle.addEventListener("dblclick", () => {
-    if (!drawerDrag) applyDrawerWidth(DRAWER_W_MAX, { persist: true });
+    // Klik dua bisa tiba sebelum event drawer-drag-end dari
+    // klik pertama. Jangan buang resetnya: tandai sesi yang
+    // sedang berakhir, handler event akhir menerapkan 360.
+    if (drawerDrag) drawerDrag.resetOnEnd = true;
+    else applyDrawerWidth(DRAWER_W_MAX, { persist: true });
   });
   handle.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && drawerDrag) {
@@ -2035,13 +2063,22 @@ window.__TAURI__.event.listen("drawer-width", (e) => {
   armDrawerDragWatchdog();
   scheduleDrawerPaint(w);
 });
+// Rust mengirim denyut selama tombol masih ditahan, walau
+// kursor diam dan lebar tidak berubah. Tanpa ini watchdog
+// 15 detik membunuh drag sah yang ditahan diam: sesi hilang,
+// lebar tersimpan, gerakan berikutnya dan Esc tidak bekerja.
+window.__TAURI__.event.listen("drawer-drag-alive", () => {
+  armDrawerDragWatchdog();
+});
 window.__TAURI__.event.listen("drawer-drag-end", (e) => {
   const w = Number(e.payload);
+  const reset = !!(drawerDrag && drawerDrag.resetOnEnd);
   if (drawerDrag) clearTimeout(drawerDrag.watchdog);
   drawerDrag = null;
   clearDrawerDragChrome();
   cancelDrawerPaint();
-  if (Number.isFinite(w)) applyDrawerWidth(w, { push: false, persist: true });
+  if (reset) applyDrawerWidth(DRAWER_W_MAX, { persist: true });
+  else if (Number.isFinite(w)) applyDrawerWidth(w, { push: false, persist: true });
 });
 // Show a drawer state. `animate` is false for content swaps
 // (notifications <-> downloads over the pin) and for panels
