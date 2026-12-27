@@ -157,7 +157,7 @@ function healDuplicateIds(list) {
 // version metadata (sodium.ytAdblockInfo, no script content) stay
 // in CFG_KEYS as ordinary settings.
 const t = window.SodiumI18n.t;
-const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.inboxPinned", "sodium.drawerWidth", "sodium.mute", "sodium.lockAuto", "sodium.lockTrigger", "sodium.theme", "sodium.customTheme", "sodium.newYearStickers", "sodium.quickShortcut", "sodium.language", "sodium.adblock", "sodium.adblockPausedUntil", "sodium.adblockInfo"];
+const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.inboxPinned", "sodium.drawerWidth", "sodium.mute", "sodium.lockAuto", "sodium.lockTrigger", "sodium.theme", "sodium.customTheme", "sodium.newYearStickers", "sodium.quickShortcut", "sodium.language", "sodium.adblock", "sodium.adblockPausedUntil", "sodium.adblockInfo", "sodium.windowOpenMode"];
 let cfgRev = parseInt(localStorage.getItem("sodium.cfgRev") || "0", 10) || 0;
 let cfgTimer = null;
 // Pilihan Cloudflare dicabut 26 Des 2026 sesudah uji DoH
@@ -2841,6 +2841,7 @@ function scheduleResizePaint(job) {
   });
 }
 let windowResizingGuard = null;
+let windowResizingGen = 0;
 function setWindowResizing(on) {
   document.body.classList.toggle("windowResizing", !!on);
   clearTimeout(windowResizingGuard);
@@ -2850,7 +2851,16 @@ function setWindowResizing(on) {
   }
 }
 window.__TAURI__.event.listen("window-resizing", (e) => {
-  setWindowResizing(!!e.payload);
+  // Payload membawa generasi transisi: false burst lama
+  // yang tiba terlambat tidak mematikan class burst baru.
+  const p = e.payload;
+  if (p && typeof p === "object" && typeof p.gen === "number") {
+    if (p.gen < windowResizingGen) return;
+    windowResizingGen = p.gen;
+    setWindowResizing(!!p.on);
+  } else {
+    setWindowResizing(!!p);
+  }
 });
 window.addEventListener("resize", () => {
   if (document.body.classList.contains("windowResizing")) {
@@ -4283,8 +4293,38 @@ el("autostartRetry").addEventListener("click", () => {
   if (autostartWant && autostartState) applyAutostart({ ...autostartWant }, "autostartToggle");
   else { autostartWant = null; refreshAutostart(); }
 });
+// Ukuran buka jendela: pilihan eksplisit disimpan di
+// sodium.windowOpenMode dan dibaca Rust sebelum window
+// dibuat. Tanpa pilihan, bawaan diputuskan Rust saat
+// setup, pengguna lama ingat terakhir dan instalasi baru
+// tengah 50%, jadi select menanyakan bawaan itu sekali.
+// Mengganti pilihan berlaku pada buka berikut.
+let windowOpenModeAsked = false;
+function paintWindowOpenMode() {
+  const sel = el("windowOpenModeSel");
+  if (!sel) return;
+  const raw = localStorage.getItem("sodium.windowOpenMode");
+  if (["remember", "center", "full"].includes(raw)) { sel.value = raw; return; }
+  if (windowOpenModeAsked) return;
+  windowOpenModeAsked = true;
+  invoke("window_open_mode").then((mode) => {
+    if (["remember", "center", "full"].includes(mode)
+        && !["remember", "center", "full"].includes(localStorage.getItem("sodium.windowOpenMode"))) {
+      sel.value = mode;
+    }
+  }).catch(() => { windowOpenModeAsked = false; });
+}
+el("windowOpenModeSel").addEventListener("change", () => {
+  const v = el("windowOpenModeSel").value;
+  const mode = ["remember", "center", "full"].includes(v) ? v : "remember";
+  try { localStorage.setItem("sodium.windowOpenMode", mode); } catch { /* abaikan */ }
+  // Tulis segera, bukan debounce: tutup lalu buka lagi
+  // harus membaca pilihan baru dari config.json.
+  saveConfigNow().catch(() => { scheduleConfigSave(); });
+});
 function paintSettings() {
   refreshAutostart();
+  paintWindowOpenMode();
   renderManage();
   paintAdblockPanel();
   paintMuteSettings();
@@ -4393,6 +4433,7 @@ const SETTINGS_INDEX = [
   { id:"service-active", idLabel:"Aktif", enLabel:"Active", section:"layanan", group:null, target:"#manageList", keys:"nonaktifkan parkir disable deactivate inactive aktif active saklar switch", help:"Pilih layanan untuk diedit Choose a service to edit", editService:true },
   { id:"language", idLabel:"Bahasa", enLabel:"Language", section:"umum", group:"bahasa", target:"#languageSel", keys:"bahasa language indonesia english inggris locale terjemahan translation", help:"Ikut sistem Follow system" },
   { id:"startup", idLabel:"Jalankan saat Windows mulai", enLabel:"Start with Windows", section:"umum", group:"startup", target:"#autostartToggle", keys:"otomatis buka auto start startup boot mulai windows login jalankan", help:"Mulai diam di tray Start quietly in tray" },
+  { id:"window-open", idLabel:"Saat dibuka", enLabel:"When opened", section:"umum", group:"jendela", target:"#windowOpenModeSel", keys:"jendela window ukuran size tengah center full maximized layar screen buka open posisi position", help:"Ingat terakhir Tengah 50% Full area kerja Remember last Centered 50% Full work area" },
   { id:"startup-tray", idLabel:"Mulai diam di tray", enLabel:"Start quietly in tray", section:"umum", group:"startup", target:"#autostartTrayToggle", keys:"tray diam quiet startup boot windows", help:"Jendela tidak dibuka saat startup The window stays closed at startup" },
   { id:"shortcut", idLabel:"Pintasan ganti cepat", enLabel:"Quick switch shortcut", section:"umum", group:"pintasan", target:"#quickShortcutChange", keys:"pintasan hotkey shortcut alt space ganti cepat quick switch keyboard", help:"" },
   { id:"silent", idLabel:"Mode Senyap", enLabel:"Silent mode", section:"notifikasi", group:"senyap", target:"#muteDurSel", keys:"bisu diam jangan ganggu mute do not disturb senyap silent notifikasi notification", help:"Senyapkan notifikasi sekarang Silence notifications now" },

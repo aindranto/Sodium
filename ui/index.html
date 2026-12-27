@@ -262,6 +262,19 @@
               <p class="setHelp" data-i18n="autostart.help">Jendela tidak dibuka saat startup bila Mulai diam di tray nyala. Kunci aplikasi tetap berlaku. Bawaan mati.</p>
             </div></div>
             </div>
+            <div class="setGroup" data-group="jendela" data-open="false">
+              <button type="button" class="setLabel setGroupHead" aria-expanded="false" aria-controls="sgBody-jendela"><span class="setGroupChev" aria-hidden="true"></span><span data-i18n="settings.window">Jendela</span></button>
+              <div class="setGroupBody" id="sgBody-jendela"><div class="setGroupInner">
+              <label class="mgSetItem"><span data-i18n="window.openMode">Saat dibuka</span>
+                <select id="windowOpenModeSel" data-i18n-aria-label="window.openMode" aria-label="Saat dibuka">
+                  <option value="remember" data-i18n="window.remember">Ingat terakhir</option>
+                  <option value="center" data-i18n="window.center">Tengah 50%</option>
+                  <option value="full" data-i18n="window.full">Full area kerja</option>
+                </select>
+              </label>
+              <p class="setHelp" data-i18n="window.openHelp">Berlaku pada buka berikut. Tengah 50% dihitung dari area kerja monitor utama, taskbar tidak tertutup. Di layar kecil ukuran minimum aman dapat lebih besar dari 50%. Full berarti maximized normal, bukan fullscreen.</p>
+            </div></div>
+            </div>
             
             
             <div class="setGroup" data-group="pintasan" data-open="false">

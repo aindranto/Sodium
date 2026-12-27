@@ -256,15 +256,12 @@ struct AppState {
     /// move/resize events arms one worker thread, not one thread
     /// per event. Same pattern as notif_save_worker.
     gate_check_worker: std::sync::atomic::AtomicBool,
-    /// Burst resize jendela: generasi event terakhir, worker
-    /// tunggal, status drag untuk class UI, cap waktu preview
-    /// terakhir, dan generasi yang sudah di-preview. Layout
-    /// penuh parkir hanya jalan sekali sesudah burst diam.
-    resize_gen: std::sync::atomic::AtomicU64,
-    resize_worker: std::sync::atomic::AtomicBool,
-    resize_active: std::sync::atomic::AtomicBool,
-    resize_last_preview_ms: std::sync::atomic::AtomicU64,
-    resize_applied_gen: std::sync::atomic::AtomicU64,
+    /// Burst resize jendela dalam satu mutex protokol:
+    /// generasi, preview, final, active, dan worker berubah
+    /// atomik bersama. Atomik lepas punya race event terakhir
+    /// masuk di antara cek generasi worker dan worker mati,
+    /// sehingga layout final generasi baru hilang.
+    resize_state: Mutex<ResizeState>,
     /// True while service webviews are hidden because the app
     /// is locked (see set_services_visible). The layout pass
     /// reads it so a resize or split change while locked
@@ -354,6 +351,14 @@ struct AppState {
     /// True once the tray icon exists; only then may closing the
     /// window mean hiding it (otherwise the app would be stranded).
     tray_ok: std::sync::atomic::AtomicBool,
+    /// Bawaan mode buka jendela yang diputuskan saat setup,
+    /// sebelum UI sempat membuat config: pengguna lama
+    /// "remember", instalasi baru "center". Pilihan eksplisit
+    /// di config selalu menang atas bawaan ini.
+    open_mode_default: Mutex<String>,
+    /// Satu worker layout sesudah fokus kembali, supaya jalur
+    /// show dari tray/taskbar tidak menunggu layout webview.
+    focus_layout_worker: std::sync::atomic::AtomicBool,
     /// True once a graceful shutdown has begun: further exit
     /// requests are no longer intercepted, so the exit scheduled by
     /// begin_graceful_shutdown can actually proceed.
@@ -2130,122 +2135,190 @@ fn apply_window_layout_preview(app: &tauri::AppHandle, window: &tauri::Window) {
     layout_services_drag_preview(app, &state, window);
 }
 
-fn claim_resize_preview(state: &AppState) -> bool {
-    let now = epoch_ms();
-    let last = state
-        .resize_last_preview_ms
-        .load(std::sync::atomic::Ordering::SeqCst);
-    resize_preview_due(last, now)
-        && state
-            .resize_last_preview_ms
-            .compare_exchange(
-                last,
-                now,
-                std::sync::atomic::Ordering::SeqCst,
-                std::sync::atomic::Ordering::SeqCst,
-            )
-            .is_ok()
+/// Keadaan burst resize. Semua transisi lewat mutex ini;
+/// layout dan emit selalu di luar lock, supaya event di
+/// thread utama tidak menunggu layout worker yang mungkin
+/// menunggu thread utama.
+#[derive(Default)]
+struct ResizeState {
+    gen: u64,
+    preview_applied_gen: u64,
+    final_applied_gen: u64,
+    active: bool,
+    worker: bool,
+    last_event_ms: u64,
+    last_preview_ms: u64,
+}
+
+enum ResizeAction {
+    Wait,
+    Preview(u64),
+    Final(u64),
+    Exit,
+}
+
+impl ResizeState {
+    /// Event resize biasa: generasi naik, class menyala,
+    /// worker dipastikan ada. Kembalikan (generasi, emit
+    /// class true, spawn worker). Event yang masuk saat
+    /// worker menerapkan layout final melihat worker masih
+    /// true, dan worker itu wajib menyusul generasi baru
+    /// karena finish_final menolak keluar.
+    fn on_event(&mut self, now_ms: u64) -> (u64, bool, bool) {
+        self.gen += 1;
+        self.last_event_ms = now_ms;
+        let emit_true = !self.active;
+        self.active = true;
+        let spawn = !self.worker;
+        self.worker = true;
+        (self.gen, emit_true, spawn)
+    }
+
+    /// Maximize atau snap adalah keadaan final: layout penuh
+    /// langsung oleh handler. Bila worker masih jalan, final
+    /// generasi ini tetap utang worker, supaya layout worker
+    /// yang basi tidak mendarat sesudah layout maximize.
+    fn on_maximize(&mut self, now_ms: u64) -> (u64, bool) {
+        self.gen += 1;
+        self.last_event_ms = now_ms;
+        self.preview_applied_gen = self.gen;
+        if !self.worker {
+            self.final_applied_gen = self.gen;
+        }
+        let emit_false = self.active;
+        self.active = false;
+        (self.gen, emit_false)
+    }
+
+    fn claim_preview(&mut self, now_ms: u64) -> bool {
+        if resize_preview_due(self.last_preview_ms, now_ms) {
+            self.last_preview_ms = now_ms;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn mark_preview(&mut self, gen: u64) {
+        self.preview_applied_gen = self.preview_applied_gen.max(gen);
+    }
+
+    /// Keputusan worker dalam lock yang sama dengan event:
+    /// keluar hanya bila final generasi terakhir selesai.
+    /// Event sesudah keputusan keluar melihat worker false
+    /// dan spawn worker baru; event sebelum keputusan itu
+    /// membuat generasi naik sehingga worker tidak keluar.
+    fn worker_action(&mut self, now_ms: u64) -> ResizeAction {
+        if self.final_applied_gen >= self.gen {
+            self.active = false;
+            self.worker = false;
+            return ResizeAction::Exit;
+        }
+        if resize_final_due(now_ms.saturating_sub(self.last_event_ms)) {
+            return ResizeAction::Final(self.gen);
+        }
+        if self.gen > self.preview_applied_gen && self.claim_preview(now_ms) {
+            return ResizeAction::Preview(self.gen);
+        }
+        ResizeAction::Wait
+    }
+
+    /// Selesai layout final satu generasi. True berarti
+    /// tidak ada event lebih baru: active dan worker mati
+    /// atomik di sini, class false boleh di-emit. False
+    /// berarti event baru masuk selama layout; worker tetap
+    /// hidup dan menyusul preview atau final generasi baru.
+    fn finish_final(&mut self, claimed_gen: u64) -> bool {
+        self.final_applied_gen = self.final_applied_gen.max(claimed_gen);
+        self.preview_applied_gen = self.preview_applied_gen.max(claimed_gen);
+        if self.gen == claimed_gen {
+            self.active = false;
+            self.worker = false;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Class resizing UI membawa generasi transisinya, jadi
+/// emit false lama yang tiba terlambat tidak mematikan
+/// class burst baru di UI.
+#[derive(Clone, serde::Serialize)]
+struct ResizeClassEvent {
+    on: bool,
+    gen: u64,
+}
+
+fn emit_resize_class(app: &tauri::AppHandle, on: bool, gen: u64) {
+    let _ = app.emit_to(UI_LABEL, "window-resizing", ResizeClassEvent { on, gen });
 }
 
 /// Event Resized digabung per frame, ukuran terakhir menang.
 /// Preview langsung bila slot frame bebas, sisanya trailing
-/// oleh satu worker. Sesudah burst diam, layout penuh sekali
-/// dan class resizing UI dilepas. Maximize dan snap adalah
-/// keadaan final, jadi layout penuh langsung tanpa preview.
+/// oleh satu worker. Sesudah burst diam 96 ms, layout penuh
+/// sekali dan class resizing UI dilepas. Maximize dan snap
+/// adalah keadaan final, jadi layout penuh langsung tanpa
+/// preview. Keadaan modal, kunci, dan popup membuat preview
+/// menyerah ke layout penuh di layout_services_drag_preview,
+/// dan layout final selalu penuh termasuk webview parkir.
 fn handle_window_resized(app: &tauri::AppHandle, window: &tauri::Window) {
     if layout_is_degenerate(window) {
         return;
     }
     let state = app.state::<AppState>();
     if window.is_maximized().unwrap_or(false) {
-        state
-            .resize_gen
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if state
-            .resize_active
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
-        {
-            let _ = app.emit_to(UI_LABEL, "window-resizing", false);
+        let (gen, emit_false) = state
+            .resize_state
+            .lock()
+            .unwrap()
+            .on_maximize(epoch_ms());
+        if emit_false {
+            emit_resize_class(app, false, gen);
         }
         apply_window_layout(app, window);
         return;
     }
-    let gen = state
-        .resize_gen
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-        + 1;
-    if !state
-        .resize_active
-        .swap(true, std::sync::atomic::Ordering::SeqCst)
-    {
-        let _ = app.emit_to(UI_LABEL, "window-resizing", true);
+    let (gen, emit_true, spawn) = state.resize_state.lock().unwrap().on_event(epoch_ms());
+    if emit_true {
+        emit_resize_class(app, true, gen);
     }
-    if claim_resize_preview(&state) {
+    let claim = state.resize_state.lock().unwrap().claim_preview(epoch_ms());
+    if claim {
         apply_window_layout_preview(app, window);
-        state
-            .resize_applied_gen
-            .store(gen, std::sync::atomic::Ordering::SeqCst);
+        state.resize_state.lock().unwrap().mark_preview(gen);
     }
-    if state
-        .resize_worker
-        .swap(true, std::sync::atomic::Ordering::SeqCst)
-    {
+    if !spawn {
         return;
     }
     let handle = app.clone();
-    std::thread::spawn(move || {
-        let mut seen_gen = 0u64;
-        let mut quiet_since = std::time::Instant::now();
-        loop {
-            std::thread::sleep(std::time::Duration::from_millis(16));
-            let state = handle.state::<AppState>();
-            let Some(window) = state.main_window.lock().unwrap().clone() else {
-                state
-                    .resize_worker
-                    .store(false, std::sync::atomic::Ordering::SeqCst);
-                state
-                    .resize_active
-                    .store(false, std::sync::atomic::Ordering::SeqCst);
-                return;
-            };
-            let gen = state
-                .resize_gen
-                .load(std::sync::atomic::Ordering::SeqCst);
-            if gen != seen_gen {
-                seen_gen = gen;
-                quiet_since = std::time::Instant::now();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(16));
+        let state = handle.state::<AppState>();
+        let action = state.resize_state.lock().unwrap().worker_action(epoch_ms());
+        match action {
+            ResizeAction::Exit => return,
+            ResizeAction::Wait => continue,
+            ResizeAction::Preview(gen) => {
+                if let Some(window) = state.main_window.lock().unwrap().clone() {
+                    apply_window_layout_preview(&handle, &window);
+                }
+                state.resize_state.lock().unwrap().mark_preview(gen);
             }
-            let applied = state
-                .resize_applied_gen
-                .load(std::sync::atomic::Ordering::SeqCst);
-            if gen > applied && claim_resize_preview(&state) {
-                apply_window_layout_preview(&handle, &window);
-                state
-                    .resize_applied_gen
-                    .store(gen, std::sync::atomic::Ordering::SeqCst);
-                continue;
-            }
-            if gen <= applied
-                && resize_final_due(quiet_since.elapsed().as_millis() as u64)
-            {
+            ResizeAction::Final(gen) => {
                 // Layout penuh sekali: parkir menyusul ukuran
                 // akhir, gate dicek, geometri final persis.
-                apply_window_layout(&handle, &window);
-                let latest = state
-                    .resize_gen
-                    .load(std::sync::atomic::Ordering::SeqCst);
-                if latest == gen {
-                    state
-                        .resize_active
-                        .store(false, std::sync::atomic::Ordering::SeqCst);
-                    let _ = handle.emit_to(UI_LABEL, "window-resizing", false);
-                    state
-                        .resize_worker
-                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                if let Some(window) = state.main_window.lock().unwrap().clone() {
+                    apply_window_layout(&handle, &window);
+                }
+                let done = state.resize_state.lock().unwrap().finish_final(gen);
+                if done {
+                    emit_resize_class(&handle, false, gen);
                     return;
                 }
-                seen_gen = latest;
-                quiet_since = std::time::Instant::now();
+                // Event baru masuk selama layout final:
+                // worker tetap hidup, trailing event itu
+                // disusul preview per frame dan final diam.
             }
         }
     });
@@ -2840,12 +2913,152 @@ struct WorkArea {
     height: f64,
 }
 
+/// Cara jendela dibuka. Pilihan di Pengaturan, Umum, Jendela.
+/// Mengganti pilihan berlaku pada buka berikut; geometri tetap
+/// disimpan seperti biasa pada semua mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowOpenMode {
+    Remember,
+    Center50,
+    Full,
+}
+
+impl WindowOpenMode {
+    fn parse(raw: Option<&str>) -> Option<Self> {
+        match raw {
+            Some("remember") => Some(Self::Remember),
+            Some("center") => Some(Self::Center50),
+            Some("full") => Some(Self::Full),
+            _ => None,
+        }
+    }
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Remember => "remember",
+            Self::Center50 => "center",
+            Self::Full => "full",
+        }
+    }
+}
+
+/// Bawaan tanpa pilihan eksplisit: pengguna lama tetap ingat
+/// terakhir, instalasi baru mulai tengah 50%.
+fn default_open_mode(has_existing_data: bool) -> WindowOpenMode {
+    if has_existing_data {
+        WindowOpenMode::Remember
+    } else {
+        WindowOpenMode::Center50
+    }
+}
+
+/// Tengah 50% area kerja: lebar dan tinggi separuh area,
+/// posisi tengah. Minimum aman 900x600 menang bila area
+/// mampu menampungnya, jadi layar kecil atau skala besar
+/// dapat menghasilkan jendela lebih besar dari 50%.
+/// Ukuran tidak pernah melewati area dikurangi margin 8px
+/// tiap sisi, jadi taskbar tidak tertutup.
+fn center50_geometry(area: WorkArea) -> (f64, f64, f64, f64) {
+    let max_w = (area.width - 16.0).max(320.0);
+    let max_h = (area.height - 16.0).max(240.0);
+    let w = (area.width * 0.5).max(900.0_f64.min(max_w)).min(max_w);
+    let h = (area.height * 0.5).max(600.0_f64.min(max_h)).min(max_h);
+    (
+        area.x + ((area.width - w) / 2.0).max(0.0),
+        area.y + ((area.height - h) / 2.0).max(0.0),
+        w,
+        h,
+    )
+}
+
+/// Geometri buka untuk satu mode: (x, y, lebar, tinggi,
+/// maximized). Full adalah maximized normal, bukan
+/// fullscreen; bounds normalnya tetap geometri tersimpan
+/// yang dijepit, atau tengah 50% bila belum ada, supaya
+/// restore mendarat di jendela yang masuk akal.
+fn open_geometry(
+    mode: WindowOpenMode,
+    saved: Option<&WindowStateFile>,
+    areas: &[WorkArea],
+    primary: usize,
+) -> (f64, f64, f64, f64, bool) {
+    let primary_area = areas
+        .get(primary)
+        .or_else(|| areas.first())
+        .copied()
+        .unwrap_or(WorkArea { x: 0.0, y: 0.0, width: 1920.0, height: 1040.0 });
+    match mode {
+        WindowOpenMode::Center50 => {
+            let (x, y, w, h) = center50_geometry(primary_area);
+            (x, y, w, h, false)
+        }
+        WindowOpenMode::Full => {
+            let (x, y, w, h) = match saved {
+                Some(_) => clamp_window_geometry(saved, areas, primary),
+                None => center50_geometry(primary_area),
+            };
+            (x, y, w, h, true)
+        }
+        WindowOpenMode::Remember => {
+            let (x, y, w, h) = clamp_window_geometry(saved, areas, primary);
+            (x, y, w, h, saved.map(|s| s.maximized).unwrap_or(false))
+        }
+    }
+}
+
+/// Perbaikan geometri sebelum window ditampilkan dari tray,
+/// menu Buka, taskbar, atau peluncuran kedua. None berarti
+/// geometri sehat dan tidak perlu disentuh. Di luar layar
+/// atau irisan terlihat terlalu kecil jatuh ke tengah 50%
+/// area utama. Irisan besar cukup dijepit masuk area dengan
+/// ukuran dipertahankan sebisa mungkin.
+fn repair_show_geometry(
+    rect: (f64, f64, f64, f64),
+    areas: &[WorkArea],
+    primary: usize,
+) -> Option<(f64, f64, f64, f64)> {
+    let primary_area = areas.get(primary).or_else(|| areas.first()).copied()?;
+    let (x, y, w, h) = rect;
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w < 200.0 || h < 200.0 {
+        return Some(center50_geometry(primary_area));
+    }
+    let mut best: Option<(WorkArea, f64, f64)> = None;
+    for area in areas {
+        let ox = (x + w).min(area.x + area.width) - x.max(area.x);
+        let oy = (y + h).min(area.y + area.height) - y.max(area.y);
+        if ox > 0.0 && oy > 0.0 {
+            let better = best
+                .map(|(_, bw, bh)| ox * oy > bw * bh)
+                .unwrap_or(true);
+            if better {
+                best = Some((*area, ox, oy));
+            }
+        }
+    }
+    let Some((area, ox, oy)) = best else {
+        return Some(center50_geometry(primary_area));
+    };
+    if ox < 160.0 || oy < 80.0 {
+        return Some(center50_geometry(primary_area));
+    }
+    let max_w = (area.width - 16.0).max(320.0);
+    let max_h = (area.height - 16.0).max(240.0);
+    let nw = w.min(max_w);
+    let nh = h.min(max_h);
+    let nx = x.clamp(area.x + 8.0, (area.x + area.width - nw - 8.0).max(area.x + 8.0));
+    let ny = y.clamp(area.y + 8.0, (area.y + area.height - nh - 8.0).max(area.y + 8.0));
+    if (nx - x).abs() <= 1.0 && (ny - y).abs() <= 1.0 && (nw - w).abs() <= 1.0 && (nh - h).abs() <= 1.0 {
+        None
+    } else {
+        Some((nx, ny, nw, nh))
+    }
+}
+
 /// Clamp saved geometry into a real work area. Pure, so the unit
 /// tests cover the off-screen cases without a window.
 ///
 /// Rules: pick the work area the saved rectangle overlaps most
 /// (second monitor included). No overlap at all, or damaged numbers,
-/// fall back to 1280x800 centred on the primary area. Size is capped
+/// fall back to centre 50% of the primary area. Size is capped
 /// to the area minus an 8px margin each side; the 900x600 minimum
 /// only applies when the area can hold it, a small screen never gets
 /// a window forced off its edges. Position is clamped so the whole
@@ -2870,7 +3083,7 @@ fn clamp_window_geometry(
         )
     };
     let Some(saved) = saved else {
-        return centred(primary_area, 1280.0, 800.0);
+        return center50_geometry(primary_area);
     };
     let (sx, sy) = (saved.x.unwrap_or(f64::NAN), saved.y.unwrap_or(f64::NAN));
     if !saved.width.is_finite()
@@ -2880,7 +3093,7 @@ fn clamp_window_geometry(
         || saved.width > 10000.0
         || saved.height > 10000.0
     {
-        return centred(primary_area, 1280.0, 800.0);
+        return center50_geometry(primary_area);
     }
     if !sx.is_finite() || !sy.is_finite() {
         // Size without a position: keep the size, centre it.
@@ -2901,7 +3114,7 @@ fn clamp_window_geometry(
         }
     }
     let Some((area, _)) = best else {
-        return centred(primary_area, 1280.0, 800.0);
+        return center50_geometry(primary_area);
     };
     let max_w = (area.width - 16.0).max(320.0);
     let max_h = (area.height - 16.0).max(240.0);
@@ -2950,6 +3163,54 @@ fn load_window_state(app: &tauri::AppHandle) -> Option<WindowStateFile> {
     // Damaged numbers are not rejected here; clamp_window_geometry
     // decides the safe fallback in one place.
     serde_json::from_str(&text).ok()
+}
+
+/// Mode buka tersimpan dari config.json, dibaca sebelum
+/// window dibuat. Kembalikan (mode efektif, bawaan).
+/// Pengguna lama dikenali dari window-state atau config
+/// yang sudah ada sebelum UI jalan; instalasi baru belum
+/// punya keduanya dan mulai tengah 50%.
+fn saved_window_open_mode(
+    app: &tauri::AppHandle,
+    has_saved_state: bool,
+) -> (WindowOpenMode, WindowOpenMode) {
+    let config_text = app
+        .path()
+        .app_data_dir()
+        .ok()
+        .and_then(|dir| std::fs::read_to_string(dir.join("config.json")).ok());
+    let explicit = config_text.as_deref().and_then(|text| {
+        let value: serde_json::Value = serde_json::from_str(text).ok()?;
+        WindowOpenMode::parse(value.get("data")?.get("sodium.windowOpenMode")?.as_str())
+    });
+    let default = default_open_mode(has_saved_state || config_text.is_some());
+    (explicit.unwrap_or(default), default)
+}
+
+/// Mode buka efektif untuk Pengaturan: pilihan eksplisit di
+/// config menang, selain itu bawaan yang diputuskan setup.
+#[tauri::command]
+fn window_open_mode(app: tauri::AppHandle, state: State<'_, AppState>) -> String {
+    let has_saved_state = load_window_state(&app).is_some();
+    let (mode, _) = saved_window_open_mode(&app, has_saved_state);
+    let explicit = app
+        .path()
+        .app_data_dir()
+        .ok()
+        .and_then(|dir| std::fs::read_to_string(dir.join("config.json")).ok())
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|value| {
+            WindowOpenMode::parse(value.get("data")?.get("sodium.windowOpenMode")?.as_str())
+        });
+    if explicit.is_some() {
+        return mode.as_str().to_string();
+    }
+    let captured = state.open_mode_default.lock().unwrap().clone();
+    if captured.is_empty() {
+        mode.as_str().to_string()
+    } else {
+        captured
+    }
 }
 
 fn save_window_state(app: &tauri::AppHandle, window: &tauri::Window) {
@@ -6614,12 +6875,131 @@ async fn start_service_hidden(
     Ok(())
 }
 
-fn show_main_window(app: &tauri::AppHandle) {
-    if let Some(window) = app.get_window("main") {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
+/// Error operasi window dicatat, tidak ditelan diam-diam:
+/// kegagalan show dari tray harus terlihat di log.
+fn log_window_op(op: &str, result: tauri::Result<()>) {
+    if let Err(e) = result {
+        eprintln!("sodium window {op} failed: {e}");
     }
+}
+
+fn apply_window_geometry(window: &tauri::Window, geo: (f64, f64, f64, f64)) {
+    let (x, y, w, h) = geo;
+    log_window_op("set_size", window.set_size(LogicalSize::new(w, h)));
+    log_window_op(
+        "set_position",
+        window.set_position(LogicalPosition::new(x, y)),
+    );
+}
+
+/// Jepit geometri window yang ada ke area kerja sebelum
+/// ditampilkan. Maximized tidak disentuh. Hanya operasi
+/// window dan query monitor: jalur show tidak mengambil
+/// lock lifecycle, engine adblock, atau antre layanan,
+/// jadi tray dan taskbar tetap responsif walau layanan
+/// atau engine sedang sibuk.
+fn repair_window_geometry(app: &tauri::AppHandle, window: &tauri::Window) {
+    if window.is_maximized().unwrap_or(false) {
+        return;
+    }
+    let (Ok(size), Ok(pos)) = (window.inner_size(), window.outer_position()) else {
+        eprintln!("sodium window geometry read failed before show");
+        return;
+    };
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    let rect = (
+        pos.x as f64 / scale,
+        pos.y as f64 / scale,
+        size.width as f64 / scale,
+        size.height as f64 / scale,
+    );
+    let (areas, primary) = monitor_work_areas(app);
+    if let Some(geo) = repair_show_geometry(rect, &areas, primary) {
+        eprintln!(
+            "sodium window geometry repaired before show: {rect:?} -> {geo:?}"
+        );
+        apply_window_geometry(window, geo);
+    }
+}
+
+/// Satu jalur tampil tepercaya untuk klik kiri tray, menu
+/// Buka, peluncuran kedua tanpa --tray, dan pemulihan
+/// startup tanpa tray. Window terkunci tetap tampil layar
+/// PIN: fungsi ini hanya menampilkan window, tidak
+/// menyentuh keadaan kunci atau layanan tersembunyi.
+fn show_main_window(app: &tauri::AppHandle) {
+    let started = std::time::Instant::now();
+    let Some(window) = app.get_window("main") else {
+        eprintln!("sodium show_main_window: main window missing");
+        return;
+    };
+    let minimized = window.is_minimized().unwrap_or(false);
+    if minimized {
+        // Koordinat minimized tidak nyata, jadi unminimize
+        // dulu; geometri diperbaiki sesudah show di bawah.
+        log_window_op("unminimize", window.unminimize());
+    } else {
+        repair_window_geometry(app, &window);
+    }
+    log_window_op("show", window.show());
+    if minimized {
+        repair_window_geometry(app, &window);
+    }
+    // Bawa ke depan: always-on-top sesaat lalu lepas lagi.
+    log_window_op("always_on_top_on", window.set_always_on_top(true));
+    log_window_op("set_focus", window.set_focus());
+    log_window_op("always_on_top_off", window.set_always_on_top(false));
+    let visible = window.is_visible().unwrap_or(false);
+    let still_minimized = window.is_minimized().unwrap_or(false);
+    if !visible || still_minimized {
+        eprintln!(
+            "sodium show_main_window retry: visible={visible} minimized={still_minimized}"
+        );
+        log_window_op("unmaximize", window.unmaximize());
+        let (areas, primary) = monitor_work_areas(app);
+        if let Some(area) = areas.get(primary).or_else(|| areas.first()) {
+            apply_window_geometry(&window, center50_geometry(*area));
+        }
+        log_window_op("retry_unminimize", window.unminimize());
+        log_window_op("retry_show", window.show());
+        log_window_op("retry_set_focus", window.set_focus());
+        eprintln!(
+            "sodium show_main_window after retry: visible={} minimized={}",
+            window.is_visible().unwrap_or(false),
+            window.is_minimized().unwrap_or(false)
+        );
+    }
+    eprintln!(
+        "sodium show_main_window ms={} visible={}",
+        started.elapsed().as_millis(),
+        window.is_visible().unwrap_or(false)
+    );
+}
+
+/// Layout sesudah fokus kembali ditunda ke worker tunggal:
+/// restore dari taskbar atau tray tidak boleh menunggu
+/// set_bounds semua webview di jalur event fokus. Ukuran
+/// dibaca saat worker jalan, jadi ukuran final yang menang.
+fn schedule_focus_layout(app: &tauri::AppHandle) {
+    let state = app.state::<AppState>();
+    if state
+        .focus_layout_worker
+        .swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        return;
+    }
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let state = handle.state::<AppState>();
+        if let Some(window) = state.main_window.lock().unwrap().clone() {
+            apply_window_layout(&handle, &window);
+        }
+        state
+            .focus_layout_worker
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    });
 }
 
 /// Graceful shutdown: close every service webview (and the link
@@ -9800,11 +10180,7 @@ pub fn run() {
             if autostart::start_in_tray(&args) {
                 return;
             }
-            if let Some(window) = app.get_window("main") {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
+            show_main_window(app);
         }))
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
@@ -9936,8 +10312,16 @@ pub fn run() {
             // rectangle can no longer reopen half outside.
             let saved_state = load_window_state(app.handle());
             let (areas, primary) = monitor_work_areas(app.handle());
-            let (gx, gy, gw, gh) =
-                clamp_window_geometry(saved_state.as_ref(), &areas, primary);
+            // Mode buka: pilihan Pengaturan, Umum, Jendela.
+            // Pengguna lama ingat terakhir, instalasi baru
+            // tengah 50%, full maximized normal. Geometri
+            // tetap disimpan pada semua mode.
+            let (open_mode, open_default) =
+                saved_window_open_mode(app.handle(), saved_state.is_some());
+            *app.state::<AppState>().open_mode_default.lock().unwrap() =
+                open_default.as_str().to_string();
+            let (gx, gy, gw, gh, open_maximized) =
+                open_geometry(open_mode, saved_state.as_ref(), &areas, primary);
             let mut win_builder = tauri::window::WindowBuilder::new(app, "main")
                 .title("Sodium Dev")
                 .visible(!start_tray)
@@ -9946,7 +10330,7 @@ pub fn run() {
                 .inner_size(gw, gh)
                 .position(gx, gy)
                 .min_inner_size(900.0_f64.min(gw), 600.0_f64.min(gh));
-            if saved_state.as_ref().map(|s| s.maximized).unwrap_or(false) {
+            if open_maximized {
                 win_builder = win_builder.maximized(true);
             }
             let window = win_builder.build()?;
@@ -10112,6 +10496,7 @@ pub fn run() {
             set_app_locked,
             window_control,
             window_is_maximized,
+            window_open_mode,
             window_drag_start
         ])
         .on_window_event(|window, event| {
@@ -10146,7 +10531,9 @@ pub fn run() {
                         // pass restores the full bounds once the
                         // size is healthy again. Layout is
                         // idempotent, so the extra call is cheap.
-                        apply_window_layout(&window.app_handle(), window);
+                        // Ditunda ke worker: jalur show/restore
+                        // tidak menunggu layout webview.
+                        schedule_focus_layout(&window.app_handle());
                     }
                     WindowEvent::Focused(false) => {
                         let quick = parse_quick_shortcut(
@@ -10226,9 +10613,11 @@ mod tests {
         check_service_url, clamp_drawer_width, clamp_split_ratio, companion_rect, crash_action, drawer_drag_next_width, installer_gate,
         is_loopback_host, layout_order, load_tick, load_transition, lock_verify_decision,
         main_pane_size, modal_park_active, pane_rect_for, parse_unread, resize_final_due, resize_preview_due,
+        ResizeAction, ResizeState,
         cancel_restart_for_system_exit, claim_restart_pending, consume_restart_pending, data_guard_allows, download_guard_decision, download_guard_should_arm, download_settle_allows, download_unknown_total_decision, media_permission_response, record_notification, record_session_download, NotifRecord,
-        clamp_window_geometry, session_download_allowed, PageNotification, split_pane_widths,
-        WindowStateFile, WorkArea,
+        clamp_window_geometry, center50_geometry, default_open_mode, open_geometry,
+        repair_show_geometry, session_download_allowed, PageNotification, split_pane_widths,
+        WindowOpenMode, WindowStateFile, WorkArea,
         unresponsive_should_mark, valid_id, valid_url, validate_installer_registration,
         CrashAction, InstallerGate, LoadEvent, LoadPhase, LoadState, LockAttempts,
         LogicalPosition, LogicalSize, PaneRect, INSTALLER_MAX_BYTES, INSTALLER_MIN_BYTES,
@@ -10246,6 +10635,65 @@ mod tests {
         assert!(resize_preview_due(100, 114));
         assert!(!resize_final_due(95));
         assert!(resize_final_due(96));
+    }
+
+    #[test]
+    fn resize_race_last_event_during_final_is_followed() {
+        let mut st = ResizeState::default();
+        // Burst pertama: spawn worker, class menyala.
+        let (gen1, emit_true, spawn) = st.on_event(1_000);
+        assert_eq!((gen1, emit_true, spawn), (1, true, true));
+        // Preview per frame: slot 14 ms.
+        assert!(st.claim_preview(1_000));
+        assert!(!st.claim_preview(1_010));
+        assert!(st.claim_preview(1_014));
+        st.mark_preview(gen1);
+        // Diam 96 ms: worker mengambil final generasi 1.
+        assert!(matches!(st.worker_action(1_096), ResizeAction::Final(1)));
+        // Event terakhir masuk selama layout final berjalan:
+        // tidak spawn baru, class sudah menyala, worker ini
+        // wajib menyusul dan tidak boleh keluar.
+        let (gen2, emit_true2, spawn2) = st.on_event(1_100);
+        assert_eq!((gen2, emit_true2, spawn2), (2, false, false));
+        assert!(!st.finish_final(gen1));
+        assert!(st.active && st.worker);
+        // Trailing event disusul preview lalu final diam.
+        assert!(matches!(st.worker_action(1_114), ResizeAction::Preview(2)));
+        st.mark_preview(gen2);
+        assert!(matches!(st.worker_action(1_196), ResizeAction::Final(2)));
+        assert!(st.finish_final(gen2));
+        assert!(!st.active && !st.worker);
+    }
+
+    #[test]
+    fn resize_race_event_after_worker_exit_spawns_new() {
+        let mut st = ResizeState::default();
+        let (gen1, _, _) = st.on_event(0);
+        assert!(matches!(st.worker_action(96), ResizeAction::Final(1)));
+        assert!(st.finish_final(gen1));
+        // Event sesudah worker mati atomik: spawn dan class
+        // true generasi baru, false lama kalah generasi.
+        let (gen2, emit_true, spawn) = st.on_event(120);
+        assert_eq!((gen2, emit_true, spawn), (2, true, true));
+    }
+
+    #[test]
+    fn resize_maximize_final_debt_and_idle() {
+        // Tanpa worker: maximize final langsung selesai.
+        let mut idle = ResizeState::default();
+        let (gen, emit_false) = idle.on_maximize(500);
+        assert_eq!((gen, emit_false), (1, false));
+        assert_eq!(idle.final_applied_gen, gen);
+        // Dengan worker: final tetap utang worker, supaya
+        // layout basi worker tidak menang atas maximize.
+        let mut st = ResizeState::default();
+        let _ = st.on_event(0);
+        let (gen2, emit_false2) = st.on_maximize(50);
+        assert!(emit_false2 && !st.active);
+        assert!(st.final_applied_gen < gen2);
+        assert!(matches!(st.worker_action(146), ResizeAction::Final(2)));
+        assert!(st.finish_final(gen2));
+        assert!(!st.worker);
     }
 
     #[test]
@@ -11087,12 +11535,12 @@ mod tests {
         let areas = [wa(0.0, 0.0, 1920.0, 1040.0)];
         // Monitor unplugged: no overlap anywhere.
         let (x, y, w, h) = clamp_window_geometry(Some(&saved(1280.0, 800.0, 5000.0, 3000.0)), &areas, 0);
-        assert_eq!((x, y, w, h), (320.0, 120.0, 1280.0, 800.0));
+        assert_eq!((x, y, w, h), (480.0, 220.0, 960.0, 600.0));
         // Damaged numbers.
         let bad = WindowStateFile { width: f64::NAN, height: 800.0, x: Some(0.0), y: Some(0.0), maximized: false };
-        assert_eq!(clamp_window_geometry(Some(&bad), &areas, 0), (320.0, 120.0, 1280.0, 800.0));
+        assert_eq!(clamp_window_geometry(Some(&bad), &areas, 0), (480.0, 220.0, 960.0, 600.0));
         // No saved state at all.
-        assert_eq!(clamp_window_geometry(None, &areas, 0), (320.0, 120.0, 1280.0, 800.0));
+        assert_eq!(clamp_window_geometry(None, &areas, 0), (480.0, 220.0, 960.0, 600.0));
     }
 
     #[test]
@@ -11100,6 +11548,98 @@ mod tests {
         let areas = [wa(0.0, 0.0, 1024.0, 560.0)];
         let (x, y, w, h) = clamp_window_geometry(Some(&saved(1280.0, 800.0, 0.0, 0.0)), &areas, 0);
         assert_eq!((x, y, w, h), (8.0, 8.0, 1008.0, 544.0));
+    }
+
+    #[test]
+    fn window_open_mode_defaults_and_parse() {
+        assert_eq!(default_open_mode(true), WindowOpenMode::Remember);
+        assert_eq!(default_open_mode(false), WindowOpenMode::Center50);
+        assert_eq!(WindowOpenMode::parse(Some("remember")), Some(WindowOpenMode::Remember));
+        assert_eq!(WindowOpenMode::parse(Some("center")), Some(WindowOpenMode::Center50));
+        assert_eq!(WindowOpenMode::parse(Some("full")), Some(WindowOpenMode::Full));
+        assert_eq!(WindowOpenMode::parse(Some("junk")), None);
+        assert_eq!(WindowOpenMode::parse(None), None);
+    }
+
+    #[test]
+    fn window_center50_min_safe_and_small_screen() {
+        // 1920x1040: separuh lebar 960, tinggi separuh 520
+        // kalah minimum aman 600, posisi tengah.
+        assert_eq!(
+            center50_geometry(wa(0.0, 0.0, 1920.0, 1040.0)),
+            (480.0, 220.0, 960.0, 600.0)
+        );
+        // Layar kecil: minimum aman dijepit area, tidak keluar.
+        assert_eq!(
+            center50_geometry(wa(0.0, 0.0, 1024.0, 560.0)),
+            (62.0, 8.0, 900.0, 544.0)
+        );
+        // Monitor utama bergeser: tengah mengikuti area itu.
+        assert_eq!(
+            center50_geometry(wa(1920.0, 0.0, 1920.0, 1040.0)),
+            (2400.0, 220.0, 960.0, 600.0)
+        );
+    }
+
+    #[test]
+    fn window_open_geometry_modes() {
+        let areas = [wa(0.0, 0.0, 1920.0, 1040.0)];
+        let mut state = saved(1280.0, 800.0, 100.0, 60.0);
+        // Ingat terakhir: geometri dan flag maximized tersimpan.
+        assert_eq!(
+            open_geometry(WindowOpenMode::Remember, Some(&state), &areas, 0),
+            (100.0, 60.0, 1280.0, 800.0, false)
+        );
+        state.maximized = true;
+        assert_eq!(
+            open_geometry(WindowOpenMode::Remember, Some(&state), &areas, 0).4,
+            true
+        );
+        // Tengah 50% mengabaikan geometri tersimpan.
+        assert_eq!(
+            open_geometry(WindowOpenMode::Center50, Some(&state), &areas, 0),
+            (480.0, 220.0, 960.0, 600.0, false)
+        );
+        // Full: maximized normal, bounds normal tersimpan.
+        assert_eq!(
+            open_geometry(WindowOpenMode::Full, Some(&state), &areas, 0),
+            (100.0, 60.0, 1280.0, 800.0, true)
+        );
+        // Full tanpa simpanan: restore mendarat tengah 50%.
+        assert_eq!(
+            open_geometry(WindowOpenMode::Full, None, &areas, 0),
+            (480.0, 220.0, 960.0, 600.0, true)
+        );
+    }
+
+    #[test]
+    fn window_repair_show_geometry() {
+        let areas = [wa(0.0, 0.0, 1920.0, 1040.0)];
+        // Sehat di dalam area: tidak disentuh.
+        assert_eq!(
+            repair_show_geometry((100.0, 60.0, 1280.0, 800.0), &areas, 0),
+            None
+        );
+        // Sebagian keluar kanan bawah, irisan besar: dijepit.
+        assert_eq!(
+            repair_show_geometry((1700.0, 900.0, 1280.0, 800.0), &areas, 0),
+            Some((632.0, 232.0, 1280.0, 800.0))
+        );
+        // Irisan terlihat kecil: tengah 50%.
+        assert_eq!(
+            repair_show_geometry((1900.0, 100.0, 1280.0, 800.0), &areas, 0),
+            Some((480.0, 220.0, 960.0, 600.0))
+        );
+        // Di luar layar penuh: tengah 50%.
+        assert_eq!(
+            repair_show_geometry((5000.0, 3000.0, 1280.0, 800.0), &areas, 0),
+            Some((480.0, 220.0, 960.0, 600.0))
+        );
+        // Ukuran rusak atau mengecil: tengah 50%.
+        assert_eq!(
+            repair_show_geometry((100.0, 100.0, 120.0, 90.0), &areas, 0),
+            Some((480.0, 220.0, 960.0, 600.0))
+        );
     }
 
     #[test]
