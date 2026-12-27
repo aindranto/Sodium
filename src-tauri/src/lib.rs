@@ -11381,7 +11381,7 @@ mod tests {
     use super::{
         check_service_url, clamp_drawer_width, clamp_split_ratio, companion_rect, crash_action, drawer_drag_next_width, installer_gate,
         is_loopback_host, layout_order, load_tick, load_transition, lock_verify_decision,
-        main_pane_size, modal_park_active, pane_rect_for, parse_unread, resize_final_due, resize_preview_due, show_decision, visibility_gate, popup_showable, service_focus_allowed, grant_service_focus, transition_focus_gate, with_gate_lock, hidden_pane_rect, ShowDecision, VisibilityGate,
+        main_pane_size, modal_park_active, pane_rect_for, parse_unread, resize_final_due, resize_preview_due, show_decision, visibility_gate, popup_showable, service_focus_allowed, grant_service_focus, transition_focus_gate, with_gate_lock, hidden_pane_rect, split_swap_allowed, ShowDecision, VisibilityGate,
         ResizeAction, ResizeState, LayoutOwnerState, LayoutRequest, wait_layout_applied, AppState,
         cancel_restart_for_system_exit, claim_restart_pending, consume_restart_pending, data_guard_allows, download_guard_decision, download_guard_should_arm, download_settle_allows, download_unknown_total_decision, media_permission_response, record_notification, record_session_download, NotifRecord,
         clamp_window_geometry, center50_geometry, default_open_mode, open_geometry,
