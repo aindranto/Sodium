@@ -1425,3 +1425,90 @@ body.locked #queueStatus{display:none!important}
   :root[data-theme="glass"] #brand{text-shadow:none}
   :root[data-theme="glass"] #brand svg{filter:none}
 }
+
+/* Patch rel kanan C + restore panah + caption pill B
+   (gas Agung 27 Des 2026 22:21 dan 22:22 WIB).
+   Urutan rel: Info, Notifikasi, Unduhan, Tambah layanan,
+   Senyap, spacer, Pengaturan, Kunci. Senyap dan pill versi
+   keluar topbar; versi dan pembaruan di Data dan Tentang,
+   titik update di tombol Info. Restore panah kecilkan
+   diagonal masuk, bukan dua kotak. */
+#rightRail{overflow-y:auto;overflow-x:hidden;scrollbar-width:none}
+#rightRail::-webkit-scrollbar{display:none;width:0;height:0}
+.railSep{width:24px;flex:none;border-top:1px solid var(--border-strong);margin:3px 0}
+.railSpacer{flex:1 1 auto;min-height:8px}
+#rightRail .rightRailBtn{
+  width:44px;min-width:44px;height:44px;flex:none;padding:0;
+  display:flex;align-items:center;justify-content:center;
+  border-radius:12px;border:1px solid transparent;
+  background:transparent;color:var(--muted);cursor:pointer;
+}
+#rightRail .rightRailBtn:hover,
+#rightRail .rightRailBtn:focus-visible{
+  background:var(--hover);color:var(--text);border-color:var(--border-strong);
+}
+#rightRail #addBtn{border:1px dashed var(--border-dash)}
+#rightRail #addBtn:hover,#rightRail #addBtn:focus-visible{border:1px solid var(--border-strong)}
+/* Senyap aktif: aksen lembut plus garis samping, bukan warna
+   saja; label status ada di tooltip dan aria-label. */
+#rightRail #muteBtn.on{background:var(--accent-dim);color:var(--accent-text)}
+#rightRail #muteBtn.on::before{
+  content:"";position:absolute;left:-4px;top:10px;bottom:10px;
+  width:3px;border-radius:2px;background:var(--accent);
+}
+:root[data-theme="obsidian-light"] #rightRail #muteBtn.on::before{background:#6e5200}
+/* Titik pembaruan di tombol Info, bukan pill versi. */
+#infoBtn .updateDot{
+  position:absolute;top:7px;right:7px;width:8px;height:8px;
+  border-radius:50%;background:var(--accent);pointer-events:none;
+}
+body.locked #updateDot{display:none!important}
+@media (forced-colors:active){
+  #rightRail #muteBtn.on::before{background:Highlight}
+  .railSep{border-top-color:CanvasText}
+}
+/* Caption pill B: Graphite dan Glass saja. Minimize,
+   maximize/restore, close satu pill rounded terpisah dari
+   topbar dengan celah float-gap yang sama. Tombol tetap
+   46, total 138, urutan Windows. Obsidian Gelap dan Terang
+   caption menyatu topbar seperti sebelumnya. Custom ikut
+   tier dasarnya karena data-theme memakai tema dasar. */
+:root[data-theme="graphite"] #topbar,
+:root[data-theme="glass"] #topbar{
+  right:calc(var(--float-gap) * 2 + 138px);padding-right:10px;
+}
+:root[data-theme="graphite"] #winControls,
+:root[data-theme="glass"] #winControls{
+  position:fixed;top:var(--float-gap);right:var(--float-gap);
+  width:138px;height:calc(var(--topbar-h) - var(--float-gap));
+  margin-left:0;overflow:hidden;z-index:40;
+  background:var(--chrome)!important;
+  border:1px solid var(--border);border-radius:99px;
+  box-shadow:var(--shadow);
+}
+:root[data-theme="glass"] #winControls{
+  border-color:rgba(255,255,255,.22);
+  background-image:linear-gradient(160deg,rgba(255,255,255,.13),rgba(255,255,255,.02) 42%,rgba(90,120,180,.16) 78%,rgba(245,197,24,.09))!important;
+}
+:root[data-theme="graphite"] #winControls .winBtn,
+:root[data-theme="glass"] #winControls .winBtn{width:46px;height:100%}
+:root[data-theme="graphite"] #winControls .winBtn:first-child,
+:root[data-theme="glass"] #winControls .winBtn:first-child{border-radius:99px 0 0 99px}
+:root[data-theme="graphite"] #winControls .winClose,
+:root[data-theme="glass"] #winControls .winClose{border-radius:0 99px 99px 0}
+:root[data-theme="graphite"] #winControls .winBtn:hover,
+:root[data-theme="glass"] #winControls .winBtn:hover{background:var(--hover)}
+:root[data-theme="glass"] #winControls .winBtn:hover{background:rgba(255,255,255,.12)}
+:root[data-theme="graphite"] #winControls .winClose:hover,
+:root[data-theme="glass"] #winControls .winClose:hover{background:#c42b1c;color:#fff}
+@media (prefers-reduced-transparency:reduce){
+  :root[data-theme="glass"] #winControls{background-image:none!important}
+}
+/* Rel Graphite/Glass lebar 42 sesudah float-gap: tombol 40
+   supaya badge dan garis aktif tidak terpotong gulir rel. */
+:root[data-theme="graphite"] #rightRail .rightRailBtn,
+:root[data-theme="glass"] #rightRail .rightRailBtn{width:40px;min-width:40px}
+:root[data-theme="graphite"] #rightRail .rightRailBtn[aria-expanded="true"]::before,
+:root[data-theme="glass"] #rightRail .rightRailBtn[aria-expanded="true"]::before,
+:root[data-theme="graphite"] #rightRail #muteBtn.on::before,
+:root[data-theme="glass"] #rightRail #muteBtn.on::before{left:0}

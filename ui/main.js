@@ -1172,7 +1172,9 @@ function evaluateMute() {
 function paintMuteChrome(stateFlipped) {
   const btn = el("muteBtn");
   btn.classList.toggle("on", muteEff.on);
+  btn.setAttribute("aria-pressed", muteEff.on ? "true" : "false");
   btn.title = muteEff.on ? t("quiet.title") + " — " + muteStatusText() : t("quiet.title");
+  btn.setAttribute("aria-label", btn.title);
   el("muteStatus").textContent = muteStatusText();
   // S9 (v0.17.2): the pill gets its own active variant, so the
   // state is visible at a glance instead of only in the text.
@@ -4481,6 +4483,12 @@ function repaintLanguageChrome() {
   refreshNotifBtn();
   refreshSplitBtn();
   refreshUpdateDot();
+  const lockBtn = el("lockBtn");
+  if (lockBtn) {
+    const lockLabel = lockConfigured ? t("lock.lockApp") : t("lock.setupApp");
+    lockBtn.title = lockLabel;
+    lockBtn.setAttribute("aria-label", lockLabel);
+  }
   paintAdblockPanel();
   paintRestoreBackupBtn();
   render();
@@ -7105,8 +7113,8 @@ for (const b of notifMenu.querySelectorAll(".popItem")) {
 }
 
 // ------------------------------------------------------------------
-// Mode Senyap controls (v0.13.0): the moon button in the top
-// bar opens the duration menu (the same popMenu pattern as
+// Mode Senyap controls (v0.13.0): the moon button in the
+// right rail (rel kanan C) opens the duration menu (the same popMenu pattern as
 // the bell); the tray item arrives as a "mute-toggle" event
 // and flips the manual silence as an until-off toggle; the
 // full controls live in Pengaturan → Umum. A 30 s tick
@@ -7121,7 +7129,7 @@ el("muteBtn").addEventListener("click", async () => {
   const r = el("muteBtn").getBoundingClientRect();
   const menuLeft = Math.max(8, Math.min(r.left, window.innerWidth - 224));
   muteMenu.style.left = menuLeft + "px";
-  muteMenu.style.top = (r.bottom + 6) + "px";
+  muteMenu.style.top = Math.max(8, Math.min(r.bottom + 6, window.innerHeight - 300)) + "px";
   const originX = Math.max(0, Math.min(r.left + r.width / 2 - menuLeft, 208));
   muteMenu.style.transformOrigin = originX + "px 0px";
   await openPanel(muteMenu);
@@ -7514,15 +7522,15 @@ async function paintLockSettings() {
     const note = el("lockHelloNote"); note.hidden = false; note.textContent = t("common.statusUnavailable");
   } else el("lockOnToggle").disabled = false;
   paintLockNote();
-  // Sidebar lock button title follows the PIN state (v0.16.12):
+  // Right-rail lock button title follows the PIN state (v0.16.12):
   // "Kunci aplikasi" locks at once, "Atur kunci aplikasi" opens
   // the PIN setup. Placed before the early return below so it
   // updates even when no PIN is configured yet.
   const lockBtn = el("lockBtn");
   if (lockBtn) {
-    const t = lockConfigured ? "Kunci aplikasi" : "Atur kunci aplikasi";
-    lockBtn.title = t;
-    lockBtn.setAttribute("aria-label", t);
+    const lockLabel = lockConfigured ? t("lock.lockApp") : t("lock.setupApp");
+    lockBtn.title = lockLabel;
+    lockBtn.setAttribute("aria-label", lockLabel);
   }
   const helloToggle = el("lockHelloToggle");
   helloToggle.checked = lockHelloOn;
@@ -7915,19 +7923,20 @@ async function verifyInstaller() {
   }
   refreshUpdateButtons();
 }
-// Persistent dot on the top-bar update button while a newer
+// Persistent dot on the right-rail Info button while a newer
 // version is known to exist: it survives the panel being closed
-// and only clears once Sodium is up to date again.
+// and only clears once Sodium is up to date again. Versi dan
+// cek pembaruan tinggal di Pengaturan, Data dan Tentang.
 function refreshUpdateDot() {
   el("updateDot").hidden = !pendingLatest;
-  const btn = el("updateBtn");
+  const btn = el("infoBtn");
   const label = pendingLatest
-    ? "Versi baru Sodium v" + pendingLatest + " tersedia. Klik untuk melihat pembaruan"
-    : "Klik untuk cek pembaruan";
+    ? t("rightRail.infoUpdate", { version: pendingLatest })
+    : t("rightRail.info");
   btn.title = label;
   btn.setAttribute("aria-label", label);
   el("updateSr").textContent = pendingLatest
-    ? "Versi baru tersedia, Sodium v" + pendingLatest + "." : "";
+    ? t("rightRail.infoUpdateSr", { version: pendingLatest }) : "";
 }
 function versionNewer(latest, current) {
   const a = String(latest).split(".").map(n => parseInt(n, 10) || 0);
@@ -8038,10 +8047,7 @@ function scheduleAutoUpdateChecks() {
   setInterval(() => checkUpdate(false), 6 * 60 * 60 * 1000);
 }
 
-el("updateBtn").addEventListener("click", () => {
-  if (pendingLatest) { openPanel(updatePanel); return; }
-  checkUpdate(true);
-});
+el("infoBtn").addEventListener("click", () => { openSettings("data"); });
 el("updateLater").addEventListener("click", closePanels);
 el("updateBrowser").addEventListener("click", () => {
   if (updateReleaseUrl) invoke("open_external", { url: updateReleaseUrl }).catch(() => {});
@@ -8448,7 +8454,7 @@ el("adblockCheckBtn").addEventListener("click", () => checkYtAdblock(true));
 
 // Read the version from the app so it cannot go stale.
 window.__TAURI__.app.getVersion()
-  .then(v => { appVer = v; el("appVersion").textContent = "v" + v; el("settingsVersion").textContent = "Sodium Dev v" + v; refreshUpdateDot(); })
+  .then(v => { appVer = v; el("settingsVersion").textContent = "Sodium Dev v" + v; refreshUpdateDot(); })
   .catch(() => {});
 
 // Unread badge counts from Rust (page-title watcher in each service
