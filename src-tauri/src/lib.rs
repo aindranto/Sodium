@@ -11365,6 +11365,7 @@ mod tests {
         assert!(!service_focus_allowed(gate));
         // Kunci di bawah popup mengubah gerbang walau
         // blocked tetap true, jadi trailing wajib jalan.
+        *state.services_parked.lock().unwrap() = false;
         let before = visibility_gate(&state);
         *state.services_hidden.lock().unwrap() = true;
         assert_ne!(before, visibility_gate(&state));
