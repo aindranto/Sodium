@@ -262,6 +262,20 @@ struct AppState {
     /// masuk di antara cek generasi worker dan worker mati,
     /// sehingga layout final generasi baru hilang.
     resize_state: Mutex<ResizeState>,
+    /// Pemilik tunggal semua pass layout. Mutex ini hanya
+    /// menjaga klaim, generasi, dan permintaan trailing;
+    /// mutex tidak pernah ditahan saat set_bounds, show,
+    /// hide, emit, atau panggilan WebView2 lain berjalan.
+    /// Handler yang datang saat pass berjalan menggabung
+    /// permintaannya ke trailing dan langsung kembali,
+    /// jadi thread utama tidak menunggu worker yang
+    /// mungkin menunggu thread utama.
+    layout_owner: Mutex<LayoutOwnerState>,
+    /// Sinyal generasi layout selesai untuk worker yang
+    /// memang harus menjaga urutan sesudah layout, misalnya
+    /// final resize dan akhir drag. Handler thread utama
+    /// tidak menunggu sinyal ini.
+    layout_done: std::sync::Condvar,
     /// True while service webviews are hidden because the app
     /// is locked (see set_services_visible). The layout pass
     /// reads it so a resize or split change while locked
@@ -2077,30 +2091,222 @@ fn layout_is_degenerate(window: &tauri::Window) -> bool {
     size.width < MIN_HEALTHY_SIZE || size.height < MIN_HEALTHY_SIZE
 }
 
-/// The one layout pass for the whole window (v0.18.0): the UI
-/// webview to the full window, and the service webviews — plus
-/// the link popup, which shares their drawer-aware bounds —
-/// through layout_services. Skipped whole while the size is
-/// degenerate (see layout_is_degenerate). Runs on Resized and
-/// on focus regain, so a restore that first reports a tiny size
-/// and only later the real one can no longer strand the
-/// webviews small.
-fn apply_window_layout(app: &tauri::AppHandle, window: &tauri::Window) {
+/// Jenis permintaan layout. Semua jalur masuk ke pemilik
+/// yang sama: resize preview dan final, drawer, split,
+/// gate, fokus, modal, kunci, popup, dan switch layanan.
+/// Tidak ada handler yang menjalankan pass sendiri di luar
+/// antrean ini.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LayoutRequest {
+    WindowFull,
+    WindowPreview,
+    ServicesFull,
+    ServicesPreview,
+}
+
+impl LayoutRequest {
+    /// Gabung dua permintaan trailing. Pass yang lebih kuat
+    /// menang, jadi preview tidak pernah menelan final dan
+    /// permintaan layanan penuh tidak hilang di belakang
+    /// preview jendela. Hasil gabungan tetap membaca
+    /// keadaan terbaru saat trailing dijalankan.
+    fn merged(self, other: LayoutRequest) -> LayoutRequest {
+        use LayoutRequest::*;
+        match (self, other) {
+            (WindowFull, _) | (_, WindowFull) => WindowFull,
+            (WindowPreview, ServicesFull) | (ServicesFull, WindowPreview) => WindowFull,
+            (WindowPreview, _) | (_, WindowPreview) => WindowPreview,
+            (ServicesFull, _) | (_, ServicesFull) => ServicesFull,
+            _ => ServicesPreview,
+        }
+    }
+}
+
+/// Protokol pemilik layout dalam satu mutex pendek.
+/// `running` adalah klaim pemilik, bukan lock yang ditahan
+/// selama pass. Permintaan yang datang selama pass berjalan
+/// naikkan generasi dan gabung ke `pending`; pemilik wajib
+/// menjalankan trailing itu sebelum melepas klaim. Dengan
+/// begitu pass lama tidak dapat mendarat sesudah pass baru,
+/// dan perubahan modal, kunci, drawer, split, gate, atau
+/// fokus di tengah pass selalu disusul pass yang membaca
+/// keadaan terbaru.
+#[derive(Default)]
+struct LayoutOwnerState {
+    requested_gen: u64,
+    applied_gen: u64,
+    running: bool,
+    owner_thread: Option<std::thread::ThreadId>,
+    pending: Option<(u64, LayoutRequest)>,
+}
+
+impl LayoutOwnerState {
+    /// Daftarkan permintaan. True berarti pemanggil menjadi
+    /// pemilik dan wajib menjalankan loop pass. False berarti
+    /// permintaan sudah digabung ke trailing pemilik lain,
+    /// termasuk permintaan reentrant dari callback selama
+    /// pemilik yang sama sedang di dalam WebView2.
+    fn request(
+        &mut self,
+        request: LayoutRequest,
+        thread: std::thread::ThreadId,
+    ) -> (u64, bool) {
+        self.requested_gen += 1;
+        let gen = self.requested_gen;
+        if self.running {
+            self.pending = Some(match self.pending {
+                Some((_, queued)) => (gen, queued.merged(request)),
+                None => (gen, request),
+            });
+            (gen, false)
+        } else {
+            self.running = true;
+            self.owner_thread = Some(thread);
+            (gen, true)
+        }
+    }
+
+    /// Satu pass selesai. Kembalikan trailing berikutnya
+    /// bila ada; klaim tetap milik thread yang sama. Tanpa
+    /// trailing, klaim dilepas atomik bersama generasi
+    /// selesai, jadi permintaan berikutnya menjadi pemilik
+    /// baru dan tidak ada generasi yang hilang di celah.
+    fn finish(&mut self, gen: u64) -> Option<(u64, LayoutRequest)> {
+        self.applied_gen = self.applied_gen.max(gen);
+        match self.pending.take() {
+            Some(next) => Some(next),
+            None => {
+                self.running = false;
+                self.owner_thread = None;
+                None
+            }
+        }
+    }
+}
+
+/// Jalankan satu pass pemilik. Fungsi ini hanya dipanggil
+/// dari loop request_layout. Semua set_bounds, show, hide,
+/// dan schedule gate di sini berjalan tanpa mutex pemilik,
+/// tanpa mutex resize, dan tanpa mutex keadaan layout.
+fn run_layout_pass(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    window: &tauri::Window,
+    request: LayoutRequest,
+) {
     if layout_is_degenerate(window) {
         return;
     }
-    let (ui_pos, ui_size) = full_bounds(window);
-    if let Some(wv) = app.get_webview(UI_LABEL) {
-        set_bounds_logical(&wv, ui_pos, ui_size);
+    match request {
+        LayoutRequest::WindowFull | LayoutRequest::WindowPreview => {
+            let (ui_pos, ui_size) = full_bounds(window);
+            if let Some(wv) = app.get_webview(UI_LABEL) {
+                set_bounds_logical(&wv, ui_pos, ui_size);
+            }
+            layout_services_pass(
+                app,
+                state,
+                window,
+                request == LayoutRequest::WindowPreview,
+            );
+            if request == LayoutRequest::WindowFull {
+                schedule_gate_check(app);
+            }
+        }
+        LayoutRequest::ServicesFull => {
+            layout_services_pass(app, state, window, false);
+        }
+        LayoutRequest::ServicesPreview => {
+            layout_services_pass(app, state, window, true);
+        }
     }
-    // Service webviews follow the one layout pass:
-    // the active service (and a split companion) get
-    // their new bounds, parked ones just track the
-    // new full size so they are already correct when
-    // activated.
+}
+
+fn lock_layout_owner(
+    state: &AppState,
+) -> std::sync::MutexGuard<'_, LayoutOwnerState> {
+    state
+        .layout_owner
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Pintu tunggal layout berseri. Pemanggil pertama menjadi
+/// pemilik dan menjalankan pass-nya sendiri, lalu trailing
+/// apa pun yang masuk selama pass itu. Pemanggil lain tidak
+/// menunggu: permintaannya digabung, generasi trailing
+/// tetap, dan pemilik yang berjalan menyusulnya. Ini yang
+/// mencegah deadlock thread utama melawan worker resize,
+/// drawer, split, gate, atau fokus yang set_bounds-nya
+/// mungkin menunggu thread utama.
+fn request_layout(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    window: &tauri::Window,
+    request: LayoutRequest,
+) -> u64 {
+    let (mut gen, owner) =
+        lock_layout_owner(state).request(request, std::thread::current().id());
+    if !owner {
+        return gen;
+    }
+    let mut next = Some((gen, request));
+    while let Some((pass_gen, pass_request)) = next {
+        gen = pass_gen;
+        // Jendela dibaca ulang tiap pass: trailing memakai
+        // geometri dan keadaan terbaru, bukan salinan basi
+        // dari saat permintaan pertama masuk.
+        let pass_window = state
+            .main_window
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| window.clone());
+        // Panic satu pass tidak boleh mengunci klaim selamanya
+        // atau menelan trailing modal dan kunci. Catat, lalu
+        // pemilik tetap menyelesaikan generasi berikutnya.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_layout_pass(app, state, &pass_window, pass_request);
+        }));
+        if result.is_err() {
+            eprintln!("sodium layout pass panicked; trailing layout continues");
+        }
+        next = lock_layout_owner(state).finish(pass_gen);
+        state.layout_done.notify_all();
+    }
+    gen
+}
+
+/// Tunggu generasi layout benar-benar selesai. Hanya untuk
+/// worker dan perintah async yang urutan sesudah layout
+/// memang harus dijaga. Jangan panggil dari handler thread
+/// utama: pemilik worker dapat menunggu thread utama di
+/// dalam WebView2. Pemilik yang meminta dari callback
+/// reentrant juga tidak menunggu, karena trailing-nya
+/// berjalan sesudah pass kini kembali.
+fn wait_layout_applied(state: &AppState, gen: u64) {
+    let mut owner = lock_layout_owner(state);
+    if owner.owner_thread == Some(std::thread::current().id()) {
+        return;
+    }
+    while owner.applied_gen < gen {
+        owner = state
+            .layout_done
+            .wait(owner)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
+}
+
+/// The one layout pass for the whole window (v0.18.0): the UI
+/// webview to the full window, and the service webviews — plus
+/// the link popup, which shares their drawer-aware bounds.
+/// Skipped whole while the size is degenerate (see
+/// layout_is_degenerate). Runs on Resized and on focus regain,
+/// so a restore that first reports a tiny size and only later
+/// the real one can no longer strand the webviews small.
+fn apply_window_layout(app: &tauri::AppHandle, window: &tauri::Window) -> u64 {
     let state = app.state::<AppState>();
-    layout_services(app, &state, window);
-    schedule_gate_check(app);
+    request_layout(app, &state, window, LayoutRequest::WindowFull)
 }
 
 const RESIZE_FRAME_MS: u64 = 14;
@@ -2122,17 +2328,10 @@ fn epoch_ms() -> u64 {
 /// Preview resize: UI dan pane terlihat saja. Webview parkir
 /// tidak disentuh; layout penuh akhir menyusul ukurannya.
 /// Keadaan modal, kunci, popup, atau pane berubah membuat
-/// layout_services_drag_preview menyerah ke layout penuh.
-fn apply_window_layout_preview(app: &tauri::AppHandle, window: &tauri::Window) {
-    if layout_is_degenerate(window) {
-        return;
-    }
-    let (ui_pos, ui_size) = full_bounds(window);
-    if let Some(wv) = app.get_webview(UI_LABEL) {
-        set_bounds_logical(&wv, ui_pos, ui_size);
-    }
+/// pass preview menyerah ke layout penuh.
+fn apply_window_layout_preview(app: &tauri::AppHandle, window: &tauri::Window) -> u64 {
     let state = app.state::<AppState>();
-    layout_services_drag_preview(app, &state, window);
+    request_layout(app, &state, window, LayoutRequest::WindowPreview)
 }
 
 /// Keadaan burst resize. Semua transisi lewat mutex ini;
@@ -2309,7 +2508,12 @@ fn handle_window_resized(app: &tauri::AppHandle, window: &tauri::Window) {
                 // Layout penuh sekali: parkir menyusul ukuran
                 // akhir, gate dicek, geometri final persis.
                 if let Some(window) = state.main_window.lock().unwrap().clone() {
-                    apply_window_layout(&handle, &window);
+                    let layout_gen = apply_window_layout(&handle, &window);
+                    // Final resize hanya selesai sesudah pass
+                    // pemilik atau trailing-nya benar-benar
+                    // mendarat. Worker ini bukan thread utama,
+                    // jadi menunggu tidak mengunci handler.
+                    wait_layout_applied(&state, layout_gen);
                 }
                 let done = state.resize_state.lock().unwrap().finish_final(gen);
                 if done {
@@ -2353,8 +2557,8 @@ fn handle_window_resized(app: &tauri::AppHandle, window: &tauri::Window) {
 /// active service, or it would cover the drawer. Only its
 /// bounds are set here — never hidden or shown; link_open
 /// owns its visibility.
-fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Window) {
-    layout_services_inner(app, state, window, false);
+fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Window) -> u64 {
+    request_layout(app, state, window, LayoutRequest::ServicesFull)
 }
 
 /// Layout pratinjau selama drag lebar panel: hanya pane
@@ -2365,11 +2569,15 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
 /// di tengah drag (layanan berganti, kunci, modal, popup
 /// menyembunyikan layanan), pratinjau menyerah ke layout
 /// penuh supaya tidak ada pane basi yang tertinggal.
-fn layout_services_drag_preview(app: &tauri::AppHandle, state: &AppState, window: &tauri::Window) {
-    layout_services_inner(app, state, window, true);
+fn layout_services_drag_preview(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    window: &tauri::Window,
+) -> u64 {
+    request_layout(app, state, window, LayoutRequest::ServicesPreview)
 }
 
-fn layout_services_inner(
+fn layout_services_pass(
     app: &tauri::AppHandle,
     state: &AppState,
     window: &tauri::Window,
@@ -2434,8 +2642,16 @@ fn layout_services_inner(
             }
         }
     }
-    let was_visible = state.layout_visible.lock().unwrap().clone();
-    let last_rects = state.layout_rects.lock().unwrap().clone();
+    let was_visible = state
+        .layout_visible
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let last_rects = state
+        .layout_rects
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
     // Pratinjau hanya aman bila pane terlihat tidak berubah
     // dan tidak ada keadaan sembunyi/parkir modal. Selain
     // itu layout penuh yang memutuskan.
@@ -2548,8 +2764,14 @@ fn layout_services_inner(
     for label in &parked_last {
         park(label, true, &mut applied);
     }
-    *state.layout_rects.lock().unwrap() = applied;
-    *state.layout_visible.lock().unwrap() = if blocked || park_blocked {
+    *state
+        .layout_rects
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = applied;
+    *state
+        .layout_visible
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = if blocked || park_blocked {
         HashSet::new()
     } else {
         desired_labels
@@ -2599,7 +2821,8 @@ fn refresh_split_gate(app: &tauri::AppHandle) {
     if !ok && *state.split_mode.lock().unwrap() {
         *state.split_mode.lock().unwrap() = false;
         *state.companion_picking.lock().unwrap() = false;
-        layout_services(app, &state, &window);
+        let layout_gen = layout_services(app, &state, &window);
+        wait_layout_applied(&state, layout_gen);
     }
     let _ = app.emit_to(UI_LABEL, "split-gate", ok);
 }
@@ -5296,7 +5519,8 @@ fn recreate_service_webview(
         let at = mru_index.unwrap_or(0).min(mru.len());
         mru.insert(at, label.clone());
     }
-    layout_services(app, state, &window);
+    let layout_gen = layout_services(app, state, &window);
+    wait_layout_applied(state, layout_gen);
     result
 }
 
@@ -6871,7 +7095,8 @@ async fn start_service_hidden(
     // Keep the layout authoritative: if split view is on and this
     // service is one of the panes, it belongs in its pane, not in
     // the park.
-    layout_services(&app, &state, &window);
+    let layout_gen = layout_services(&app, &state, &window);
+    wait_layout_applied(&state, layout_gen);
     Ok(())
 }
 
@@ -7267,7 +7492,8 @@ async fn switch_service(
     // (not hidden — see park_webview) so their pages keep running
     // unthrottled.
     *state.active.lock().unwrap() = Some(label.clone());
-    layout_services(&app, &state, &window);
+    let layout_gen = layout_services(&app, &state, &window);
+    wait_layout_applied(&state, layout_gen);
     if let Some(wv) = app.get_webview(&label) {
         let _ = wv.set_focus();
     }
@@ -7439,6 +7665,14 @@ fn set_services_visible(app: tauri::AppHandle, state: State<'_, AppState>, visib
                 }
             }
         }
+        // Hide langsung di atas hanya lapisan pertama. Pass
+        // pemilik yang sedang berjalan dapat membaca keadaan
+        // lama dan show sesudah hide ini, jadi kunci wajib
+        // meninggalkan trailing layout yang membaca
+        // services_hidden terbaru dan menyembunyikan lagi.
+        if let Some(window) = state.main_window.lock().unwrap().clone() {
+            layout_services(&app, &state, &window);
+        }
         return;
     }
     if let Some(window) = state.main_window.lock().unwrap().clone() {
@@ -7581,7 +7815,8 @@ fn drawer_drag_start(app: tauri::AppHandle, state: State<'_, AppState>, grab_off
                 // Layout penuh sekali di akhir: webview parkir
                 // menyusul ukuran akhir, pane terlihat final.
                 if let Some(window) = state.main_window.lock().unwrap().clone() {
-                    layout_services(&app, &state, &window);
+                    let layout_gen = layout_services(&app, &state, &window);
+                    wait_layout_applied(&state, layout_gen);
                 }
                 let _ = app.emit_to(UI_LABEL, "drawer-drag-end", w);
                 return;
@@ -7598,7 +7833,8 @@ fn drawer_drag_start(app: tauri::AppHandle, state: State<'_, AppState>, grab_off
             let current = *state.drawer_w.lock().unwrap();
             if let Some(w) = drawer_drag_next_width(current, size.width, x, grab) {
                 *state.drawer_w.lock().unwrap() = w;
-                layout_services_drag_preview(&app, &state, &window);
+                let layout_gen = layout_services_drag_preview(&app, &state, &window);
+                wait_layout_applied(&state, layout_gen);
                 let _ = app.emit_to(UI_LABEL, "drawer-width", w);
                 last_alive = std::time::Instant::now();
             } else if last_alive.elapsed() >= std::time::Duration::from_secs(5) {
@@ -7871,6 +8107,13 @@ async fn open_link_popup(
         // Download observer (v0.14.0), same as the services.
         attach_download_observer(&app, &wv, "link-popup", Some(incarnation));
     }
+    // Popup terbuka mengubah layanan menjadi terhalang.
+    // Trailing layout wajib ada supaya pass lama yang sedang
+    // berjalan tidak show layanan di atas popup sesudah
+    // hide langsung di atas. Perintah ini async, jadi aman
+    // menunggu generasi itu selesai sebelum kembali.
+    let layout_gen = layout_services(&app, &state, &window);
+    wait_layout_applied(&state, layout_gen);
     Ok(())
 }
 
@@ -8510,7 +8753,8 @@ async fn split_exit(app: tauri::AppHandle, state: State<'_, AppState>) -> Result
     *state.split_mode.lock().unwrap() = false;
     *state.companion_picking.lock().unwrap() = false;
     if let Some(window) = state.main_window.lock().unwrap().clone() {
-        layout_services(&app, &state, &window);
+        let layout_gen = layout_services(&app, &state, &window);
+        wait_layout_applied(&state, layout_gen);
     }
     // S2 (v0.17.2): leaving split can leave two webviews alive
     // above the "Hidup bareng" limit — evict back down to it,
@@ -8573,7 +8817,8 @@ async fn split_set_companion(
     // pick in progress: the new companion shows under its
     // header strip, not parked behind the picker.
     *state.companion_picking.lock().unwrap() = false;
-    layout_services(&app, &state, &window);
+    let layout_gen = layout_services(&app, &state, &window);
+    wait_layout_applied(&state, layout_gen);
     Ok(())
 }
 
@@ -8727,7 +8972,8 @@ fn split_drag_start(app: tauri::AppHandle, state: State<'_, AppState>) {
                 changed
             };
             if changed {
-                layout_services(&app, &state, &window);
+                let layout_gen = layout_services(&app, &state, &window);
+                wait_layout_applied(&state, layout_gen);
                 let _ = app.emit_to(UI_LABEL, "split-ratio", ratio);
             }
         }
@@ -10613,7 +10859,7 @@ mod tests {
         check_service_url, clamp_drawer_width, clamp_split_ratio, companion_rect, crash_action, drawer_drag_next_width, installer_gate,
         is_loopback_host, layout_order, load_tick, load_transition, lock_verify_decision,
         main_pane_size, modal_park_active, pane_rect_for, parse_unread, resize_final_due, resize_preview_due,
-        ResizeAction, ResizeState,
+        ResizeAction, ResizeState, LayoutOwnerState, LayoutRequest, wait_layout_applied, AppState,
         cancel_restart_for_system_exit, claim_restart_pending, consume_restart_pending, data_guard_allows, download_guard_decision, download_guard_should_arm, download_settle_allows, download_unknown_total_decision, media_permission_response, record_notification, record_session_download, NotifRecord,
         clamp_window_geometry, center50_geometry, default_open_mode, open_geometry,
         repair_show_geometry, session_download_allowed, PageNotification, split_pane_widths,
@@ -10694,6 +10940,83 @@ mod tests {
         assert!(matches!(st.worker_action(146), ResizeAction::Final(2)));
         assert!(st.finish_final(gen2));
         assert!(!st.worker);
+    }
+
+    #[test]
+    fn layout_owner_serializes_and_trailing_full_wins() {
+        let owner_thread = std::thread::current().id();
+        let other_thread = std::thread::spawn(|| std::thread::current().id())
+            .join()
+            .unwrap();
+        let mut st = LayoutOwnerState::default();
+        // Resize preview menjadi pemilik pertama.
+        assert_eq!(
+            st.request(LayoutRequest::WindowPreview, owner_thread),
+            (1, true)
+        );
+        // Modal, drawer, dan final masuk selama pass berjalan:
+        // tidak ada pemilik kedua, semua digabung trailing dan
+        // final jendela menang atas preview layanan.
+        assert_eq!(
+            st.request(LayoutRequest::ServicesFull, other_thread),
+            (2, false)
+        );
+        assert_eq!(
+            st.request(LayoutRequest::ServicesPreview, other_thread),
+            (3, false)
+        );
+        assert_eq!(
+            st.request(LayoutRequest::WindowFull, other_thread),
+            (4, false)
+        );
+        // Pemilik wajib menjalankan trailing generasi terakhir.
+        assert_eq!(st.finish(1), Some((4, LayoutRequest::WindowFull)));
+        assert!(st.running);
+        assert_eq!(st.applied_gen, 1);
+        assert_eq!(st.finish(4), None);
+        assert!(!st.running);
+        assert_eq!(st.applied_gen, 4);
+        // Permintaan sesudah klaim lepas menjadi pemilik baru.
+        assert_eq!(
+            st.request(LayoutRequest::ServicesFull, other_thread),
+            (5, true)
+        );
+    }
+
+    #[test]
+    fn layout_owner_merge_matrix_and_reentrant_request() {
+        use LayoutRequest::*;
+        assert_eq!(ServicesPreview.merged(WindowPreview), WindowPreview);
+        assert_eq!(WindowPreview.merged(ServicesFull), WindowFull);
+        assert_eq!(ServicesFull.merged(ServicesPreview), ServicesFull);
+        assert_eq!(ServicesPreview.merged(ServicesPreview), ServicesPreview);
+        assert_eq!(WindowFull.merged(ServicesPreview), WindowFull);
+
+        let thread = std::thread::current().id();
+        let mut st = LayoutOwnerState::default();
+        assert_eq!(st.request(ServicesFull, thread), (1, true));
+        // Callback WebView2 reentrant di thread pemilik tidak
+        // mengambil klaim kedua dan tidak deadlock: kunci
+        // masuk trailing dan dibaca pass berikutnya.
+        assert_eq!(st.request(ServicesFull, thread), (2, false));
+        assert_eq!(st.finish(1), Some((2, ServicesFull)));
+        assert_eq!(st.finish(2), None);
+    }
+
+    #[test]
+    fn layout_waiter_wakes_on_applied_generation() {
+        let state = std::sync::Arc::new(AppState::default());
+        let waiter_state = state.clone();
+        let waiter = std::thread::spawn(move || {
+            wait_layout_applied(&waiter_state, 7);
+        });
+        std::thread::sleep(Duration::from_millis(10));
+        {
+            let mut owner = state.layout_owner.lock().unwrap();
+            owner.applied_gen = 7;
+        }
+        state.layout_done.notify_all();
+        waiter.join().unwrap();
     }
 
     #[test]
