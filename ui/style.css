@@ -750,32 +750,10 @@ body.drawerOccupied #welcome{margin-right:min(var(--drawer-w,360px),calc(100vw -
   -webkit-backdrop-filter:blur(18px) saturate(1.35);
 }
 
-/* Tengah Malam (musiman tahun baru): biru hitam pekat,
-   panel lebih terang, kuning Sodium titik hidup, teal dan
-   magenta tipis di garis aktif dan stiker. Pilihan pengguna,
-   tidak pernah aktif otomatis. */
-:root[data-theme="midnight"]{color-scheme:dark;
-  --bg:#060d1a; --chrome:#0a1830; --panel:#0d1f3c; --raised:#13294d;
-  --hover:#1a3560; --pressed:#081426;
-  --border:#1e3a5f; --border-strong:#33598a; --border-dash:#4a6f9e;
-  --text:#f4f1e6; --text-2:#dbe4f2; --muted:#b8c7dd; --faint:#a3b5cf;
-  --accent-dim:rgba(45,212,191,.16); --accent-text:#ffd23d; --focus-ring:#2dd4bf;
-  --danger-bg:rgba(255,111,181,.14); --danger-bg-hover:rgba(255,111,181,.22);
-  --danger-text:#ffb3d1; --shadow:0 14px 44px rgba(0,0,0,.6);
-}
-:root[data-theme="midnight"] body{
-  background:
-    radial-gradient(640px 380px at 88% 0%,rgba(255,111,181,.10),transparent 62%),
-    radial-gradient(720px 420px at 8% 0%,rgba(45,212,191,.10),transparent 62%),
-    linear-gradient(160deg,#081426,#060d1a 60%);
-}
-:root[data-theme="midnight"] #activePill{background:linear-gradient(180deg,var(--accent),#ff6fb5)}
-:root[data-theme="midnight"] .drawer{border-left:2px solid rgba(45,212,191,.45)}
-.swMidnight{background:linear-gradient(135deg,#060d1a 55%,#ff6fb5 130%);box-shadow:inset 0 0 0 2px rgba(45,212,191,.35)}
-/* Stiker tahun baru: SVG orisinal sebaris, dekorasi murni.
+/* Stiker add-on tema: SVG tersanitasi, dekorasi murni.
    Tidak menerima klik, tidak masuk urutan Tab, disembunyikan
    dari pembaca layar lewat aria-hidden di markup. */
-.nySticker{display:none;pointer-events:none;flex:none}
+.nySticker{display:none;pointer-events:none;flex:none}.nySticker svg{display:block;width:100%;height:100%}
 body[data-ny-stickers="1"] .nySticker{display:block}
 .nySidebar{width:44px;height:44px;animation:nyBob 3.2s ease-in-out infinite alternate}
 .nySettings{position:absolute;top:2px;right:8px;width:64px;height:64px;opacity:.95;animation:nyBob 3.8s ease-in-out infinite alternate}

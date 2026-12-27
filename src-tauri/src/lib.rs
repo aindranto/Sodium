@@ -9197,7 +9197,7 @@ fn import_config(state: State<'_, AppState>) -> Result<Option<String>, String> {
 
 
 /// Import one custom theme file (v0.22.0). The UI validates
-/// the JSON token schema; Rust only caps the size at 64 KB
+/// the JSON token schema; Rust only caps the size at 128 KB
 /// and reads text, mirroring import_config.
 #[tauri::command]
 fn import_theme_file(state: State<'_, AppState>) -> Result<Option<String>, String> {
@@ -9210,8 +9210,8 @@ fn import_theme_file(state: State<'_, AppState>) -> Result<Option<String>, Strin
         return Ok(None);
     };
     let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    if size > 64 * 1024 {
-        return Err(pick(en, "File tema terlalu besar, maksimal 64 KB.", "Theme file is too large, maximum 64 KB.").to_string());
+    if size > 128 * 1024 {
+        return Err(pick(en, "File tema terlalu besar, maksimal 128 KB.", "Theme file is too large, maximum 128 KB.").to_string());
     }
     let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
     Ok(Some(text))
@@ -9222,7 +9222,7 @@ fn import_theme_file(state: State<'_, AppState>) -> Result<Option<String>, Strin
 #[tauri::command]
 fn export_theme_file(state: State<'_, AppState>, data: String, file_name: String) -> Result<bool, String> {
     let en = lang_is_en(&state);
-    if data.len() > 64 * 1024 {
+    if data.len() > 128 * 1024 {
         return Err(pick(en, "Tema terlalu besar untuk diekspor.", "Theme is too large to export.").to_string());
     }
     let safe: String = file_name
