@@ -11344,7 +11344,7 @@ mod tests {
         *state.services_hidden.lock().unwrap() = true;
         assert_eq!(
             visibility_gate(&state),
-            VisibilityGate { blocked: true, park_blocked: false, popup_blocked: true, link_open: true }
+            VisibilityGate { blocked: true, park_blocked: false, popup_blocked: true, link_open: false }
         );
         *state.services_hidden.lock().unwrap() = false;
         *state.link_open.lock().unwrap() = true;
