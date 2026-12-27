@@ -157,7 +157,7 @@ function healDuplicateIds(list) {
 // version metadata (sodium.ytAdblockInfo, no script content) stay
 // in CFG_KEYS as ordinary settings.
 const t = window.SodiumI18n.t;
-const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.inboxPinned", "sodium.drawerWidth", "sodium.mute", "sodium.lockAuto", "sodium.lockTrigger", "sodium.theme", "sodium.customTheme", "sodium.quickShortcut", "sodium.language", "sodium.adblock", "sodium.adblockPausedUntil", "sodium.adblockInfo"];
+const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.inboxPinned", "sodium.drawerWidth", "sodium.mute", "sodium.lockAuto", "sodium.lockTrigger", "sodium.theme", "sodium.customTheme", "sodium.newYearStickers", "sodium.quickShortcut", "sodium.language", "sodium.adblock", "sodium.adblockPausedUntil", "sodium.adblockInfo"];
 let cfgRev = parseInt(localStorage.getItem("sodium.cfgRev") || "0", 10) || 0;
 let cfgTimer = null;
 // Pilihan Cloudflare dicabut 26 Des 2026 sesudah uji DoH
@@ -517,7 +517,28 @@ applyIconSize();
 // Tema tiga tingkat (v0.20.0): Basic Obsidian Gelap/Terang,
 // Medium Graphite, High Glass Berlapis. Legacy glass migrates to
 // the layered Glass; legacy obsidian stays Obsidian Gelap.
-const THEMES = ["obsidian", "obsidian-light", "graphite", "glass"];
+const BASE_THEMES = ["obsidian", "obsidian-light", "graphite", "glass"];
+const THEMES = [...BASE_THEMES, "midnight"];
+// Stiker tahun baru tema Tengah Malam: bawaan nyala, saklar
+// tersimpan. Hanya tampil saat tema midnight aktif dan
+// saklar nyala; tema lain atau saklar mati = bersih.
+let newYearStickers = localStorage.getItem("sodium.newYearStickers") !== "0";
+function nyStickersOn() { return theme === "midnight" && newYearStickers && !previewCustomTheme; }
+function paintNewYearStickers() {
+  if (document.body) document.body.dataset.nyStickers = nyStickersOn() ? "1" : "0";
+  const tgl = document.getElementById("newYearStickersToggle");
+  if (tgl) tgl.checked = newYearStickers;
+}
+const NY_BALLOON_SVG = '<svg viewBox="0 0 80 80" width="76" height="76" focusable="false"><ellipse cx="34" cy="26" rx="18" ry="22" fill="#ff6fb5"/><path d="M34 48l-3 6h6z" fill="#ff6fb5"/><path d="M34 54c-4 6 4 8 0 14" fill="none" stroke="#2dd4bf" stroke-width="2.5" stroke-linecap="round"/><text x="34" y="31" text-anchor="middle" font-size="13" font-weight="700" fill="#2a0a1c">2027</text><circle cx="62" cy="18" r="3" fill="#f5c518"/><circle cx="66" cy="34" r="2.5" fill="#2dd4bf"/></svg>';
+const NY_CLOCK_SVG = '<svg viewBox="0 0 80 80" width="76" height="76" focusable="false"><circle cx="40" cy="42" r="26" fill="#0d1f3c" stroke="#f5c518" stroke-width="4"/><path d="M40 42V26M40 42l11 7" stroke="#f4f1e6" stroke-width="4" stroke-linecap="round"/><circle cx="40" cy="42" r="3.5" fill="#ff6fb5"/><path d="M24 14l6 8M56 14l-6 8" stroke="#2dd4bf" stroke-width="3.5" stroke-linecap="round"/><circle cx="18" cy="10" r="3" fill="#ff6fb5"/><circle cx="62" cy="10" r="3" fill="#f5c518"/></svg>';
+function nyEmptySticker(svg) {
+  if (!nyStickersOn()) return null;
+  const d = document.createElement("div");
+  d.className = "nySticker nyEmpty";
+  d.setAttribute("aria-hidden", "true");
+  d.innerHTML = svg;
+  return d;
+}
 let theme = localStorage.getItem("sodium.theme") || "obsidian";
 if (!THEMES.includes(theme) && theme !== "custom") theme = "obsidian";
 // Custom theme (v0.22.0): satu tema aktif, file JSON token
@@ -590,7 +611,7 @@ function validateCustomTheme(obj) {
   if (obj.schemaVersion !== 1) fail(obj.schemaVersion > 1
     ? "File tema ini dari versi skema yang lebih baru. Perbarui Sodium dulu."
     : "schemaVersion tema harus 1.");
-  if (!THEMES.includes(obj.baseTheme)) fail("baseTheme harus obsidian, obsidian-light, graphite, atau glass.");
+  if (!BASE_THEMES.includes(obj.baseTheme)) fail("baseTheme harus obsidian, obsidian-light, graphite, atau glass.");
   const name = typeof obj.name === "string" ? obj.name.trim() : "";
   if (!name || name.length > 60) fail("Nama tema wajib diisi, maksimal 60 karakter.");
   const author = obj.author === undefined ? "" : (typeof obj.author === "string" ? obj.author.trim() : null);
@@ -754,6 +775,7 @@ function applyTheme() {
   const note = document.getElementById("glassMigrateNote");
   if (note) note.hidden = document.documentElement.getAttribute("data-theme") !== "glass" || !!ct;
   paintCustomThemeUi();
+  paintNewYearStickers();
 }
 applyTheme();
 
@@ -3911,7 +3933,8 @@ const SETTINGS_INDEX = [
   { id:"quiet-hours", idLabel:"Jadwal Tenang", enLabel:"Quiet hours", section:"notifikasi", group:"senyap", target:"#muteSchedOn", keys:"jam tenang malam quiet hours schedule jadwal tenang", help:"Jam mulai Start time Jam selesai End time Hari Days" },
   { id:"limit", idLabel:"Batas layanan hidup", enLabel:"Running service limit", section:"performa", group:"hidup", target:"#maxAliveSeg", keys:"hidup bareng lemot memori limit memory slow batas keep awake", help:"Hanya menghitung layanan non-pin Counts non-pinned services only" },
   { id:"free-ram", idLabel:"Bebaskan RAM", enLabel:"Free up RAM", section:"performa", group:"ram", target:"#freeRamBtn", keys:"bersihkan memori tutup layanan free memory close services ram", help:"Menutup layanan yang tidak sedang dipakai Closes services you are not using" },
-  { id:"theme", idLabel:"Tema", enLabel:"Theme", section:"tampilan", group:null, target:"#themeCards", keys:"warna gelap terang kaca theme dark light glass obsidian graphite custom galeri gallery", help:"Tema custom Custom theme Impor tema Import theme" },
+  { id:"theme", idLabel:"Tema", enLabel:"Theme", section:"tampilan", group:null, target:"#themeCards", keys:"warna gelap terang kaca theme dark light glass obsidian graphite custom galeri gallery tengah malam midnight musiman seasonal tahun baru new year", help:"Tema custom Custom theme Impor tema Import theme Stiker tahun baru New Year stickers" },
+  { id:"new-year-stickers", idLabel:"Stiker tahun baru", enLabel:"New Year stickers", section:"tampilan", group:null, target:"#newYearStickersToggle", keys:"stiker sticker tahun baru new year tengah malam midnight musiman seasonal balon balloon kembang api fireworks", help:"Stiker tampil hanya saat tema Tengah Malam dipakai Stickers show only while the Midnight theme is in use" },
   { id:"icon-size", idLabel:"Ukuran ikon sidebar", enLabel:"Sidebar icon size", section:"tampilan", group:null, target:"#iconSizeSel", keys:"ikon kecil ikon besar icon size sidebar", help:"Sangat kecil Kecil Sedang Besar Extra small Small Medium Large" },
   { id:"zoom", idLabel:"Zoom bawaan", enLabel:"Default zoom", section:"tampilan", group:"zoom", target:"#defaultZoomSel", keys:"perbesar ukuran teks scale text size zoom default bawaan", help:"Layanan dengan zoom sendiri tidak berubah Services with their own zoom do not change" },
   { id:"lock", idLabel:"Kunci Aplikasi dengan PIN", enLabel:"App lock with PIN", section:"keamanan", group:"kunci", target:"#lockOnToggle", keys:"kunci lock pin keamanan security hello wajah face sidik jari fingerprint", help:"PIN bukan enkripsi A PIN is not encryption" },
@@ -4296,6 +4319,14 @@ el("themeCards").addEventListener("keydown", (e) => {
   const next = items[(i + (e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length];
   next.focus(); next.click();
 });
+el("newYearStickersToggle").addEventListener("change", () => {
+  newYearStickers = el("newYearStickersToggle").checked;
+  localStorage.setItem("sodium.newYearStickers", newYearStickers ? "1" : "0");
+  scheduleConfigSave();
+  paintNewYearStickers();
+  renderDownloads();
+  renderInbox();
+});
 el("glassBackBtn").addEventListener("click", () => {
   theme = "obsidian";
   el("themeSel").value = theme;
@@ -4375,7 +4406,7 @@ el("themeDeleteBtn").addEventListener("click", () => {
       customTheme = null;
       previewCustomTheme = null;
       localStorage.removeItem("sodium.customTheme");
-      if (theme === "custom") theme = THEMES.includes(base) ? base : "obsidian";
+      if (theme === "custom") theme = BASE_THEMES.includes(base) ? base : "obsidian";
       localStorage.setItem("sodium.theme", theme);
       scheduleConfigSave();
       el("themePreviewBox").hidden = true;
@@ -5584,7 +5615,11 @@ function renderDownloadsInner() {
   if (!running.length && !downloads.length) {
     const d = document.createElement("div");
     d.className = "dlEmpty";
-    d.textContent = "Belum ada unduhan.";
+    const ny = nyEmptySticker(NY_CLOCK_SVG);
+    if (ny) d.appendChild(ny);
+    const tx = document.createElement("div");
+    tx.textContent = "Belum ada unduhan.";
+    d.appendChild(tx);
     list.appendChild(d);
     return;
   }
@@ -5995,7 +6030,8 @@ function renderInboxInner() {
     const sub = document.createElement("div");
     sub.className = "inboxEmptySub";
     sub.textContent = "Notifikasi dari semua layanan akan terkumpul di sini.";
-    wrap.append(ic, t, sub);
+    const ny = nyEmptySticker(NY_BALLOON_SVG);
+    if (ny) wrap.append(ny, t, sub); else wrap.append(ic, t, sub);
     list.appendChild(wrap);
     return;
   }
@@ -8735,7 +8771,7 @@ el("restoreBackupBtn").addEventListener("click", async () => {
   });
 });
 
-const EXPORT_KEYS = ["sodium.services","sodium.pinned","sodium.disabled","sodium.groups","sodium.zoom","sodium.zoomByService","sodium.maxAlive","sodium.iconSize","sodium.ytAdblock","sodium.ytAdblockInfo","sodium.inboxPinned","sodium.drawerWidth","sodium.mute","sodium.theme","sodium.customTheme","sodium.quickShortcut","sodium.language","sodium.adblock","sodium.adblockPausedUntil","sodium.adblockInfo"];
+const EXPORT_KEYS = ["sodium.services","sodium.pinned","sodium.disabled","sodium.groups","sodium.zoom","sodium.zoomByService","sodium.maxAlive","sodium.iconSize","sodium.ytAdblock","sodium.ytAdblockInfo","sodium.inboxPinned","sodium.drawerWidth","sodium.mute","sodium.theme","sodium.customTheme","sodium.newYearStickers","sodium.quickShortcut","sodium.language","sodium.adblock","sodium.adblockPausedUntil","sodium.adblockInfo"];
 async function exportConfig() {
   const data = {};
   for (const k of EXPORT_KEYS) {
@@ -8965,6 +9001,10 @@ function validateImport(snap) {
       delete ct.warnings;
       snap.data["sodium.customTheme"] = JSON.stringify(ct);
     } catch { delete snap.data["sodium.customTheme"]; }
+  }
+  if (snap.data["sodium.newYearStickers"] !== undefined
+      && !["0", "1"].includes(snap.data["sodium.newYearStickers"])) {
+    delete snap.data["sodium.newYearStickers"];
   }
   if (snap.data["sodium.theme"] !== undefined) {
     const tv = snap.data["sodium.theme"];
@@ -9242,6 +9282,7 @@ async function reloadImportedState(oldUrls, oldPinned) {
   previewCustomTheme = null;
   theme = localStorage.getItem("sodium.theme") || "obsidian";
   if (!THEMES.includes(theme) && !(theme === "custom" && customTheme)) theme = "obsidian";
+  newYearStickers = localStorage.getItem("sodium.newYearStickers") !== "0";
   applyTheme();
   try { zoomByService = JSON.parse(localStorage.getItem("sodium.zoomByService") || "{}"); } catch { zoomByService = {}; }
   try { downloads = JSON.parse(localStorage.getItem("sodium.downloads") || "[]"); } catch { downloads = []; }
@@ -9659,6 +9700,7 @@ async function applyConfigFromRust() {
     previewCustomTheme = null;
     theme = localStorage.getItem("sodium.theme") || "obsidian";
     if (!THEMES.includes(theme) && !(theme === "custom" && customTheme)) theme = "obsidian";
+    newYearStickers = localStorage.getItem("sodium.newYearStickers") !== "0";
     applyTheme();
     try { zoomByService = JSON.parse(localStorage.getItem("sodium.zoomByService") || "{}"); } catch { zoomByService = {}; }
     paintSidebarMigrateNote();
