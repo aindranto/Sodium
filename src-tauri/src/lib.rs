@@ -311,6 +311,18 @@ struct AppState {
     /// popup gate from the first moment; the park itself
     /// still has to land before the preview shows.
     preview_intent: Mutex<bool>,
+    /// Generasi intent/parkir preview terakhir yang
+    /// diterima. UI menaikkan generasi tiap arm dan tiap
+    /// disarm/close, dan semua invoke preview berjalan
+    /// serial lewat satu antre UI. Token ini pertahanan
+    /// kedua: intent atau parkir generasi lama yang
+    /// entah bagaimana mendarat sesudah unpark generasi
+    /// baru ditolak, jadi pane tidak pernah terdampar
+    /// parkir sesudah switch, drawer tutup, modal,
+    /// kunci, atau Senyap melepas arm. Generasi tidak
+    /// pernah mundur, termasuk saat kunci membersihkan
+    /// intent dan parkir.
+    preview_gen: Mutex<u64>,
     /// Mutex gerbang visibilitas dan fokus: keputusan
     /// show/hide satu webview, cek gerbang + set_focus
     /// layanan, dan flip flag kunci/modal/popup berjalan
@@ -1992,6 +2004,15 @@ fn show_decision(gate: VisibilityGate, is_pane: bool) -> ShowDecision {
 /// layanan atau popup native, bukan di scrim UI.
 fn preview_park_effective(parked: bool, services_hidden: bool, link_open: bool) -> bool {
     parked && !services_hidden && !link_open
+}
+
+/// Operasi preview hanya boleh jalan bila generasinya
+/// tidak lebih tua dari generasi terakhir yang diterima:
+/// disarm/close menaikkan generasi, jadi intent terbang
+/// dari arm lama tidak dapat memarkir pane sesudah
+/// unpark-nya sendiri mendarat.
+fn preview_gen_fresh(gen: u64, stored: u64) -> bool {
+    gen >= stored
 }
 
 /// Popup link hanya tampil bila memang terbuka dan tidak
@@ -8136,8 +8157,16 @@ async fn set_services_parked(app: tauri::AppHandle, state: State<'_, AppState>, 
 /// waits for the layout, like set_services_parked:
 /// the preview only shows after the panes are parked.
 #[tauri::command]
-async fn set_preview_parked(app: tauri::AppHandle, state: State<'_, AppState>, parked: bool) -> Result<bool, String> {
+async fn set_preview_parked(app: tauri::AppHandle, state: State<'_, AppState>, parked: bool, gen: u64) -> Result<bool, String> {
     let parked = transition_focus_gate(&state, || {
+        // Generasi lama: operasi ini sudah dibatalkan
+        // disarm/close yang lebih baru. Jangan sentuh
+        // flag generasi baru, jangan parkir, jangan
+        // unpark di bawah pemilik yang lebih baru.
+        if !preview_gen_fresh(gen, *lock_recover(&state.preview_gen)) {
+            return false;
+        }
+        *lock_recover(&state.preview_gen) = gen;
         let effective = preview_park_effective(
             parked,
             *lock_recover(&state.services_hidden),
@@ -8193,8 +8222,16 @@ async fn set_preview_parked(app: tauri::AppHandle, state: State<'_, AppState>, p
 /// Menutup intent selalu boleh dan layout pemilik
 /// mengembalikan pane bila tidak ada pemilik parkir lain.
 #[tauri::command]
-fn set_preview_intent(app: tauri::AppHandle, state: State<'_, AppState>, open: bool) -> bool {
+fn set_preview_intent(app: tauri::AppHandle, state: State<'_, AppState>, open: bool, gen: u64) -> bool {
     let ok = transition_focus_gate(&state, || {
+        // Intent generasi lama yang mendarat sesudah
+        // unpark generasi baru ditolak utuh: tanpa ini
+        // intent memarkir pane sesudah UI off dan scrim
+        // hilang, konten kosong tanpa jalan pulih.
+        if !preview_gen_fresh(gen, *lock_recover(&state.preview_gen)) {
+            return false;
+        }
+        *lock_recover(&state.preview_gen) = gen;
         if !open {
             *lock_recover(&state.preview_intent) = false;
             return true;
@@ -11464,7 +11501,7 @@ mod tests {
     use super::{
         check_service_url, clamp_drawer_width, clamp_split_ratio, companion_rect, crash_action, drawer_drag_next_width, installer_gate,
         is_loopback_host, layout_order, load_tick, load_transition, lock_verify_decision,
-        main_pane_size, modal_park_active, pane_rect_for, parse_unread, resize_final_due, resize_preview_due, show_decision, visibility_gate, popup_showable, service_focus_allowed, grant_service_focus, transition_focus_gate, with_gate_lock, hidden_pane_rect, split_swap_allowed, preview_park_effective, ShowDecision, VisibilityGate,
+        main_pane_size, modal_park_active, pane_rect_for, parse_unread, resize_final_due, resize_preview_due, show_decision, visibility_gate, popup_showable, service_focus_allowed, grant_service_focus, transition_focus_gate, with_gate_lock, hidden_pane_rect, split_swap_allowed, preview_park_effective, preview_gen_fresh, ShowDecision, VisibilityGate,
         ResizeAction, ResizeState, LayoutOwnerState, LayoutRequest, wait_layout_applied, AppState,
         cancel_restart_for_system_exit, claim_restart_pending, consume_restart_pending, data_guard_allows, download_guard_decision, download_guard_should_arm, download_settle_allows, download_unknown_total_decision, media_permission_response, record_notification, record_session_download, NotifRecord,
         clamp_window_geometry, center50_geometry, default_open_mode, open_geometry,
@@ -11728,6 +11765,14 @@ mod tests {
         assert!(!preview_park_effective(true, true, false));
         assert!(!preview_park_effective(true, false, true));
         assert!(!preview_park_effective(false, false, false));
+
+        // Token generasi: intent/parkir arm lama yang
+        // mendarat sesudah unpark disarm ditolak, arm
+        // baru sesudahnya diterima. Urutan antre UI
+        // serial, token ini menutup sisa balapan invoke.
+        assert!(preview_gen_fresh(7, 7));
+        assert!(preview_gen_fresh(8, 7));
+        assert!(!preview_gen_fresh(6, 7));
 
         // Tukar peran hanya saat split hidup, gerbang
         // lolos, dua pane ada dan beda, layar bebas.

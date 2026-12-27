@@ -3141,7 +3141,8 @@ el("splitSwapGo").addEventListener("click", async () => {
 // re-validates split, gate, lock, modal, preview, and
 // popup; a refusal leaves both roles exactly as they were.
 async function swapSplitRolesNow(s) {
-  if (typeof disarmPreview === "function") disarmPreview();
+  if (typeof closeInboxPeek === "function" && inboxPeekItem) await closeInboxPeek(false);
+  else if (typeof disarmPreview === "function") await disarmPreview();
   if (appLocked || modalOpen || linkPopupOpen || !isSplitCompanion(s)) return false;
   if (editIsDirty()) { confirmDiscardEdit(() => enqueueService(s, "swap")); return true; }
   if (allPanels.some(p => !p.hidden)) await closePanels();
@@ -3165,17 +3166,20 @@ async function swapSplitRolesNow(s) {
   return true;
 }
 function switchTo(s) {
-  // Shortcut atau klik sidebar saat arm: lepas arm dan
-  // unpark antre sebelum switch, supaya switch tidak
-  // mendarat di pane parkir dan fokus tidak ditolak
-  // gerbang intent.
-  if (typeof disarmPreview === "function") disarmPreview();
   if (disabled.has(s.id)) return Promise.resolve(false);
   if (isSplitCompanion(s)) {
     openSplitSwapWarning(s);
     return Promise.resolve(false);
   }
-  return enqueueService(s, "switch");
+  // Shortcut atau klik sidebar saat arm atau preview
+  // terbuka: tutup preview atau lepas arm, tunggu
+  // unpark mendarat, baru switch. Switch tidak boleh
+  // mendarat di pane parkir intent dan fokusnya tidak
+  // boleh ditolak gerbang preview.
+  const settle = (typeof closeInboxPeek === "function" && inboxPeekItem)
+    ? closeInboxPeek(false)
+    : (typeof disarmPreview === "function" ? disarmPreview() : Promise.resolve());
+  return Promise.resolve(settle).then(() => enqueueService(s, "switch"));
 }
 function enqueueHidden(s) {
   if (disabled.has(s.id)) return Promise.resolve(false);
@@ -6568,35 +6572,59 @@ let inboxPeekSeq = 0;
 // membatalkan preview. Keluar drawer melepas arm.
 let previewArmState = "off";
 let previewArmPromise = null;
-let previewArmSeq = 0;
+// Generasi token untuk Rust, naik tiap arm dan tiap
+// disarm/close. Basis waktu supaya UI yang dimuat ulang
+// tidak memakai generasi lebih tua dari yang sudah
+// diterima Rust di sesi UI sebelumnya.
+let previewArmSeq = Date.now();
 let previewDisarmTimer = 0;
 let previewArmSuppressFocus = false;
 let inboxPeekParkChain = Promise.resolve();
+let previewOpsPending = 0;
 let peekDownOutside = false;
-// Park/unpark invokes run in order through one chain: a
-// close landing while the open park is still in flight
-// must not let the park arrive after the unpark and
-// strand the panes off-screen with no preview up.
-function queuePreviewPark(parked) {
+// Semua invoke preview (intent, parkir, unpark) berjalan
+// serial lewat satu antre dengan token generasi. Dulu
+// intent terbang di luar antre: disarm mengantre unpark
+// yang mendarat duluan, lalu intent lama mendarat dan
+// memarkir pane sesudah UI off dan scrim hilang, konten
+// kosong tanpa jalan pulih. Sekarang urutan invoke sama
+// dengan urutan keputusan UI, generasi lama dibatalkan
+// sebelum invoke-nya sempat terbit, dan Rust menolak
+// generasi yang lebih tua dari unpark terakhir.
+function queuePreviewOp(op) {
+  previewOpsPending++;
+  paintPreviewArm();
+  const run = inboxPeekParkChain.then(op, op);
+  inboxPeekParkChain = run.then(() => {}, () => {});
+  return run.finally(() => {
+    previewOpsPending--;
+    paintPreviewArm();
+  });
+}
+function queuePreviewPark(parked, gen) {
   // Nilai balik adalah parkir efektif dari Rust, bukan
   // sekadar invoke selesai: kunci atau popup tautan yang
   // menang membuat Rust menolak parkir, dan preview
   // tidak boleh tampil di atas halaman yang belum
   // parkir. Invoke gagal sama dengan ditolak.
-  inboxPeekParkChain = inboxPeekParkChain
-    .then(() => invoke("set_preview_parked", { parked }))
+  return queuePreviewOp(() => invoke("set_preview_parked", { parked, gen }))
     .then((effective) => parked ? effective === true : true)
     .catch(() => !parked);
-  return inboxPeekParkChain;
 }
 function paintPreviewArm() {
   for (const btn of document.querySelectorAll(".inboxReadBtn")) {
     btn.setAttribute("aria-disabled", previewArmState === "armed" ? "false" : "true");
   }
-  // Scrim tampil sejak arm mulai: pane parkir di luar
-  // layar, area konten redup, klik di sana mendarat di
-  // shell dan menutup drawer, bukan di halaman layanan.
-  if (!inboxPeekItem) el("peekScrim").hidden = previewArmState === "off";
+  // Scrim tampil sejak arm mulai dan selama operasi
+  // preview masih terbang: pane parkir atau sedang
+  // diparkir di luar layar, area konten redup, klik di
+  // sana mendarat di shell, bukan di halaman layanan.
+  // Scrim baru hilang sesudah unpark mendarat, jadi
+  // tidak ada keadaan UI off dengan pane masih parkir
+  // dan konten kosong tanpa scrim.
+  if (!inboxPeekItem) {
+    el("peekScrim").hidden = previewArmState === "off" && previewOpsPending === 0;
+  }
 }
 function armPreview() {
   clearTimeout(previewDisarmTimer);
@@ -6606,31 +6634,49 @@ function armPreview() {
   const seq = ++previewArmSeq;
   previewArmState = "arming";
   paintPreviewArm();
-  previewArmPromise = (async () => {
-    const intentOk = await invoke("set_preview_intent", { open: true }).catch(() => false);
+  // Intent dan parkir satu langkah antre: disarm yang
+  // datang selama langkah ini berjalan mengantre unpark
+  // sesudahnya dengan generasi lebih baru, dan cek seq
+  // sebelum tiap invoke membatalkan sisa langkah lama
+  // supaya tidak ada parkir sesudah switch, drawer
+  // tutup, modal, kunci, atau Senyap.
+  previewArmPromise = queuePreviewOp(async () => {
+    if (seq !== previewArmSeq) return false;
+    const intentOk = await invoke("set_preview_intent", { open: true, gen: seq }).catch(() => false);
     if (intentOk !== true || seq !== previewArmSeq) {
-      // Disarm di tengah jalan sudah mengantre unpark
-      // yang membersihkan intent; parkir tidak boleh
-      // diantre sesudahnya atau pane terdampar parkir.
+      // Intent ditolak kunci atau popup: arm gagal utuh,
+      // state kembali off dan Baca tetap aria-disabled
+      // sampai hover atau fokus berikutnya arm lagi.
       if (seq === previewArmSeq) { previewArmState = "off"; paintPreviewArm(); }
       return false;
     }
-    const parkedOk = await queuePreviewPark(true);
+    const parkedOk = await invoke("set_preview_parked", { parked: true, gen: seq })
+      .then((effective) => effective === true)
+      .catch(() => false);
     if (seq !== previewArmSeq) return false;
     previewArmState = parkedOk ? "armed" : "off";
     paintPreviewArm();
     return parkedOk;
-  })().finally(() => { if (seq === previewArmSeq) previewArmPromise = null; });
+  }).finally(() => { if (seq === previewArmSeq) previewArmPromise = null; });
   return previewArmPromise;
 }
 function disarmPreview() {
   clearTimeout(previewDisarmTimer);
-  if (previewArmState === "off" && !previewArmPromise) return;
-  previewArmSeq++;
+  if (previewArmState === "off" && !previewArmPromise && previewOpsPending === 0) {
+    return inboxPeekParkChain;
+  }
+  // Generasi naik dulu: arm lama yang masih antre batal
+  // sebelum invoke terbit, intent yang sudah terbang
+  // selesai di antre yang sama, lalu unpark generasi
+  // baru ini mendarat terakhir dan pane selalu pulih.
+  const gen = ++previewArmSeq;
   previewArmState = "off";
   previewArmPromise = null;
   paintPreviewArm();
-  if (!inboxPeekItem) queuePreviewPark(false);
+  // Nilai balik selesai sesudah unpark mendarat: switch
+  // dan tukar peran menunggu ini supaya invoke mereka
+  // tidak mendarat di pane yang masih parkir intent.
+  return inboxPeekItem ? inboxPeekParkChain : queuePreviewPark(false, gen);
 }
 function scheduleDisarmPreview() {
   clearTimeout(previewDisarmTimer);
@@ -6655,8 +6701,8 @@ function closeInboxPeek(restoreFocus) {
   setInboxPeekInert(false);
   el("peekScrim").hidden = true;
   const wasOpen = !!(peek && !peek.hidden) || !!inboxPeekItem;
-  const wasArmed = previewArmState !== "off" || !!previewArmPromise;
-  previewArmSeq++;
+  const wasArmed = previewArmState !== "off" || !!previewArmPromise || previewOpsPending > 0;
+  const gen = ++previewArmSeq;
   previewArmState = "off";
   previewArmPromise = null;
   if (peek) peek.hidden = true;
@@ -6679,7 +6725,7 @@ function closeInboxPeek(restoreFocus) {
   // or the lock screen owning the panes stays in charge.
   // Arm tanpa preview terbuka juga wajib unpark, atau
   // pane terdampar parkir sesudah drawer tutup.
-  return (wasOpen || wasArmed) ? queuePreviewPark(false) : inboxPeekParkChain;
+  return (wasOpen || wasArmed) ? queuePreviewPark(false, gen) : inboxPeekParkChain;
 }
 async function openInboxPeek(n, svc, btn) {
   if (appLocked || muteOnNow() || modalOpen || inboxPanel.hidden) return;
