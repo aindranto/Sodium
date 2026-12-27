@@ -1784,7 +1784,7 @@ async function openPanel(panel) {
   // Settings, not the drawers, not the update prompt (it is
   // deferred until unlock). closePanels stays usable: locking
   // itself closes whatever is open.
-  if (appLocked) return;
+  if (appLocked || bootGatePending) return;
   // A confirm dialog with a waiting caller (the http ack
   // dialog) that another panel takes over counts as refused,
   // so the caller never waits forever.
@@ -3195,6 +3195,9 @@ async function swapSplitRolesNow(s) {
   return true;
 }
 function switchTo(s) {
+  // Gerbang boot/PIN belum selesai: layanan tampil di
+  // sidebar tetapi tidak bisa dibuka sebelum unlock.
+  if (bootGatePending || appLocked) return Promise.resolve(false);
   if (disabled.has(s.id)) return Promise.resolve(false);
   if (isSplitCompanion(s)) {
     openSplitSwapWarning(s);
@@ -4326,6 +4329,7 @@ const SET_COLLAPSED_KEY = "sodium.setCollapsed";
 let settingsReturnEditId = null;
 
 async function openSettings(section, opts) {
+  if (bootGatePending || appLocked) return;
   if (section) settingsSectionName = section;
   // Grup pertama seksi yang dibuka selalu terbuka (v0.19.10
   // gabungan), supaya isi Pengaturan terlihat sekilas.
@@ -7771,6 +7775,30 @@ for (const c of el("muteSchedCustom").querySelectorAll("input[data-mute-day]")) 
 // ignored below. Closing the window to the tray stays allowed;
 // reopening it lands on this same screen.
 let appLocked = false;
+// Gerbang boot fail-closed: sejak paint pertama shell inert
+// (sidebar ter-render dari localStorage, terlihat, tidak bisa
+// diklik/fokus) sampai initLockGate selesai memeriksa status
+// PIN. Jeda config/split/adblock sebelum gerbang itu bukan
+// lagi celah klik layanan atau Pengaturan, dan PIN tidak
+// bisa diisi sebelum layar kunci benar-benar siap.
+let bootGatePending = true;
+function setShellInert(on) {
+  document.body.classList.toggle("bootGate", on);
+  for (const node of document.body.children) {
+    if (node.id === "lockScreen" || node.id === "bootGate") continue;
+    if (node.id === "topbar") {
+      // Kontrol jendela tetap hidup: pengguna selalu bisa
+      // meminimalkan atau menutup selama gerbang boot.
+      for (const child of node.children) {
+        if (child.id !== "winControls") child.inert = on;
+      }
+      continue;
+    }
+    if (node.tagName !== "SCRIPT") node.inert = on;
+  }
+  const gate = el("bootGate");
+  if (gate) gate.hidden = !on;
+}
 let lockConfigured = false;
 let lockHelloOn = false;
 // Sisa tunggu PIN hanya dilukis di sini dari angka Rust
@@ -7856,6 +7884,8 @@ async function lockApp() {
   // hide, jadi tidak ada kilatan chat di atas layar kunci
   // dan tidak ada pane yang menutupinya.
   await invoke("set_services_visible", { visible: false }).catch(() => {});
+  setShellInert(true);
+  el("bootGate").hidden = true;
   el("lockScreen").hidden = false;
   el("lockPin").focus();
 }
@@ -7871,6 +7901,7 @@ async function unlockApp() {
   document.body.classList.remove("locked");
   document.title = "Sodium Dev";
   el("lockScreen").hidden = true;
+  setShellInert(false);
   el("lockPin").value = "";
   await invoke("set_services_visible", { visible: true }).catch(() => {});
   if (deferredRestore) {
@@ -7893,23 +7924,46 @@ async function unlockApp() {
 // runs on the first unlock instead.
 async function initLockGate() {
   pushLockIdle();
+  // Shell inert sejak paint; status pemeriksaan terbaca di
+  // overlay boot. Kegagalan membaca status = tetap inert
+  // (fail-closed) dengan tombol coba lagi, bukan shell bebas.
+  setShellInert(true);
+  el("bootGateText").textContent = t("lock.checking");
+  el("bootGateRetry").hidden = true;
   let st = null;
   try { st = await invoke("lock_status"); } catch { st = null; }
-  lockConfigured = !!(st && st.configured);
-  lockHelloOn = !!(st && st.hello_on);
-  if (!lockConfigured) return;
+  if (!st) {
+    el("bootGateText").textContent = t("lock.checkFailed");
+    el("bootGateRetry").hidden = false;
+    el("bootGateRetry").focus();
+    return;
+  }
+  lockConfigured = !!st.configured;
+  lockHelloOn = !!st.hello_on;
   // Startup lock choice: "idle" opens without the lock; the
   // independent idle watcher above still follows its duration.
-  if (lockTriggerMode() !== "startup") return;
+  if (!lockConfigured || lockTriggerMode() !== "startup") {
+    // Laporkan gerbang selesai ke Rust sebelum shell bebas:
+    // switch Rust menolak selama boot gate belum dilaporkan.
+    await invoke("set_app_locked", { locked: false }).catch(() => {});
+    bootGatePending = false;
+    setShellInert(false);
+    return;
+  }
   appLocked = true;
   drawerLocked = true; // a pinned panel waits behind the lock
-  invoke("set_app_locked", { locked: true }).catch(() => {});
   lockMuteHold = true;
   evaluateMute();
   el("lockHelloBtn").hidden = !lockHelloOn;
   document.body.classList.add("locked");
   document.title = t("topbar.lockedTitle");
+  // Layanan sembunyi dulu, layar kunci kemudian, gerbang
+  // boot selesai terakhir: appLocked false tidak pernah
+  // mendahului status PIN yang selesai.
   await invoke("set_services_visible", { visible: false }).catch(() => {});
+  await invoke("set_app_locked", { locked: true }).catch(() => {});
+  bootGatePending = false;
+  el("bootGate").hidden = true;
   el("lockScreen").hidden = false;
   el("lockPin").focus();
 }
@@ -10434,6 +10488,10 @@ function bootRestoreNote(last, isDisabled) {
 }
 
 async function init() {
+  // Inert sebelum render pertama: render tetap jalan dan
+  // sidebar tampil, klik/fokus menunggu gerbang PIN.
+  setShellInert(true);
+  el("bootGateRetry").addEventListener("click", () => { initLockGate(); });
   const initStarted = performance.now();
   startupLog("ui_init_enter", initStarted);
   // Blur Glass/Graphite dan bayangan berat mati sampai

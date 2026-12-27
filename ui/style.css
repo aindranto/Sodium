@@ -679,6 +679,13 @@ body.drawerOccupied #welcome{margin-right:min(var(--drawer-w,360px),calc(100vw -
    are hidden from Rust while it is up. */
 #lockScreen{position:fixed;inset:0;background:var(--bg);z-index:90;display:flex;align-items:center;justify-content:center}
 #lockScreen[hidden]{display:none}
+/* Gerbang boot PIN: area konten opaque selama status kunci
+   belum selesai, sidebar tetap terlihat tetapi inert. */
+#bootGate{position:fixed;top:42px;right:0;bottom:0;left:var(--rail,76px);background:var(--bg);z-index:80;display:flex;align-items:center;justify-content:center}
+#bootGate[hidden]{display:none}
+.bootGateCard{display:flex;flex-direction:column;align-items:center;gap:12px;text-align:center;padding:24px}
+.bootGateCard p{margin:0;font-size:14px;color:var(--muted)}
+body.bootGate #welcome{background:var(--bg)}
 .lockCard{display:flex;flex-direction:column;align-items:center;gap:12px;width:min(320px,calc(100vw - 48px));max-height:calc(100vh - 48px);overflow-y:auto;overscroll-behavior:contain;padding:24px 0;text-align:center}
 .lockCard .naTile{margin:0}
 .lockCard h1{font-size:20px;margin:0}

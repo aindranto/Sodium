@@ -258,6 +258,12 @@ struct AppState {
     /// idle watcher does not re-fire the lock event at a UI
     /// that is already showing the lock screen.
     app_locked: Mutex<bool>,
+    /// Gerbang boot selesai dilaporkan UI (initLockGate).
+    /// Mulai false: switch layanan dan popup ditolak Rust
+    /// selama status PIN belum selesai diperiksa, walau UI
+    /// entah bagaimana bisa diklik. set_app_locked dari
+    /// gerbang boot (terkunci atau tidak) yang menyalakannya.
+    boot_gate_done: Mutex<bool>,
     /// P1 forgot-PIN permit. Memory only, one use, granted
     /// only by lock_forgot_hello_verify from the lock screen.
     /// Holds the grant instant: it expires after
@@ -2148,12 +2154,26 @@ fn service_focus_allowed(gate: VisibilityGate) -> bool {
 /// sesudah grant ini wajib mengembalikan fokus ke UI
 /// (lihat transition_focus_gate), jadi fokus lama tidak
 /// pernah mendarat sesudah PIN atau panel fokus.
-fn grant_service_focus<F: FnOnce()>(state: &AppState, set_focus: F) -> bool {
-    let _guard = lock_recover(&state.focus_gate);
-    if !service_focus_allowed(visibility_gate(state)) {
+fn grant_service_focus<F: FnOnce(), G: FnOnce()>(
+    state: &AppState,
+    set_focus: F,
+    refocus_ui: G,
+) -> bool {
+    // Keputusan di bawah kunci, set_focus WebView2 di luar
+    // kunci: operasi itu dapat menunggu thread utama, dan
+    // thread utama tidak boleh menunggu focus_gate yang
+    // dipegang worker (siklus deadlock Aurum). Gerbang
+    // dicek ulang sesudahnya; bila kunci/modal/popup naik
+    // di tengah, fokus dikembalikan ke UI sekarang juga.
+    let allowed = with_gate_lock(state, || service_focus_allowed(visibility_gate(state)));
+    if !allowed {
         return false;
     }
     set_focus();
+    if !service_focus_allowed(visibility_gate(state)) {
+        refocus_ui();
+        return false;
+    }
     true
 }
 
@@ -2176,6 +2196,13 @@ fn transition_focus_gate<T, F: FnOnce() -> T>(state: &AppState, flip: F) -> T {
 fn with_gate_lock<T, F: FnOnce() -> T>(state: &AppState, apply: F) -> T {
     let _guard = lock_recover(&state.focus_gate);
     apply()
+}
+
+/// Switch/popup hanya sesudah gerbang boot selesai dan
+/// aplikasi tidak terkunci. Fail-closed di Rust, bukan
+/// hanya inert di UI.
+fn boot_gate_open(state: &AppState) -> bool {
+    *lock_recover(&state.boot_gate_done) && !*lock_recover(&state.app_locked)
 }
 
 fn focus_ui_webview(app: &tauri::AppHandle) {
@@ -2609,8 +2636,12 @@ fn request_layout(
 /// dalam WebView2. Pemilik yang meminta dari callback
 /// reentrant juga tidak menunggu, karena trailing-nya
 /// berjalan sesudah pass kini kembali.
-fn wait_layout_applied(state: &AppState, gen: u64) {
-    wait_layout_applied_timeout(state, gen, Duration::from_secs(5));
+/// True hanya bila generasi benar-benar settled. Timeout
+/// BUKAN sukses: pemanggil gerbang (kunci, modal, preview,
+/// popup) wajib fail-closed, bukan menampilkan layar atau
+/// membuka parkir seolah layout sudah mendarat.
+fn wait_layout_applied(state: &AppState, gen: u64) -> bool {
+    wait_layout_applied_timeout(state, gen, Duration::from_secs(5))
 }
 
 fn wait_layout_applied_timeout(state: &AppState, gen: u64, timeout: Duration) -> bool {
@@ -7541,6 +7572,9 @@ async fn start_service_hidden(
 ) -> Result<(), String> {
     // Lifecycle serialization (v0.16.3): see AppState.lifecycle.
     let _lifecycle = state.lifecycle.lock().unwrap();
+    if !boot_gate_open(&state) {
+        return Err("gate-blocked".to_string());
+    }
     if !valid_id(&id) {
         return Err("invalid service id".into());
     }
@@ -8014,15 +8048,23 @@ async fn switch_service(
     // unthrottled.
     *state.active.lock().unwrap() = Some(label.clone());
     let layout_gen = layout_services(&app, &state, &window);
-    wait_layout_applied(&state, layout_gen);
+    if !wait_layout_applied(&state, layout_gen) {
+        // Layout belum terbukti mendarat: jangan beri fokus,
+        // jangan klaim switch sukses ke UI.
+        return Err("layout-timeout".to_string());
+    }
     // Ganti layanan saat kunci, popup, atau modal hanya
     // mengganti slot aktif; fokus tidak dicuri dari PIN
     // atau panel, dan pane tidak di-show oleh fokus.
-    grant_service_focus(&state, || {
-        if let Some(wv) = app.get_webview(&label) {
-            let _ = wv.set_focus();
-        }
-    });
+    grant_service_focus(
+        &state,
+        || {
+            if let Some(wv) = app.get_webview(&label) {
+                let _ = wv.set_focus();
+            }
+        },
+        || focus_ui_webview(&app),
+    );
 
     {
         let mut mru = state.alive_mru.lock().unwrap();
@@ -8041,15 +8083,20 @@ async fn switch_service(
 /// focus alone cannot hand it across native webview controls.
 /// No active service (welcome screen) is a successful no-op.
 #[tauri::command]
-fn focus_active_service(app: tauri::AppHandle, state: State<'_, AppState>) {
+async fn focus_active_service(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let label = state.active.lock().unwrap().clone();
     if let Some(label) = label {
-        grant_service_focus(&state, || {
-            if let Some(wv) = app.get_webview(&label) {
-                let _ = wv.set_focus();
-            }
-        });
+        grant_service_focus(
+            &state,
+            || {
+                if let Some(wv) = app.get_webview(&label) {
+                    let _ = wv.set_focus();
+                }
+            },
+            || focus_ui_webview(&app),
+        );
     }
+    Ok(())
 }
 
 /// Destroy least-recently-used non-pinned webviews while more of
@@ -8181,18 +8228,19 @@ fn evict_down_to(app: &tauri::AppHandle, state: &AppState, target: usize) {
 /// perintah ini menunggu di thread pool.
 #[tauri::command]
 async fn set_services_visible(app: tauri::AppHandle, state: State<'_, AppState>, visible: bool) -> Result<(), String> {
+    // Flip flag di bawah kunci, fokus WebView2 di luar
+    // kunci (anti siklus deadlock thread utama).
     transition_focus_gate(&state, || {
         *lock_recover(&state.services_hidden) = !visible;
         if !visible {
             *lock_recover(&state.services_parked) = false;
             *lock_recover(&state.preview_parked) = false;
             *lock_recover(&state.preview_intent) = false;
-            // Kunci naik: fokus OS kembali ke UI sekarang,
-            // sebelum hide dan layout. Grant layanan lama
-            // sudah selesai atau akan batal oleh gerbang.
-            focus_ui_webview(&app);
         }
     });
+    if !visible {
+        focus_ui_webview(&app);
+    }
     let link_open = *lock_recover(&state.link_open);
     if !visible || link_open {
         for wv in app.webviews().values() {
@@ -8214,13 +8262,17 @@ async fn set_services_visible(app: tauri::AppHandle, state: State<'_, AppState>,
         // trailing itu sebelum menjawab UI.
         if let Some(window) = lock_recover(&state.main_window).clone() {
             let layout_gen = layout_services(&app, &state, &window);
-            wait_layout_applied(&state, layout_gen);
+            if !wait_layout_applied(&state, layout_gen) {
+                return Err("layout-timeout".to_string());
+            }
         }
         return Ok(());
     }
     if let Some(window) = lock_recover(&state.main_window).clone() {
         let layout_gen = layout_services(&app, &state, &window);
-        wait_layout_applied(&state, layout_gen);
+        if !wait_layout_applied(&state, layout_gen) {
+            return Err("layout-timeout".to_string());
+        }
     }
     // Unlock tidak hide popup sendiri: pass pemilik di
     // atas sudah memutuskan dari gerbang terbaru. Hide
@@ -8254,11 +8306,11 @@ async fn set_services_parked(app: tauri::AppHandle, state: State<'_, AppState>, 
     let parked = transition_focus_gate(&state, || {
         let effective = parked && !*lock_recover(&state.services_hidden);
         *lock_recover(&state.services_parked) = effective;
-        if parked {
-            focus_ui_webview(&app);
-        }
         effective
     });
+    if parked {
+        focus_ui_webview(&app);
+    }
     if parked {
         if let Some(wv) = app.get_webview(POPUP_LABEL) {
             let _ = wv.hide();
@@ -8283,7 +8335,9 @@ async fn set_services_parked(app: tauri::AppHandle, state: State<'_, AppState>, 
     }
     if let Some(window) = lock_recover(&state.main_window).clone() {
         let layout_gen = layout_services(&app, &state, &window);
-        wait_layout_applied(&state, layout_gen);
+        if !wait_layout_applied(&state, layout_gen) {
+            return Err("layout-timeout".to_string());
+        }
     }
     // Unpark tidak show popup sendiri: pass pemilik di
     // atas sudah mengembalikan popup hanya bila masih
@@ -8324,11 +8378,11 @@ async fn set_preview_parked(app: tauri::AppHandle, state: State<'_, AppState>, p
         // preview tutup melepas blokir popup, parkir yang
         // mendarat mempertahankannya selama preview hidup.
         *lock_recover(&state.preview_intent) = effective;
-        if effective {
-            focus_ui_webview(&app);
-        }
         effective
     });
+    if parked {
+        focus_ui_webview(&app);
+    }
     if parked {
         // Move the panes off-screen now, still shown at
         // final size; the owner pass below settles the
@@ -8347,7 +8401,17 @@ async fn set_preview_parked(app: tauri::AppHandle, state: State<'_, AppState>, p
     }
     if let Some(window) = lock_recover(&state.main_window).clone() {
         let layout_gen = layout_services(&app, &state, &window);
-        wait_layout_applied(&state, layout_gen);
+        if !wait_layout_applied(&state, layout_gen) {
+            // Parkir belum terbukti: preview tidak boleh
+            // tampil. Lepas flag supaya pane tidak terdampar
+            // dan trailing layout mengembalikan keadaan.
+            transition_focus_gate(&state, || {
+                *lock_recover(&state.preview_parked) = false;
+                *lock_recover(&state.preview_intent) = false;
+            });
+            layout_services(&app, &state, &window);
+            return Ok(false);
+        }
     }
     // Nilai efektif untuk UI: false berarti parkir ditolak
     // (kunci atau popup tautan menang) dan preview tidak
@@ -8369,7 +8433,7 @@ async fn set_preview_parked(app: tauri::AppHandle, state: State<'_, AppState>, p
 /// Menutup intent selalu boleh dan layout pemilik
 /// mengembalikan pane bila tidak ada pemilik parkir lain.
 #[tauri::command]
-fn set_preview_intent(app: tauri::AppHandle, state: State<'_, AppState>, open: bool, gen: u64) -> bool {
+async fn set_preview_intent(app: tauri::AppHandle, state: State<'_, AppState>, open: bool, gen: u64) -> Result<bool, String> {
     let ok = transition_focus_gate(&state, || {
         // Intent generasi lama yang mendarat sesudah
         // unpark generasi baru ditolak utuh: tanpa ini
@@ -8390,24 +8454,30 @@ fn set_preview_intent(app: tauri::AppHandle, state: State<'_, AppState>, open: b
         );
         if ok {
             *lock_recover(&state.preview_intent) = true;
-            focus_ui_webview(&app);
-            let (active, companion) = {
-                let active = lock_recover(&state.active);
-                let companion = lock_recover(&state.companion);
-                (active.clone(), companion.clone())
-            };
-            for label in [active, companion].into_iter().flatten() {
-                if let Some(wv) = app.get_webview(&label) {
-                    let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
-                }
-            }
         }
         ok
     });
+    if ok && open {
+        // Flip sudah mendarat; operasi WebView2 di luar
+        // focus_gate. Pass layout lama membaca intent dan
+        // tidak menampilkan pane lagi; trailing di bawah
+        // menetapkan rect parkir persis.
+        focus_ui_webview(&app);
+        let (active, companion) = {
+            let active = lock_recover(&state.active);
+            let companion = lock_recover(&state.companion);
+            (active.clone(), companion.clone())
+        };
+        for label in [active, companion].into_iter().flatten() {
+            if let Some(wv) = app.get_webview(&label) {
+                let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
+            }
+        }
+    }
     if let Some(window) = lock_recover(&state.main_window).clone() {
         layout_services(&app, &state, &window);
     }
-    ok
+    Ok(ok)
 }
 
 /// Take or free the right-side drawer strip (v0.11.1 as
@@ -8635,18 +8705,21 @@ async fn open_link_popup(
         .clone()
         .ok_or("main window missing")?;
     let parsed = tauri::Url::parse(&url).map_err(|e| e.to_string())?;
+    if !boot_gate_open(&state) {
+        return Err("gate-blocked".to_string());
+    }
     let gate_ok = transition_focus_gate(&state, || {
         let gate = visibility_gate(&state);
         if gate.popup_blocked && !gate.link_open {
             return false;
         }
         *lock_recover(&state.link_open) = true;
-        focus_ui_webview(&app);
         true
     });
     if !gate_ok {
         return Err("gate-blocked".to_string());
     }
+    focus_ui_webview(&app);
     // The popup is wanted again (v0.16.1): any deferred
     // close standing from a download still running in it
     // is cancelled — the webview stays in use.
@@ -8700,11 +8773,12 @@ async fn open_link_popup(
         // sebelum navigasi. Bounds layar dan show hanya
         // dari pass pemilik di akhir perintah ini, sesudah
         // layanan sembunyi dan gerbang dibaca ulang.
-        with_gate_lock(&state, || {
-            let _ = wv.hide();
-            let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
-            let _ = wv.navigate(parsed);
-        });
+        // Hide/park/navigate di luar focus_gate; gerbang
+        // dicek ulang sesudahnya dan trailing layout di
+        // akhir perintah memutuskan show dari gerbang baru.
+        let _ = wv.hide();
+        let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
+        let _ = wv.navigate(parsed);
     } else {
         // The popup shares the profile of the service the link
         // came from (v0.18.2): its own empty profile asked for a
@@ -8811,18 +8885,20 @@ async fn open_link_popup(
         // pass layout tidak dapat show popup pertama sebelum
         // hide ini, dan kunci yang naik menunggu lalu
         // menyembunyikannya lewat jalur kunci.
-        let wv = match with_gate_lock(&state, || {
-            let created = window.add_child(
-                builder,
-                LogicalPosition::new(PARK_POS, PARK_POS),
-                size,
-            );
-            if let Ok(wv) = &created {
+        // add_child di luar focus_gate: pembuatan WebView2
+        // dapat menunggu thread utama. Popup lahir di luar
+        // layar dan langsung hide; pass pemilik trailing
+        // yang memutuskan show dari gerbang terbaru.
+        let wv = match window.add_child(
+            builder,
+            LogicalPosition::new(PARK_POS, PARK_POS),
+            size,
+        ) {
+            Ok(wv) => {
                 let _ = wv.hide();
+                let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
+                wv
             }
-            created
-        }) {
-            Ok(wv) => wv,
             Err(e) => {
                 clear_load_state(&app, &state, POPUP_LABEL, Some(incarnation));
                 return Err(e.to_string());
@@ -8839,12 +8915,24 @@ async fn open_link_popup(
     // hide langsung di atas. Perintah ini async, jadi aman
     // menunggu generasi itu selesai sebelum kembali.
     let layout_gen = layout_services(&app, &state, &window);
-    wait_layout_applied(&state, layout_gen);
+    if !wait_layout_applied(&state, layout_gen) {
+        // Layout popup belum terbukti: tutup gerbang popup
+        // dan sembunyikan, jangan klaim terbuka.
+        transition_focus_gate(&state, || {
+            *lock_recover(&state.link_open) = false;
+        });
+        if let Some(wv) = app.get_webview(POPUP_LABEL) {
+            let _ = wv.hide();
+            let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
+        }
+        layout_services(&app, &state, &window);
+        return Err("layout-timeout".to_string());
+    }
     // Webview popup pertama dapat mengambil fokus OS saat
     // dibuat walau langsung hidden. Kembalikan ke UI di
     // akhir; bila kunci atau modal naik selama perintah
     // ini, fokus UI juga yang benar untuk PIN atau panel.
-    transition_focus_gate(&state, || focus_ui_webview(&app));
+    focus_ui_webview(&app);
     Ok(())
 }
 
@@ -8881,7 +8969,9 @@ async fn close_link_popup(app: tauri::AppHandle, state: State<'_, AppState>) -> 
         }
         if let Some(window) = lock_recover(&state.main_window).clone() {
             let layout_gen = layout_services(&app, &state, &window);
-            wait_layout_applied(&state, layout_gen);
+            if !wait_layout_applied(&state, layout_gen) {
+                return Err("layout-timeout".to_string());
+            }
         }
         return Ok(());
     }
@@ -8895,7 +8985,9 @@ async fn close_link_popup(app: tauri::AppHandle, state: State<'_, AppState>) -> 
     clear_popup_load_state(&app, &state);
     if let Some(window) = lock_recover(&state.main_window).clone() {
         let layout_gen = layout_services(&app, &state, &window);
-        wait_layout_applied(&state, layout_gen);
+        if !wait_layout_applied(&state, layout_gen) {
+            return Err("layout-timeout".to_string());
+        }
     }
     Ok(())
 }
@@ -10717,7 +10809,7 @@ struct LockStatus {
 /// Hello opener is armed. The UI asks at boot (the startup
 /// gate) and whenever Settings → Umum is painted.
 #[tauri::command]
-fn lock_status(app: tauri::AppHandle) -> LockStatus {
+async fn lock_status(app: tauri::AppHandle) -> LockStatus {
     match read_lock_store(&app) {
         Some(s) => LockStatus {
             configured: true,
@@ -10777,21 +10869,21 @@ fn lock_setup(
 /// app, and counting them could lock the owner out of
 /// the lock screen over a typo in Settings.
 #[tauri::command]
-fn lock_verify(
+async fn lock_verify(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     pin: String,
-) -> LockVerifyResult {
+) -> Result<LockVerifyResult, String> {
     let Some(store) = read_lock_store(&app) else {
-        return LockVerifyResult {
+        return Ok(LockVerifyResult {
             ok: false,
             wait_secs: 0,
-        };
+        });
     };
     let mut attempts = state.lock_attempts.lock().unwrap();
-    lock_verify_decision(&mut attempts, Instant::now(), true, || {
+    Ok(lock_verify_decision(&mut attempts, Instant::now(), true, || {
         valid_pin(&pin) && unlock_token(&store, &pin).is_some()
-    })
+    }))
 }
 
 /// Change the PIN (the old one is always required first):
@@ -11111,6 +11203,10 @@ fn set_app_locked(state: State<'_, AppState>, locked: bool) {
         *state.lock_reset_permit.lock().unwrap() = None;
     }
     *state.app_locked.lock().unwrap() = locked;
+    // Laporan pertama dari gerbang boot UI (terkunci atau
+    // tidak) membuka gerbang Rust; sebelum itu switch dan
+    // popup ditolak fail-closed.
+    *lock_recover(&state.boot_gate_done) = true;
 }
 
 /// Seconds since the last keyboard/mouse input anywhere in
@@ -11771,7 +11867,7 @@ mod tests {
     use super::{
         check_service_url, clamp_drawer_width, clamp_split_ratio, companion_rect, crash_action, drawer_drag_next_width, installer_gate,
         is_loopback_host, layout_order, load_tick, load_transition, lock_verify_decision,
-        main_pane_size, modal_park_active, pane_rect_for, parse_unread, resize_final_due, resize_preview_due, show_decision, visibility_gate, popup_showable, service_focus_allowed, grant_service_focus, transition_focus_gate, with_gate_lock, hidden_pane_rect, split_swap_allowed, preview_park_effective, preview_gen_fresh, ShowDecision, VisibilityGate,
+        main_pane_size, modal_park_active, pane_rect_for, parse_unread, resize_final_due, resize_preview_due, show_decision, visibility_gate, popup_showable, service_focus_allowed, grant_service_focus, boot_gate_open, transition_focus_gate, with_gate_lock, hidden_pane_rect, split_swap_allowed, preview_park_effective, preview_gen_fresh, ShowDecision, VisibilityGate,
         ResizeAction, ResizeState, LayoutOwnerState, LayoutRequest, wait_layout_applied, wait_layout_applied_timeout, preserve_healthy_services, AppState,
         cancel_restart_for_system_exit, claim_restart_pending, consume_restart_pending, data_guard_allows, download_guard_decision, download_guard_should_arm, download_settle_allows, download_unknown_total_decision, media_permission_response, record_notification, record_session_download, NotifRecord,
         clamp_window_geometry, center50_geometry, default_open_mode, open_geometry,
@@ -12103,9 +12199,13 @@ mod tests {
         // Gerbang terbuka: grant jalan.
         let granted = std::sync::Arc::new(AtomicBool::new(false));
         let g = granted.clone();
-        assert!(grant_service_focus(&state, || {
-            g.store(true, Ordering::SeqCst);
-        }));
+        assert!(grant_service_focus(
+            &state,
+            || {
+                g.store(true, Ordering::SeqCst);
+            },
+            || {}
+        ));
         assert!(granted.load(Ordering::SeqCst));
 
         // Grant yang sedang set_focus menahan transisi
@@ -12117,11 +12217,18 @@ mod tests {
         let grant_state = state.clone();
         let grant_order = order.clone();
         let grant_thread = std::thread::spawn(move || {
-            grant_service_focus(&grant_state, || {
-                grant_order.lock().unwrap().push("service-focus");
-                started_tx.send(()).unwrap();
-                release_rx.recv().unwrap();
-            })
+            let refocus_order = grant_order.clone();
+            grant_service_focus(
+                &grant_state,
+                || {
+                    grant_order.lock().unwrap().push("service-focus");
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                },
+                || {
+                    refocus_order.lock().unwrap().push("ui-focus");
+                },
+            )
         });
         started_rx.recv().unwrap();
         let lock_state = state.clone();
@@ -12132,35 +12239,51 @@ mod tests {
                 lock_order.lock().unwrap().push("ui-focus");
             });
         });
-        std::thread::sleep(Duration::from_millis(30));
-        // Kunci belum flip selama grant berjalan.
-        assert!(!*state.services_hidden.lock().unwrap());
-        release_tx.send(()).unwrap();
-        assert!(grant_thread.join().unwrap());
+        // set_focus berjalan di luar focus_gate: flip kunci
+        // tidak menunggu grant (anti deadlock thread utama).
         lock_thread.join().unwrap();
+        assert!(*state.services_hidden.lock().unwrap());
+        release_tx.send(()).unwrap();
+        // Cek ulang sesudah set_focus melihat kunci naik:
+        // grant batal dan fokus UI menang terakhir.
+        assert!(!grant_thread.join().unwrap());
         assert_eq!(
             *order.lock().unwrap(),
-            vec!["service-focus", "ui-focus"]
+            vec!["service-focus", "ui-focus", "ui-focus"]
         );
 
         // Sesudah kunci naik grant lama batal total:
         // set_focus tidak dipanggil sama sekali.
         let called = std::sync::Arc::new(AtomicBool::new(false));
         let c = called.clone();
-        assert!(!grant_service_focus(&state, || {
-            c.store(true, Ordering::SeqCst);
-        }));
+        assert!(!grant_service_focus(
+            &state,
+            || {
+                c.store(true, Ordering::SeqCst);
+            },
+            || {}
+        ));
         assert!(!called.load(Ordering::SeqCst));
 
         // Modal dan popup juga membatalkan grant.
         *state.services_hidden.lock().unwrap() = false;
         *state.services_parked.lock().unwrap() = true;
-        assert!(!grant_service_focus(&state, || {}));
+        assert!(!grant_service_focus(&state, || {}, || {}));
         *state.services_parked.lock().unwrap() = false;
         *state.link_open.lock().unwrap() = true;
-        assert!(!grant_service_focus(&state, || {}));
+        assert!(!grant_service_focus(&state, || {}, || {}));
         *state.link_open.lock().unwrap() = false;
-        assert!(grant_service_focus(&state, || {}));
+        assert!(grant_service_focus(&state, || {}, || {}));
+
+        // Gerbang boot fail-closed: sebelum UI melaporkan
+        // status PIN selesai, switch/popup ditolak Rust;
+        // sesudah laporan, kunci tetap menolak.
+        let boot = AppState::default();
+        assert!(!boot_gate_open(&boot));
+        *boot.boot_gate_done.lock().unwrap() = true;
+        assert!(boot_gate_open(&boot));
+        *boot.app_locked.lock().unwrap() = true;
+        assert!(!boot_gate_open(&boot));
 
         // Keputusan show di dalam with_gate_lock membaca
         // gerbang yang sama dengan saat show mendarat:
