@@ -1371,3 +1371,57 @@ body.locked #queueStatus{display:none!important}
   #dlPill{max-width:64px}
   .topTools{gap:6px}
 }
+
+/* Patch visual B melayang dirapikan + brand Sodium tanpa frame.
+   Kartu Graphite/Glass tetap melayang celah 10 konsisten.
+   Caption transparan mengikuti permukaan topbar, tidak ada
+   blok chrome gelap blur yang memotong gradasi sudut.
+   Brand di luar rel list ikon layanan, dekorasi aria-hidden,
+   area drag jendela, bukan tombol dan tidak masuk Tab. */
+#brand{position:fixed;left:14px;top:0;width:136px;height:42px;display:flex;align-items:center;gap:8px;z-index:12;color:var(--text);background:none;border:0;pointer-events:auto;cursor:default}
+#brand svg{flex:none;display:block}
+.brandName{font-size:17px;font-weight:600;letter-spacing:.2px;line-height:1;white-space:nowrap}
+.brandDev{font-size:10px;font-weight:700;letter-spacing:1px;color:var(--accent);line-height:1;align-self:center}
+:root[data-theme="obsidian-light"] #brand{color:#1c1a14}
+:root[data-theme="obsidian-light"] .brandDev{color:#8a6400}
+:root[data-theme="glass"] #brand{color:#fff;text-shadow:0 1px 8px rgba(0,0,0,.55),0 0 2px rgba(0,0,0,.45)}
+:root[data-theme="glass"] #brand svg{filter:drop-shadow(0 1px 6px rgba(0,0,0,.5))}
+#sidebar{top:42px}
+#topbar{left:160px}
+:root[data-theme="graphite"] #brand,:root[data-theme="glass"] #brand{left:14px;top:var(--float-gap);height:calc(var(--topbar-h) - var(--float-gap))}
+:root[data-theme="graphite"] #sidebar,:root[data-theme="glass"] #sidebar{top:calc(var(--topbar-h) + var(--float-gap))}
+:root[data-theme="graphite"] #topbar,:root[data-theme="glass"] #topbar{left:160px;overflow:hidden}
+/* Caption satu permukaan dengan topbar di semua tema. */
+#winControls{background:transparent!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important}
+.winBtn:hover{background:var(--hover)}
+:root[data-theme="glass"] .winBtn:hover{background:rgba(255,255,255,.12)}
+.winClose:hover{background:#c42b1c;color:#fff}
+:root[data-theme="graphite"] .winClose:hover,:root[data-theme="glass"] .winClose:hover{border-radius:0 calc(var(--radius-l) - 1px) calc(var(--radius-l) - 1px) 0}
+/* Gradasi Glass satu arah untuk sidebar, topbar, drawer, rel
+   kanan: tidak ada tiga potong terang yang berbeda arah. */
+:root[data-theme="glass"] #sidebar,
+:root[data-theme="glass"] #topbar,
+:root[data-theme="glass"] .drawer,
+:root[data-theme="glass"] #rightRail{
+  background-image:linear-gradient(160deg,rgba(255,255,255,.13),rgba(255,255,255,.02) 42%,rgba(90,120,180,.16) 78%,rgba(245,197,24,.09));
+}
+/* Stiker add-on sidebar tidak menimpa brand. */
+.nySidebar{pointer-events:none}
+/* Responsif brand: menengah DEV hilang, sempit teks hilang
+   spiral tetap, caption Senyap zoom unduhan tidak makan. */
+@media (max-width:1100px){
+  .brandDev{display:none}
+  #brand{width:112px}
+  #topbar{left:136px}
+  :root[data-theme="graphite"] #topbar,:root[data-theme="glass"] #topbar{left:136px}
+}
+@media (max-width:900px){
+  .brandName,.brandDev{display:none}
+  #brand{width:36px;left:10px}
+  #topbar{left:56px}
+  :root[data-theme="graphite"] #topbar,:root[data-theme="glass"] #topbar{left:56px}
+}
+@media (prefers-reduced-transparency:reduce){
+  :root[data-theme="glass"] #brand{text-shadow:none}
+  :root[data-theme="glass"] #brand svg{filter:none}
+}

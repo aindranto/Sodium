@@ -8448,7 +8448,7 @@ el("adblockCheckBtn").addEventListener("click", () => checkYtAdblock(true));
 
 // Read the version from the app so it cannot go stale.
 window.__TAURI__.app.getVersion()
-  .then(v => { appVer = v; el("appVersion").textContent = "Sodium Dev v" + v; el("settingsVersion").textContent = "Sodium Dev v" + v; refreshUpdateDot(); })
+  .then(v => { appVer = v; el("appVersion").textContent = "v" + v; el("settingsVersion").textContent = "Sodium Dev v" + v; refreshUpdateDot(); })
   .catch(() => {});
 
 // Unread badge counts from Rust (page-title watcher in each service
@@ -10185,6 +10185,14 @@ async function applyConfigFromRust() {
     }, 120);
   });
   const bar = el("topbar");
+  const brand = el("brand");
+  if (brand) {
+    brand.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
+      invoke("window_drag_start").catch(() => {});
+    });
+    brand.addEventListener("dblclick", () => control("toggle-maximize"));
+  }
   bar.addEventListener("mousedown", (e) => {
     if (e.button !== 0) return;
     if (e.target.closest("button, a, input, select, textarea, [role='button']")) return;
