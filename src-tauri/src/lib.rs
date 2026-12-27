@@ -11505,7 +11505,7 @@ mod tests {
         // sesudah grant selesai flip + fokus UI menang.
         let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let order = std::sync::Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
         let grant_state = state.clone();
         let grant_order = order.clone();
         let grant_thread = std::thread::spawn(move || {
