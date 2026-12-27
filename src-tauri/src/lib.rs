@@ -2214,9 +2214,13 @@ fn boot_gate_open(state: &AppState) -> bool {
     *lock_recover(&state.boot_gate_done) && !*lock_recover(&state.app_locked)
 }
 
-fn focus_ui_webview(app: &tauri::AppHandle) {
-    if let Some(wv) = app.get_webview(UI_LABEL) {
-        let _ = wv.set_focus();
+fn focus_ui_webview(app: &tauri::AppHandle) -> bool {
+    // Hasil fokus dilaporkan, bukan ditelan: jalur kunci
+    // mengklaim ketikan masuk PIN hanya sesudah fokus OS
+    // terbukti pindah ke webview UI.
+    match app.get_webview(UI_LABEL) {
+        Some(wv) => wv.set_focus().is_ok(),
+        None => false,
     }
 }
 
@@ -8081,7 +8085,7 @@ async fn switch_service(
                 let _ = wv.set_focus();
             }
         },
-        || focus_ui_webview(&app),
+        || { focus_ui_webview(&app); },
     );
 
     {
@@ -8111,7 +8115,7 @@ async fn focus_active_service(app: tauri::AppHandle, state: State<'_, AppState>)
                     let _ = wv.set_focus();
                 }
             },
-            || focus_ui_webview(&app),
+            || { focus_ui_webview(&app); },
         );
     }
     Ok(())
@@ -8262,22 +8266,30 @@ async fn set_services_visible(app: tauri::AppHandle, state: State<'_, AppState>,
             *lock_recover(&state.preview_intent) = false;
         }
     });
+    let mut focus_ok = true;
     if !visible {
-        focus_ui_webview(&app);
+        focus_ok = focus_ui_webview(&app);
     }
     let link_open = *lock_recover(&state.link_open);
     if !visible || link_open {
+        let mut hide_ok = true;
         for wv in app.webviews().values() {
             if wv.label().starts_with("service-") {
-                let _ = wv.hide();
+                hide_ok &= wv.hide().is_ok();
             } else if wv.label() == POPUP_LABEL {
                 // Popup tidak di-show di sini. Pass pemilik
                 // di bawah yang memutuskan dari gerbang
                 // terbaru, jadi unlock bersamaan modal atau
                 // kunci baru tidak menampilkan popup di atasnya.
-                let _ = wv.hide();
+                hide_ok &= wv.hide().is_ok();
                 let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
             }
+        }
+        if !hide_ok {
+            return Err("hide-failed".to_string());
+        }
+        if !focus_ok {
+            return Err("focus-failed".to_string());
         }
         // Hide langsung di atas hanya lapisan pertama. Pass
         // pemilik yang sedang berjalan membaca ulang gerbang
@@ -11276,18 +11288,28 @@ async fn set_app_locked(app: tauri::AppHandle, state: State<'_, AppState>, locke
         *lock_recover(&state.boot_gate_done) = true;
     });
     if locked {
-        // Hide langsung lapisan pertama, di luar focus_gate;
-        // pass pemilik trailing menetapkan rect hidden.
-        // UI tetap menunggu set_services_visible(false)
-        // sebagai bukti layout sebelum mengklaim terkunci.
-        focus_ui_webview(&app);
+        // Bukti, bukan Ok kosong: hide langsung tiap pane,
+        // fokus OS ke UI, dan layout trailing mendarat.
+        // Timeout/gagal = Err, gerbang tetap tertutup,
+        // UI menonaktifkan PIN dan menawarkan coba lagi.
+        let focus_ok = focus_ui_webview(&app);
+        let mut hide_ok = true;
         for wv in app.webviews().values() {
             if wv.label().starts_with("service-") || wv.label() == POPUP_LABEL {
-                let _ = wv.hide();
+                hide_ok &= wv.hide().is_ok();
             }
         }
+        if !hide_ok {
+            return Err("hide-failed".to_string());
+        }
+        if !focus_ok {
+            return Err("focus-failed".to_string());
+        }
         if let Some(window) = lock_recover(&state.main_window).clone() {
-            layout_services(&app, &state, &window);
+            let layout_gen = layout_services(&app, &state, &window);
+            if !wait_layout_applied(&state, layout_gen) {
+                return Err("layout-timeout".to_string());
+            }
         }
     }
     Ok(())

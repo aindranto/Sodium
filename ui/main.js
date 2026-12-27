@@ -7943,7 +7943,29 @@ let lockHelloOn = false;
 let lockWaitUntil = 0;
 let lockWaitTimer = null;
 let deferredRestore = null; // boot restore, run on first unlock
-let lockFormMode = null; // "setup" | "change" | "disable" | "hello" | "forgot"
+let lockFormMode = null;
+// Hide pane belum terbukti (timeout/gagal invoke): PIN
+// nonaktif, ketikan tidak diklaim masuk PIN, tombol Buka
+// menjadi coba lagi membuktikan hide. Fail-closed.
+let lockHidePending = false;
+async function proveLockedHide() {
+  // Bukti dua lapis: gerbang Rust tertutup + hide langsung
+  // + fokus OS ke UI (set_app_locked), lalu layout hide
+  // mendarat (set_services_visible). Satu gagal = belum
+  // terbukti, walau invoke lain Ok.
+  try {
+    await invoke("set_app_locked", { locked: true });
+    await invoke("set_services_visible", { visible: false });
+    return true;
+  } catch { return false; }
+}
+function paintLockHidePending(pending) {
+  lockHidePending = pending;
+  el("lockPin").disabled = pending;
+  el("lockHelloBtn").disabled = pending;
+  el("lockUnlockBtn").disabled = false;
+  if (pending) lockMsg(t("layout.timeout"));
+} // "setup" | "change" | "disable" | "hello" | "forgot"
 
 function lockAutoMinutes() {
   const v = parseInt(localStorage.getItem("sodium.lockAuto") || "15", 10);
@@ -7994,6 +8016,12 @@ async function lockApp() {
   setShellInert(true);
   el("bootGate").hidden = true;
   el("lockScreen").hidden = false;
+  // PIN nonaktif sampai hide pane terbukti: pane native
+  // masih dapat menutup layar kunci selama transisi, dan
+  // ketikan tidak boleh diklaim masuk PIN sebelum fokus
+  // OS terbukti di UI.
+  paintLockHidePending(true);
+  el("lockMsg").hidden = true;
   // The drawer hides for the lock (v0.19.0): a temporary
   // drawer ends, downloads over the pin collapse back to it,
   // and the pinned panel itself waits behind the lock screen
@@ -8007,15 +8035,21 @@ async function lockApp() {
   // Gerbang Rust ditutup lebih dulu dan ditunggu: switch
   // dan popup ditolak sejak titik ini, bukan sesudah
   // layar kunci tampil.
-  try { await invoke("set_app_locked", { locked: true }); } catch {}
+  // Gagal di sini bukan ditelan: bukti akhir di bawah
+  // mengulang gerbang + hide dan PIN tetap nonaktif
+  // selama belum terbukti.
+  let gateOk = true;
+  try { await invoke("set_app_locked", { locked: true }); } catch { gateOk = false; }
   // The countdown painting from a previous lock cycle ends
   // here. The Rust counter itself survives relocking: the
   // next attempt is answered with the remaining wait.
   if (lockWaitTimer) { clearInterval(lockWaitTimer); lockWaitTimer = null; }
   lockWaitUntil = 0;
-  el("lockPin").disabled = false;
-  el("lockUnlockBtn").disabled = false;
   await closePanels();
+  // Kunci mengambil alih modal: scrim dan klaim modal
+  // tidak boleh tertinggal di atas layar kunci.
+  modalOpen = false;
+  el("scrim").hidden = true;
   // Popup tautan ikut ditutup; timeout mempertahankan
   // linkPopupOpen supaya unlock mengulang tutupnya
   // sebelum layanan ditampilkan lagi.
@@ -8038,18 +8072,13 @@ async function lockApp() {
   // percobaan buka kunci berikutnya mengulang jalur
   // visible yang sama. Ketikan tetap ke PIN karena Rust
   // mengembalikan fokus ke UI saat hide dimulai.
-  let hideOk = true;
-  try { await invoke("set_services_visible", { visible: false }); }
-  catch (err) { hideOk = false; }
-  // Hide timeout bukan klaim terkunci yang bersih: layar
-  // kunci tetap tampil, shell inert, gerbang Rust tetap
-  // tertutup (trailing pass tidak dapat show pane), pesan
-  // layout terbaca, PIN tetap menerima ketikan.
+  const hideOk = gateOk && await proveLockedHide();
   setShellInert(true);
   el("bootGate").hidden = true;
   el("lockScreen").hidden = false;
-  if (!hideOk) lockMsg(t("layout.timeout"));
-  el("lockPin").focus();
+  paintLockHidePending(!hideOk);
+  if (hideOk) { el("lockMsg").hidden = true; el("lockPin").focus(); }
+  else el("lockUnlockBtn").focus();
 }
 
 async function unlockApp() {
@@ -8072,8 +8101,11 @@ async function unlockApp() {
     // layanan lagi, supaya trailing pass tidak menampilkan
     // pane di atas layar kunci. Shell tetap inert, drawer
     // dan Senyap tetap tertahan kunci, PIN dikosongkan.
-    try { await invoke("set_app_locked", { locked: true }); } catch {}
-    try { await invoke("set_services_visible", { visible: false }); } catch {}
+    // Kunci ulang dibuktikan, bukan ditelan catch: dua
+    // percobaan gerbang + hide; belum terbukti berarti
+    // PIN nonaktif dan tombol Buka menjadi coba lagi.
+    let relockOk = await proveLockedHide();
+    if (!relockOk) relockOk = await proveLockedHide();
     drawerLocked = true;
     lockMuteHold = true;
     evaluateMute();
@@ -8082,8 +8114,9 @@ async function unlockApp() {
     el("bootGate").hidden = true;
     el("lockScreen").hidden = false;
     el("lockPin").value = "";
-    lockMsg(t("layout.timeout"));
-    el("lockPin").focus();
+    paintLockHidePending(!relockOk);
+    if (relockOk) { lockMsg(t("layout.timeout")); el("lockPin").focus(); }
+    else el("lockUnlockBtn").focus();
     return false;
   }
   appLocked = false;
@@ -8179,14 +8212,13 @@ async function initLockGate() {
     el("bootGateRetry").focus();
     return;
   }
-  let hideOk = true;
-  try { await invoke("set_services_visible", { visible: false }); }
-  catch (err) { hideOk = false; }
+  const hideOk = await proveLockedHide();
   bootGatePending = false;
   el("bootGate").hidden = true;
   el("lockScreen").hidden = false;
-  if (!hideOk) lockMsg(t("layout.timeout"));
-  el("lockPin").focus();
+  paintLockHidePending(!hideOk);
+  if (hideOk) el("lockPin").focus();
+  else el("lockUnlockBtn").focus();
 }
 
 function lockMsg(text) {
@@ -8219,6 +8251,13 @@ function paintLockWait() {
 
 async function tryUnlock() {
   if (!appLocked) return;
+  if (lockHidePending) {
+    // Tombol Buka = coba lagi membuktikan hide pane.
+    const ok = await proveLockedHide();
+    paintLockHidePending(!ok);
+    if (ok) { el("lockMsg").hidden = true; el("lockPin").focus(); }
+    return;
+  }
   const pin = el("lockPin").value.trim();
   if (!/^\d{4,6}$/.test(pin)) { lockMsg("PIN salah"); shakePin(); return; }
   let res = null;
@@ -8240,7 +8279,7 @@ async function tryUnlock() {
 }
 
 async function tryHelloUnlock() {
-  if (!appLocked) return;
+  if (!appLocked || lockHidePending) return;
   let ok = false;
   try { ok = await invoke("lock_hello_verify"); } catch { ok = false; }
   if (ok) { await unlockApp(); return; }
@@ -8260,6 +8299,7 @@ el("lockPin").addEventListener("input", () => {
   if (p.value.length === 6) tryUnlock();
 });
 el("lockForgot").addEventListener("click", async () => {
+  if (lockHidePending) return;
   el("lockForgotText").hidden = false;
   if (!lockHelloOn) return;
   let ok = false;

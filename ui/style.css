@@ -677,11 +677,11 @@ body.drawerOccupied #welcome{margin-right:min(var(--drawer-w,360px),calc(100vw -
    Not a panel — no scrim, no dismiss path; it sits above
    every other UI layer and the service webviews behind it
    are hidden from Rust while it is up. */
-#lockScreen{position:fixed;inset:0;background:var(--bg);z-index:90;display:flex;align-items:center;justify-content:center}
+#lockScreen{position:fixed;inset:0;background:linear-gradient(var(--bg),var(--bg)),#0e0f12;z-index:90;display:flex;align-items:center;justify-content:center}
 #lockScreen[hidden]{display:none}
 /* Gerbang boot PIN: area konten opaque selama status kunci
    belum selesai, sidebar tetap terlihat tetapi inert. */
-#bootGate{position:fixed;top:42px;right:0;bottom:0;left:var(--rail,76px);background:var(--bg);z-index:80;display:flex;align-items:center;justify-content:center}
+#bootGate{position:fixed;top:42px;right:0;bottom:0;left:var(--rail,76px);background:linear-gradient(var(--bg),var(--bg)),#0e0f12;z-index:80;display:flex;align-items:center;justify-content:center}
 #bootGate[hidden]{display:none}
 .bootGateCard{display:flex;flex-direction:column;align-items:center;gap:12px;text-align:center;padding:24px}
 .bootGateCard p{margin:0;font-size:14px;color:var(--muted)}
