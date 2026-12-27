@@ -256,6 +256,15 @@ struct AppState {
     /// move/resize events arms one worker thread, not one thread
     /// per event. Same pattern as notif_save_worker.
     gate_check_worker: std::sync::atomic::AtomicBool,
+    /// Burst resize jendela: generasi event terakhir, worker
+    /// tunggal, status drag untuk class UI, cap waktu preview
+    /// terakhir, dan generasi yang sudah di-preview. Layout
+    /// penuh parkir hanya jalan sekali sesudah burst diam.
+    resize_gen: std::sync::atomic::AtomicU64,
+    resize_worker: std::sync::atomic::AtomicBool,
+    resize_active: std::sync::atomic::AtomicBool,
+    resize_last_preview_ms: std::sync::atomic::AtomicU64,
+    resize_applied_gen: std::sync::atomic::AtomicU64,
     /// True while service webviews are hidden because the app
     /// is locked (see set_services_visible). The layout pass
     /// reads it so a resize or split change while locked
@@ -2087,6 +2096,159 @@ fn apply_window_layout(app: &tauri::AppHandle, window: &tauri::Window) {
     let state = app.state::<AppState>();
     layout_services(app, &state, window);
     schedule_gate_check(app);
+}
+
+const RESIZE_FRAME_MS: u64 = 14;
+const RESIZE_FINAL_QUIET_MS: u64 = 96;
+
+fn resize_preview_due(last_ms: u64, now_ms: u64) -> bool {
+    now_ms.saturating_sub(last_ms) >= RESIZE_FRAME_MS
+}
+fn resize_final_due(quiet_ms: u64) -> bool {
+    quiet_ms >= RESIZE_FINAL_QUIET_MS
+}
+fn epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Preview resize: UI dan pane terlihat saja. Webview parkir
+/// tidak disentuh; layout penuh akhir menyusul ukurannya.
+/// Keadaan modal, kunci, popup, atau pane berubah membuat
+/// layout_services_drag_preview menyerah ke layout penuh.
+fn apply_window_layout_preview(app: &tauri::AppHandle, window: &tauri::Window) {
+    if layout_is_degenerate(window) {
+        return;
+    }
+    let (ui_pos, ui_size) = full_bounds(window);
+    if let Some(wv) = app.get_webview(UI_LABEL) {
+        set_bounds_logical(&wv, ui_pos, ui_size);
+    }
+    let state = app.state::<AppState>();
+    layout_services_drag_preview(app, &state, window);
+}
+
+fn claim_resize_preview(state: &AppState) -> bool {
+    let now = epoch_ms();
+    let last = state
+        .resize_last_preview_ms
+        .load(std::sync::atomic::Ordering::SeqCst);
+    resize_preview_due(last, now)
+        && state
+            .resize_last_preview_ms
+            .compare_exchange(
+                last,
+                now,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_ok()
+}
+
+/// Event Resized digabung per frame, ukuran terakhir menang.
+/// Preview langsung bila slot frame bebas, sisanya trailing
+/// oleh satu worker. Sesudah burst diam, layout penuh sekali
+/// dan class resizing UI dilepas. Maximize dan snap adalah
+/// keadaan final, jadi layout penuh langsung tanpa preview.
+fn handle_window_resized(app: &tauri::AppHandle, window: &tauri::Window) {
+    if layout_is_degenerate(window) {
+        return;
+    }
+    let state = app.state::<AppState>();
+    if window.is_maximized().unwrap_or(false) {
+        state
+            .resize_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if state
+            .resize_active
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            let _ = app.emit_to(UI_LABEL, "window-resizing", false);
+        }
+        apply_window_layout(app, window);
+        return;
+    }
+    let gen = state
+        .resize_gen
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        + 1;
+    if !state
+        .resize_active
+        .swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        let _ = app.emit_to(UI_LABEL, "window-resizing", true);
+    }
+    if claim_resize_preview(&state) {
+        apply_window_layout_preview(app, window);
+        state
+            .resize_applied_gen
+            .store(gen, std::sync::atomic::Ordering::SeqCst);
+    }
+    if state
+        .resize_worker
+        .swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        return;
+    }
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        let mut seen_gen = 0u64;
+        let mut quiet_since = std::time::Instant::now();
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(16));
+            let state = handle.state::<AppState>();
+            let Some(window) = state.main_window.lock().unwrap().clone() else {
+                state
+                    .resize_worker
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                state
+                    .resize_active
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                return;
+            };
+            let gen = state
+                .resize_gen
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if gen != seen_gen {
+                seen_gen = gen;
+                quiet_since = std::time::Instant::now();
+            }
+            let applied = state
+                .resize_applied_gen
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if gen > applied && claim_resize_preview(&state) {
+                apply_window_layout_preview(&handle, &window);
+                state
+                    .resize_applied_gen
+                    .store(gen, std::sync::atomic::Ordering::SeqCst);
+                continue;
+            }
+            if gen <= applied
+                && resize_final_due(quiet_since.elapsed().as_millis() as u64)
+            {
+                // Layout penuh sekali: parkir menyusul ukuran
+                // akhir, gate dicek, geometri final persis.
+                apply_window_layout(&handle, &window);
+                let latest = state
+                    .resize_gen
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                if latest == gen {
+                    state
+                        .resize_active
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    let _ = handle.emit_to(UI_LABEL, "window-resizing", false);
+                    state
+                        .resize_worker
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    return;
+                }
+                seen_gen = latest;
+                quiet_since = std::time::Instant::now();
+            }
+        }
+    });
 }
 
 /// The one layout pass for service webviews: who sits where.
@@ -10017,7 +10179,7 @@ pub fn run() {
                 }
             }
             if let WindowEvent::Resized(_) = event {
-                apply_window_layout(&window.app_handle(), window);
+                handle_window_resized(&window.app_handle(), window);
             }
             // Moving between monitors can flip the split gate
             // either way; recheck it (debounced inside
@@ -10063,7 +10225,7 @@ mod tests {
     use super::{
         check_service_url, clamp_drawer_width, clamp_split_ratio, companion_rect, crash_action, drawer_drag_next_width, installer_gate,
         is_loopback_host, layout_order, load_tick, load_transition, lock_verify_decision,
-        main_pane_size, modal_park_active, pane_rect_for, parse_unread,
+        main_pane_size, modal_park_active, pane_rect_for, parse_unread, resize_final_due, resize_preview_due,
         cancel_restart_for_system_exit, claim_restart_pending, consume_restart_pending, data_guard_allows, download_guard_decision, download_guard_should_arm, download_settle_allows, download_unknown_total_decision, media_permission_response, record_notification, record_session_download, NotifRecord,
         clamp_window_geometry, session_download_allowed, PageNotification, split_pane_widths,
         WindowStateFile, WorkArea,
@@ -10076,6 +10238,15 @@ mod tests {
     use std::collections::{HashMap, HashSet, VecDeque};
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn resize_coalesce_frame_and_final() {
+        assert!(resize_preview_due(0, 14));
+        assert!(!resize_preview_due(100, 113));
+        assert!(resize_preview_due(100, 114));
+        assert!(!resize_final_due(95));
+        assert!(resize_final_due(96));
+    }
 
     #[test]
     fn unread_from_titles() {

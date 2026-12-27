@@ -1514,3 +1514,15 @@ body.locked #updateDot{display:none!important}
 :root[data-theme="glass"] #rightRail .rightRailBtn[aria-expanded="true"]::before,
 :root[data-theme="graphite"] #rightRail #muteBtn.on::before,
 :root[data-theme="glass"] #rightRail #muteBtn.on::before{left:0}
+
+/* Resize jendela: blur, bayangan, transisi, dan animasi
+   berat berhenti selama drag, pulih sesudah lepas. */
+body.windowResizing *,
+body.windowResizing *::before,
+body.windowResizing *::after{
+  backdrop-filter:none!important;
+  -webkit-backdrop-filter:none!important;
+  box-shadow:none!important;
+  transition:none!important;
+  animation-play-state:paused!important;
+}

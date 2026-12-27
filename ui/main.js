@@ -2823,10 +2823,44 @@ el("svcScrollThumb").addEventListener("pointerdown", (e) => {
   thumb.addEventListener("pointercancel", up);
 });
 let lastRailW = railWidthFor();
+// Resize jendela: cat UI digabung per frame, pekerjaan
+// terakhir menang. Class windowResizing dari Rust mematikan
+// blur dan bayangan berat selama drag; timer jaga melepas
+// class bila event akhir hilang.
+let resizePaintQueued = false;
+const resizePaintJobs = new Set();
+function scheduleResizePaint(job) {
+  resizePaintJobs.add(job);
+  if (resizePaintQueued) return;
+  resizePaintQueued = true;
+  requestAnimationFrame(() => {
+    resizePaintQueued = false;
+    const jobs = [...resizePaintJobs];
+    resizePaintJobs.clear();
+    for (const run of jobs) run();
+  });
+}
+let windowResizingGuard = null;
+function setWindowResizing(on) {
+  document.body.classList.toggle("windowResizing", !!on);
+  clearTimeout(windowResizingGuard);
+  if (on) {
+    windowResizingGuard = setTimeout(
+      () => document.body.classList.remove("windowResizing"), 3000);
+  }
+}
+window.__TAURI__.event.listen("window-resizing", (e) => {
+  setWindowResizing(!!e.payload);
+});
 window.addEventListener("resize", () => {
-  const w = railWidthFor();
-  if (w !== lastRailW) { lastRailW = w; applySidebarMode(true); }
-  positionPill(true); updateSvcFades();
+  if (document.body.classList.contains("windowResizing")) {
+    setWindowResizing(true);
+  }
+  scheduleResizePaint(() => {
+    const w = railWidthFor();
+    if (w !== lastRailW) { lastRailW = w; applySidebarMode(true); }
+    positionPill(true); updateSvcFades();
+  });
 });
 
 // Session usage order for the command palette's "Terakhir
@@ -7040,18 +7074,18 @@ el("crashWait").addEventListener("click", () => {
   render();
   invoke("service_wait_recovery", { id }).catch(() => {});
 });
-window.addEventListener("resize", () => { paintCrashPanel(); paintLoadBars(); });
+window.addEventListener("resize", () => scheduleResizePaint(() => { paintCrashPanel(); paintLoadBars(); }));
 // Pin suspension at narrow widths (v0.19.0): crossing 1100px
 // either way repaints the drawer and re-syncs the strip, so
 // the panel hides when the window gets narrow and returns by
 // itself when there is room again. The preference is never
 // touched by a resize.
-window.addEventListener("resize", () => {
+window.addEventListener("resize", () => scheduleResizePaint(() => {
   const wasOccupied = drawerStripSent;
   paintDrawer();
   syncDrawerStrip();
   if (drawerVisible() && !wasOccupied) inboxBecameVisible();
-});
+}));
 window.__TAURI__.event.listen("service-crashed", (e) => {
   const [id, kind] = e.payload || [];
   if (!id) return;
@@ -7775,7 +7809,7 @@ window.__TAURI__.event.listen("split-gate", (e) => {
   }
   refreshSplitBtn();
 });
-window.addEventListener("resize", () => layoutSplitChrome());
+window.addEventListener("resize", () => scheduleResizePaint(() => layoutSplitChrome()));
 
 // ------------------------------------------------------------------
 // First-open permission dialog (v0.8.8). WebView2 has no native
