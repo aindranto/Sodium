@@ -294,6 +294,14 @@ struct AppState {
     /// as park_webview intends. Hide (lock, popup) wins over
     /// park whenever both are set.
     services_parked: Mutex<bool>,
+    /// True while the notification reading preview owns
+    /// the window: panes park off-screen at final size,
+    /// like a modal, so a click outside the preview lands
+    /// on the UI scrim and never reaches a service page.
+    /// Separate from services_parked so closing the
+    /// preview cannot unpark panes under a modal, and a
+    /// modal closing cannot unpark them under the preview.
+    preview_parked: Mutex<bool>,
     /// Mutex gerbang visibilitas dan fokus: keputusan
     /// show/hide satu webview, cek gerbang + set_focus
     /// layanan, dan flip flag kunci/modal/popup berjalan
@@ -1924,14 +1932,15 @@ fn visibility_gate(state: &AppState) -> VisibilityGate {
     let services_hidden = *lock_recover(&state.services_hidden);
     let link_open = *lock_recover(&state.link_open);
     let services_parked = *lock_recover(&state.services_parked);
+    let preview_parked = *lock_recover(&state.preview_parked);
     VisibilityGate {
         blocked: services_hidden || link_open,
         park_blocked: modal_park_active(
             services_hidden,
             link_open,
-            services_parked,
+            services_parked || preview_parked,
         ),
-        popup_blocked: services_hidden || services_parked,
+        popup_blocked: services_hidden || services_parked || preview_parked,
         link_open,
     }
 }
@@ -2752,8 +2761,14 @@ fn layout_services_pass(
         return;
     }
     let (cpos, csize) = service_bounds(window, sidebar_w(state));
-    let active = lock_recover(&state.active).clone();
-    let companion = lock_recover(&state.companion).clone();
+    // Snapshot both pane slots while holding both locks
+    // (active before companion, the order split_swap
+    // flips them in): a swap can never be read half done.
+    let (active, companion) = {
+        let active = lock_recover(&state.active);
+        let companion = lock_recover(&state.companion);
+        (active.clone(), companion.clone())
+    };
     let split = *lock_recover(&state.split_mode) && *lock_recover(&state.gate_ok);
     let picking = *lock_recover(&state.companion_picking);
     let drawer = *lock_recover(&state.drawer_open);
@@ -7977,6 +7992,7 @@ async fn set_services_visible(app: tauri::AppHandle, state: State<'_, AppState>,
         *lock_recover(&state.services_hidden) = !visible;
         if !visible {
             *lock_recover(&state.services_parked) = false;
+            *lock_recover(&state.preview_parked) = false;
             // Kunci naik: fokus OS kembali ke UI sekarang,
             // sebelum hide dan layout. Grant layanan lama
             // sudah selesai atau akan batal oleh gerbang.
@@ -8078,6 +8094,53 @@ async fn set_services_parked(app: tauri::AppHandle, state: State<'_, AppState>, 
     // Unpark tidak show popup sendiri: pass pemilik di
     // atas sudah mengembalikan popup hanya bila masih
     // terbuka tanpa kunci atau modal.
+    Ok(())
+}
+
+/// Park or restore the panes while the notification
+/// reading preview is open. The preview is modal over
+/// the whole window: panes park off-screen at final
+/// size so the UI scrim, not a service page, receives
+/// the outside click that closes the preview. Its own
+/// flag, separate from the modal park, so neither
+/// owner can unpark the panes under the other. Lock
+/// and link popup win: a park landing after either
+/// rose is refused, and locking clears the flag, so
+/// unlock never inherits a preview park. Async and
+/// waits for the layout, like set_services_parked:
+/// the preview only shows after the panes are parked.
+#[tauri::command]
+async fn set_preview_parked(app: tauri::AppHandle, state: State<'_, AppState>, parked: bool) -> Result<(), String> {
+    let parked = transition_focus_gate(&state, || {
+        let effective = parked
+            && !*lock_recover(&state.services_hidden)
+            && !*lock_recover(&state.link_open);
+        *lock_recover(&state.preview_parked) = effective;
+        if parked {
+            focus_ui_webview(&app);
+        }
+        effective
+    });
+    if parked {
+        // Move the panes off-screen now, still shown at
+        // final size; the owner pass below settles the
+        // exact parked rects, and a pass already running
+        // re-reads the gate before any show.
+        let (active, companion) = {
+            let active = lock_recover(&state.active);
+            let companion = lock_recover(&state.companion);
+            (active.clone(), companion.clone())
+        };
+        for label in [active, companion].into_iter().flatten() {
+            if let Some(wv) = app.get_webview(&label) {
+                let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
+            }
+        }
+    }
+    if let Some(window) = lock_recover(&state.main_window).clone() {
+        let layout_gen = layout_services(&app, &state, &window);
+        wait_layout_applied(&state, layout_gen);
+    }
     Ok(())
 }
 
@@ -9244,21 +9307,73 @@ fn split_set_picking(app: tauri::AppHandle, state: State<'_, AppState>, picking:
     }
 }
 
+/// Whether a split role swap may run: split is on and
+/// the gate passes, both panes exist and differ, and
+/// no lock, modal, preview, or link popup owns the
+/// screen. Pure, so the unit test covers every refusal.
+fn split_swap_allowed(
+    split_mode: bool,
+    gate_ok: bool,
+    active: &Option<String>,
+    companion: &Option<String>,
+    gate: VisibilityGate,
+) -> bool {
+    split_mode
+        && gate_ok
+        && active.is_some()
+        && companion.is_some()
+        && active != companion
+        && !gate.blocked
+        && !gate.park_blocked
+        && !gate.popup_blocked
+}
+
 /// Swap the two split panes: the companion becomes the main
 /// service (Rust's active) and the main becomes the companion.
-/// Both webviews already exist, so this is a pure relayout.
+/// Both webviews already exist, so this is a pure relayout:
+/// no reload, sessions and scroll stay where they were.
+/// Only the explicit "Tukar peran" choice reaches this
+/// command; clicking the companion icon warns first in
+/// the UI. Validation here is the backstop for every
+/// other door (shortcut, palette, notification): a swap
+/// under lock, modal, preview, popup, a collapsed gate,
+/// or with a missing pane is refused whole, never half
+/// applied. The two slots flip while holding both locks
+/// in layout-snapshot order, so no layout pass can read
+/// a half-swapped pair.
 #[tauri::command]
-fn split_swap(app: tauri::AppHandle, state: State<'_, AppState>) {
-    let active = state.active.lock().unwrap().clone();
-    let companion = state.companion.lock().unwrap().clone();
-    if let (Some(a), Some(c)) = (active, companion) {
-        *state.active.lock().unwrap() = Some(c);
-        *state.companion.lock().unwrap() = Some(a);
+fn split_swap(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    // Validation and flip inside the focus gate: a lock,
+    // modal, preview, or popup transition cannot land
+    // between the check and the swap.
+    let swapped = transition_focus_gate(&state, || {
+        let gate = visibility_gate(&state);
+        let split_mode = *lock_recover(&state.split_mode);
+        let gate_ok = *lock_recover(&state.gate_ok);
+        let mut active = lock_recover(&state.active);
+        let mut companion = lock_recover(&state.companion);
+        if !split_swap_allowed(split_mode, gate_ok, &active, &companion, gate) {
+            return false;
+        }
+        let a = active.take().unwrap();
+        let c = companion.take().unwrap();
+        if app.get_webview(&a).is_none() || app.get_webview(&c).is_none() {
+            *active = Some(a);
+            *companion = Some(c);
+            return false;
+        }
+        *active = Some(c);
+        *companion = Some(a);
+        true
+    });
+    if !swapped {
+        return Err("split-swap-blocked".into());
     }
-    *state.companion_picking.lock().unwrap() = false;
-    if let Some(window) = state.main_window.lock().unwrap().clone() {
+    *lock_recover(&state.companion_picking) = false;
+    if let Some(window) = lock_recover(&state.main_window).clone() {
         layout_services(&app, &state, &window);
     }
+    Ok(())
 }
 
 /// Set the split ratio (divider keyboard control, double-click
@@ -11066,6 +11181,7 @@ pub fn run() {
             start_service_hidden,
             set_services_visible,
             set_services_parked,
+            set_preview_parked,
             set_drawer_open,
             set_drawer_width,
             drawer_drag_start,
@@ -11486,6 +11602,44 @@ mod tests {
         let open = VisibilityGate { blocked: false, park_blocked: false, popup_blocked: false, link_open: false };
         assert!(service_focus_allowed(open));
         assert!(!popup_showable(open));
+    }
+
+    #[test]
+    fn preview_park_and_split_swap_gate() {
+        // Preview parkir seperti modal untuk pane, popup,
+        // dan fokus, tetapi flag-nya sendiri: modal mati
+        // tidak membuka preview, preview mati tidak
+        // membuka modal.
+        let state = AppState::default();
+        *state.preview_parked.lock().unwrap() = true;
+        let gate = visibility_gate(&state);
+        assert_eq!(show_decision(gate, true), ShowDecision::ParkedShown);
+        assert!(!service_focus_allowed(gate));
+        assert!(!popup_showable(gate));
+        *state.services_parked.lock().unwrap() = true;
+        *state.preview_parked.lock().unwrap() = false;
+        assert!(visibility_gate(&state).park_blocked);
+        *state.services_parked.lock().unwrap() = false;
+        assert!(!visibility_gate(&state).park_blocked);
+
+        // Tukar peran hanya saat split hidup, gerbang
+        // lolos, dua pane ada dan beda, layar bebas.
+        let open = VisibilityGate { blocked: false, park_blocked: false, popup_blocked: false, link_open: false };
+        let a = Some("service-a".to_string());
+        let c = Some("service-c".to_string());
+        assert!(split_swap_allowed(true, true, &a, &c, open));
+        assert!(!split_swap_allowed(false, true, &a, &c, open));
+        assert!(!split_swap_allowed(true, false, &a, &c, open));
+        assert!(!split_swap_allowed(true, true, &a, &a, open));
+        assert!(!split_swap_allowed(true, true, &a, &None, open));
+        assert!(!split_swap_allowed(true, true, &None, &c, open));
+        for gate in [
+            VisibilityGate { blocked: true, park_blocked: false, popup_blocked: true, link_open: true },
+            VisibilityGate { blocked: false, park_blocked: true, popup_blocked: true, link_open: false },
+            VisibilityGate { blocked: false, park_blocked: false, popup_blocked: true, link_open: false },
+        ] {
+            assert!(!split_swap_allowed(true, true, &a, &c, gate));
+        }
     }
 
     #[test]

@@ -95,6 +95,17 @@
     </div>
   </div>
 
+  <div id="splitSwapPanel" class="picker splitSwapPanel" role="alertdialog" aria-modal="true" aria-labelledby="splitSwapTitle" aria-describedby="splitSwapBody" hidden>
+    <h2 id="splitSwapTitle"></h2>
+    <p class="muted splitSwapBody" id="splitSwapBody"></p>
+    <div class="pickerFoot">
+      <button id="splitSwapCancel" class="btnGhost" data-i18n="common.cancel">Batal</button>
+      <button id="splitSwapGo" class="btnPrimary" data-i18n="split.swapAction">Tukar peran</button>
+    </div>
+  </div>
+
+  <div id="peekScrim" hidden></div>
+
   <div id="crashPanel" hidden>
     <div class="crashCard">
       <h2 id="crashTitle">Layanan berhenti</h2>
@@ -655,7 +666,7 @@
       </div>
       <h3 id="inboxPeekTitle"></h3>
       <div id="inboxPeekBody" class="inboxPeekBody" tabindex="0"></div>
-      <p class="inboxPeekNote" data-i18n="inbox.peekNote">Isi notifikasi yang tersimpan di Sodium, bukan seluruh chat. Membaca di sini tidak menandai chat terbaca.</p>
+      <p class="inboxPeekNote" data-i18n="inbox.peekNote">Isi notifikasi yang tersimpan di Sodium, bukan seluruh chat. Membaca di sini tidak menandai chat terbaca. Klik di luar panel ini atau tekan Esc untuk tutup.</p>
       <div class="inboxPeekBtns">
         <button id="inboxPeekDelete" class="btnDanger" data-i18n="common.delete">Hapus</button>
         <button id="inboxPeekOpen" class="btnGhost" data-i18n="inbox.openService">Buka layanan</button>

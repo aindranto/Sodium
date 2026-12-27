@@ -1512,7 +1512,7 @@ function renderCompanionBar() {
   const ic = el("companionIcon");
   ic.innerHTML = "";
   ic.style.background = "";
-  el("companionName").textContent = s ? s.name : "";
+  el("companionName").textContent = s ? s.name + " \u00b7 " + t("split.companionLabel") + " 2" : "";
   if (!s) return;
   if (s.img) {
     const im = document.createElement("img");
@@ -1726,13 +1726,14 @@ const groupNamePanel = el("groupNamePanel");
 // never tears Kelola down underneath it.
 const groupMenu = el("groupMenu");
 const parkedPanel = el("parkedPanel");
+const splitSwapPanel = el("splitSwapPanel");
 // Modal panels only (v0.19.0): the two drawers left this list
 // when the notification panel learned to pin — a pinned panel
 // coexists with the services and is suspended under modals
 // instead of being closed by them. The drawer state machine
 // below owns dlPanel / inboxPanel; openPanel / closePanels
 // own everything in this list.
-const allPanels = [pickerPanel, ctxPanel, editPanel, confirmPanel, settingsPanel, updatePanel, quickPanel, groupPanel, notifMenu, muteMenu, permPanel, groupNamePanel, parkedPanel];
+const allPanels = [pickerPanel, ctxPanel, editPanel, confirmPanel, settingsPanel, updatePanel, quickPanel, groupPanel, notifMenu, muteMenu, permPanel, groupNamePanel, parkedPanel, splitSwapPanel];
 let ctxService = null;
 
 let lastFocus = null;
@@ -2434,6 +2435,16 @@ function popBadge(bd) {
 function railServices() {
   return services.filter(s => !disabled.has(s.id));
 }
+// The companion rides its own labelled section below the
+// main list while split is on, so the main list (and the
+// Ctrl+1..9 numbers that follow it) excludes it. Stored
+// order never changes; only the display splits.
+function isSplitCompanion(s) {
+  return !!(splitOn && companionId && activeId && s && s.id === companionId && s.id !== activeId && !disabled.has(s.id));
+}
+function mainRailServices() {
+  return railServices().filter(s => !isSplitCompanion(s));
+}
 function parkedServices() {
   return services.filter(s => disabled.has(s.id));
 }
@@ -2455,8 +2466,10 @@ function updateBadge(id, popped) {
     if (bd) bd.remove();
     const svc0 = services.find(x => x.id === id);
     if (svc0) {
-      const base0 = svc0.name + (pinned.has(id) ? " (di-pin, tetap hidup)" : "")
-        + (id === activeId ? " (sedang dibuka)" : "");
+      const base0 = isSplitCompanion(svc0)
+        ? t("split.companionAria", { name: svc0.name })
+        : svc0.name + (pinned.has(id) ? " (di-pin, tetap hidup)" : "")
+          + (id === activeId ? " (sedang dibuka)" : "");
       btn.dataset.labelBase = base0;
       btn.title = base0;
       btn.setAttribute("aria-label", base0);
@@ -2471,8 +2484,10 @@ function updateBadge(id, popped) {
   bd.textContent = n > 99 ? "99+" : String(n);
   const svc = services.find(x => x.id === id);
   if (svc) {
-    const base = svc.name + (pinned.has(id) ? " (di-pin, tetap hidup)" : "")
-      + (id === activeId ? " (sedang dibuka)" : "") + ", " + n + " belum dibaca";
+    const base = (isSplitCompanion(svc)
+      ? t("split.companionAria", { name: svc.name })
+      : svc.name + (pinned.has(id) ? " (di-pin, tetap hidup)" : "")
+        + (id === activeId ? " (sedang dibuka)" : "")) + ", " + n + " belum dibaca";
     btn.dataset.labelBase = base;
     btn.title = base;
     btn.setAttribute("aria-label", base);
@@ -2495,7 +2510,20 @@ function render() {
   // ones park behind the foot button. Separators are computed
   // from the visible neighbours, so a group whose members all
   // parked leaves no orphan hairline behind.
-  for (const s of railServices()) {
+  const companionSvc = railServices().find(s => isSplitCompanion(s)) || null;
+  const railOrder = companionSvc
+    ? [...mainRailServices(), companionSvc]
+    : railServices();
+  for (const s of railOrder) {
+    const isCompanion = isSplitCompanion(s);
+    if (isCompanion) {
+      const lab = document.createElement("div");
+      lab.className = "svcCompanionLabel";
+      lab.textContent = t("split.companionLabel");
+      lab.setAttribute("aria-hidden", "true");
+      nav.appendChild(lab);
+      prevGroup = null;
+    }
     // Group separator: a hairline between two neighbours whose
     // groups differ (when at least one of them is grouped). The
     // divider that introduces a named group carries the group:
@@ -2528,11 +2556,13 @@ function render() {
     }
     prevGroup = g;
     const b = document.createElement("button");
-    b.className = "svc" + (s.id === activeId ? " active" : "");
+    b.className = "svc" + (s.id === activeId ? " active" : "") + (isCompanion ? " companionTile" : "");
     b.dataset.svc = s.id;
     const unreadN = muteOnNow() ? 0 : (unread.get(s.id) || 0);
-    const labelBase = s.name + (pinned.has(s.id) ? " (di-pin, tetap hidup)" : "")
-      + (s.id === activeId ? " (sedang dibuka)" : "")
+    const labelBase = (isCompanion
+        ? t("split.companionAria", { name: s.name })
+        : s.name + (pinned.has(s.id) ? " (di-pin, tetap hidup)" : "")
+          + (s.id === activeId ? " (sedang dibuka)" : ""))
       + (unreadN ? ", " + unreadN + " belum dibaca" : "")
       + (crashedServices.has(s.id) ? " (berhenti, klik untuk memulihkan)" : "");
     b.dataset.labelBase = labelBase;
@@ -2556,6 +2586,12 @@ function render() {
     }
     if (pinned.has(s.id)) {
       const p = document.createElement("span"); p.className = "pin"; b.appendChild(p);
+    }
+    if (isCompanion) {
+      const m = document.createElement("span");
+      m.className = "companionMark"; m.textContent = "2";
+      m.setAttribute("aria-hidden", "true");
+      b.appendChild(m);
     }
     if (crashedServices.has(s.id)) {
       const cm = document.createElement("span"); cm.className = "crashMark"; b.appendChild(cm);
@@ -3009,7 +3045,9 @@ async function processSvcQueue() {
           ? await invokeServiceOpen("start_service_hidden", item.service).catch(() => false)
           : item.kind === "companion"
             ? await setCompanionNow(item.service)
-            : await switchToNow(item.service);
+            : item.kind === "swap"
+              ? await swapSplitRolesNow(item.service)
+              : await switchToNow(item.service);
         console.log("Sodium service queue", item.service.id,
           "waitMs", Math.round(loadStarted - queuedAt),
           "loadMs", Math.round(performance.now() - loadStarted), "ok", !!ok);
@@ -3058,8 +3096,79 @@ function enqueueService(service, kind) {
   return item.promise;
 }
 
+// The companion never becomes the main service by a plain
+// switch, from any door: sidebar icon, Ctrl+1..9, palette,
+// notification, inbox row, group start. Every door funnels
+// through switchTo, so the guard lives here: it warns near
+// the icon and offers the explicit role swap instead.
+// Nothing changes unless "Tukar peran" is chosen.
+let splitSwapService = null;
+async function openSplitSwapWarning(s) {
+  if (appLocked || !isSplitCompanion(s)) return false;
+  const main = services.find(x => x.id === activeId);
+  if (!main) return false;
+  splitSwapService = s;
+  el("splitSwapTitle").textContent = t("split.swapTitle", { name: s.name });
+  el("splitSwapBody").textContent = t("split.swapBody", { name: s.name, main: main.name });
+  const tile = nav.querySelector('.svc[data-svc="' + s.id + '"]');
+  if (tile) {
+    const r = tile.getBoundingClientRect();
+    const top = Math.min(Math.max(r.top + r.height / 2, 170), Math.max(170, window.innerHeight - 170));
+    splitSwapPanel.style.top = top + "px";
+  } else {
+    splitSwapPanel.style.top = "";
+  }
+  await openPanel(splitSwapPanel);
+  if (!splitSwapPanel.hidden) el("splitSwapCancel").focus();
+  return true;
+}
+el("splitSwapCancel").addEventListener("click", async () => {
+  splitSwapService = null;
+  await closePanels();
+});
+el("splitSwapGo").addEventListener("click", async () => {
+  const s = splitSwapService;
+  splitSwapService = null;
+  await closePanels();
+  if (s && isSplitCompanion(s)) {
+    const ok = await enqueueService(s, "swap");
+    if (!ok) showToast(t("split.swapFailed"));
+  }
+});
+// The explicit swap, serialized through the service queue
+// like every other open, so it cannot race a companion
+// still loading or a switch already in flight. Rust
+// re-validates split, gate, lock, modal, preview, and
+// popup; a refusal leaves both roles exactly as they were.
+async function swapSplitRolesNow(s) {
+  if (appLocked || modalOpen || linkPopupOpen || !isSplitCompanion(s)) return false;
+  if (editIsDirty()) { confirmDiscardEdit(() => enqueueService(s, "swap")); return true; }
+  if (allPanels.some(p => !p.hidden)) await closePanels();
+  if (drawerState === "inbox" || drawerState === "downloads") await closeDrawer();
+  else if (drawerState === "downloadsOverPin") await showDrawer("inboxPinned", { noAnim: true });
+  if (!isSplitCompanion(s)) return false;
+  const prevMainId = activeId;
+  try { await invoke("split_swap"); } catch { return false; }
+  splitPicking = false;
+  companionId = prevMainId;
+  saveSplitPrefs();
+  activeId = s.id;
+  localStorage.setItem("sodium.lastActive", s.id); scheduleConfigSave();
+  noteRecentUse(s.id);
+  el("activeName").textContent = s.name;
+  render();
+  scrollActiveTileIntoView(); positionPill(true);
+  showZoom();
+  invoke("service_nav_state", { id: s.id }).catch(() => {});
+  refreshAliveMarkers();
+  return true;
+}
 function switchTo(s) {
   if (disabled.has(s.id)) return Promise.resolve(false);
+  if (isSplitCompanion(s)) {
+    openSplitSwapWarning(s);
+    return Promise.resolve(false);
+  }
   return enqueueService(s, "switch");
 }
 function enqueueHidden(s) {
@@ -3141,28 +3250,12 @@ async function switchToNow(s) {
   // put across switches, Ctrl+Tab included.
   if (drawerState === "inbox" || drawerState === "downloads") await closeDrawer();
   else if (drawerState === "downloadsOverPin") await showDrawer("inboxPinned", { noAnim: true });
-  // Split view: "switching" to the service that is currently
-  // the companion swaps the two panes instead of switching —
-  // the companion becomes the main service and the main becomes
-  // the companion. Both webviews already exist, so this goes
-  // through split_swap, never switch_service (which would park
-  // the old main and collapse the pair onto one service).
-  if (splitOn && companionId && activeId && s.id === companionId && s.id !== activeId) {
-    const prevMainId = activeId;
-    try { await invoke("split_swap"); } catch { return; }
-    splitPicking = false;
-    companionId = prevMainId;
-    saveSplitPrefs();
-    activeId = s.id;
-    localStorage.setItem("sodium.lastActive", s.id); scheduleConfigSave();
-    noteRecentUse(s.id);
-    el("activeName").textContent = s.name;
-    render();
-    scrollActiveTileIntoView(); positionPill(true);
-    showZoom();
-    invoke("service_nav_state", { id: s.id }).catch(() => {});
-    refreshAliveMarkers();
-    return;
+  // A switch queued before this service became the
+  // companion lands here: it must not swap silently.
+  // Warn instead; only "Tukar peran" swaps the roles.
+  if (isSplitCompanion(s)) {
+    await openSplitSwapWarning(s);
+    return false;
   }
   activeId = s.id; render();
   scrollActiveTileIntoView(); positionPill(true);
@@ -6456,19 +6549,37 @@ setInterval(() => refreshInboxTimes(), 30000);
 // menyembunyikan isi: bacaan ditutup dan teksnya dibersihkan.
 let inboxPeekItem = null;
 let inboxPeekReturn = null;
+let inboxPeekSeq = 0;
+let inboxPeekParkChain = Promise.resolve();
+let peekDownOutside = false;
+// Park/unpark invokes run in order through one chain: a
+// close landing while the open park is still in flight
+// must not let the park arrive after the unpark and
+// strand the panes off-screen with no preview up.
+function queuePreviewPark(parked) {
+  inboxPeekParkChain = inboxPeekParkChain
+    .then(() => invoke("set_preview_parked", { parked }))
+    .catch(() => {});
+  return inboxPeekParkChain;
+}
 function setInboxPeekInert(on) {
   // The peek covers the whole drawer and traps Tab, so it is
   // modal within the panel: the drawer behind it goes inert
-  // while it is open, matching aria-modal="true".
+  // while it is open, matching aria-modal="true". The
+  // drawer resize handle stays live: resizing the panel
+  // while reading is not an outside click.
   for (const node of inboxPanel.children) {
-    if (node.id !== "inboxPeek") node.inert = on;
+    if (node.id !== "inboxPeek" && !node.classList.contains("drawerResize")) node.inert = on;
   }
 }
 function closeInboxPeek(restoreFocus) {
   const peek = el("inboxPeek");
+  inboxPeekSeq++;
+  peekDownOutside = false;
   setInboxPeekInert(false);
-  if (!peek || peek.hidden) { inboxPeekItem = null; return; }
-  peek.hidden = true;
+  el("peekScrim").hidden = true;
+  const wasOpen = !!(peek && !peek.hidden) || !!inboxPeekItem;
+  if (peek) peek.hidden = true;
   el("inboxPeekTitle").textContent = "";
   el("inboxPeekBody").textContent = "";
   el("inboxPeekSvc").textContent = "";
@@ -6478,9 +6589,17 @@ function closeInboxPeek(restoreFocus) {
     inboxPeekReturn.focus();
   }
   inboxPeekReturn = null;
+  // Unpark only this preview's own flag in Rust: a modal
+  // or the lock screen owning the panes stays in charge.
+  return wasOpen ? queuePreviewPark(false) : inboxPeekParkChain;
 }
-function openInboxPeek(n, svc, btn) {
-  if (appLocked || muteOnNow()) return;
+async function openInboxPeek(n, svc, btn) {
+  if (appLocked || muteOnNow() || modalOpen || inboxPanel.hidden) return;
+  // The link popup is a native webview over the scrim: it
+  // closes first, or an outside click would land on it.
+  if (linkPopupOpen) await closeLinkPopup();
+  if (appLocked || muteOnNow() || modalOpen || inboxPanel.hidden) return;
+  const seq = ++inboxPeekSeq;
   inboxPeekItem = n;
   inboxPeekReturn = btn || null;
   el("inboxPeekSvc").textContent = svc ? svc.name : n.service_id;
@@ -6488,11 +6607,80 @@ function openInboxPeek(n, svc, btn) {
   el("inboxPeekTitle").textContent = n.title || t("inbox.noTitle");
   el("inboxPeekBody").textContent = n.body || "";
   el("inboxPeekOpen").hidden = !(svc && !disabled.has(svc.id));
+  // Park the panes before the preview shows: the outside
+  // click then lands on the UI scrim, never on a service
+  // page, so it can only close the preview. The capture
+  // guard below is already armed from inboxPeekItem, so
+  // shell clicks during the park are swallowed too.
+  await queuePreviewPark(true);
+  if (seq !== inboxPeekSeq || appLocked || muteOnNow() || modalOpen || inboxPanel.hidden) {
+    if (seq === inboxPeekSeq) closeInboxPeek(false);
+    return;
+  }
+  el("peekScrim").hidden = false;
   el("inboxPeek").hidden = false;
   setInboxPeekInert(true);
   el("inboxPeekBody").scrollTop = 0;
   el("inboxPeekClose").focus();
 }
+// Outside press while the preview is up: swallow the whole
+// gesture in the capture phase so nothing behind it is
+// pressed, dragged, or switched, then close on the click.
+// A press that starts inside (scroll, select text) and
+// releases outside never closes. Right and middle presses
+// are swallowed without closing. The drawer resize handle
+// is exempt. Window resize edges are native and stay live.
+function peekOutsidePath(e) {
+  const path = e.composedPath ? e.composedPath() : [e.target];
+  if (path.includes(el("inboxPeek"))) return false;
+  if (path.some(n => n && n.classList && n.classList.contains("drawerResize"))) return false;
+  return true;
+}
+document.addEventListener("pointerdown", (e) => {
+  if (!inboxPeekItem || !peekOutsidePath(e)) return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (e.button === 0) peekDownOutside = true;
+}, true);
+document.addEventListener("mousedown", (e) => {
+  if (!inboxPeekItem || !peekOutsidePath(e)) return;
+  e.preventDefault();
+  e.stopPropagation();
+}, true);
+document.addEventListener("contextmenu", (e) => {
+  if (!inboxPeekItem || !peekOutsidePath(e)) return;
+  e.preventDefault();
+  e.stopPropagation();
+}, true);
+document.addEventListener("auxclick", (e) => {
+  if (!inboxPeekItem || !peekOutsidePath(e)) return;
+  e.preventDefault();
+  e.stopPropagation();
+}, true);
+document.addEventListener("wheel", (e) => {
+  if (!inboxPeekItem || !peekOutsidePath(e)) return;
+  e.preventDefault();
+  e.stopPropagation();
+}, { capture: true, passive: false });
+document.addEventListener("click", (e) => {
+  if (!inboxPeekItem) return;
+  const downOutside = peekDownOutside;
+  peekDownOutside = false;
+  if (!downOutside || !peekOutsidePath(e)) return;
+  e.preventDefault();
+  e.stopPropagation();
+  closeInboxPeek(true);
+}, true);
+document.addEventListener("keydown", (e) => {
+  // Tab from the exempt drawer handle returns into the
+  // preview instead of escaping to the shell behind it.
+  if (!inboxPeekItem || e.key !== "Tab") return;
+  const ae = document.activeElement;
+  if (ae && ae.classList && ae.classList.contains("drawerResize")) {
+    e.preventDefault();
+    el("inboxPeekClose").focus();
+  }
+}, true);
 el("inboxPeekClose").addEventListener("click", () => closeInboxPeek(true));
 el("inboxPeek").addEventListener("keydown", (e) => {
   if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeInboxPeek(true); return; }
@@ -6503,17 +6691,17 @@ el("inboxPeek").addEventListener("keydown", (e) => {
   if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
   else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
 });
-el("inboxPeekOpen").addEventListener("click", () => {
+el("inboxPeekOpen").addEventListener("click", async () => {
   const n = inboxPeekItem;
   if (!n) return;
   const svc = services.find(x => x.id === n.service_id);
-  closeInboxPeek(false);
+  await closeInboxPeek(false);
   if (svc && !disabled.has(svc.id)) switchTo(svc);
 });
 el("inboxPeekDelete").addEventListener("click", async () => {
   const n = inboxPeekItem;
   if (!n) return;
-  closeInboxPeek(false);
+  await closeInboxPeek(false);
   const ok = await invoke("notifications_delete", {
     serviceId: n.service_id, atMs: n.at_ms, tag: n.tag || "",
     title: n.title || "", body: n.body || "",
@@ -6677,9 +6865,9 @@ function renderInboxInner() {
     if (canOpen) {
       row.classList.add("clickable");
       row.title = "Buka " + s.name;
-      // The same path as a sidebar click: switchTo carries
-      // the split-swap semantics and closes the panels (which
-      // restores the service rect the drawer pushed).
+      // The same path as a sidebar click: switchTo warns
+      // instead of switching when this is the split
+      // companion, and closes the panels otherwise.
       row.addEventListener("click", () => switchTo(s));
     }
     list.appendChild(row);
@@ -6848,6 +7036,11 @@ window.__TAURI__.event.listen("notif-replaced", () => {
 });
 
 window.__TAURI__.event.listen("page-pointer", () => {
+  // Backstop while the reading preview is up: the panes
+  // are parked, so a page press should not arrive at
+  // all; if one does, it closes the preview only and
+  // never the drawer behind it.
+  if (inboxPeekItem) { closeInboxPeek(true); return; }
   drawerOutsidePress();
 });
 
@@ -8582,7 +8775,7 @@ window.__TAURI__.event.listen("shortcut-switch", (e) => {
   // Ctrl+1..9 follows the main rail (v0.19.0), parked
   // disabled services hold no number — same list the JS
   // fallback shortcut uses.
-  const s = railServices()[Number(e.payload)];
+  const s = mainRailServices()[Number(e.payload)];
   if (s) switchOrOpenCtx(s);
 });
 
@@ -8601,7 +8794,7 @@ function cycleStep(n, cur, dir) {
 window.__TAURI__.event.listen("shortcut-cycle", (e) => {
   if (appLocked) return; // v0.15.0: all global shortcuts are dead while locked
   const dir = Number(e.payload) >= 0 ? 1 : -1;
-  const enabled = services.filter(s => !disabled.has(s.id));
+  const enabled = services.filter(s => !disabled.has(s.id) && !isSplitCompanion(s));
   if (enabled.length < 2) return;
   let idx = enabled.findIndex(s => s.id === activeId);
   if (idx < 0) idx = dir > 0 ? -1 : 0;
@@ -8962,6 +9155,12 @@ function quickServiceEntry(s, namePos, groupPos) {
     const p = document.createElement("span");
     p.className = "mgPill pin";
     p.textContent = "Aktif";
+    row.appendChild(p);
+  }
+  if (isSplitCompanion(s)) {
+    const p = document.createElement("span");
+    p.className = "mgPill pin";
+    p.textContent = t("split.companionLabel") + " 2";
     row.appendChild(p);
   }
   return { svc: s, row };
@@ -9964,7 +10163,7 @@ window.addEventListener("keydown", async (e) => {
   if ((e.ctrlKey || e.metaKey) && /^[1-9]$/.test(e.key)) {
     // Ctrl+1..9 follows the main rail (v0.19.0): parked
     // disabled services are not on it, so they hold no number.
-    const s = railServices()[Number(e.key) - 1];
+    const s = mainRailServices()[Number(e.key) - 1];
     if (s) switchOrOpenCtx(s);
   }
   // Ctrl+, opens Settings (v0.12.0) — same fallback role as

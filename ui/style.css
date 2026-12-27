@@ -1224,6 +1224,15 @@ body.drawerResizing *{cursor:ew-resize!important}
 /* Intip notifikasi: bacaan isi tersimpan di dalam panel. */
 .inboxPeek{position:absolute;inset:0;z-index:7;background:var(--panel);color:var(--text);display:flex;flex-direction:column;padding:14px 16px;gap:10px}
 .inboxPeek[hidden]{display:none}
+#peekScrim{position:fixed;left:var(--rail);top:42px;right:var(--right-rail-w);bottom:0;background:rgba(0,0,0,.45);z-index:24}
+#peekScrim[hidden]{display:none}
+.svcCompanionLabel{flex:none;margin-top:6px;padding-top:8px;border-top:1px dashed var(--border-dash);width:64px;text-align:center;font-size:8px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:var(--muted);white-space:nowrap;overflow:hidden}
+.svc.companionTile{border-color:var(--border-dash);border-style:dashed}
+.svc .companionMark{position:absolute;bottom:-5px;left:-5px;min-width:17px;height:17px;border-radius:9px;background:var(--accent-dim);color:var(--accent-text);border:1px solid var(--accent-text);font-size:10px;font-weight:800;display:flex;align-items:center;justify-content:center;padding:0 4px;z-index:2}
+.splitSwapPanel{width:min(360px,calc(100vw - var(--rail-w) - 24px));left:calc(var(--rail) + 204px)}
+.splitSwapPanel h2{margin:0;font-size:17px;font-weight:650}
+.splitSwapBody{margin:10px 0 0;line-height:1.55;font-size:13.5px}
+@media (max-width:640px){.splitSwapPanel{left:calc(var(--rail) + (100vw - var(--rail))/2)}}
 .inboxPeekHead{display:flex;align-items:center;gap:8px}
 .inboxPeekMeta{flex:1;min-width:0;display:flex;gap:8px;font-size:11px;color:var(--muted);font-weight:600}
 .inboxPeekMeta span:first-child{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
