@@ -7151,6 +7151,13 @@ async fn open_link_popup(
     if !valid_url(&url) {
         return Err("invalid url".into());
     }
+    // Same ready gate as service documents: a popup document
+    // must not run before the engine is ready.
+    if state.adblock.service_enabled(source.as_deref())
+        && state.adblock.engine_if_ready().is_none()
+    {
+        return Err("adblock-loading".to_string());
+    }
     let window = state
         .main_window
         .lock()
@@ -8194,6 +8201,11 @@ fn alive_services(state: State<'_, AppState>) -> Vec<String> {
 /// otherwise needs a service round-trip to recover).
 #[tauri::command]
 fn reload_service(app: tauri::AppHandle, state: State<'_, AppState>) {
+    // Reloading into a not-ready engine would run the document
+    // unfiltered; the queue/status UI explains the wait.
+    if state.adblock.service_enabled(None) && state.adblock.engine_if_ready().is_none() {
+        return;
+    }
     let active = state.active.lock().unwrap().clone();
     if let Some(label) = active {
         if let Some(wv) = app.get_webview(&label) {
@@ -8335,6 +8347,9 @@ async fn reload_service_id(
         entry.unresponsive_count = 0;
         entry.unresponsive_marked = false;
         entry.last_recovery_ms = unix_ms();
+    }
+    if state.adblock.service_enabled(Some(&id)) && state.adblock.engine_if_ready().is_none() {
+        return Err("adblock-loading".to_string());
     }
     let was_crashed = state.crashed.lock().unwrap().remove(&label);
     if let Some(wv) = app.get_webview(&label) {
@@ -8587,6 +8602,27 @@ async fn set_full_adblock_enabled(
     // live webviews too, not only the network handler.
     let labels = adblock_all_labels(&app);
     apply_adblock_switch(&app, &labels);
+    // Turning adblock on (or retrying after a failed build)
+    // must actually build the engine. The flag alone left the
+    // queue waiting forever on an engine nobody started.
+    // Build in the background and signal the UI when done.
+    if enabled && state.adblock.begin_warm() {
+        let app_handle = app.clone();
+        let adblock = state.adblock.clone();
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let result = adblock.ensure_engine().map(|_| ());
+            eprintln!(
+                "sodium adblock warm: state={} ms={} ok={}",
+                adblock.engine_state(),
+                started.elapsed().as_millis(),
+                result.is_ok()
+            );
+            let _ = app_handle.emit_to(UI_LABEL, "adblock-ready", adblock.status());
+        });
+    } else {
+        let _ = app.emit_to(UI_LABEL, "adblock-ready", state.adblock.status());
+    }
     Ok(status)
 }
 

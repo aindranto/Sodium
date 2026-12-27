@@ -418,6 +418,23 @@ impl AdblockState {
     /// service queue waits for the ready signal.
     pub fn set_enabled(&self, enabled: bool) {
         self.enabled.store(enabled, Ordering::SeqCst);
+        if !enabled {
+            self.set_engine_state("off");
+        } else if self.engine_if_ready().is_none() {
+            // Retry after a failure must not keep reporting the
+            // stale failed state while the rebuild runs.
+            self.set_engine_state("loading");
+        }
+    }
+
+    /// Mark a background rebuild as started. Returns false when
+    /// no rebuild is needed (off, or engine already ready).
+    pub fn begin_warm(&self) -> bool {
+        if !self.enabled() || self.engine_if_ready().is_some() {
+            return false;
+        }
+        self.set_engine_state("loading");
+        true
     }
 
     pub fn engine_if_ready(&self) -> Option<Arc<adblock::Engine>> {
@@ -1017,6 +1034,29 @@ mod tests {
         assert!(state.service_enabled(Some("satu")));
     }
 
+
+    #[test]
+    fn retry_after_failure_resets_state_and_warms() {
+        // Off at startup: no warm needed, state off.
+        let state = AdblockState::new(false, 0);
+        assert_eq!(state.engine_state(), "off");
+        assert!(!state.begin_warm());
+        // Toggle on while a queue item waits: warm must start.
+        state.set_enabled(true);
+        assert_eq!(state.engine_state(), "loading");
+        assert!(state.begin_warm());
+        // Simulated build failure, then explicit retry.
+        state.set_engine_state("failed");
+        assert_eq!(state.engine_state(), "failed");
+        state.set_enabled(true);
+        assert_eq!(state.engine_state(), "loading");
+        assert!(state.begin_warm());
+        // Explicit off releases the gate and reports off.
+        state.set_enabled(false);
+        assert_eq!(state.engine_state(), "off");
+        assert!(!state.begin_warm());
+        assert!(!state.service_enabled(Some("satu")));
+    }
 
     #[test]
     fn engine_gate_rejects_broken_lists_without_panic() {

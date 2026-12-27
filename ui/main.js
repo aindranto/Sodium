@@ -1597,7 +1597,7 @@ async function exitSplit() {
 // path as a normal switch (own zoom pushed first, profile and
 // permission handlers from Rust's create path), so the
 // first-open permission ask (v0.8.8) fires for it too.
-async function setCompanion(s) {
+async function setCompanionNow(s) {
   // A choice ends any replace pick in progress (Rust's
   // split_set_companion resets its picking flag too): the old
   // companion is hidden by the layout, never closed, and the
@@ -1613,6 +1613,11 @@ async function setCompanion(s) {
   } catch { /* pane stays empty; the picker remains available */ }
   layoutSplitChrome();
   if (opened && !s.permAsked) openPermDialog(s);
+  return opened;
+}
+function setCompanion(s) {
+  if (disabled.has(s.id)) return Promise.resolve(false);
+  return enqueueService(s, "companion");
 }
 async function clearCompanion() {
   splitPicking = false;
@@ -2869,7 +2874,8 @@ function paintQueue(item) {
   const key = item.state === "adblock-wait" ? "queue.adblockWaiting"
     : item.state === "adblock-failed" ? "queue.adblockFailed"
     : "queue." + item.state;
-  el("queueText").textContent = t(key, { name: item.service.name });
+  const more = svcQueue.length > 1 ? t("queue.more", { count: svcQueue.length - 1 }) : "";
+  el("queueText").textContent = t(key, { name: item.service.name }) + more;
   el("queueCancel").textContent = t("queue.cancel");
   el("queueRetry").textContent = t("queue.retry");
   el("queueOff").textContent = t("queue.offAdblock");
@@ -2877,19 +2883,24 @@ function paintQueue(item) {
   el("queueRetry").hidden = !(item.state === "failed" || item.state === "adblock-failed");
   el("queueOff").hidden = item.state !== "adblock-failed";
   box.dataset.queueId = item.service.id;
+  box.dataset.queueKind = item.kind;
   if (item.state === "ready") {
     queueHideTimer = setTimeout(() => { box.hidden = true; }, 1600);
   }
 }
 
 async function waitAdblockReady(item) {
-  if (!fullAdblockEnabled || adblockPausedUntil > Date.now() || serviceAdblockExcluded(item.service)) return true;
+  if (adblockPausedUntil > Date.now() || serviceAdblockExcluded(item.service)) return true;
   const started = performance.now();
   for (;;) {
+    if (item.cancelled) return false;
     let status = null;
     try { status = await invoke("adblock_status"); } catch { status = null; }
     if (status) {
       adblockStatusCache = status;
+      // Rust status is authoritative: adblock toggled off to
+      // on while this item waited must still gate the document,
+      // and on to off must release it without a stale local flag.
       if (!status.enabled || status.ready) {
         console.log("Sodium adblock wait ms", Math.round(performance.now() - started), item.service.id);
         return true;
@@ -2898,7 +2909,7 @@ async function waitAdblockReady(item) {
         item.state = "adblock-failed"; paintQueue(item);
         const choice = await new Promise((resolve) => { item.adblockChoice = resolve; });
         item.adblockChoice = null;
-        if (choice === "cancel") return false;
+        if (choice === "cancel") { item.cancelled = true; return false; }
         if (choice === "off") {
           try {
             paintAdblockStatus(await invoke("set_full_adblock_enabled", { enabled: false }));
@@ -2906,11 +2917,13 @@ async function waitAdblockReady(item) {
           } catch { return false; }
           return true;
         }
-        // retry: bangun engine lagi di latar lewat saklar yang sama
+        // Retry: Rust rebuilds the engine in the background and
+        // emits adblock-ready; the loop polls the honest state.
         item.state = "adblock-wait"; paintQueue(item);
-        invoke("set_full_adblock_enabled", { enabled: true })
-          .then((st) => { adblockStatusCache = st; })
-          .catch(() => {});
+        try {
+          paintAdblockStatus(await invoke("set_full_adblock_enabled", { enabled: true }));
+          localStorage.setItem("sodium.adblock", "1"); scheduleConfigSave();
+        } catch { /* loop reports failed again */ }
       }
     }
     if (item.cancelled) return false;
@@ -2918,7 +2931,6 @@ async function waitAdblockReady(item) {
     await new Promise((r) => setTimeout(r, 300));
   }
 }
-
 async function processSvcQueue() {
   if (svcQueueBusy) return;
   svcQueueBusy = true;
@@ -2927,14 +2939,19 @@ async function processSvcQueue() {
     const queuedAt = item.queuedAt;
     try {
       if (!(await waitAdblockReady(item))) {
-        item.state = "failed"; paintQueue(item);
+        // Cancel is not a failure and never changes the
+        // adblock setting; only the explicit off choice does.
+        item.state = item.cancelled ? "waiting" : "failed";
+        if (!item.cancelled) paintQueue(item);
         item.resolve(false);
       } else {
         item.state = "loading"; paintQueue(item);
         const loadStarted = performance.now();
         const ok = item.kind === "hidden"
           ? await invokeServiceOpen("start_service_hidden", item.service).catch(() => false)
-          : await switchToNow(item.service);
+          : item.kind === "companion"
+            ? await setCompanionNow(item.service)
+            : await switchToNow(item.service);
         console.log("Sodium service queue", item.service.id,
           "waitMs", Math.round(loadStarted - queuedAt),
           "loadMs", Math.round(performance.now() - loadStarted), "ok", !!ok);
@@ -2960,7 +2977,10 @@ function enqueueService(service, kind) {
   const existing = svcQueueById.get(service.id);
   if (existing) {
     showToast(t(existing.state === "loading" ? "queue.loading" : "queue.waiting", { name: service.name }));
-    return existing.promise;
+    if (existing.kind === kind) return existing.promise;
+    // Same service, different door (split companion vs switch):
+    // run this kind after the in-flight one, still one at a time.
+    return existing.promise.then(() => enqueueService(service, kind));
   }
   const item = {
     service, kind, state: "waiting", cancelled: false,
@@ -3002,7 +3022,7 @@ el("queueRetry").addEventListener("click", () => {
   const item = svcQueueById.get(box.dataset.queueId);
   if (item && item.adblockChoice) { item.adblockChoice("retry"); return; }
   const s = services.find((x) => x.id === box.dataset.queueId);
-  if (s) switchTo(s);
+  if (s) enqueueService(s, box.dataset.queueKind || "switch");
 });
 el("queueOff").addEventListener("click", () => {
   const item = svcQueueById.get(el("queueStatus").dataset.queueId);
@@ -4428,6 +4448,7 @@ function repaintLanguageChrome() {
   if (!inboxPanel.hidden) renderInbox();
   if (!dlPanel.hidden) renderDownloads();
   if (!settingsPanel.hidden) paintSettings();
+  if (typeof paintQueue === "function" && svcQueue.length) paintQueue(svcQueue[0]);
 }
 function resyncLanguage(hadData) {
   const raw = localStorage.getItem("sodium.language");
@@ -8476,10 +8497,9 @@ async function startGroup(name) {
     // it is not started hidden first. A http member then
     // asks its one confirmation once, not twice on refusal.
     if (m.id === activeId || m === members[0]) continue;
-    try {
-      const opened = await invokeServiceOpen("start_service_hidden", m);
+    enqueueHidden(m).then((opened) => {
       if (!opened) showToast("Layanan \"" + m.name + "\" tidak dibuka karena koneksi http belum disetujui. Layanan tetap tersimpan.");
-    } catch { /* ignore */ }
+    });
   }
   if (members.length) switchTo(members[0]);
 }

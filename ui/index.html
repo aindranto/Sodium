@@ -46,14 +46,14 @@
       <button id="muteBtn" class="toolBtn" title="Mode Senyap" aria-label="Mode Senyap" aria-haspopup="menu"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg></button>
       <button id="updateBtn" class="versionBtn" title="Klik untuk cek pembaruan" aria-label="Klik untuk cek pembaruan"><span id="appVersion">Sodium Dev</span><span id="updateDot" class="updateDot" hidden></span><span id="updateSr" class="srOnly" role="status" aria-live="polite"></span></button>
     </div>
-  </header>
-  <div id="winControls" role="group" aria-label="Kontrol jendela">
+  <div id="winControls" role="group" aria-label="Kontrol jendela" data-i18n-aria-label="topbar.windowControls">
     <button id="winMin" class="winBtn" title="Perkecil jendela" aria-label="Perkecil jendela" data-i18n-title="topbar.minimizeWindow" data-i18n-aria-label="topbar.minimizeWindow"><svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M1 6h10" stroke="currentColor" stroke-width="1.2"/></svg></button>
     <button id="winMax" class="winBtn" title="Perbesar jendela" aria-label="Perbesar jendela" data-i18n-title="topbar.maximizeWindow" data-i18n-aria-label="topbar.maximizeWindow"><svg id="winMaxIcon" viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.2" aria-hidden="true"><rect x="1.5" y="1.5" width="9" height="9"/></svg><svg id="winRestoreIcon" viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.2" aria-hidden="true" hidden><rect x="1.5" y="3.5" width="7" height="7"/><path d="M3.5 3.5v-2h7v7h-2"/></svg></button>
     <button id="winClose" class="winBtn winClose" title="Tutup jendela" aria-label="Tutup jendela" data-i18n-title="topbar.closeWindow" data-i18n-aria-label="topbar.closeWindow"><svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M1.5 1.5l9 9M10.5 1.5l-9 9" stroke="currentColor" stroke-width="1.2"/></svg></button>
   </div>
-  <div id="queueStatus" role="status" aria-live="polite" hidden>
-    <span id="queueText"></span>
+  </header>
+  <div id="queueStatus" role="group" aria-label="Antrean layanan" data-i18n-aria-label="queue.statusAria" hidden>
+    <span id="queueText" role="status" aria-live="polite"></span>
     <button id="queueRetry" hidden></button>
     <button id="queueOff" hidden></button>
     <button id="queueCancel" hidden></button>

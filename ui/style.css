@@ -1325,3 +1325,29 @@ body.locked #inboxBadge,body.locked #dlCount{display:none!important}
 #queueText{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #queueStatus button{background:var(--hover);color:var(--text);border:1px solid var(--border-strong);border-radius:99px;padding:3px 10px;font:inherit;font-size:12px;cursor:pointer;flex:none}
 #queueStatus button:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
+
+/* Patch penghalang Zonya/Mika/Aurum: caption 138 adalah item
+   flex topbar, bukan overlay. Topbar sampai ujung kanan,
+   rel kanan mulai di bawah topbar, jadi pill versi, zoom,
+   Senyap, dan pill unduhan tidak pernah tertutup caption. */
+#topbar{right:0;padding-right:0}
+#rightRail{top:42px;padding-top:8px}
+#winControls{position:static;flex:none;margin-left:8px;height:42px}
+.winBtn{height:42px}
+.topTools{min-width:0}
+.topTools>*{flex:none}
+#dlPill{max-width:140px;overflow:hidden;text-overflow:ellipsis}
+.versionBtn{max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+:root[data-theme="graphite"] #topbar,:root[data-theme="glass"] #topbar{right:var(--float-gap)}
+:root[data-theme="graphite"] #rightRail,:root[data-theme="glass"] #rightRail{top:calc(var(--topbar-h) + var(--float-gap));padding-top:8px}
+:root[data-theme="graphite"] #winControls,:root[data-theme="glass"] #winControls{position:static;height:calc(var(--topbar-h) - var(--float-gap))}
+:root[data-theme="graphite"] .winBtn,:root[data-theme="glass"] .winBtn{height:calc(var(--topbar-h) - var(--float-gap))}
+/* Sempit: zoom tinggal label, pill unduhan menyusut, Senyap
+   dan caption tidak mengalah. */
+@media (max-width:900px){
+  .zoomCtl{display:flex}
+  #zoomOut,#zoomIn{display:none}
+  #dlPill{max-width:72px}
+}
+#queueStatus button{min-height:28px}
+body.locked #queueStatus{display:none!important}
