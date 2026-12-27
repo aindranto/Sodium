@@ -274,6 +274,7 @@ window.SODIUM_LANG_ID = {
   "lock.unlock": "Buka",
   "lock.checking": "Memeriksa kunci aplikasi…",
   "lock.checkFailed": "Status kunci tidak bisa diperiksa. Shell tetap terkunci demi keamanan.",
+  "layout.timeout": "Tata letak belum selesai. Layanan, panel, dan fokus tidak dibuka. Coba lagi.",
   "lock.checkRetry": "Coba lagi",
   "lock.forgotPin": "Lupa PIN",
   "lock.forgotText": "Buka dengan Windows Hello bila aktif. Bila tidak, kunci hanya bisa diatur ulang dari luar aplikasi — petunjuk lengkapnya ada di Pengaturan → Keamanan, bagian Kunci Aplikasi. Sesi login kamu tidak hilang.",

@@ -185,6 +185,15 @@ function healDuplicateIds(list) {
 // version metadata (sodium.ytAdblockInfo, no script content) stay
 // in CFG_KEYS as ordinary settings.
 const t = window.SodiumI18n.t;
+// Waiter layout Rust gagal = Err "layout-timeout", bukan
+// sukses diam-diam. Semua jalur yang membuka layanan,
+// panel, popup, preview, atau fokus wajib berhenti di
+// sini (fail-closed) dan memberi jalan coba lagi yang
+// aman, bukan melanjutkan seolah layout sudah mendarat.
+function isLayoutTimeout(err) {
+  return String(err && err.message ? err.message : err || "").includes("layout-timeout");
+}
+function layoutTimeoutToast() { showToast(t("layout.timeout")); }
 const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.inboxPinned", "sodium.drawerWidth", "sodium.mute", "sodium.lockAuto", "sodium.lockTrigger", "sodium.theme", "sodium.customTheme", "sodium.newYearStickers", "sodium.quickShortcut", "sodium.language", "sodium.adblock", "sodium.adblockPausedUntil", "sodium.adblockInfo", "sodium.windowOpenMode"];
 let cfgRev = parseInt(localStorage.getItem("sodium.cfgRev") || "0", 10) || 0;
 let cfgTimer = null;
@@ -1600,7 +1609,7 @@ async function enterSplit(restoreCompanion = true) {
   splitPicking = false;
   saveSplitPrefs();
   refreshSplitBtn();
-  try { await invoke("split_enter", { ratio: splitRatio }); } catch { /* gate still rules in Rust */ }
+  try { await invoke("split_enter", { ratio: splitRatio }); } catch { layoutTimeoutToast(); return; }
   if (restoreCompanion && companionId) {
     const comp = services.find(s => s.id === companionId);
     if (comp && comp.id !== activeId && !disabled.has(comp.id)) {
@@ -1621,7 +1630,7 @@ async function exitSplit() {
   saveSplitPrefs();
   refreshSplitBtn();
   layoutSplitChrome();
-  try { await invoke("split_exit"); } catch { /* nothing to undo */ }
+  try { await invoke("split_exit"); } catch { layoutTimeoutToast(); }
 }
 // Pick a companion: its webview is created through the same
 // path as a normal switch (own zoom pushed first, profile and
@@ -1640,7 +1649,12 @@ async function setCompanionNow(s) {
     await invoke("set_service_zoom", { id: s.id, scale: zoomFor(s.id) });
     opened = await invokeServiceOpen("split_set_companion", s);
     if (!opened) showToast("Layanan \"" + s.name + "\" tidak dibuka karena koneksi http belum disetujui. Layanan tetap tersimpan.");
-  } catch { /* pane stays empty; the picker remains available */ }
+  } catch (err) {
+    // Layout pendamping belum terbukti: antrean menandai
+    // gagal dan tombol coba lagi mengulang companion yang
+    // sama. Fokus dan dialog izin tidak dibuka.
+    if (isLayoutTimeout(err)) layoutTimeoutToast();
+  }
   layoutSplitChrome();
   if (opened && !s.permAsked) openPermDialog(s);
   return opened;
@@ -1653,7 +1667,7 @@ async function clearCompanion() {
   splitPicking = false;
   companionId = null;
   saveSplitPrefs();
-  try { await invoke("split_set_companion", { id: null, url: null, httpAck: false }); } catch { /* already gone */ }
+  try { await invoke("split_set_companion", { id: null, url: null, httpAck: false }); } catch { layoutTimeoutToast(); }
   layoutSplitChrome();
   if (splitOn) renderSplitPicker();
 }
@@ -1784,7 +1798,7 @@ async function openPanel(panel) {
   // Settings, not the drawers, not the update prompt (it is
   // deferred until unlock). closePanels stays usable: locking
   // itself closes whatever is open.
-  if (appLocked || bootGatePending) return;
+  if (appLocked || bootGatePending) return false;
   // A confirm dialog with a waiting caller (the http ack
   // dialog) that another panel takes over counts as refused,
   // so the caller never waits forever.
@@ -1832,24 +1846,39 @@ async function openPanel(panel) {
   }
   modalOpen = true;
   const seq = panelSeq;
-  await syncDrawerStrip();
+  const stripOk = await syncDrawerStrip();
   // Kunci atau panel lain mengambil alih selama await:
   // batal, jangan parkir pane atau tampilkan panel di
   // atas layar kunci dan jangan curi fokus PIN.
-  if (appLocked || seq !== panelSeq) return;
+  if (appLocked || seq !== panelSeq) return false;
+  if (!stripOk) {
+    // Strip drawer belum terbukti mendarat: panel tidak
+    // tampil, modalOpen tetap true supaya closePanels
+    // (Esc/klik luar) atau klik ulang tombol yang sama
+    // menjadi jalan coba lagi yang aman.
+    layoutTimeoutToast();
+    return false;
+  }
   // Park the panes shown off-screen at their final size
   // (v0.19.2), never hide: the old hide/show cycle painted
   // a black first frame and reflowed the page on close.
-  // Waiter layout yang degenerate atau panic tetap
-  // selesai di Rust dan pane sudah dipindah keluar layar
-  // langsung; kegagalan invoke tidak boleh membuat panel
-  // modal macet tidak tampil dengan modalOpen true.
-  await invoke("set_services_parked", { parked: true }).catch(() => {});
-  if (appLocked || seq !== panelSeq) return;
+  // Waiter layout timeout = parkir belum terbukti:
+  // panel tidak tampil dan fokus tidak pindah, karena
+  // pane native masih bisa menutupi panel atau menerima
+  // ketikan. modalOpen tetap true; klik ulang membuka
+  // lagi dari awal, Esc menutup lewat unpark.
+  try {
+    await invoke("set_services_parked", { parked: true });
+  } catch (err) {
+    if (seq === panelSeq && !appLocked) layoutTimeoutToast();
+    return false;
+  }
+  if (appLocked || seq !== panelSeq) return false;
   panel.hidden = false;
   paintLoadBars();
   const f = panel.querySelector("input:not([type='file']), button:not([disabled])");
   if (f) f.focus();
+  return true;
 }
 
 async function closePanels() {
@@ -1884,7 +1913,7 @@ async function closePanels() {
     for (const p of open) p.classList.add("closing");
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     await new Promise(r => setTimeout(r, reduced ? 0 : 115));
-    if (seq !== panelSeq) return; // a newer open/close took over
+    if (seq !== panelSeq) return false; // a newer open/close took over
     for (const p of open) { p.hidden = true; p.classList.remove("closing"); }
   }
   el("scrim").hidden = true;
@@ -1902,16 +1931,34 @@ async function closePanels() {
   paintDrawer();
   // Sync any strip change the modal caused while the panes
   // are still parked, so a resize lands off-screen, then
-  // move the panes back (v0.19.2).
-  await syncDrawerStrip();
+  // move the panes back (v0.19.2). Strip atau unpark yang
+  // timeout berarti pane belum terbukti kembali: modal
+  // tetap dianggap terbuka, fokus tidak dikembalikan ke
+  // layanan, dan closePanels berikutnya (Esc/klik luar/
+  // switch) mengulang unpark yang sama.
+  const stripOk = await syncDrawerStrip();
+  if (!stripOk && !appLocked) {
+    modalOpen = true;
+    layoutTimeoutToast();
+    return false;
+  }
   if (wasSuspended) inboxBecameVisible();
   // While the app is locked (v0.15.0) the services stay hidden
   // no matter which close path ran — the lock screen owns the
   // window until unlockApp restores them, and locking clears
   // the modal park in Rust, so there is nothing to restore.
-  if (!appLocked) await invoke("set_services_parked", { parked: false }).catch(() => {});
+  if (!appLocked) {
+    try {
+      await invoke("set_services_parked", { parked: false });
+    } catch (err) {
+      modalOpen = true;
+      layoutTimeoutToast();
+      return false;
+    }
+  }
   paintLoadBars();
   if (!appLocked && lastFocus && document.contains(lastFocus) && !lastFocus.closest("[hidden]")) lastFocus.focus();
+  return true;
 }
 
 // ------------------------------------------------------------------
@@ -1952,14 +1999,24 @@ async function syncDrawerStrip() {
   // Frozen while a modal owns the screen (v0.19.2): the Rust
   // flag keeps the pre-modal geometry until closePanels
   // syncs the final state with the panes still parked.
+  let ok = true;
   if (!modalOpen && occupied !== drawerStripSent) {
-    drawerStripSent = occupied;
-    await invoke("set_drawer_open", { open: occupied }).catch(() => {});
+    try {
+      await invoke("set_drawer_open", { open: occupied });
+      drawerStripSent = occupied;
+    } catch (err) {
+      // Strip belum terbukti: drawerStripSent tidak maju,
+      // jadi pemanggil berikutnya mengulang sync yang
+      // sama. Pemanggil yang membuka panel/layanan wajib
+      // berhenti, bukan lanjut di geometri lama.
+      ok = false;
+    }
   }
   layoutSplitChrome();
   paintCrashPanel();
   paintLoadBars();
   paintAliveMarkers();
+  return ok;
 }
 // Pegangan geser panel: ada di kedua panel, satu lebar
 // bersama. Rust satu-satunya pemilik drag: polling kursor
@@ -2163,12 +2220,22 @@ async function showDrawer(state, opts) {
   const panel = (state === "downloads" || state === "downloadsOverPin") ? dlPanel : inboxPanel;
   panel.classList.toggle("noDrawerAnim", swap || !!(opts && opts.noAnim));
   paintDrawer();
-  await syncDrawerStrip();
+  const stripOk = await syncDrawerStrip();
+  if (!stripOk && !modalOpen) {
+    // Strip belum mendarat: drawer UI kembali ke keadaan
+    // sebelumnya, fokus tidak masuk panel yang masih
+    // bisa tertutup pane native. Klik ulang mencoba lagi.
+    drawerState = prevState;
+    paintDrawer();
+    layoutTimeoutToast();
+    return false;
+  }
   if (prevState === "downloadsOverPin" && state === "inboxPinned") inboxBecameVisible();
   if (opts && opts.focus) {
     const f = el(panel === dlPanel ? "dlMenuBtn" : "inboxMenuBtn");
     if (f) f.focus();
   }
+  return true;
 }
 // The inbox search word lives in its input, outside the list
 // that renderInbox rebuilds, so typing keeps focus and the
@@ -2193,7 +2260,7 @@ async function closeDrawer() {
   closeInboxPeek(false);
   hideInboxMenu();
   hideDlMenu();
-  if (drawerState === "closed" && !drawerClosing) { paintDrawer(); return; }
+  if (drawerState === "closed" && !drawerClosing) { paintDrawer(); return syncDrawerStrip(); }
   const panel = !inboxPanel.hidden ? inboxPanel : (!dlPanel.hidden ? dlPanel : null);
   const wasInbox = drawerState === "inbox" || drawerState === "inboxPinned" || drawerState === "downloadsOverPin";
   const seq = ++drawerSeq;
@@ -2204,19 +2271,27 @@ async function closeDrawer() {
     panel.classList.add("closing");
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     await new Promise(r => setTimeout(r, reduced ? 0 : 115));
-    if (seq !== drawerSeq) return; // reopened mid-beat
+    if (seq !== drawerSeq) return false; // reopened mid-beat
     panel.hidden = true;
     panel.classList.remove("closing");
     drawerClosing = false;
   }
   if (wasInbox) clearInboxSearch();
   paintDrawer();
-  await syncDrawerStrip();
+  const stripOk = await syncDrawerStrip();
+  if (!stripOk) {
+    // Strip masih diambil di Rust: fokus tidak kembali
+    // seolah layanan sudah melebar. Sync berikutnya
+    // (buka/tutup drawer, switch) mengulang strip ini.
+    layoutTimeoutToast();
+    return false;
+  }
   // Sidebar kanan (v0.21.0): fokus keyboard kembali ke tombol
   // pembuka sesudah panel tutup, termasuk lewat Escape.
   const opener = el(wasInbox ? "inboxBtn" : "dlBtn");
   if (opener && document.activeElement && document.activeElement !== document.body
       && !modalOpen) opener.focus();
+  return true;
 }
 // Persist the pin preference (sodium.inboxPinned rides
 // CFG_KEYS, so it survives the config mirror, export and
@@ -2280,8 +2355,9 @@ function drawerOutsidePress() {
 // they run focuses the target service. If another panel took
 // over during the exit beat, focus stays where it is.
 async function dismissQuickSwitch() {
-  await closePanels();
-  if (allPanels.every(p => p.hidden)) {
+  const closed = await closePanels();
+  // Fokus layanan hanya sesudah unpark terbukti mendarat.
+  if (closed && allPanels.every(p => p.hidden)) {
     invoke("focus_active_service").catch(() => {});
   }
 }
@@ -3170,13 +3246,15 @@ el("splitSwapGo").addEventListener("click", async () => {
 // re-validates split, gate, lock, modal, preview, and
 // popup; a refusal leaves both roles exactly as they were.
 async function swapSplitRolesNow(s) {
-  if (typeof closeInboxPeek === "function" && inboxPeekItem) await closeInboxPeek(false);
-  else if (typeof disarmPreview === "function") await disarmPreview();
+  const settled = (typeof closeInboxPeek === "function" && inboxPeekItem)
+    ? await closeInboxPeek(false)
+    : (typeof disarmPreview === "function" ? await disarmPreview() : true);
+  if (settled === false) { layoutTimeoutToast(); return false; }
   if (appLocked || modalOpen || linkPopupOpen || !isSplitCompanion(s)) return false;
   if (editIsDirty()) { confirmDiscardEdit(() => enqueueService(s, "swap")); return true; }
-  if (allPanels.some(p => !p.hidden)) await closePanels();
-  if (drawerState === "inbox" || drawerState === "downloads") await closeDrawer();
-  else if (drawerState === "downloadsOverPin") await showDrawer("inboxPinned", { noAnim: true });
+  if (allPanels.some(p => !p.hidden) && !(await closePanels())) return false;
+  if (drawerState === "inbox" || drawerState === "downloads") { if (!(await closeDrawer())) return false; }
+  else if (drawerState === "downloadsOverPin") { if (!(await showDrawer("inboxPinned", { noAnim: true }))) return false; }
   if (!isSplitCompanion(s)) return false;
   const prevMainId = activeId;
   try { await invoke("split_swap"); } catch { return false; }
@@ -3210,8 +3288,13 @@ function switchTo(s) {
   // boleh ditolak gerbang preview.
   const settle = (typeof closeInboxPeek === "function" && inboxPeekItem)
     ? closeInboxPeek(false)
-    : (typeof disarmPreview === "function" ? disarmPreview() : Promise.resolve());
-  return Promise.resolve(settle).then(() => enqueueService(s, "switch"));
+    : (typeof disarmPreview === "function" ? disarmPreview() : Promise.resolve(true));
+  return Promise.resolve(settle).then((ok) => {
+    // Unpark preview belum terbukti: switch tidak jalan
+    // ke pane parkir. Klik layanan lagi mencoba ulang.
+    if (ok === false) { layoutTimeoutToast(); return false; }
+    return enqueueService(s, "switch");
+  });
 }
 function enqueueHidden(s) {
   if (disabled.has(s.id)) return Promise.resolve(false);
@@ -3280,18 +3363,18 @@ window.__TAURI__.event.listen("adblock-ready", (e) => {
 
 async function switchToNow(s) {
   const mySwitch = ++switchSeq;
-  if (disabled.has(s.id)) return;
-  if (linkPopupOpen) await closeLinkPopup();
+  if (disabled.has(s.id)) return false;
+  if (linkPopupOpen && !(await closeLinkPopup())) return false;
   // Switching away would close the panels: a dirty edit draft
   // asks first instead of being discarded silently.
-  if (editIsDirty()) { confirmDiscardEdit(() => switchTo(s)); return; }
-  if (allPanels.some(p => !p.hidden)) await closePanels();
+  if (editIsDirty()) { confirmDiscardEdit(() => switchTo(s)); return false; }
+  if (allPanels.some(p => !p.hidden) && !(await closePanels())) return false;
   // Drawer on a switch (v0.19.0): a temporary drawer closes
   // as it always did; downloads over the pin collapse back to
   // the pinned notifications; the pinned panel itself stays
   // put across switches, Ctrl+Tab included.
-  if (drawerState === "inbox" || drawerState === "downloads") await closeDrawer();
-  else if (drawerState === "downloadsOverPin") await showDrawer("inboxPinned", { noAnim: true });
+  if (drawerState === "inbox" || drawerState === "downloads") { if (!(await closeDrawer())) return false; }
+  else if (drawerState === "downloadsOverPin") { if (!(await showDrawer("inboxPinned", { noAnim: true }))) return false; }
   // A switch queued before this service became the
   // companion lands here: it must not swap silently.
   // Warn instead; only "Tukar peran" swaps the roles.
@@ -3319,7 +3402,7 @@ async function switchToNow(s) {
         el("ramNote").textContent = "Layanan ini tidak dibuka karena koneksi http belum disetujui. Layanan tetap tersimpan.";
         el("ramNote").classList.add("error");
       }
-      return;
+      return false;
     }
     showZoom();
     invoke("service_nav_state", { id: s.id }).catch(() => {});
@@ -3333,7 +3416,12 @@ async function switchToNow(s) {
   } catch (err) {
     if (mySwitch === switchSeq) {
       el("welcome").style.display = "";
-      el("ramNote").textContent = "Gagal membuka " + s.name + ": " + err;
+      // Layout timeout: layanan tidak diklaim terbuka,
+      // fokus tidak diberikan Rust, antrean menandai
+      // gagal dengan tombol coba lagi untuk layanan ini.
+      el("ramNote").textContent = isLayoutTimeout(err)
+        ? t("layout.timeout")
+        : "Gagal membuka " + s.name + ": " + err;
       el("ramNote").classList.add("error");
     }
   }
@@ -3435,8 +3523,7 @@ async function openPicker() {
   searchInput.value = "";
   el("pickerSkip").textContent = localStorage.getItem("sodium.onboarded") ? "Tutup" : "Lewati";
   renderPicker();
-  await openPanel(pickerPanel);
-  searchInput.focus();
+  if (await openPanel(pickerPanel)) searchInput.focus();
 }
 
 // Right-click menu actions: pin, disable, and the door to the
@@ -4223,7 +4310,7 @@ function openConfirm({ title, body, okLabel, onOk, onCancel, fromManage, returnT
         (drawerState === "downloads" || drawerState === "downloadsOverPin"))) {
     drawerReturn = drawerState;
   }
-  openPanel(confirmPanel).then(() => el("confirmCancel").focus());
+  openPanel(confirmPanel).then((ok) => { if (ok) el("confirmCancel").focus(); });
 }
 async function cancelConfirm() {
   const onCancel = confirmCancelAction;
@@ -5793,9 +5880,16 @@ async function openLinkPopupFromUi(url, source) {
   paintLoadBars();
   try { await invoke("open_link_popup", { url, source }); }
   catch (e) {
-    // Gerbang kunci/modal menolak: bar ikut tutup, bukan
-    // tertinggal di atas layar kunci atau panel.
-    if (String(e).includes("gate-blocked")) { linkPopupOpen = false; linkBar.hidden = true; paintLoadBars(); }
+    // Gerbang kunci/modal menolak atau layout popup belum
+    // terbukti mendarat: Rust sudah menutup gerbang popup
+    // dan menyembunyikannya, jadi bar ikut tutup. UI tidak
+    // mengklaim popup terbuka dan layanan tidak tertahan
+    // di belakang popup yang tidak ada. Klik tautan lagi
+    // adalah coba lagi yang aman.
+    if (String(e).includes("gate-blocked") || isLayoutTimeout(e)) {
+      linkPopupOpen = false; linkBar.hidden = true; paintLoadBars();
+      if (isLayoutTimeout(e)) layoutTimeoutToast();
+    }
     /* popup failed to open; the bar still offers copy / external */
   }
 }
@@ -5808,11 +5902,21 @@ window.__TAURI__.event.listen("link-clicked", async (e) => {
   await openLinkPopupFromUi(url, source);
 });
 async function closeLinkPopup() {
-  if (!linkPopupOpen) return;
+  if (!linkPopupOpen) return true;
   linkPopupOpen = false;
   linkBar.hidden = true;
   paintLoadBars();
-  await invoke("close_link_popup");
+  try {
+    await invoke("close_link_popup");
+    return true;
+  } catch (err) {
+    // Layout sesudah popup tutup belum terbukti: pemanggil
+    // yang mau switch/preview wajib berhenti. Bar tetap
+    // tutup karena gerbang popup Rust sudah tertutup;
+    // klik layanan lagi mengulang switch dari awal.
+    layoutTimeoutToast();
+    return false;
+  }
 }
 el("linkClose").addEventListener("click", closeLinkPopup);
 el("linkExternal").addEventListener("click", async () => {
@@ -6640,9 +6744,14 @@ function queuePreviewPark(parked, gen) {
   // menang membuat Rust menolak parkir, dan preview
   // tidak boleh tampil di atas halaman yang belum
   // parkir. Invoke gagal sama dengan ditolak.
+  // Parkir sukses = efektif true. Unpark sukses = invoke
+  // selesai (nilai efektifnya false). Timeout sekarang
+  // Err dari Rust untuk dua arah, jadi catch = belum
+  // terbukti dan pemanggil wajib berhenti, bukan lanjut
+  // switch ke pane yang mungkin masih parkir.
   return queuePreviewOp(() => invoke("set_preview_parked", { parked, gen }))
     .then((effective) => parked ? effective === true : true)
-    .catch(() => !parked);
+    .catch(() => false);
 }
 function paintPreviewArm() {
   for (const btn of document.querySelectorAll(".inboxReadBtn")) {
@@ -6787,13 +6896,17 @@ async function openInboxPeek(n, svc, btn) {
   if (previewArmState !== "armed") {
     const armedOk = await armPreview();
     if (!armedOk || aborted()) {
+      // Parkir belum terbukti: isi preview tidak tampil.
+      // Hover arm yang gagal diam saja; klik Baca yang
+      // gagal memberi tahu dan bisa dicoba lagi.
+      if (!armedOk && seq === inboxPeekSeq && !appLocked && !modalOpen) layoutTimeoutToast();
       if (seq === inboxPeekSeq) closeInboxPeek(false);
       return;
     }
   }
   // The link popup is a native webview over the scrim: it
   // closes first, or an outside click would land on it.
-  if (linkPopupOpen) await closeLinkPopup().catch(() => {});
+  if (linkPopupOpen && !(await closeLinkPopup())) { if (seq === inboxPeekSeq) closeInboxPeek(false); return; }
   if (aborted()) {
     if (seq === inboxPeekSeq) closeInboxPeek(false);
     return;
@@ -7861,7 +7974,10 @@ async function lockApp() {
   if (drawerState === "downloadsOverPin") drawerState = "inboxPinned";
   paintDrawer();
   syncDrawerStrip();
-  invoke("set_app_locked", { locked: true }).catch(() => {});
+  // Gerbang Rust ditutup lebih dulu dan ditunggu: switch
+  // dan popup ditolak sejak titik ini, bukan sesudah
+  // layar kunci tampil.
+  try { await invoke("set_app_locked", { locked: true }); } catch {}
   // The countdown painting from a previous lock cycle ends
   // here. The Rust counter itself survives relocking: the
   // next attempt is answered with the remaining wait.
@@ -7869,7 +7985,7 @@ async function lockApp() {
   lockWaitUntil = 0;
   el("lockPin").disabled = false;
   el("lockUnlockBtn").disabled = false;
-  await closePanels().catch(() => {});
+  await closePanels();
   lockMuteHold = true;
   evaluateMute();
   el("lockPin").value = "";
@@ -7882,18 +7998,41 @@ async function lockApp() {
   // Layanan sembunyi dulu, layar kunci kemudian: await
   // ini selesai hanya sesudah layout pemilik menerapkan
   // hide, jadi tidak ada kilatan chat di atas layar kunci
-  // dan tidak ada pane yang menutupinya.
-  await invoke("set_services_visible", { visible: false }).catch(() => {});
+  // dan tidak ada pane yang menutupinya. Timeout bukan
+  // sukses: layar kunci tetap tampil dan shell tetap
+  // inert (fail-closed), pesan layout terbaca, dan
+  // percobaan buka kunci berikutnya mengulang jalur
+  // visible yang sama. Ketikan tetap ke PIN karena Rust
+  // mengembalikan fokus ke UI saat hide dimulai.
+  let hideOk = true;
+  try { await invoke("set_services_visible", { visible: false }); }
+  catch (err) { hideOk = false; }
   setShellInert(true);
   el("bootGate").hidden = true;
   el("lockScreen").hidden = false;
+  if (!hideOk) lockMsg(t("layout.timeout"));
   el("lockPin").focus();
 }
 
 async function unlockApp() {
-  if (!appLocked) return;
+  if (!appLocked) return false;
+  // PIN sudah benar, tetapi shell belum bebas sebelum
+  // layout layanan terbukti mendarat. Urutan fail-closed:
+  // gerbang Rust dibuka, layanan ditampilkan dan ditunggu,
+  // baru appLocked false, inert lepas, restore jalan.
+  // Timeout di tengah: tetap terkunci, layar kunci tetap
+  // tampil, PIN dikosongkan, pengguna mengulang PIN
+  // sebagai coba lagi yang aman.
+  try {
+    await invoke("set_app_locked", { locked: false });
+    await invoke("set_services_visible", { visible: true });
+  } catch (err) {
+    el("lockPin").value = "";
+    lockMsg(t("layout.timeout"));
+    el("lockPin").focus();
+    return false;
+  }
   appLocked = false;
-  invoke("set_app_locked", { locked: false }).catch(() => {});
   if (lockWaitTimer) { clearInterval(lockWaitTimer); lockWaitTimer = null; }
   lockWaitUntil = 0;
   lockMuteHold = false;
@@ -7903,7 +8042,6 @@ async function unlockApp() {
   el("lockScreen").hidden = true;
   setShellInert(false);
   el("lockPin").value = "";
-  await invoke("set_services_visible", { visible: true }).catch(() => {});
   if (deferredRestore) {
     const f = deferredRestore;
     deferredRestore = null;
@@ -7913,9 +8051,11 @@ async function unlockApp() {
   // deferred boot restore has had its say.
   drawerLocked = false;
   paintDrawer();
-  await syncDrawerStrip();
+  const stripOk = await syncDrawerStrip();
+  if (!stripOk) layoutTimeoutToast();
   paintLoadBars();
   inboxBecameVisible();
+  return true;
 }
 
 // The boot gate: asked BEFORE the pinned services start and
@@ -7945,7 +8085,16 @@ async function initLockGate() {
   if (!lockConfigured || lockTriggerMode() !== "startup") {
     // Laporkan gerbang selesai ke Rust sebelum shell bebas:
     // switch Rust menolak selama boot gate belum dilaporkan.
-    await invoke("set_app_locked", { locked: false }).catch(() => {});
+    // Laporan gagal = shell tetap inert dengan coba lagi,
+    // bukan bebas klik sementara Rust masih menolak switch.
+    try {
+      await invoke("set_app_locked", { locked: false });
+    } catch (err) {
+      el("bootGateText").textContent = t("lock.checkFailed");
+      el("bootGateRetry").hidden = false;
+      el("bootGateRetry").focus();
+      return;
+    }
     bootGatePending = false;
     setShellInert(false);
     return;
@@ -7959,12 +8108,26 @@ async function initLockGate() {
   document.title = t("topbar.lockedTitle");
   // Layanan sembunyi dulu, layar kunci kemudian, gerbang
   // boot selesai terakhir: appLocked false tidak pernah
-  // mendahului status PIN yang selesai.
-  await invoke("set_services_visible", { visible: false }).catch(() => {});
-  await invoke("set_app_locked", { locked: true }).catch(() => {});
+  // mendahului status PIN yang selesai. Hide timeout
+  // tetap fail-closed: layar kunci tampil, shell inert,
+  // pesan layout terbaca. Laporan gerbang ke Rust gagal
+  // berarti overlay boot tetap tampil dengan coba lagi;
+  // PIN tidak bisa diisi sebelum gerbang terbukti.
+  let hideOk = true;
+  try { await invoke("set_services_visible", { visible: false }); }
+  catch (err) { hideOk = false; }
+  try {
+    await invoke("set_app_locked", { locked: true });
+  } catch (err) {
+    el("bootGateText").textContent = t("lock.checkFailed");
+    el("bootGateRetry").hidden = false;
+    el("bootGateRetry").focus();
+    return;
+  }
   bootGatePending = false;
   el("bootGate").hidden = true;
   el("lockScreen").hidden = false;
+  if (!hideOk) lockMsg(t("layout.timeout"));
   el("lockPin").focus();
 }
 
@@ -8044,7 +8207,7 @@ el("lockForgot").addEventListener("click", async () => {
   let ok = false;
   try { ok = await invoke("lock_forgot_hello_verify"); } catch { ok = false; }
   if (!ok) { lockMsg(t("lock.helloFailed")); return; }
-  await unlockApp();
+  if (!(await unlockApp())) return;
   await openSettings("keamanan");
   openLockForm("forgot");
 });
@@ -10341,7 +10504,7 @@ async function reloadImportedState(oldUrls, oldPinned) {
     companionId = null;
     splitPicking = false;
     saveSplitPrefs();
-    invoke("split_set_companion", { id: null, url: null, httpAck: false }).catch(() => {});
+    await invoke("split_set_companion", { id: null, url: null, httpAck: false }).catch(() => layoutTimeoutToast());
   }
   if (activeGone && splitOn) await exitSplit();
   // A service the import disabled must not stay alive behind
@@ -10363,7 +10526,7 @@ async function reloadImportedState(oldUrls, oldPinned) {
       companionId = null;
       splitPicking = false;
       saveSplitPrefs();
-      invoke("split_set_companion", { id: null, url: null, httpAck: false }).catch(() => {});
+      await invoke("split_set_companion", { id: null, url: null, httpAck: false }).catch(() => layoutTimeoutToast());
     }
   }
   layoutSplitChrome();

@@ -274,6 +274,7 @@ window.SODIUM_LANG_EN = {
   "lock.unlock": "Unlock",
   "lock.checking": "Checking the app lock…",
   "lock.checkFailed": "The lock status could not be checked. The shell stays locked for safety.",
+  "layout.timeout": "Layout did not finish. The service, panel, and focus were not opened. Try again.",
   "lock.checkRetry": "Try again",
   "lock.forgotPin": "Forgot PIN",
   "lock.forgotText": "Unlock with Windows Hello if it is on. If not, the lock can only be reset from outside the app. Full instructions are in Settings, Security, App lock. Your sign-in sessions are not lost.",

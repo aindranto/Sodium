@@ -7621,7 +7621,9 @@ async fn start_service_hidden(
     // service is one of the panes, it belongs in its pane, not in
     // the park.
     let layout_gen = layout_services(&app, &state, &window);
-    wait_layout_applied(&state, layout_gen);
+    if !wait_layout_applied(&state, layout_gen) {
+        return Err("layout-timeout".to_string());
+    }
     Ok(())
 }
 
@@ -8004,6 +8006,13 @@ async fn switch_service(
 ) -> Result<(), String> {
     // Lifecycle serialization (v0.16.3): see AppState.lifecycle.
     let _lifecycle = state.lifecycle.lock().unwrap();
+    // Gerbang boot/PIN fail-closed di Rust: switch sebelum
+    // initLockGate selesai atau saat terkunci ditolak utuh,
+    // webview tidak dibuat dan slot aktif tidak berubah.
+    // Inert di UI saja tidak cukup untuk invoke langsung.
+    if !boot_gate_open(&state) {
+        return Err("gate-blocked".to_string());
+    }
     if !valid_id(&id) {
         return Err("invalid service id".into());
     }
@@ -8402,15 +8411,18 @@ async fn set_preview_parked(app: tauri::AppHandle, state: State<'_, AppState>, p
     if let Some(window) = lock_recover(&state.main_window).clone() {
         let layout_gen = layout_services(&app, &state, &window);
         if !wait_layout_applied(&state, layout_gen) {
-            // Parkir belum terbukti: preview tidak boleh
-            // tampil. Lepas flag supaya pane tidak terdampar
-            // dan trailing layout mengembalikan keadaan.
+            // Parkir atau unpark belum terbukti: Err, bukan
+            // Ok(false) yang ambigu dengan unpark sukses.
+            // Preview tidak tampil, switch tidak lanjut ke
+            // pane yang mungkin masih parkir. Lepas flag
+            // supaya pane tidak terdampar dan trailing
+            // layout mengembalikan keadaan.
             transition_focus_gate(&state, || {
                 *lock_recover(&state.preview_parked) = false;
                 *lock_recover(&state.preview_intent) = false;
             });
             layout_services(&app, &state, &window);
-            return Ok(false);
+            return Err("layout-timeout".to_string());
         }
     }
     // Nilai efektif untuk UI: false berarti parkir ditolak
@@ -8492,11 +8504,17 @@ async fn set_preview_intent(app: tauri::AppHandle, state: State<'_, AppState>, o
 /// taken or freed, and once with `false` at startup, so the
 /// flag can never outlive a drawer.
 #[tauri::command]
-fn set_drawer_open(app: tauri::AppHandle, state: State<'_, AppState>, open: bool) {
+async fn set_drawer_open(app: tauri::AppHandle, state: State<'_, AppState>, open: bool) -> Result<(), String> {
     *state.drawer_open.lock().unwrap() = open;
     if let Some(window) = state.main_window.lock().unwrap().clone() {
-        layout_services(&app, &state, &window);
+        let layout_gen = layout_services(&app, &state, &window);
+        // Strip belum terbukti mendarat: UI tidak membuka
+        // panel/fokus di geometri lama dan mengulang sync.
+        if !wait_layout_applied(&state, layout_gen) {
+            return Err("layout-timeout".to_string());
+        }
     }
+    Ok(())
 }
 
 /// Set the shared drawer strip width (panel geser). The UI
@@ -9582,7 +9600,9 @@ async fn split_exit(app: tauri::AppHandle, state: State<'_, AppState>) -> Result
     *state.companion_picking.lock().unwrap() = false;
     if let Some(window) = state.main_window.lock().unwrap().clone() {
         let layout_gen = layout_services(&app, &state, &window);
-        wait_layout_applied(&state, layout_gen);
+        if !wait_layout_applied(&state, layout_gen) {
+            return Err("layout-timeout".to_string());
+        }
     }
     // S2 (v0.17.2): leaving split can leave two webviews alive
     // above the "Hidup bareng" limit — evict back down to it,
@@ -9615,6 +9635,11 @@ async fn split_set_companion(
         .clone()
         .ok_or("main window missing")?;
     if let (Some(id), Some(url)) = (id, url) {
+        // Pendamping baru sama seperti switch: gerbang
+        // boot/PIN menolak sebelum webview dibuat.
+        if !boot_gate_open(&state) {
+            return Err("gate-blocked".to_string());
+        }
         if !valid_id(&id) {
             return Err("invalid service id".into());
         }
@@ -9646,7 +9671,9 @@ async fn split_set_companion(
     // header strip, not parked behind the picker.
     *state.companion_picking.lock().unwrap() = false;
     let layout_gen = layout_services(&app, &state, &window);
-    wait_layout_applied(&state, layout_gen);
+    if !wait_layout_applied(&state, layout_gen) {
+        return Err("layout-timeout".to_string());
+    }
     Ok(())
 }
 
