@@ -302,6 +302,15 @@ struct AppState {
     /// preview cannot unpark panes under a modal, and a
     /// modal closing cannot unpark them under the preview.
     preview_parked: Mutex<bool>,
+    /// True from the moment the UI starts opening the
+    /// reading preview, before the park invoke lands.
+    /// The park runs through a UI queue, so a link popup
+    /// invoke could otherwise overtake it, open, and make
+    /// Rust refuse the park while the UI still showed the
+    /// preview under the native popup. Intent blocks the
+    /// popup gate from the first moment; the park itself
+    /// still has to land before the preview shows.
+    preview_intent: Mutex<bool>,
     /// Mutex gerbang visibilitas dan fokus: keputusan
     /// show/hide satu webview, cek gerbang + set_focus
     /// layanan, dan flip flag kunci/modal/popup berjalan
@@ -1933,6 +1942,7 @@ fn visibility_gate(state: &AppState) -> VisibilityGate {
     let link_open = *lock_recover(&state.link_open);
     let services_parked = *lock_recover(&state.services_parked);
     let preview_parked = *lock_recover(&state.preview_parked);
+    let preview_intent = *lock_recover(&state.preview_intent);
     VisibilityGate {
         blocked: services_hidden || link_open,
         park_blocked: modal_park_active(
@@ -1940,7 +1950,7 @@ fn visibility_gate(state: &AppState) -> VisibilityGate {
             link_open,
             services_parked || preview_parked,
         ),
-        popup_blocked: services_hidden || services_parked || preview_parked,
+        popup_blocked: services_hidden || services_parked || preview_parked || preview_intent,
         link_open,
     }
 }
@@ -1967,6 +1977,15 @@ fn show_decision(gate: VisibilityGate, is_pane: bool) -> ShowDecision {
     } else {
         ShowDecision::ParkedShown
     }
+}
+
+/// Parkir preview efektif hanya bila diminta dan tidak
+/// ada kunci atau popup tautan. UI wajib menerima nilai
+/// ini: parkir yang ditolak tidak boleh tetap menampilkan
+/// preview, karena klik luar akan mendarat di halaman
+/// layanan atau popup native, bukan di scrim UI.
+fn preview_park_effective(parked: bool, services_hidden: bool, link_open: bool) -> bool {
+    parked && !services_hidden && !link_open
 }
 
 /// Popup link hanya tampil bila memang terbuka dan tidak
@@ -7993,6 +8012,7 @@ async fn set_services_visible(app: tauri::AppHandle, state: State<'_, AppState>,
         if !visible {
             *lock_recover(&state.services_parked) = false;
             *lock_recover(&state.preview_parked) = false;
+            *lock_recover(&state.preview_intent) = false;
             // Kunci naik: fokus OS kembali ke UI sekarang,
             // sebelum hide dan layout. Grant layanan lama
             // sudah selesai atau akan batal oleh gerbang.
@@ -8110,13 +8130,19 @@ async fn set_services_parked(app: tauri::AppHandle, state: State<'_, AppState>, 
 /// waits for the layout, like set_services_parked:
 /// the preview only shows after the panes are parked.
 #[tauri::command]
-async fn set_preview_parked(app: tauri::AppHandle, state: State<'_, AppState>, parked: bool) -> Result<(), String> {
+async fn set_preview_parked(app: tauri::AppHandle, state: State<'_, AppState>, parked: bool) -> Result<bool, String> {
     let parked = transition_focus_gate(&state, || {
-        let effective = parked
-            && !*lock_recover(&state.services_hidden)
-            && !*lock_recover(&state.link_open);
+        let effective = preview_park_effective(
+            parked,
+            *lock_recover(&state.services_hidden),
+            *lock_recover(&state.link_open),
+        );
         *lock_recover(&state.preview_parked) = effective;
-        if parked {
+        // Intent mengikuti hasil akhir: parkir ditolak atau
+        // preview tutup melepas blokir popup, parkir yang
+        // mendarat mempertahankannya selama preview hidup.
+        *lock_recover(&state.preview_intent) = effective;
+        if effective {
             focus_ui_webview(&app);
         }
         effective
@@ -8141,7 +8167,37 @@ async fn set_preview_parked(app: tauri::AppHandle, state: State<'_, AppState>, p
         let layout_gen = layout_services(&app, &state, &window);
         wait_layout_applied(&state, layout_gen);
     }
-    Ok(())
+    // Nilai efektif untuk UI: false berarti parkir ditolak
+    // (kunci atau popup tautan menang) dan preview tidak
+    // boleh tampil sama sekali.
+    Ok(parked)
+}
+
+/// Tandai niat membuka preview sebelum parkir antre di
+/// UI. Intent yang mendarat memblokir popup tautan lewat
+/// gerbang, jadi invoke popup tidak dapat menyalip antre
+/// parkir lalu membatalkan parkir efektif. Intent ditolak
+/// bila kunci atau popup sudah menang; UI membatalkan
+/// pembukaan dan membersihkan isi. Menutup intent selalu
+/// boleh. Sinkron dan singkat: hanya flip flag di bawah
+/// mutex gerbang, tanpa layout.
+#[tauri::command]
+fn set_preview_intent(state: State<'_, AppState>, open: bool) -> bool {
+    transition_focus_gate(&state, || {
+        if !open {
+            *lock_recover(&state.preview_intent) = false;
+            return true;
+        }
+        let ok = preview_park_effective(
+            true,
+            *lock_recover(&state.services_hidden),
+            *lock_recover(&state.link_open),
+        );
+        if ok {
+            *lock_recover(&state.preview_intent) = true;
+        }
+        ok
+    })
 }
 
 /// Take or free the right-side drawer strip (v0.11.1 as
@@ -11182,6 +11238,7 @@ pub fn run() {
             set_services_visible,
             set_services_parked,
             set_preview_parked,
+            set_preview_intent,
             set_drawer_open,
             set_drawer_width,
             drawer_drag_start,
@@ -11381,7 +11438,7 @@ mod tests {
     use super::{
         check_service_url, clamp_drawer_width, clamp_split_ratio, companion_rect, crash_action, drawer_drag_next_width, installer_gate,
         is_loopback_host, layout_order, load_tick, load_transition, lock_verify_decision,
-        main_pane_size, modal_park_active, pane_rect_for, parse_unread, resize_final_due, resize_preview_due, show_decision, visibility_gate, popup_showable, service_focus_allowed, grant_service_focus, transition_focus_gate, with_gate_lock, hidden_pane_rect, split_swap_allowed, ShowDecision, VisibilityGate,
+        main_pane_size, modal_park_active, pane_rect_for, parse_unread, resize_final_due, resize_preview_due, show_decision, visibility_gate, popup_showable, service_focus_allowed, grant_service_focus, transition_focus_gate, with_gate_lock, hidden_pane_rect, split_swap_allowed, preview_park_effective, ShowDecision, VisibilityGate,
         ResizeAction, ResizeState, LayoutOwnerState, LayoutRequest, wait_layout_applied, AppState,
         cancel_restart_for_system_exit, claim_restart_pending, consume_restart_pending, data_guard_allows, download_guard_decision, download_guard_should_arm, download_settle_allows, download_unknown_total_decision, media_permission_response, record_notification, record_session_download, NotifRecord,
         clamp_window_geometry, center50_geometry, default_open_mode, open_geometry,
@@ -11622,6 +11679,21 @@ mod tests {
         assert!(visibility_gate(&state).park_blocked);
         *state.services_parked.lock().unwrap() = false;
         assert!(!visibility_gate(&state).park_blocked);
+
+        // Intent preview saja sudah memblokir popup, walau
+        // parkir belum mendarat: invoke popup tidak dapat
+        // menyalip antre parkir UI.
+        *state.preview_intent.lock().unwrap() = true;
+        assert!(visibility_gate(&state).popup_blocked);
+        *state.preview_intent.lock().unwrap() = false;
+        assert!(!visibility_gate(&state).popup_blocked);
+
+        // Parkir efektif ditolak kunci dan popup tautan;
+        // UI menerima false dan tidak menampilkan preview.
+        assert!(preview_park_effective(true, false, false));
+        assert!(!preview_park_effective(true, true, false));
+        assert!(!preview_park_effective(true, false, true));
+        assert!(!preview_park_effective(false, false, false));
 
         // Tukar peran hanya saat split hidup, gerbang
         // lolos, dua pane ada dan beda, layar bebas.

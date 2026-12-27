@@ -5737,7 +5737,10 @@ const linkBar = el("linkBar");
 let linkPopupOpen = false;
 let currentLink = "";
 async function openLinkPopupFromUi(url, source) {
-  if (!url || appLocked || modalOpen) return;
+  // Preview bacaan yang sedang membuka atau terbuka
+  // menang: popup tautan tidak boleh menyalip antre
+  // parkir lalu membatalkan parkir efektif di Rust.
+  if (!url || appLocked || modalOpen || inboxPeekItem) return;
   currentLink = url;
   el("linkUrlText").textContent = url;
   el("linkUrlText").title = url;
@@ -6557,9 +6560,15 @@ let peekDownOutside = false;
 // must not let the park arrive after the unpark and
 // strand the panes off-screen with no preview up.
 function queuePreviewPark(parked) {
+  // Nilai balik adalah parkir efektif dari Rust, bukan
+  // sekadar invoke selesai: kunci atau popup tautan yang
+  // menang membuat Rust menolak parkir, dan preview
+  // tidak boleh tampil di atas halaman yang belum
+  // parkir. Invoke gagal sama dengan ditolak.
   inboxPeekParkChain = inboxPeekParkChain
     .then(() => invoke("set_preview_parked", { parked }))
-    .catch(() => {});
+    .then((effective) => parked ? effective === true : true)
+    .catch(() => !parked);
   return inboxPeekParkChain;
 }
 function setInboxPeekInert(on) {
@@ -6595,10 +6604,12 @@ function closeInboxPeek(restoreFocus) {
 }
 async function openInboxPeek(n, svc, btn) {
   if (appLocked || muteOnNow() || modalOpen || inboxPanel.hidden) return;
-  // The link popup is a native webview over the scrim: it
-  // closes first, or an outside click would land on it.
-  if (linkPopupOpen) await closeLinkPopup();
-  if (appLocked || muteOnNow() || modalOpen || inboxPanel.hidden) return;
+  // Klaim urutan sejak awal dan pasang item sekarang:
+  // guard capture langsung aktif selama jeda parkir,
+  // jadi klik shell di jeda itu ditelan, dan pembukaan
+  // kedua atau penutupan di tengah jalan membatalkan
+  // pembukaan ini lewat seq. Isi tetap tersembunyi
+  // sampai parkir efektif terbukti.
   const seq = ++inboxPeekSeq;
   inboxPeekItem = n;
   inboxPeekReturn = btn || null;
@@ -6607,13 +6618,34 @@ async function openInboxPeek(n, svc, btn) {
   el("inboxPeekTitle").textContent = n.title || t("inbox.noTitle");
   el("inboxPeekBody").textContent = n.body || "";
   el("inboxPeekOpen").hidden = !(svc && !disabled.has(svc.id));
+  const aborted = () => seq !== inboxPeekSeq || appLocked || muteOnNow()
+    || modalOpen || linkPopupOpen || inboxPanel.hidden;
+  // The link popup is a native webview over the scrim: it
+  // closes first, or an outside click would land on it.
+  if (linkPopupOpen) await closeLinkPopup().catch(() => {});
+  if (aborted()) {
+    if (seq === inboxPeekSeq) closeInboxPeek(false);
+    return;
+  }
+  // Intent mendarat di Rust sebelum parkir antre: gerbang
+  // popup tertutup sejak momen ini, jadi invoke popup
+  // tautan tidak dapat menyalip antre parkir, membuka
+  // popup, lalu membuat parkir ditolak. Intent ditolak
+  // berarti kunci atau popup sudah menang: batal dan
+  // bersihkan isi, preview tidak pernah tampil.
+  const intentOk = await invoke("set_preview_intent", { open: true }).catch(() => false);
+  if (intentOk !== true || aborted()) {
+    if (seq === inboxPeekSeq) closeInboxPeek(false);
+    return;
+  }
   // Park the panes before the preview shows: the outside
   // click then lands on the UI scrim, never on a service
-  // page, so it can only close the preview. The capture
-  // guard below is already armed from inboxPeekItem, so
-  // shell clicks during the park are swallowed too.
-  await queuePreviewPark(true);
-  if (seq !== inboxPeekSeq || appLocked || muteOnNow() || modalOpen || inboxPanel.hidden) {
+  // page, so it can only close the preview. Hanya
+  // parkir efektif dari Rust yang membuka preview;
+  // parkir ditolak atau invoke gagal membatalkan dan
+  // membersihkan isi.
+  const parkedOk = await queuePreviewPark(true);
+  if (!parkedOk || aborted()) {
     if (seq === inboxPeekSeq) closeInboxPeek(false);
     return;
   }
