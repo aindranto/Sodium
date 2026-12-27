@@ -49,10 +49,38 @@ const DEFAULT_SERVICES = [
   { id: "whatsapp", name: "WhatsApp", url: "https://web.whatsapp.com/", icon: "Wa", color: "#1faa55", brand: "whatsapp", iconColor: "#ffffff" },
 ];
 
+function healthyServicesRaw(raw) {
+  if (typeof raw !== "string") return null;
+  try {
+    const list = JSON.parse(raw);
+    if (!Array.isArray(list)) return null;
+    if (!list.every(x => x && typeof x === "object" && !Array.isArray(x)
+      && typeof x.id === "string" && /^[a-z0-9-]{1,64}$/.test(x.id)
+      && typeof x.name === "string" && x.name.length > 0
+      && typeof x.url === "string" && x.url.length > 0)) return null;
+    return list;
+  } catch { return null; }
+}
+function startupLog(stage) {
+  try { console.info("[sodium startup]", Date.now(), stage); } catch {}
+  try { invoke("startup_log_command", { stage }).catch(() => {}); } catch {}
+}
+function invokeWithTimeout(promise, ms, fallback, onLate) {
+  let timedOut = false;
+  const guarded = Promise.resolve(promise).then(
+    value => { if (timedOut && onLate) onLate(value); return value; },
+    () => fallback
+  );
+  return Promise.race([
+    guarded,
+    new Promise(resolve => setTimeout(() => { timedOut = true; resolve(fallback); }, ms)),
+  ]);
+}
 const store = {
   load() {
-    try { return JSON.parse(localStorage.getItem("sodium.services")) || structuredClone(DEFAULT_SERVICES); }
-    catch { return structuredClone(DEFAULT_SERVICES); }
+    const raw = localStorage.getItem("sodium.services");
+    const list = healthyServicesRaw(raw);
+    return list ? structuredClone(list) : structuredClone(DEFAULT_SERVICES);
   },
   save(list) { storageSet("sodium.services", JSON.stringify(list)); scheduleConfigSave(); },
   pinned() {
@@ -8580,7 +8608,9 @@ function ytAdblockVersion() {
   return ytAdblockInfo().version || ADBLOCK_BUNDLED_VERSION;
 }
 async function pushAdblockToRust() {
-  try { await invoke("set_adblock_enabled", { enabled: ytAdblockEnabled }); } catch { /* older Rust */ }
+  startupLog("adblock_push_enter");
+  await invokeWithTimeout(invoke("set_adblock_enabled", { enabled: ytAdblockEnabled }), 1500, null);
+  startupLog("adblock_push_enabled_done");
   const script = localStorage.getItem("sodium.ytAdblockScript");
   if (!script) return;
   // R41: the stored script may predate the hash pin (or have
@@ -8596,7 +8626,8 @@ async function pushAdblockToRust() {
       return;
     }
   } catch { return; }
-  try { await invoke("set_adblock_script", { script }); } catch { /* older Rust */ }
+  await invokeWithTimeout(invoke("set_adblock_script", { script }), 1500, null);
+  startupLog("adblock_push_done");
 }
 async function checkYtAdblock(manual) {
   try {
@@ -10220,7 +10251,8 @@ async function reloadImportedState(oldUrls, oldPinned) {
   resyncMute();
   resyncLanguage(true);
   ytAdblockEnabled = localStorage.getItem("sodium.ytAdblock") !== "0";
-  await pushAdblockToRust();
+  await invokeWithTimeout(pushAdblockToRust(), 2500, null, () => startupLog("adblock_push_late_done"));
+  startupLog("adblock_push_done_or_timeout");
   await pushPrivacyToRust();
   await pushPrivacyToRust();
   repaintLanguageChrome();
@@ -10401,20 +10433,33 @@ function bootRestoreNote(last, isDisabled) {
 }
 
 async function init() {
+  startupLog("ui_init_enter");
+  // Sidebar dari localStorage tampil sebelum await Rust apa pun.
+  // Thread utama Rust yang macet tidak boleh meninggalkan
+  // sidebar kosong; config yang lebih baru me-render ulang.
+  try { render(); renderDlBtn(); startupLog("render_first"); } catch { startupLog("render_first_failed"); }
   const configApplied = await applyConfigFromRust();
   resyncLanguage(configApplied || window.SodiumI18n.hadExistingData);
+  try { render(); renderDlBtn(); startupLog("render_after_config"); } catch {}
 
   // Split gate, asked once up front; Rust recomputes it on
   // resize / move / scale changes and reports flips as
   // "split-gate" events.
-  try { splitGateOk = await invoke("split_gate"); } catch { splitGateOk = false; }
+  startupLog("split_gate_enter");
+  splitGateOk = await invokeWithTimeout(invoke("split_gate"), 1500, false, late => {
+    splitGateOk = !!late;
+    refreshSplitBtn();
+    startupLog("split_gate_late_done");
+  });
+  startupLog("split_gate_done_or_timeout");
   refreshSplitBtn();
 
   // Adblock state goes to Rust before any service webview is
   // created below: the script and the switch only apply at
   // webview-creation time.
   ytAdblockEnabled = localStorage.getItem("sodium.ytAdblock") !== "0";
-  await pushAdblockToRust();
+  await invokeWithTimeout(pushAdblockToRust(), 2500, null, () => startupLog("adblock_push_late_done"));
+  startupLog("adblock_push_done_or_timeout");
 
   // "Hidup bareng" setting: how many non-pinned services may stay
   // alive. Stored locally, pushed to Rust on startup and on change.
@@ -10525,6 +10570,7 @@ async function init() {
   // runs on unlock (pinned services above still start hidden —
   // they are parked, never shown, while locked).
   const restoreSession = async () => {
+    startupLog("restore_start");
     if (!localStorage.getItem("sodium.onboarded")) {
       openPicker();
     } else {
@@ -10554,11 +10600,14 @@ async function init() {
       }
     }
   };
-  if (appLocked) { deferredRestore = restoreSession; enqueuePinnedHidden(); }
+  const restoreSessionLogged = async () => {
+    try { await restoreSession(); } finally { startupLog("restore_done"); }
+  };
+  if (appLocked) { deferredRestore = restoreSessionLogged; enqueuePinnedHidden(); }
   else {
     // Jangan tunggu antrean selesai: shell, sidebar, panel, dan
     // title bar harus responsif sementara layanan memuat.
-    const restoring = restoreSession();
+    const restoring = restoreSessionLogged();
     enqueuePinnedHidden();
     restoring.catch(() => {});
   }
@@ -10603,11 +10652,21 @@ async function applyConfigFromRust() {
     }
     if (!text) { scheduleConfigSave(); return; }
     const snap = JSON.parse(text);
-    if (!snap || !snap.data || !(snap.rev > cfgRev)) return false;
+    if (!snap || !snap.data || typeof snap.data !== "object" || Array.isArray(snap.data) || !(snap.rev > cfgRev)) return false;
+    const localServicesRaw = localStorage.getItem("sodium.services");
+    const localServices = healthyServicesRaw(localServicesRaw);
     applyingConfig = true;
     for (const k of CFG_KEYS) {
-      if (k in snap.data) localStorage.setItem(k, snap.data[k]);
-      else localStorage.removeItem(k);
+      // Snapshot parsial tidak menghapus kunci yang absen.
+      if (!(k in snap.data) || typeof snap.data[k] !== "string") continue;
+      if (k === "sodium.services") {
+        const incoming = healthyServicesRaw(snap.data[k]);
+        if (!incoming) continue;
+        // Daftar sehat lokal tidak ditimpa [] tanpa bukti
+        // eksplisit penghapusan semua layanan.
+        if (incoming.length === 0 && localServices && localServices.length > 0) continue;
+      }
+      localStorage.setItem(k, snap.data[k]);
     }
     cfgRev = snap.rev;
     localStorage.setItem("sodium.cfgRev", String(cfgRev));
@@ -10631,6 +10690,9 @@ async function applyConfigFromRust() {
     try { zoomByService = JSON.parse(localStorage.getItem("sodium.zoomByService") || "{}"); } catch { zoomByService = {}; }
     paintSidebarMigrateNote();
     el("themeSel").value = theme;
+    cfgLastGood = cfgDataNow();
+    cfgFailedData = null;
+    startupLog("config_applied");
     return true;
   } catch { applyingConfig = false; return false; }
 }

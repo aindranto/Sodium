@@ -29,6 +29,54 @@ const POPUP_LABEL: &str = "link-popup";
 /// Label of the webview that renders Sodium's own UI inside the main window.
 const UI_LABEL: &str = "ui";
 
+static MAIN_HEARTBEAT_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static MAIN_HEARTBEAT_STALE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Log tahap startup tanpa isi config atau data pengguna.
+/// Timestamp epoch ms membuat urutan Rust dan UI dapat
+/// dibandingkan sesudah hang.
+fn startup_log(stage: &str) {
+    eprintln!("sodium startup t_ms={} stage={}", epoch_ms(), stage);
+}
+
+#[tauri::command]
+fn startup_log_command(stage: String) {
+    // Hanya tahap yang dikenal UI; teks bebas tidak masuk log.
+    const STAGES: &[&str] = &[
+        "ui_init_enter", "render_first", "render_first_failed",
+        "render_after_config", "config_applied",
+        "split_gate_enter", "split_gate_done_or_timeout",
+        "split_gate_late_done", "adblock_push_enter",
+        "adblock_push_enabled_done", "adblock_push_done",
+        "adblock_push_done_or_timeout", "adblock_push_late_done",
+        "restore_start", "restore_done",
+    ];
+    if STAGES.contains(&stage.as_str()) {
+        startup_log(&stage);
+    }
+}
+
+fn spawn_main_heartbeat_watchdog() {
+    MAIN_HEARTBEAT_MS.store(epoch_ms(), std::sync::atomic::Ordering::SeqCst);
+    std::thread::spawn(|| loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let last = MAIN_HEARTBEAT_MS.load(std::sync::atomic::Ordering::SeqCst);
+        let stale_ms = epoch_ms().saturating_sub(last);
+        if stale_ms > 5000 {
+            if !MAIN_HEARTBEAT_STALE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                eprintln!(
+                    "sodium startup t_ms={} stage=main_heartbeat_stale stale_ms={}",
+                    epoch_ms(), stale_ms
+                );
+            }
+        } else if MAIN_HEARTBEAT_STALE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            startup_log("main_heartbeat_recovered");
+        }
+    });
+}
+
 /// Bahasa aktif untuk teks Rust (v0.23.0). Frontend yang
 /// menyelesaikan auto/id/en; Rust hanya menerima id atau en.
 fn lang_is_en(state: &AppState) -> bool {
@@ -2499,16 +2547,37 @@ fn request_layout(
 /// reentrant juga tidak menunggu, karena trailing-nya
 /// berjalan sesudah pass kini kembali.
 fn wait_layout_applied(state: &AppState, gen: u64) {
+    wait_layout_applied_timeout(state, gen, Duration::from_secs(5));
+}
+
+fn wait_layout_applied_timeout(state: &AppState, gen: u64, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
     let mut owner = lock_layout_owner(state);
     if owner.owner_thread == Some(std::thread::current().id()) {
-        return;
+        return owner.settled_gen >= gen;
     }
     while owner.settled_gen < gen {
-        owner = state
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            eprintln!(
+                "sodium layout wait timeout gen={} settled_gen={} applied_gen={}",
+                gen, owner.settled_gen, owner.applied_gen
+            );
+            return false;
+        };
+        let (next, timed_out) = state
             .layout_done
-            .wait(owner)
+            .wait_timeout(owner, remaining)
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        owner = next;
+        if timed_out.timed_out() && owner.settled_gen < gen {
+            eprintln!(
+                "sodium layout wait timeout gen={} settled_gen={} applied_gen={}",
+                gen, owner.settled_gen, owner.applied_gen
+            );
+            return false;
+        }
     }
+    true
 }
 
 /// The one layout pass for the whole window (v0.18.0): the UI
@@ -2839,12 +2908,14 @@ fn layout_services_pass(
     // diberi bounds dan di-show di akhir pass, sesudah
     // layanan sembunyi, dari gerbang paling baru.
     if let Some(wv) = app.get_webview(POPUP_LABEL) {
-        with_gate_lock(state, || {
-            if !popup_showable(visibility_gate(state)) {
-                let _ = wv.hide();
-                let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
-            }
-        });
+        // Keputusan di bawah kunci, operasi WebView2 di luar
+        // kunci: worker layout tidak menahan focus_gate
+        // selama hide atau set_position menunggu thread utama.
+        let hide_popup = with_gate_lock(state, || !popup_showable(visibility_gate(state)));
+        if hide_popup {
+            let _ = wv.hide();
+            let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
+        }
     }
     // Final rects for the visible panes. A drawer pushes
     // the single-mode service (v0.11.1); in split mode both
@@ -2939,108 +3010,100 @@ fn layout_services_pass(
                     move_first: bool,
                     applied: &mut HashMap<String, PaneRect>,
                     gate_changed: &mut bool| {
-        with_gate_lock(state, || {
-        if let Some(wv) = webviews.get(label) {
+        let Some(wv) = webviews.get(label) else { return };
+        // Keputusan di bawah kunci, terapkan di luar kunci.
+        let (gate, decision) = with_gate_lock(state, || {
             let gate = visibility_gate(state);
-            if gate != gate0 {
-                *gate_changed = true;
-            }
-            let decision = show_decision(gate, false);
-            // Sudah parkir di rect yang sama dan gerbang
-            // terbaru mengizinkan tampil di luar layar:
-            // bounds dan show ulang hanya membebani
-            // WebView2 tanpa mengubah layar. Bila gerbang
-            // terbaru menyembunyikan, skip tidak sah: hide
-            // wajib jalan walau rect tidak berubah.
-            if decision == ShowDecision::ParkedShown
-                && !was_visible.contains(label)
-                && last_rects.get(label).map(|r| r.close_to(&park_rect)).unwrap_or(false)
-            {
-                applied.insert(label.to_string(), park_rect);
-                return;
-            }
-            if move_first {
-                // The outgoing service: leave the screen at
-                // its current size first, resize only once
-                // parked, so no frame shows it at the
-                // parked size on screen.
-                let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
-            }
-            set_bounds_logical(wv, park_rect.pos(), park_rect.size());
-            // Baca ulang sekali lagi tepat sebelum show:
-            // flag yang naik selama set_bounds tetap menang.
-            let gate = visibility_gate(state);
+            (gate, show_decision(gate, false))
+        });
+        if gate != gate0 {
+            *gate_changed = true;
+        }
+        if decision == ShowDecision::ParkedShown
+            && !was_visible.contains(label)
+            && last_rects.get(label).map(|r| r.close_to(&park_rect)).unwrap_or(false)
+        {
+            applied.insert(label.to_string(), park_rect);
+            return;
+        }
+        if move_first {
+            let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
+        }
+        set_bounds_logical(wv, park_rect.pos(), park_rect.size());
+        // Cek ulang gerbang sesudah bounds, tetap di luar
+        // kunci saat show atau hide diterapkan.
+        let gate = with_gate_lock(state, || visibility_gate(state));
+        if gate != gate0 {
+            *gate_changed = true;
+        }
+        if show_decision(gate, false) == ShowDecision::Hidden {
+            let _ = wv.hide();
+        } else {
+            let _ = wv.show();
+            // Gerbang yang naik tepat sesudah show dikoreksi
+            // sekarang juga; trailing di akhir pass menyusul.
+            let gate = with_gate_lock(state, || visibility_gate(state));
             if gate != gate0 {
                 *gate_changed = true;
             }
             if show_decision(gate, false) == ShowDecision::Hidden {
                 let _ = wv.hide();
-            } else {
-                let _ = wv.show();
             }
-            applied.insert(label.to_string(), park_rect);
         }
-        });
+        applied.insert(label.to_string(), park_rect);
     };
     for label in &parked_first {
         park(label, false, &mut applied, &mut gate_changed);
     }
     for (label, rect) in &panes {
-        with_gate_lock(state, || {
-        if let Some(wv) = webviews.get(label) {
+        let Some(wv) = webviews.get(label) else { continue };
+        let (gate, decision) = with_gate_lock(state, || {
             let gate = visibility_gate(state);
-            if gate != gate0 {
-                gate_changed = true;
+            (gate, show_decision(gate, true))
+        });
+        if gate != gate0 {
+            gate_changed = true;
+        }
+        let rect = match decision {
+            ShowDecision::OnScreen => *rect,
+            ShowDecision::ParkedShown => pane_rect_for(*rect, true),
+            ShowDecision::Hidden => hidden_pane_rect(*rect),
+        };
+        let unchanged = decision == ShowDecision::OnScreen
+            && was_visible.contains(label)
+            && last_rects.get(label).map(|r| r.close_to(&rect)).unwrap_or(false);
+        if unchanged {
+            applied.insert(label.clone(), rect);
+            continue;
+        }
+        if decision != ShowDecision::OnScreen {
+            let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
+            if decision == ShowDecision::Hidden {
+                let _ = wv.hide();
             }
-            let decision = show_decision(gate, true);
-            // Under a modal the pane parks shown at its own
-            // final size (v0.19.2); the move back on close
-            // changes position only. Under lock or popup the
-            // pane moves off-screen at its final size and
-            // hides, so no stray show can reveal it and the
-            // restore is still a pure move.
-            let rect = match decision {
-                ShowDecision::OnScreen => *rect,
-                ShowDecision::ParkedShown => pane_rect_for(*rect, true),
-                ShowDecision::Hidden => hidden_pane_rect(*rect),
-            };
-            let unchanged = decision == ShowDecision::OnScreen
-                && was_visible.contains(label)
-                && last_rects.get(label).map(|r| r.close_to(&rect)).unwrap_or(false);
-            if !unchanged {
-                if decision != ShowDecision::OnScreen {
-                    // Keluar layar atau sembunyi dulu sebelum
-                    // bounds akhir: tidak ada frame pane di
-                    // atas kunci, popup, atau modal.
-                    let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
-                    if decision == ShowDecision::Hidden {
-                        let _ = wv.hide();
-                    }
-                }
-                set_bounds_logical(wv, rect.pos(), rect.size());
-                // Keputusan akhir dari gerbang paling baru,
-                // tepat sebelum show. Bila gerbang naik
-                // selama set_bounds, hide atau parkir menang
-                // dan rect tercatat mengikuti keadaan nyata.
-                let gate = visibility_gate(state);
+        }
+        set_bounds_logical(wv, rect.pos(), rect.size());
+        let gate = with_gate_lock(state, || visibility_gate(state));
+        if gate != gate0 {
+            gate_changed = true;
+        }
+        match show_decision(gate, true) {
+            ShowDecision::OnScreen => {
+                let _ = wv.show();
+                applied.insert(label.clone(), rect);
+                let gate = with_gate_lock(state, || visibility_gate(state));
                 if gate != gate0 {
                     gate_changed = true;
                 }
                 match show_decision(gate, true) {
-                    ShowDecision::OnScreen => {
-                        let _ = wv.show();
-                        applied.insert(label.clone(), rect);
-                    }
+                    ShowDecision::OnScreen => {}
                     ShowDecision::ParkedShown => {
                         let parked_rect = pane_rect_for(rect, true);
+                        let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
                         set_bounds_logical(wv, parked_rect.pos(), parked_rect.size());
-                        let _ = wv.show();
                         applied.insert(label.clone(), parked_rect);
                     }
                     ShowDecision::Hidden => {
-                        // Gerbang dapat naik selama set_bounds
-                        // rect layar: keluar layar dulu, baru
-                        // hide, dan rect tercatat di luar layar.
                         let hidden_rect = hidden_pane_rect(rect);
                         let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
                         let _ = wv.hide();
@@ -3048,11 +3111,29 @@ fn layout_services_pass(
                         applied.insert(label.clone(), hidden_rect);
                     }
                 }
-            } else {
-                applied.insert(label.clone(), rect);
+            }
+            ShowDecision::ParkedShown => {
+                let parked_rect = pane_rect_for(rect, true);
+                set_bounds_logical(wv, parked_rect.pos(), parked_rect.size());
+                let _ = wv.show();
+                applied.insert(label.clone(), parked_rect);
+                let gate = with_gate_lock(state, || visibility_gate(state));
+                if gate != gate0 {
+                    gate_changed = true;
+                }
+                if show_decision(gate, true) == ShowDecision::Hidden {
+                    let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
+                    let _ = wv.hide();
+                }
+            }
+            ShowDecision::Hidden => {
+                let hidden_rect = hidden_pane_rect(rect);
+                let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
+                let _ = wv.hide();
+                set_bounds_logical(wv, hidden_rect.pos(), hidden_rect.size());
+                applied.insert(label.clone(), hidden_rect);
             }
         }
-        });
     }
     for label in &parked_last {
         park(label, true, &mut applied, &mut gate_changed);
@@ -3063,23 +3144,27 @@ fn layout_services_pass(
     // itu hide dan keluar layar, walau perintah unlock,
     // unpark, atau open popup berjalan bersamaan.
     if let Some(wv) = app.get_webview(POPUP_LABEL) {
-        with_gate_lock(state, || {
-        let gate = visibility_gate(state);
+        let gate = with_gate_lock(state, || visibility_gate(state));
         if gate != gate0 {
             gate_changed = true;
         }
         if popup_showable(gate) {
             let (ppos, psize) = popup_bounds(window, drawer, sidebar_w(state), *lock_recover(&state.drawer_w));
             set_bounds_logical(&wv, ppos, psize);
-            // Baca ulang tepat sebelum show: kunci atau
-            // modal yang naik selama set_bounds tetap menang
-            // dan trailing di bawah menyusul keadaan akhir.
-            let gate = visibility_gate(state);
+            let gate = with_gate_lock(state, || visibility_gate(state));
             if gate != gate0 {
                 gate_changed = true;
             }
             if popup_showable(gate) {
                 let _ = wv.show();
+                let gate = with_gate_lock(state, || visibility_gate(state));
+                if gate != gate0 {
+                    gate_changed = true;
+                }
+                if !popup_showable(gate) {
+                    let _ = wv.hide();
+                    let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
+                }
             } else {
                 let _ = wv.hide();
                 let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
@@ -3088,7 +3173,6 @@ fn layout_services_pass(
             let _ = wv.hide();
             let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
         }
-        });
     }
     *lock_recover(&state.layout_rects) = applied;
     let gate_end = visibility_gate(state);
@@ -9510,10 +9594,13 @@ fn split_set_ratio(app: tauri::AppHandle, state: State<'_, AppState>, ratio: f64
 /// fresh (the UI also receives "split-gate" events on changes).
 #[tauri::command]
 fn split_gate(state: State<'_, AppState>) -> bool {
-    match state.main_window.lock().unwrap().clone() {
+    startup_log("invoke_split_gate_enter");
+    let ok = match state.main_window.lock().unwrap().clone() {
         Some(w) => compute_split_gate(&w),
         None => false,
-    }
+    };
+    startup_log("invoke_split_gate_done");
+    ok
 }
 
 /// Whether the left mouse button is currently down, asked of
@@ -9966,6 +10053,7 @@ fn open_file(state: State<'_, AppState>, path: String) -> Result<(), String> {
 /// after this call; alive ones keep the script they started with.
 #[tauri::command]
 fn set_adblock_script(state: State<'_, AppState>, script: String) -> Result<(), String> {
+    startup_log("invoke_adblock_script_enter");
     // S6 (v0.17.2): the script is code injected into YouTube
     // webviews — refuse anything above 128 KB, so a compromised
     // or corrupted download cannot smuggle a large payload in.
@@ -9975,6 +10063,7 @@ fn set_adblock_script(state: State<'_, AppState>, script: String) -> Result<(), 
         return Err("adblock script too large".into());
     }
     *state.adblock_script.lock().unwrap() = script;
+    startup_log("invoke_adblock_script_done");
     Ok(())
 }
 
@@ -9982,7 +10071,9 @@ fn set_adblock_script(state: State<'_, AppState>, script: String) -> Result<(), 
 /// (applies at webview creation, like the script itself).
 #[tauri::command]
 fn set_adblock_enabled(state: State<'_, AppState>, enabled: bool) {
+    startup_log("invoke_adblock_enabled_enter");
     *state.adblock_enabled.lock().unwrap() = enabled;
+    startup_log("invoke_adblock_enabled_done");
 }
 
 #[tauri::command]
@@ -10137,13 +10228,86 @@ async fn adblock_rollback(
         .map_err(|error| error.to_string())?
 }
 
+fn healthy_services_value(value: Option<&serde_json::Value>) -> Option<String> {
+    let raw = value?.as_str()?;
+    let list: Vec<serde_json::Value> = serde_json::from_str(raw).ok()?;
+    if list.is_empty() {
+        return None;
+    }
+    let healthy = list.iter().all(|item| {
+        item.as_object().map(|obj| {
+            obj.get("id").and_then(|v| v.as_str()).map(|id| {
+                !id.is_empty() && id.len() <= 64
+                    && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            }).unwrap_or(false)
+                && obj.get("name").and_then(|v| v.as_str()).map(|v| !v.is_empty()).unwrap_or(false)
+                && obj.get("url").and_then(|v| v.as_str()).map(|v| !v.is_empty()).unwrap_or(false)
+        }).unwrap_or(false)
+    });
+    healthy.then(|| raw.to_string())
+}
+
+/// Daftar layanan sehat di disk tidak ditimpa snapshot
+/// yang kehilangan kunci itu, rusak, atau [].
+fn preserve_healthy_services(existing_text: Option<&str>, data: String) -> String {
+    let Some(existing_text) = existing_text else { return data };
+    let Ok(existing) = serde_json::from_str::<serde_json::Value>(existing_text) else {
+        return data;
+    };
+    let Some(healthy) = healthy_services_value(
+        existing.get("data").and_then(|d| d.get("sodium.services")),
+    ) else {
+        return data;
+    };
+    let Ok(mut incoming) = serde_json::from_str::<serde_json::Value>(&data) else {
+        return data;
+    };
+    let Some(obj) = incoming.as_object_mut() else { return data };
+    let data_obj = obj
+        .entry("data".to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    let Some(data_obj) = data_obj.as_object_mut() else { return data };
+    if healthy_services_value(data_obj.get("sodium.services")).is_none() {
+        data_obj.insert(
+            "sodium.services".to_string(),
+            serde_json::Value::String(healthy),
+        );
+        if let Ok(out) = serde_json::to_string(&incoming) {
+            startup_log("config_services_preserved");
+            return out;
+        }
+    }
+    data
+}
+
+static CONFIG_BACKED_UP: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Salin config.json sekali per proses sebelum save
+/// pertama menimpanya. Isi config tidak masuk log.
+fn backup_config_once(dir: &Path) {
+    if CONFIG_BACKED_UP.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let src = dir.join("config.json");
+    if src.exists() {
+        match std::fs::copy(&src, dir.join("config.json.bak")) {
+            Ok(_) => startup_log("config_backup_done"),
+            Err(_) => startup_log("config_backup_failed"),
+        }
+    }
+}
+
 /// Read the durable settings file (config.json), if it exists.
 /// The UI keeps its working copy in localStorage, which dies with
 /// the webview profile data; this file survives that.
 #[tauri::command]
 fn load_config(app: tauri::AppHandle) -> Option<String> {
+    startup_log("invoke_load_config_enter");
     let path = app.path().app_data_dir().ok()?.join("config.json");
-    std::fs::read_to_string(path).ok()
+    let text = std::fs::read_to_string(path).ok();
+    startup_log("invoke_load_config_done");
+    text
 }
 
 /// Write the settings file atomically (temp file + rename), so a
@@ -10166,6 +10330,9 @@ fn save_config(app: tauri::AppHandle, data: String) -> Result<(), String> {
     let _config_guard = state.config_lock.lock().unwrap();
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    backup_config_once(&dir);
+    let existing = std::fs::read_to_string(dir.join("config.json")).ok();
+    let data = preserve_healthy_services(existing.as_deref(), data);
     let data = preserve_lock_key(&dir.join("config.json"), data);
     let tmp = dir.join("config.json.tmp");
     std::fs::write(&tmp, &data).map_err(|e| e.to_string())?;
@@ -10259,6 +10426,7 @@ fn read_config_value(app: &tauri::AppHandle) -> serde_json::Value {
 fn write_config_value(app: &tauri::AppHandle, value: &serde_json::Value) -> Result<(), String> {
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    backup_config_once(&dir);
     let tmp = dir.join("config.json.tmp");
     let text = serde_json::to_string(value).map_err(|e| e.to_string())?;
     std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
@@ -11047,6 +11215,8 @@ fn wait_process_gone(_pid: u32) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    startup_log("process_start");
+    spawn_main_heartbeat_watchdog();
     // Restart waiter: hold until the old process exits, then
     // continue as a normal (window) start.
     for arg in std::env::args() {
@@ -11146,9 +11316,11 @@ pub fn run() {
             // second launch of this same build never lands
             // here.
             if !claim_data_guard() {
+                startup_log("data_guard_refused");
                 data_guard_refused_message(saved_language_en(app.handle()));
                 std::process::exit(0);
             }
+            startup_log("data_guard_claimed");
             // Adblock seed before the first webview: the first
             // service document must meet a ready engine.
             // Config lama/rusak jatuh ke adblock nyala.
@@ -11221,6 +11393,7 @@ pub fn run() {
                 win_builder = win_builder.maximized(true);
             }
             let window = win_builder.build()?;
+            startup_log("window_created");
             {
                 use tauri_plugin_global_shortcut::GlobalShortcutExt;
                 let quick = parse_quick_shortcut(
@@ -11256,6 +11429,7 @@ pub fn run() {
                     "sodium-update".to_string(),
                 ));
             let ui_wv = window.add_child(ui_builder, LogicalPosition::new(0.0, 0.0), size)?;
+            startup_log("ui_webview_created");
             // Download observer (v0.14.0) for the UI webview
             // too — but its downloads are the app's own
             // update installers (source "sodium-update"),
@@ -11267,10 +11441,12 @@ pub fn run() {
                 *state.download_dir.lock().unwrap() = dir;
             }
             if build_tray(app.handle()).is_ok() {
+                startup_log("tray_done");
                 state
                     .tray_ok
                     .store(true, std::sync::atomic::Ordering::Relaxed);
             } else if start_tray {
+                startup_log("tray_failed");
                 // No tray to hide in: never strand a hidden window.
                 show_main_window(app.handle());
             }
@@ -11285,6 +11461,7 @@ pub fn run() {
                 refresh_tray_menu(app.handle(), &state);
             }
             spawn_idle_watcher(app.handle().clone());
+            startup_log("setup_done");
             Ok(())
         })
         // Allow notification requests (unanswered, WebView2 denies
@@ -11350,6 +11527,7 @@ pub fn run() {
             files_exist,
             load_config,
             save_config,
+            startup_log_command,
             export_config,
             import_config,
             export_theme_file,
@@ -11470,6 +11648,9 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Sodium")
         .run(|app, event| {
+            if matches!(event, tauri::RunEvent::MainEventsCleared) {
+                MAIN_HEARTBEAT_MS.store(epoch_ms(), std::sync::atomic::Ordering::SeqCst);
+            }
             // Intercept exit requests (Windows shutdown/logoff and
             // any app.exit land here): hold the exit until the
             // service webviews have been closed gracefully, so
@@ -11502,7 +11683,7 @@ mod tests {
         check_service_url, clamp_drawer_width, clamp_split_ratio, companion_rect, crash_action, drawer_drag_next_width, installer_gate,
         is_loopback_host, layout_order, load_tick, load_transition, lock_verify_decision,
         main_pane_size, modal_park_active, pane_rect_for, parse_unread, resize_final_due, resize_preview_due, show_decision, visibility_gate, popup_showable, service_focus_allowed, grant_service_focus, transition_focus_gate, with_gate_lock, hidden_pane_rect, split_swap_allowed, preview_park_effective, preview_gen_fresh, ShowDecision, VisibilityGate,
-        ResizeAction, ResizeState, LayoutOwnerState, LayoutRequest, wait_layout_applied, AppState,
+        ResizeAction, ResizeState, LayoutOwnerState, LayoutRequest, wait_layout_applied, wait_layout_applied_timeout, preserve_healthy_services, AppState,
         cancel_restart_for_system_exit, claim_restart_pending, consume_restart_pending, data_guard_allows, download_guard_decision, download_guard_should_arm, download_settle_allows, download_unknown_total_decision, media_permission_response, record_notification, record_session_download, NotifRecord,
         clamp_window_geometry, center50_geometry, default_open_mode, open_geometry,
         repair_show_geometry, session_download_allowed, PageNotification, split_pane_widths,
@@ -11660,6 +11841,38 @@ mod tests {
         }
         state.layout_done.notify_all();
         waiter.join().unwrap();
+    }
+
+    #[test]
+    fn layout_waiter_times_out_instead_of_hanging_forever() {
+        let state = AppState::default();
+        assert!(!wait_layout_applied_timeout(&state, 99, Duration::from_millis(10)));
+    }
+
+    #[test]
+    fn healthy_services_survive_partial_or_empty_snapshot() {
+        let healthy = r#"[{"id":"whatsapp","name":"WhatsApp","url":"https://web.whatsapp.com/"}]"#;
+        let existing = format!(
+            r#"{{"schemaVersion":1,"rev":2,"data":{{"sodium.services":{}}}}}"#,
+            serde_json::to_string(healthy).unwrap()
+        );
+        for incoming in [
+            r#"{"schemaVersion":1,"rev":3,"data":{}}"#,
+            r#"{"schemaVersion":1,"rev":3,"data":{"sodium.services":"[]"}}"#,
+            r#"{"schemaVersion":1,"rev":3,"data":{"sodium.services":"rusak"}}"#,
+        ] {
+            let out = preserve_healthy_services(Some(&existing), incoming.to_string());
+            let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(value["data"]["sodium.services"].as_str(), Some(healthy));
+        }
+        let replacement = r#"[{"id":"telegram","name":"Telegram","url":"https://web.telegram.org/k/"}]"#;
+        let incoming = format!(
+            r#"{{"schemaVersion":1,"rev":3,"data":{{"sodium.services":{}}}}}"#,
+            serde_json::to_string(replacement).unwrap()
+        );
+        let out = preserve_healthy_services(Some(&existing), incoming);
+        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(value["data"]["sodium.services"].as_str(), Some(replacement));
     }
 
     #[test]
