@@ -114,6 +114,8 @@ pub struct AdblockStatus {
     pub enabled: bool,
     pub paused_until_ms: u64,
     pub ready: bool,
+    /// off | idle | loading | ready | failed
+    pub engine_state: String,
     pub blocked: u64,
     pub redirected: u64,
     pub rewritten: u64,
@@ -383,6 +385,7 @@ pub struct AdblockState {
     /// mati untuk layanan itu. Absen berarti ikut global.
     exempt: Mutex<HashMap<String, bool>>,
     engine: RwLock<Option<Arc<adblock::Engine>>>,
+    engine_state: Mutex<String>,
     build_lock: Mutex<()>,
     meta: RwLock<AdblockMeta>,
     data_dir: Mutex<Option<PathBuf>>,
@@ -409,11 +412,31 @@ impl AdblockState {
         lock_recover(&self.data_dir).clone()
     }
 
+    /// Flag only. Building the engine here blocked setup before
+    /// the window existed (Not Responding on first open). The
+    /// caller warms the engine on a background thread and the
+    /// service queue waits for the ready signal.
     pub fn set_enabled(&self, enabled: bool) {
         self.enabled.store(enabled, Ordering::SeqCst);
-        if enabled {
-            let _ = self.ensure_engine();
+    }
+
+    pub fn engine_if_ready(&self) -> Option<Arc<adblock::Engine>> {
+        read_recover(&self.engine).clone()
+    }
+
+    pub fn engine_state(&self) -> String {
+        if !self.enabled() {
+            return "off".to_string();
         }
+        if self.engine_if_ready().is_some() {
+            return "ready".to_string();
+        }
+        let stored = lock_recover(&self.engine_state).clone();
+        if stored.is_empty() { "idle".to_string() } else { stored }
+    }
+
+    fn set_engine_state(&self, state: &str) {
+        *lock_recover(&self.engine_state) = state.to_string();
     }
 
     pub fn enabled(&self) -> bool {
@@ -452,6 +475,7 @@ impl AdblockState {
             enabled: self.enabled(),
             paused_until_ms: self.paused_until(),
             ready: read_recover(&self.engine).is_some(),
+            engine_state: self.engine_state(),
             blocked: self.blocked.load(Ordering::Relaxed),
             redirected: self.redirected.load(Ordering::Relaxed),
             rewritten: self.rewritten.load(Ordering::Relaxed),
@@ -465,7 +489,12 @@ impl AdblockState {
     }
 
     fn install_engine(&self, engine: adblock::Engine, mut meta: AdblockMeta, build_ms: u64) {
-        meta.engine_bytes = engine.serialize().len();
+        // Serializing a full engine is real CPU work; callers that
+        // already know the byte count pass it in meta and skip it.
+        if meta.engine_bytes == 0 {
+            meta.engine_bytes = engine.serialize().len();
+        }
+        self.set_engine_state("ready");
         meta.build_ms = build_ms;
         meta.error.clear();
         *write_recover(&self.engine) = Some(Arc::new(engine));
@@ -513,10 +542,14 @@ impl AdblockState {
             format!("engine.bin{suffix}")
         };
         let cache_path = dir.join(cache_name);
+        let mut cache_hit_bytes = 0usize;
         let (engine, build_ms) = match std::fs::read(&cache_path) {
             Ok(bytes) if !bytes.is_empty() && bytes.len() <= 32 * 1024 * 1024 => {
                 match engine_from_cache(&bytes) {
-                    Ok(pair) => pair,
+                    Ok(pair) => {
+                        cache_hit_bytes = bytes.len();
+                        pair
+                    }
                     Err(_) => build_engine(&texts)?,
                 }
             }
@@ -525,8 +558,16 @@ impl AdblockState {
         meta.lists = metas;
         meta.source = if suffix.is_empty() { "cache" } else { "rollback" }.to_string();
         validate_engine_core(&engine)?;
-        let serialized = engine.serialize();
-        let _ = atomic_write(&cache_path, &serialized);
+        if cache_hit_bytes > 0 {
+            // Warm cache: the file on disk is already this engine.
+            // Serializing and rewriting it on every startup was
+            // pure CPU and disk churn before the first window.
+            meta.engine_bytes = cache_hit_bytes;
+        } else {
+            let serialized = engine.serialize();
+            meta.engine_bytes = serialized.len();
+            let _ = atomic_write(&cache_path, &serialized);
+        }
         self.install_engine(engine, meta, build_ms);
         Ok(true)
     }
@@ -539,6 +580,19 @@ impl AdblockState {
         if let Some(engine) = read_recover(&self.engine).clone() {
             return Ok(engine);
         }
+        self.set_engine_state("loading");
+        let result = self.ensure_engine_locked();
+        match &result {
+            Ok(_) => self.set_engine_state("ready"),
+            Err(error) => {
+                self.set_engine_state("failed");
+                self.set_meta_error(error.clone());
+            }
+        }
+        result
+    }
+
+    fn ensure_engine_locked(&self) -> Result<Arc<adblock::Engine>, String> {
         let _guard = lock_recover(&self.build_lock);
         if let Some(engine) = read_recover(&self.engine).clone() {
             return Ok(engine);

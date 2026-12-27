@@ -366,16 +366,31 @@
     scan(document.documentElement);
     scheduleProcedural();
     try {
+      // Debounce mutasi: halaman sibuk dapat memicu ribuan
+      // mutasi per detik. Akar dikumpulkan dulu, diproses
+      // berkelompok tiap 150 ms dengan batas akar per kelompok,
+      // supaya observer tidak berebut thread utama halaman.
+      var pendingRoots = [];
+      var mutationTimer = null;
+      function flushMutations() {
+        mutationTimer = null;
+        var roots = pendingRoots.splice(0, 40);
+        for (var i = 0; i < roots.length; i++) scan(roots[i]);
+        if (pendingRoots.length) {
+          mutationTimer = window.setTimeout(flushMutations, 150);
+        }
+        scheduleReport();
+        scheduleProcedural();
+      }
       var observer = new MutationObserver(function (mutations) {
         for (var i = 0; i < mutations.length; i++) {
           var mutation = mutations[i];
           if (mutation.type === "attributes") collectFrom(mutation.target);
           for (var j = 0; j < mutation.addedNodes.length; j++) {
-            scan(mutation.addedNodes[j]);
+            if (pendingRoots.length < 400) pendingRoots.push(mutation.addedNodes[j]);
           }
         }
-        scheduleReport();
-        scheduleProcedural();
+        if (!mutationTimer) mutationTimer = window.setTimeout(flushMutations, 150);
       });
       observer.observe(document.documentElement, {
         childList: true,

@@ -2850,7 +2850,169 @@ function scrollActiveTileIntoView() {
   if (active) active.scrollIntoView({ block: "nearest", behavior: "auto" });
 }
 
-async function switchTo(s) {
+
+// Antrean aktivasi layanan (paket ready): satu layanan dibuat
+// pada satu waktu. Klik dobel layanan yang sama mengembalikan
+// janji yang sama. Dokumen layanan tidak jalan sebelum engine
+// adblock siap; gagal engine berhenti di sini dengan pilihan
+// coba lagi atau matikan adblock, tidak diam-diam tanpa filter.
+const svcQueue = [];
+const svcQueueById = new Map();
+let svcQueueBusy = false;
+let queueHideTimer = null;
+
+function paintQueue(item) {
+  const box = el("queueStatus");
+  if (!item) { box.hidden = true; return; }
+  clearTimeout(queueHideTimer);
+  box.hidden = false;
+  const key = item.state === "adblock-wait" ? "queue.adblockWaiting"
+    : item.state === "adblock-failed" ? "queue.adblockFailed"
+    : "queue." + item.state;
+  el("queueText").textContent = t(key, { name: item.service.name });
+  el("queueCancel").textContent = t("queue.cancel");
+  el("queueRetry").textContent = t("queue.retry");
+  el("queueOff").textContent = t("queue.offAdblock");
+  el("queueCancel").hidden = !(item.state === "waiting" || item.state === "adblock-wait" || item.state === "adblock-failed");
+  el("queueRetry").hidden = !(item.state === "failed" || item.state === "adblock-failed");
+  el("queueOff").hidden = item.state !== "adblock-failed";
+  box.dataset.queueId = item.service.id;
+  if (item.state === "ready") {
+    queueHideTimer = setTimeout(() => { box.hidden = true; }, 1600);
+  }
+}
+
+async function waitAdblockReady(item) {
+  if (!fullAdblockEnabled || adblockPausedUntil > Date.now() || serviceAdblockExcluded(item.service)) return true;
+  const started = performance.now();
+  for (;;) {
+    let status = null;
+    try { status = await invoke("adblock_status"); } catch { status = null; }
+    if (status) {
+      adblockStatusCache = status;
+      if (!status.enabled || status.ready) {
+        console.log("Sodium adblock wait ms", Math.round(performance.now() - started), item.service.id);
+        return true;
+      }
+      if (status.engineState === "failed") {
+        item.state = "adblock-failed"; paintQueue(item);
+        const choice = await new Promise((resolve) => { item.adblockChoice = resolve; });
+        item.adblockChoice = null;
+        if (choice === "cancel") return false;
+        if (choice === "off") {
+          try {
+            paintAdblockStatus(await invoke("set_full_adblock_enabled", { enabled: false }));
+            localStorage.setItem("sodium.adblock", "0"); scheduleConfigSave();
+          } catch { return false; }
+          return true;
+        }
+        // retry: bangun engine lagi di latar lewat saklar yang sama
+        item.state = "adblock-wait"; paintQueue(item);
+        invoke("set_full_adblock_enabled", { enabled: true })
+          .then((st) => { adblockStatusCache = st; })
+          .catch(() => {});
+      }
+    }
+    if (item.cancelled) return false;
+    item.state = "adblock-wait"; paintQueue(item);
+    await new Promise((r) => setTimeout(r, 300));
+  }
+}
+
+async function processSvcQueue() {
+  if (svcQueueBusy) return;
+  svcQueueBusy = true;
+  while (svcQueue.length) {
+    const item = svcQueue[0];
+    const queuedAt = item.queuedAt;
+    try {
+      if (!(await waitAdblockReady(item))) {
+        item.state = "failed"; paintQueue(item);
+        item.resolve(false);
+      } else {
+        item.state = "loading"; paintQueue(item);
+        const loadStarted = performance.now();
+        const ok = item.kind === "hidden"
+          ? await invokeServiceOpen("start_service_hidden", item.service).catch(() => false)
+          : await switchToNow(item.service);
+        console.log("Sodium service queue", item.service.id,
+          "waitMs", Math.round(loadStarted - queuedAt),
+          "loadMs", Math.round(performance.now() - loadStarted), "ok", !!ok);
+        item.state = ok ? "ready" : "failed";
+        paintQueue(item);
+        item.resolve(!!ok);
+      }
+    } catch (err) {
+      console.log("Sodium service queue failed", item.service.id, String(err));
+      item.state = "failed"; paintQueue(item);
+      item.resolve(false);
+    }
+    svcQueue.shift();
+    svcQueueById.delete(item.service.id);
+    // Jeda napas antar pembuatan webview supaya shell dan
+    // title bar tetap responsif di mesin lambat.
+    await new Promise((r) => setTimeout(r, 60));
+  }
+  svcQueueBusy = false;
+}
+
+function enqueueService(service, kind) {
+  const existing = svcQueueById.get(service.id);
+  if (existing) {
+    showToast(t(existing.state === "loading" ? "queue.loading" : "queue.waiting", { name: service.name }));
+    return existing.promise;
+  }
+  const item = {
+    service, kind, state: "waiting", cancelled: false,
+    queuedAt: performance.now(), adblockChoice: null,
+    resolve: null, promise: null,
+  };
+  item.promise = new Promise((resolve) => { item.resolve = resolve; });
+  svcQueue.push(item);
+  svcQueueById.set(service.id, item);
+  paintQueue(svcQueue[0]);
+  processSvcQueue();
+  return item.promise;
+}
+
+function switchTo(s) {
+  if (disabled.has(s.id)) return Promise.resolve(false);
+  return enqueueService(s, "switch");
+}
+function enqueueHidden(s) {
+  if (disabled.has(s.id)) return Promise.resolve(false);
+  return enqueueService(s, "hidden");
+}
+
+el("queueCancel").addEventListener("click", () => {
+  const item = svcQueueById.get(el("queueStatus").dataset.queueId);
+  if (!item) return;
+  if (item.adblockChoice) { item.adblockChoice("cancel"); return; }
+  const idx = svcQueue.indexOf(item);
+  if (idx > 0 || (idx === 0 && item.state === "waiting")) {
+    svcQueue.splice(idx, 1);
+    svcQueueById.delete(item.service.id);
+    item.cancelled = true;
+    item.resolve(false);
+    paintQueue(svcQueue[0] || null);
+  }
+});
+el("queueRetry").addEventListener("click", () => {
+  const box = el("queueStatus");
+  const item = svcQueueById.get(box.dataset.queueId);
+  if (item && item.adblockChoice) { item.adblockChoice("retry"); return; }
+  const s = services.find((x) => x.id === box.dataset.queueId);
+  if (s) switchTo(s);
+});
+el("queueOff").addEventListener("click", () => {
+  const item = svcQueueById.get(el("queueStatus").dataset.queueId);
+  if (item && item.adblockChoice) item.adblockChoice("off");
+});
+window.__TAURI__.event.listen("adblock-ready", (e) => {
+  if (e.payload) { adblockStatusCache = e.payload; paintAdblockStatus(e.payload); }
+});
+
+async function switchToNow(s) {
   const mySwitch = ++switchSeq;
   if (disabled.has(s.id)) return;
   if (linkPopupOpen) await closeLinkPopup();
@@ -2930,6 +3092,7 @@ async function switchTo(s) {
   // also covers every pre-v0.8.8 service on its first open after
   // the update — none of them carries permAsked yet.
   if (openedOk && !s.permAsked) openPermDialog(s);
+  return openedOk;
 }
 
 // Service picker (first run + "+" button)
@@ -9805,12 +9968,16 @@ async function init() {
   // Pinned services start hidden so their notifications work from
   // boot; the visible restore below reuses the webview if the
   // restored service is the pinned one.
-  for (const id of pinned) {
-    const s = services.find(x => x.id === id);
-    if (s && !disabled.has(id)) {
-      try { await invokeServiceOpen("start_service_hidden", s); } catch {}
+  // Pinned hidden masuk antrean yang sama, tidak ditunggu di
+  // sini: shell tampil dan bisa diklik lebih dulu. Layanan
+  // terakhir aktif diantrekan restoreSession di bawah; bila
+  // terkunci, pinned tetap jalan di latar seperti sebelumnya.
+  const enqueuePinnedHidden = () => {
+    for (const id of pinned) {
+      const s = services.find(x => x.id === id);
+      if (s && !disabled.has(id)) enqueueHidden(s);
     }
-  }
+  };
 
   // First run: show the service picker once. Otherwise reopen the
   // service that was active when Sodium was closed, like Ferdium
@@ -9825,7 +9992,7 @@ async function init() {
       const lastId = localStorage.getItem("sodium.lastActive");
       const last = services.find(s => s.id === lastId);
       let mainRestored = false;
-      if (last && !disabled.has(last.id)) { await switchTo(last); mainRestored = true; }
+      if (last && !disabled.has(last.id)) { mainRestored = await switchTo(last); }
       else if (lastId) {
         // S18 (v0.17.2): say why the welcome screen is showing
         // instead of the last service.
@@ -9848,8 +10015,14 @@ async function init() {
       }
     }
   };
-  if (appLocked) deferredRestore = restoreSession;
-  else await restoreSession();
+  if (appLocked) { deferredRestore = restoreSession; enqueuePinnedHidden(); }
+  else {
+    // Jangan tunggu antrean selesai: shell, sidebar, panel, dan
+    // title bar harus responsif sementara layanan memuat.
+    const restoring = restoreSession();
+    enqueuePinnedHidden();
+    restoring.catch(() => {});
+  }
   // A pinned notification panel reopens now (v0.19.0): config
   // is loaded and the last session restored, so it never
   // flashes over the welcome screen or steals focus. Behind

@@ -2931,6 +2931,13 @@ fn create_service_webview(
     role: InitialRole,
 ) -> Result<(), String> {
     let label = label_for(id);
+    // Ready gate: a service document must never run before the
+    // adblock engine is ready, or ads slip through silently on
+    // first open. The UI queue waits for the ready signal and
+    // retries; this is the backstop for every other path.
+    if state.adblock.service_enabled(Some(id)) && state.adblock.engine_if_ready().is_none() {
+        return Err("adblock-loading".to_string());
+    }
     // Bump this id's profile generation BEFORE its folder is
     // (re)created (v0.16.3): a profile-delete retry still
     // running from an earlier close_service of the same id
@@ -3220,7 +3227,7 @@ fn adblock_cosmetic_reply(
     if !state.adblock.service_enabled(service_id.as_deref()) {
         return None;
     }
-    let engine = state.adblock.ensure_engine().ok()?;
+    let engine = state.adblock.engine_if_ready()?;
     let (selectors, generichide) =
         privacy::generic_selectors(&engine, url, &classes, &ids);
     let selectors_json = serde_json::to_string(&selectors).ok()?;
@@ -3638,7 +3645,7 @@ fn attach_adblock(
                     if url.is_empty() || url.len() > 8192 {
                         return Ok(());
                     }
-                    let Ok(engine) = state.adblock.ensure_engine() else {
+                    let Some(engine) = state.adblock.engine_if_ready() else {
                         return Ok(());
                     };
                     let payload = privacy::cosmetic_payload(&engine, &url);
@@ -3736,7 +3743,7 @@ fn attach_adblock(
                     source_url = read(&|raw| unsafe { handler_core.Source(raw) });
                 }
 
-                let Ok(engine) = state.adblock.ensure_engine() else {
+                let Some(engine) = state.adblock.engine_if_ready() else {
                     return Ok(());
                 };
                 let decision = privacy::check_network(
@@ -9690,6 +9697,29 @@ pub fn run() {
                     .adblock
                     .set_paused_until(privacy::saved_adblock_paused_until(&dir));
                 state.adblock.set_enabled(privacy::saved_adblock_enabled(&dir));
+            }
+            // Warm the engine on a background thread. The shell,
+            // sidebar, and title bar paint first; the service
+            // queue waits for this signal before any document
+            // runs. Failure is reported, never silent.
+            {
+                let app_handle = app.handle().clone();
+                let adblock = app.state::<AppState>().adblock.clone();
+                std::thread::spawn(move || {
+                    let started = std::time::Instant::now();
+                    let result = if adblock.enabled() {
+                        adblock.ensure_engine().map(|_| ())
+                    } else {
+                        Ok(())
+                    };
+                    eprintln!(
+                        "sodium adblock warm: state={} ms={} ok={}",
+                        adblock.engine_state(),
+                        started.elapsed().as_millis(),
+                        result.is_ok()
+                    );
+                    let _ = app_handle.emit_to(UI_LABEL, "adblock-ready", adblock.status());
+                });
             }
             // The main window is built here as a plain `tauri::Window`
             // (tauri.conf.json declares no windows) because only `Window`

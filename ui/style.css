@@ -1318,3 +1318,10 @@ body.drawerResizing *{cursor:ew-resize!important}
 @media (max-width:1100px){.versionBtn{display:none}}
 @media (max-width:900px){#zoomOut,#zoomIn{display:none}}
 body.locked #inboxBadge,body.locked #dlCount{display:none!important}
+/* Antrean aktivasi layanan: satu indikator jujur di kiri bawah,
+   tidak menutup sidebar dan tidak menimpa caption. */
+#queueStatus{position:fixed;left:calc(var(--rail-w) + 12px);bottom:12px;z-index:41;display:flex;align-items:center;gap:8px;background:var(--raised);color:var(--text);border:1px solid var(--border-strong);border-radius:99px;padding:6px 8px 6px 14px;font-size:12px;box-shadow:var(--shadow);max-width:min(520px,calc(100vw - var(--rail-w) - 24px))}
+#queueStatus[hidden]{display:none}
+#queueText{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#queueStatus button{background:var(--hover);color:var(--text);border:1px solid var(--border-strong);border-radius:99px;padding:3px 10px;font:inherit;font-size:12px;cursor:pointer;flex:none}
+#queueStatus button:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}

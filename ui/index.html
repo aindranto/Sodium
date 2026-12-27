@@ -52,6 +52,12 @@
     <button id="winMax" class="winBtn" title="Perbesar jendela" aria-label="Perbesar jendela" data-i18n-title="topbar.maximizeWindow" data-i18n-aria-label="topbar.maximizeWindow"><svg id="winMaxIcon" viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.2" aria-hidden="true"><rect x="1.5" y="1.5" width="9" height="9"/></svg><svg id="winRestoreIcon" viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.2" aria-hidden="true" hidden><rect x="1.5" y="3.5" width="7" height="7"/><path d="M3.5 3.5v-2h7v7h-2"/></svg></button>
     <button id="winClose" class="winBtn winClose" title="Tutup jendela" aria-label="Tutup jendela" data-i18n-title="topbar.closeWindow" data-i18n-aria-label="topbar.closeWindow"><svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M1.5 1.5l9 9M10.5 1.5l-9 9" stroke="currentColor" stroke-width="1.2"/></svg></button>
   </div>
+  <div id="queueStatus" role="status" aria-live="polite" hidden>
+    <span id="queueText"></span>
+    <button id="queueRetry" hidden></button>
+    <button id="queueOff" hidden></button>
+    <button id="queueCancel" hidden></button>
+  </div>
   <div id="svcTip" role="tooltip" hidden></div>
   <div id="loadBarMain" class="loadBar" aria-hidden="true" hidden><div class="loadBarFill"></div></div>
   <div id="linkBar" hidden>
