@@ -1301,6 +1301,8 @@ body.drawerResizing *{cursor:ew-resize!important}
 .winBtn:hover{background:var(--hover)}
 .winBtn:active{background:var(--pressed)}
 .winBtn:focus-visible{outline:2px solid var(--focus-ring);outline-offset:-2px}
+/* Bukti lapangan 27 Des: hidden pada SVG tidak efektif di tombol flex WebView2, dua ikon tampil berdampingan. Paksa satu ikon. */
+#winMaxIcon[hidden],#winRestoreIcon[hidden]{display:none!important}
 .winClose:hover{background:#c42b1c;color:#fff}
 .winClose:active{background:#b02318;color:#fff}
 :root[data-theme="obsidian-light"] .winBtn{color:#1c1a14}
@@ -1447,8 +1449,8 @@ body.locked #queueStatus{display:none!important}
 #rightRail .rightRailBtn:focus-visible{
   background:var(--hover);color:var(--text);border-color:var(--border-strong);
 }
-#rightRail #addBtn{border:1px dashed var(--border-dash)}
-#rightRail #addBtn:hover,#rightRail #addBtn:focus-visible{border:1px solid var(--border-strong)}
+#sidebar #addBtn{flex:none;display:flex;align-items:center;justify-content:center;border:1px dashed var(--border-dash)}
+#sidebar #addBtn:hover,#sidebar #addBtn:focus-visible{border:1px solid var(--border-strong)}
 /* Senyap aktif: aksen lembut plus garis samping, bukan warna
    saja; label status ada di tooltip dan aria-label. */
 #rightRail #muteBtn.on{background:var(--accent-dim);color:var(--accent-text)}
