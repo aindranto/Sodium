@@ -1781,7 +1781,7 @@ fn full_bounds(window: &tauri::Window) -> (LogicalPosition<f64>, LogicalSize<f64
 /// Current rail width: only the two widths the UI offers, so a
 /// stray value can never strand the service area off the rail.
 fn sidebar_w(state: &AppState) -> f64 {
-    let w = *state.sidebar_w.lock().unwrap();
+    let w = *lock_recover(&state.sidebar_w);
     if (w - 60.0).abs() < 0.5 {
         60.0
     } else if (w - 184.0).abs() < 0.5 {
@@ -1900,18 +1900,28 @@ fn lock_recover<'a, T>(mutex: &'a Mutex<T>) -> std::sync::MutexGuard<'a, T> {
 struct VisibilityGate {
     blocked: bool,
     park_blocked: bool,
+    /// Kunci atau modal mentah: popup link tidak boleh
+    /// tampil selama salah satunya naik, walau blocked
+    /// sudah true karena popup sendiri. Tanpa field ini
+    /// perubahan kunci di bawah popup tidak terlihat
+    /// sebagai perubahan gerbang dan trailing tidak jalan.
+    popup_blocked: bool,
+    link_open: bool,
 }
 
 fn visibility_gate(state: &AppState) -> VisibilityGate {
     let services_hidden = *lock_recover(&state.services_hidden);
     let link_open = *lock_recover(&state.link_open);
+    let services_parked = *lock_recover(&state.services_parked);
     VisibilityGate {
         blocked: services_hidden || link_open,
         park_blocked: modal_park_active(
             services_hidden,
             link_open,
-            *lock_recover(&state.services_parked),
+            services_parked,
         ),
+        popup_blocked: services_hidden || services_parked,
+        link_open,
     }
 }
 
@@ -1937,6 +1947,31 @@ fn show_decision(gate: VisibilityGate, is_pane: bool) -> ShowDecision {
     } else {
         ShowDecision::ParkedShown
     }
+}
+
+/// Popup link hanya tampil bila memang terbuka dan tidak
+/// ada kunci atau modal. Keputusan ini milik pass layout
+/// pemilik: perintah unlock, unpark, dan open popup tidak
+/// lagi show popup sendiri di luar pemilik, jadi show
+/// tidak dapat mendarat sesudah kunci atau modal naik.
+fn popup_showable(gate: VisibilityGate) -> bool {
+    gate.link_open && !gate.popup_blocked
+}
+
+/// Fokus layanan hanya bila pane benar-benar di layar.
+/// Switch atau focus_active saat kunci, popup, atau modal
+/// tidak boleh mencuri fokus PIN atau panel modal.
+fn service_focus_allowed(gate: VisibilityGate) -> bool {
+    !gate.blocked && !gate.park_blocked
+}
+
+/// Rect pane yang disembunyikan gerbang: keluar layar
+/// pada ukuran akhir, bukan rect layar dengan visible
+/// false. Show liar apa pun sesudahnya tidak dapat
+/// menampilkan pane di atas kunci, popup, atau modal;
+/// restore adalah pindah posisi saja, tanpa reflow.
+fn hidden_pane_rect(rect: PaneRect) -> PaneRect {
+    PaneRect { x: PARK_POS, y: PARK_POS, w: rect.w, h: rect.h }
 }
 
 /// A pane's rect while a modal owns the screen (v0.19.2):
@@ -2625,9 +2660,9 @@ fn handle_window_resized(app: &tauri::AppHandle, window: &tauri::Window) {
 /// move back with no black frame and no reflow. The link popup itself is sized here too (v0.18.2):
 /// it is a native webview above the UI webview, so while a
 /// drawer is open it shrinks by the drawer's width like the
-/// active service, or it would cover the drawer. Only its
-/// bounds are set here — never hidden or shown; link_open
-/// owns its visibility.
+/// active service, or it would cover the drawer. This pass
+/// owns its visibility too: bounds and show only while it
+/// is open without lock or modal, hide off-screen else.
 fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Window) -> u64 {
     request_layout(app, state, window, LayoutRequest::ServicesFull)
 }
@@ -2683,13 +2718,17 @@ fn layout_services_pass(
     let crashed = lock_recover(&state.crashed).clone();
     let drawer_w = if drawer { drawer_width(window, sidebar_w(state), *lock_recover(&state.drawer_w)) } else { 0.0 };
     let ratio = *lock_recover(&state.split_ratio);
-    // The link popup is sized here, in the same pass the
-    // drawer toggle reaches through set_drawer_open
-    // (v0.18.2): bounds only, never hidden or shown, and
-    // one set_bounds so it cannot flash at a half size.
+    // Popup lama maupun baru tidak pernah dibiarkan di
+    // bounds layar saat gerbang menutupnya: hide dan
+    // pindah keluar layar di awal pass, sebelum pane
+    // mana pun diproses. Popup yang boleh tampil baru
+    // diberi bounds dan di-show di akhir pass, sesudah
+    // layanan sembunyi, dari gerbang paling baru.
     if let Some(wv) = app.get_webview(POPUP_LABEL) {
-        let (ppos, psize) = popup_bounds(window, drawer, sidebar_w(state), *lock_recover(&state.drawer_w));
-        set_bounds_logical(&wv, ppos, psize);
+        if !popup_showable(gate0) {
+            let _ = wv.hide();
+            let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
+        }
     }
     // Final rects for the visible panes. A drawer pushes
     // the single-mode service (v0.11.1); in split mode both
@@ -2838,9 +2877,14 @@ fn layout_services_pass(
             // Under a modal the pane parks shown at its own
             // final size (v0.19.2); the move back on close
             // changes position only. Under lock or popup the
-            // on-screen rect is kept and the webview hidden,
-            // so the restore is exact.
-            let rect = pane_rect_for(*rect, decision == ShowDecision::ParkedShown);
+            // pane moves off-screen at its final size and
+            // hides, so no stray show can reveal it and the
+            // restore is still a pure move.
+            let rect = match decision {
+                ShowDecision::OnScreen => *rect,
+                ShowDecision::ParkedShown => pane_rect_for(*rect, true),
+                ShowDecision::Hidden => hidden_pane_rect(*rect),
+            };
             let unchanged = decision == ShowDecision::OnScreen
                 && was_visible.contains(label)
                 && last_rects.get(label).map(|r| r.close_to(&rect)).unwrap_or(false);
@@ -2875,8 +2919,14 @@ fn layout_services_pass(
                         applied.insert(label.clone(), parked_rect);
                     }
                     ShowDecision::Hidden => {
+                        // Gerbang dapat naik selama set_bounds
+                        // rect layar: keluar layar dulu, baru
+                        // hide, dan rect tercatat di luar layar.
+                        let hidden_rect = hidden_pane_rect(rect);
+                        let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
                         let _ = wv.hide();
-                        applied.insert(label.clone(), rect);
+                        set_bounds_logical(wv, hidden_rect.pos(), hidden_rect.size());
+                        applied.insert(label.clone(), hidden_rect);
                     }
                 }
             } else {
@@ -2886,6 +2936,37 @@ fn layout_services_pass(
     }
     for label in &parked_last {
         park(label, true, &mut applied, &mut gate_changed);
+    }
+    // Popup diputuskan terakhir oleh pemilik yang sama,
+    // dari gerbang paling baru: bounds layar dan show
+    // hanya bila terbuka tanpa kunci atau modal. Selain
+    // itu hide dan keluar layar, walau perintah unlock,
+    // unpark, atau open popup berjalan bersamaan.
+    if let Some(wv) = app.get_webview(POPUP_LABEL) {
+        let gate = visibility_gate(state);
+        if gate != gate0 {
+            gate_changed = true;
+        }
+        if popup_showable(gate) {
+            let (ppos, psize) = popup_bounds(window, drawer, sidebar_w(state), *lock_recover(&state.drawer_w));
+            set_bounds_logical(&wv, ppos, psize);
+            // Baca ulang tepat sebelum show: kunci atau
+            // modal yang naik selama set_bounds tetap menang
+            // dan trailing di bawah menyusul keadaan akhir.
+            let gate = visibility_gate(state);
+            if gate != gate0 {
+                gate_changed = true;
+            }
+            if popup_showable(gate) {
+                let _ = wv.show();
+            } else {
+                let _ = wv.hide();
+                let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
+            }
+        } else {
+            let _ = wv.hide();
+            let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
+        }
     }
     *lock_recover(&state.layout_rects) = applied;
     let gate_end = visibility_gate(state);
@@ -3899,6 +3980,12 @@ fn create_service_webview(
     // start, crash recreate) in one place.
     let z = state.zoom.lock().unwrap().get(id).copied().unwrap_or(1.0);
     let _ = wv.set_zoom(z);
+    // Webview baru lahir visible di luar layar. Selama
+    // kunci atau popup ia wajib hidden sejak lahir, bukan
+    // menunggu pass layout berikutnya.
+    if visibility_gate(state).blocked {
+        let _ = wv.hide();
+    }
     attach_adblock(app, &wv, &label, Some(id.to_string()), Some(url.to_string()));
     attach_bridge(app, &wv, id);
     // Crash/nav watchers (v0.18.3): ProcessFailed recovery and
@@ -7659,8 +7746,13 @@ async fn switch_service(
     *state.active.lock().unwrap() = Some(label.clone());
     let layout_gen = layout_services(&app, &state, &window);
     wait_layout_applied(&state, layout_gen);
-    if let Some(wv) = app.get_webview(&label) {
-        let _ = wv.set_focus();
+    // Ganti layanan saat kunci, popup, atau modal hanya
+    // mengganti slot aktif; fokus tidak dicuri dari PIN
+    // atau panel, dan pane tidak di-show oleh fokus.
+    if service_focus_allowed(visibility_gate(&state)) {
+        if let Some(wv) = app.get_webview(&label) {
+            let _ = wv.set_focus();
+        }
     }
 
     {
@@ -7681,6 +7773,9 @@ async fn switch_service(
 /// No active service (welcome screen) is a successful no-op.
 #[tauri::command]
 fn focus_active_service(app: tauri::AppHandle, state: State<'_, AppState>) {
+    if !service_focus_allowed(visibility_gate(&state)) {
+        return;
+    }
     let label = state.active.lock().unwrap().clone();
     if let Some(label) = label {
         if let Some(wv) = app.get_webview(&label) {
@@ -7828,14 +7923,12 @@ async fn set_services_visible(app: tauri::AppHandle, state: State<'_, AppState>,
             if wv.label().starts_with("service-") {
                 let _ = wv.hide();
             } else if wv.label() == POPUP_LABEL {
-                // Popup hanya tampil lagi bila kunci lepas,
-                // popup memang terbuka, dan modal tidak
-                // sedang memarkir pane.
-                if visible && link_open && !*lock_recover(&state.services_parked) {
-                    let _ = wv.show();
-                } else {
-                    let _ = wv.hide();
-                }
+                // Popup tidak di-show di sini. Pass pemilik
+                // di bawah yang memutuskan dari gerbang
+                // terbaru, jadi unlock bersamaan modal atau
+                // kunci baru tidak menampilkan popup di atasnya.
+                let _ = wv.hide();
+                let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
             }
         }
         // Hide langsung di atas hanya lapisan pertama. Pass
@@ -7904,19 +7997,9 @@ async fn set_services_parked(app: tauri::AppHandle, state: State<'_, AppState>, 
         let layout_gen = layout_services(&app, &state, &window);
         wait_layout_applied(&state, layout_gen);
     }
-    if !parked {
-        if let Some(wv) = app.get_webview(POPUP_LABEL) {
-            // Popup kembali hanya bila masih terbuka dan
-            // kunci tidak sedang menyembunyikan layanan.
-            if *lock_recover(&state.link_open)
-                && !*lock_recover(&state.services_hidden)
-            {
-                let _ = wv.show();
-            } else {
-                let _ = wv.hide();
-            }
-        }
-    }
+    // Unpark tidak show popup sendiri: pass pemilik di
+    // atas sudah mengembalikan popup hanya bila masih
+    // terbuka tanpa kunci atau modal.
     Ok(())
 }
 
@@ -8195,17 +8278,13 @@ async fn open_link_popup(
         let incarnation = restart_load_state(&app, &state, POPUP_LABEL, &url);
         attach_adblock(&app, &wv, POPUP_LABEL, None, None);
         attach_popup_watchers(&app, &wv, incarnation);
+        // Popup lama disembunyikan dan dikeluarkan layar
+        // sebelum navigasi. Bounds layar dan show hanya
+        // dari pass pemilik di akhir perintah ini, sesudah
+        // layanan sembunyi dan gerbang dibaca ulang.
+        let _ = wv.hide();
+        let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
         let _ = wv.navigate(parsed);
-        let (pos, size) = popup_bounds(&window, *lock_recover(&state.drawer_open), sidebar_w(&state), *lock_recover(&state.drawer_w));
-        set_bounds_logical(&wv, pos, size);
-        // Popup tidak tampil di atas layar kunci atau modal.
-        if *lock_recover(&state.services_hidden)
-            || *lock_recover(&state.services_parked)
-        {
-            let _ = wv.hide();
-        } else {
-            let _ = wv.show();
-        }
     } else {
         // The popup shares the profile of the service the link
         // came from (v0.18.2): its own empty profile asked for a
@@ -8297,20 +8376,29 @@ async fn open_link_popup(
             });
         builder = with_browser_args(builder)
             .initialization_script(cosmetic_init_script(state.adblock.service_enabled(None)));
-        let (pos, size) = popup_bounds(&window, *state.drawer_open.lock().unwrap(), sidebar_w(&state), *state.drawer_w.lock().unwrap());
+        let (_pos, size) = popup_bounds(&window, *lock_recover(&state.drawer_open), sidebar_w(&state), *lock_recover(&state.drawer_w));
         // Initial load state before add_child (v0.19.1),
         // like services: the first NavigationStarting may
         // fire before the watchers attach.
         let incarnation = begin_load_state(&app, &state, POPUP_LABEL, &url);
         popup_incarnation_slot
             .store(incarnation, std::sync::atomic::Ordering::SeqCst);
-        let wv = match window.add_child(builder, pos, size) {
+        // Popup pertama lahir di luar layar pada ukuran
+        // akhirnya, lalu langsung hidden. Ia tidak pernah
+        // tampil di bounds layar sebelum gerbang pemilik
+        // memutuskan di akhir perintah ini.
+        let wv = match window.add_child(
+            builder,
+            LogicalPosition::new(PARK_POS, PARK_POS),
+            size,
+        ) {
             Ok(wv) => wv,
             Err(e) => {
                 clear_load_state(&app, &state, POPUP_LABEL, Some(incarnation));
                 return Err(e.to_string());
             }
         };
+        let _ = wv.hide();
         attach_adblock(&app, &wv, POPUP_LABEL, None, Some(url.clone()));
         attach_popup_watchers(&app, &wv, incarnation);
         // Download observer (v0.14.0), same as the services.
@@ -11233,17 +11321,17 @@ mod tests {
 
     #[test]
     fn visibility_gate_never_shows_pane_under_lock_popup_modal() {
-        let open = VisibilityGate { blocked: false, park_blocked: false };
+        let open = VisibilityGate { blocked: false, park_blocked: false, popup_blocked: false, link_open: false };
         assert_eq!(show_decision(open, true), ShowDecision::OnScreen);
         assert_eq!(show_decision(open, false), ShowDecision::ParkedShown);
         // Modal: pane parkir tampil di luar layar, layanan
         // parkir tetap tampil di luar layar.
-        let modal = VisibilityGate { blocked: false, park_blocked: true };
+        let modal = VisibilityGate { blocked: false, park_blocked: true, popup_blocked: true, link_open: false };
         assert_eq!(show_decision(modal, true), ShowDecision::ParkedShown);
         assert_eq!(show_decision(modal, false), ShowDecision::ParkedShown);
         // Kunci atau popup: tidak ada yang tampil, pane
         // maupun parkir, modal atau bukan.
-        let blocked = VisibilityGate { blocked: true, park_blocked: false };
+        let blocked = VisibilityGate { blocked: true, park_blocked: false, popup_blocked: true, link_open: true };
         assert_eq!(show_decision(blocked, true), ShowDecision::Hidden);
         assert_eq!(show_decision(blocked, false), ShowDecision::Hidden);
         // Gerbang dari flag nyata: kunci menang atas modal.
@@ -11251,19 +11339,45 @@ mod tests {
         *state.services_parked.lock().unwrap() = true;
         assert_eq!(
             visibility_gate(&state),
-            VisibilityGate { blocked: false, park_blocked: true }
+            VisibilityGate { blocked: false, park_blocked: true, popup_blocked: true, link_open: false }
         );
         *state.services_hidden.lock().unwrap() = true;
         assert_eq!(
             visibility_gate(&state),
-            VisibilityGate { blocked: true, park_blocked: false }
+            VisibilityGate { blocked: true, park_blocked: false, popup_blocked: true, link_open: true }
         );
         *state.services_hidden.lock().unwrap() = false;
         *state.link_open.lock().unwrap() = true;
         assert_eq!(
             visibility_gate(&state),
-            VisibilityGate { blocked: true, park_blocked: false }
+            VisibilityGate { blocked: true, park_blocked: false, popup_blocked: true, link_open: true }
         );
+        // Popup terbuka tanpa kunci atau modal boleh tampil,
+        // tetapi fokus layanan tetap dilarang selama popup.
+        *state.services_parked.lock().unwrap() = false;
+        let gate = visibility_gate(&state);
+        assert!(popup_showable(gate));
+        assert!(!service_focus_allowed(gate));
+        // Modal saja menutup popup dan fokus layanan.
+        *state.services_parked.lock().unwrap() = true;
+        let gate = visibility_gate(&state);
+        assert!(!popup_showable(gate));
+        assert!(!service_focus_allowed(gate));
+        // Kunci di bawah popup mengubah gerbang walau
+        // blocked tetap true, jadi trailing wajib jalan.
+        let before = visibility_gate(&state);
+        *state.services_hidden.lock().unwrap() = true;
+        assert_ne!(before, visibility_gate(&state));
+        // Pane hidden selalu di luar layar pada ukuran akhir.
+        let rect = PaneRect { x: 100.0, y: 50.0, w: 800.0, h: 600.0 };
+        assert_eq!(
+            hidden_pane_rect(rect),
+            PaneRect { x: PARK_POS, y: PARK_POS, w: 800.0, h: 600.0 }
+        );
+        // Tanpa gerbang apa pun fokus layanan boleh.
+        let open = VisibilityGate { blocked: false, park_blocked: false, popup_blocked: false, link_open: false };
+        assert!(service_focus_allowed(open));
+        assert!(!popup_showable(open));
     }
 
     #[test]

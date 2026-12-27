@@ -1806,7 +1806,11 @@ async function openPanel(panel) {
   // Park the panes shown off-screen at their final size
   // (v0.19.2), never hide: the old hide/show cycle painted
   // a black first frame and reflowed the page on close.
-  await invoke("set_services_parked", { parked: true });
+  // Waiter layout yang degenerate atau panic tetap
+  // selesai di Rust dan pane sudah dipindah keluar layar
+  // langsung; kegagalan invoke tidak boleh membuat panel
+  // modal macet tidak tampil dengan modalOpen true.
+  await invoke("set_services_parked", { parked: true }).catch(() => {});
   panel.hidden = false;
   paintLoadBars();
   const f = panel.querySelector("input:not([type='file']), button:not([disabled])");
@@ -1870,7 +1874,7 @@ async function closePanels() {
   // no matter which close path ran — the lock screen owns the
   // window until unlockApp restores them, and locking clears
   // the modal park in Rust, so there is nothing to restore.
-  if (!appLocked) await invoke("set_services_parked", { parked: false });
+  if (!appLocked) await invoke("set_services_parked", { parked: false }).catch(() => {});
   paintLoadBars();
   if (lastFocus && document.contains(lastFocus) && !lastFocus.closest("[hidden]")) lastFocus.focus();
 }
