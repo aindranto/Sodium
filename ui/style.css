@@ -1243,6 +1243,7 @@ body.drawerResizing *{cursor:ew-resize!important}
 .inboxPeekBtns button{padding:8px 14px;border-radius:8px;border:1px solid var(--border-strong);font:inherit;font-size:13px;cursor:pointer}
 .inboxReadBtn{margin-top:6px;padding:4px 10px;border-radius:99px;border:1px solid var(--border-strong);background:transparent;color:var(--text-2);font:inherit;font-size:11.5px;cursor:pointer}
 .inboxReadBtn:hover{border-color:var(--muted);color:var(--text)}
+.inboxReadBtn[aria-disabled="true"]{opacity:.55;cursor:wait}
 .inboxBodyHidden{font-style:italic}
 @media (forced-colors:active){.drawerResize:hover::after,.drawerResize:focus-visible::after{background:Highlight}}
 .inboxOpenBtn{background:none;border:0;padding:0;font:inherit;text-align:left;cursor:pointer}

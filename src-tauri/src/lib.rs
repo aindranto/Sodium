@@ -1945,10 +1945,16 @@ fn visibility_gate(state: &AppState) -> VisibilityGate {
     let preview_intent = *lock_recover(&state.preview_intent);
     VisibilityGate {
         blocked: services_hidden || link_open,
+        // Intent preview ikut memarkir: sejak intent
+        // mendarat, pass layout mana pun wajib menaruh pane
+        // di luar layar, bukan mengembalikannya ke layar
+        // selama parkir efektif masih antre di UI. Tanpa
+        // ini jeda intent-ke-parkir adalah celah klik
+        // native ke halaman layanan.
         park_blocked: modal_park_active(
             services_hidden,
             link_open,
-            services_parked || preview_parked,
+            services_parked || preview_parked || preview_intent,
         ),
         popup_blocked: services_hidden || services_parked || preview_parked || preview_intent,
         link_open,
@@ -8176,14 +8182,19 @@ async fn set_preview_parked(app: tauri::AppHandle, state: State<'_, AppState>, p
 /// Tandai niat membuka preview sebelum parkir antre di
 /// UI. Intent yang mendarat memblokir popup tautan lewat
 /// gerbang, jadi invoke popup tidak dapat menyalip antre
-/// parkir lalu membatalkan parkir efektif. Intent ditolak
-/// bila kunci atau popup sudah menang; UI membatalkan
-/// pembukaan dan membersihkan isi. Menutup intent selalu
-/// boleh. Sinkron dan singkat: hanya flip flag di bawah
-/// mutex gerbang, tanpa layout.
+/// parkir lalu membatalkan parkir efektif. Intent juga
+/// memarkir pane di gerbang layout dan memindahkannya
+/// keluar layar di dalam mutex gerbang yang sama, jadi
+/// tidak ada jeda intent-ke-parkir tempat klik native
+/// masih mendarat di halaman layanan, dan pass layout
+/// lama tidak dapat menampilkan pane lagi sesudah flip.
+/// Intent ditolak bila kunci atau popup sudah menang;
+/// UI membatalkan pembukaan dan membersihkan isi.
+/// Menutup intent selalu boleh dan layout pemilik
+/// mengembalikan pane bila tidak ada pemilik parkir lain.
 #[tauri::command]
-fn set_preview_intent(state: State<'_, AppState>, open: bool) -> bool {
-    transition_focus_gate(&state, || {
+fn set_preview_intent(app: tauri::AppHandle, state: State<'_, AppState>, open: bool) -> bool {
+    let ok = transition_focus_gate(&state, || {
         if !open {
             *lock_recover(&state.preview_intent) = false;
             return true;
@@ -8195,9 +8206,24 @@ fn set_preview_intent(state: State<'_, AppState>, open: bool) -> bool {
         );
         if ok {
             *lock_recover(&state.preview_intent) = true;
+            focus_ui_webview(&app);
+            let (active, companion) = {
+                let active = lock_recover(&state.active);
+                let companion = lock_recover(&state.companion);
+                (active.clone(), companion.clone())
+            };
+            for label in [active, companion].into_iter().flatten() {
+                if let Some(wv) = app.get_webview(&label) {
+                    let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
+                }
+            }
         }
         ok
-    })
+    });
+    if let Some(window) = lock_recover(&state.main_window).clone() {
+        layout_services(&app, &state, &window);
+    }
+    ok
 }
 
 /// Take or free the right-side drawer strip (v0.11.1 as
@@ -11680,13 +11706,21 @@ mod tests {
         *state.services_parked.lock().unwrap() = false;
         assert!(!visibility_gate(&state).park_blocked);
 
-        // Intent preview saja sudah memblokir popup, walau
-        // parkir belum mendarat: invoke popup tidak dapat
-        // menyalip antre parkir UI.
+        // Intent preview saja sudah memblokir popup dan
+        // memarkir pane di gerbang, walau parkir efektif
+        // belum mendarat: invoke popup tidak dapat
+        // menyalip antre parkir UI, pass layout tidak
+        // mengembalikan pane ke layar, dan fokus layanan
+        // batal selama jeda intent-ke-parkir.
         *state.preview_intent.lock().unwrap() = true;
-        assert!(visibility_gate(&state).popup_blocked);
+        let gate = visibility_gate(&state);
+        assert!(gate.popup_blocked);
+        assert!(gate.park_blocked);
+        assert_eq!(show_decision(gate, true), ShowDecision::ParkedShown);
+        assert!(!service_focus_allowed(gate));
         *state.preview_intent.lock().unwrap() = false;
         assert!(!visibility_gate(&state).popup_blocked);
+        assert!(!visibility_gate(&state).park_blocked);
 
         // Parkir efektif ditolak kunci dan popup tautan;
         // UI menerima false dan tidak menampilkan preview.

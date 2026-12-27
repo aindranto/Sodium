@@ -3141,6 +3141,7 @@ el("splitSwapGo").addEventListener("click", async () => {
 // re-validates split, gate, lock, modal, preview, and
 // popup; a refusal leaves both roles exactly as they were.
 async function swapSplitRolesNow(s) {
+  if (typeof disarmPreview === "function") disarmPreview();
   if (appLocked || modalOpen || linkPopupOpen || !isSplitCompanion(s)) return false;
   if (editIsDirty()) { confirmDiscardEdit(() => enqueueService(s, "swap")); return true; }
   if (allPanels.some(p => !p.hidden)) await closePanels();
@@ -3164,6 +3165,11 @@ async function swapSplitRolesNow(s) {
   return true;
 }
 function switchTo(s) {
+  // Shortcut atau klik sidebar saat arm: lepas arm dan
+  // unpark antre sebelum switch, supaya switch tidak
+  // mendarat di pane parkir dan fokus tidak ditolak
+  // gerbang intent.
+  if (typeof disarmPreview === "function") disarmPreview();
   if (disabled.has(s.id)) return Promise.resolve(false);
   if (isSplitCompanion(s)) {
     openSplitSwapWarning(s);
@@ -6553,6 +6559,18 @@ setInterval(() => refreshInboxTimes(), 30000);
 let inboxPeekItem = null;
 let inboxPeekReturn = null;
 let inboxPeekSeq = 0;
+// Arm preview: tombol Baca tidak dapat diklik sebelum
+// pane parkir efektif. Hover, fokus, atau sentuhan pada
+// Baca memulai arm (intent lalu parkir antre); tombol
+// baru aktif sesudah ack parkir dari Rust. Tanpa ini
+// jeda klik Baca ke intent adalah celah klik native ke
+// halaman layanan yang membuka chat atau tautan dan
+// membatalkan preview. Keluar drawer melepas arm.
+let previewArmState = "off";
+let previewArmPromise = null;
+let previewArmSeq = 0;
+let previewDisarmTimer = 0;
+let previewArmSuppressFocus = false;
 let inboxPeekParkChain = Promise.resolve();
 let peekDownOutside = false;
 // Park/unpark invokes run in order through one chain: a
@@ -6571,6 +6589,55 @@ function queuePreviewPark(parked) {
     .catch(() => !parked);
   return inboxPeekParkChain;
 }
+function paintPreviewArm() {
+  for (const btn of document.querySelectorAll(".inboxReadBtn")) {
+    btn.setAttribute("aria-disabled", previewArmState === "armed" ? "false" : "true");
+  }
+  // Scrim tampil sejak arm mulai: pane parkir di luar
+  // layar, area konten redup, klik di sana mendarat di
+  // shell dan menutup drawer, bukan di halaman layanan.
+  if (!inboxPeekItem) el("peekScrim").hidden = previewArmState === "off";
+}
+function armPreview() {
+  clearTimeout(previewDisarmTimer);
+  if (previewArmState === "armed") return Promise.resolve(true);
+  if (previewArmPromise) return previewArmPromise;
+  if (appLocked || muteOnNow() || modalOpen || inboxPanel.hidden) return Promise.resolve(false);
+  const seq = ++previewArmSeq;
+  previewArmState = "arming";
+  paintPreviewArm();
+  previewArmPromise = (async () => {
+    const intentOk = await invoke("set_preview_intent", { open: true }).catch(() => false);
+    if (intentOk !== true || seq !== previewArmSeq) {
+      // Disarm di tengah jalan sudah mengantre unpark
+      // yang membersihkan intent; parkir tidak boleh
+      // diantre sesudahnya atau pane terdampar parkir.
+      if (seq === previewArmSeq) { previewArmState = "off"; paintPreviewArm(); }
+      return false;
+    }
+    const parkedOk = await queuePreviewPark(true);
+    if (seq !== previewArmSeq) return false;
+    previewArmState = parkedOk ? "armed" : "off";
+    paintPreviewArm();
+    return parkedOk;
+  })().finally(() => { if (seq === previewArmSeq) previewArmPromise = null; });
+  return previewArmPromise;
+}
+function disarmPreview() {
+  clearTimeout(previewDisarmTimer);
+  if (previewArmState === "off" && !previewArmPromise) return;
+  previewArmSeq++;
+  previewArmState = "off";
+  previewArmPromise = null;
+  paintPreviewArm();
+  if (!inboxPeekItem) queuePreviewPark(false);
+}
+function scheduleDisarmPreview() {
+  clearTimeout(previewDisarmTimer);
+  previewDisarmTimer = setTimeout(() => {
+    if (!inboxPeekItem) disarmPreview();
+  }, 500);
+}
 function setInboxPeekInert(on) {
   // The peek covers the whole drawer and traps Tab, so it is
   // modal within the panel: the drawer behind it goes inert
@@ -6588,6 +6655,10 @@ function closeInboxPeek(restoreFocus) {
   setInboxPeekInert(false);
   el("peekScrim").hidden = true;
   const wasOpen = !!(peek && !peek.hidden) || !!inboxPeekItem;
+  const wasArmed = previewArmState !== "off" || !!previewArmPromise;
+  previewArmSeq++;
+  previewArmState = "off";
+  previewArmPromise = null;
   if (peek) peek.hidden = true;
   el("inboxPeekTitle").textContent = "";
   el("inboxPeekBody").textContent = "";
@@ -6595,12 +6666,20 @@ function closeInboxPeek(restoreFocus) {
   el("inboxPeekTime").textContent = "";
   inboxPeekItem = null;
   if (restoreFocus && inboxPeekReturn && document.contains(inboxPeekReturn)) {
+    // Fokus kembali programatik tidak boleh arm lagi:
+    // preview baru ditutup, pane harus kembali, bukan
+    // parkir lagi karena tombol Baca menerima fokus.
+    previewArmSuppressFocus = true;
     inboxPeekReturn.focus();
+    previewArmSuppressFocus = false;
   }
   inboxPeekReturn = null;
+  paintPreviewArm();
   // Unpark only this preview's own flag in Rust: a modal
   // or the lock screen owning the panes stays in charge.
-  return wasOpen ? queuePreviewPark(false) : inboxPeekParkChain;
+  // Arm tanpa preview terbuka juga wajib unpark, atau
+  // pane terdampar parkir sesudah drawer tutup.
+  return (wasOpen || wasArmed) ? queuePreviewPark(false) : inboxPeekParkChain;
 }
 async function openInboxPeek(n, svc, btn) {
   if (appLocked || muteOnNow() || modalOpen || inboxPanel.hidden) return;
@@ -6620,6 +6699,19 @@ async function openInboxPeek(n, svc, btn) {
   el("inboxPeekOpen").hidden = !(svc && !disabled.has(svc.id));
   const aborted = () => seq !== inboxPeekSeq || appLocked || muteOnNow()
     || modalOpen || linkPopupOpen || inboxPanel.hidden;
+  // Baca hanya aktif sesudah arm, tetapi jalur sentuh dan
+  // keyboard dapat sampai sini sebelum ack: arm dulu,
+  // preview hanya tampil sesudah parkir efektif. Selama
+  // arm, guard capture shell aktif dan pane parkir oleh
+  // intent di Rust, jadi klik native tidak membuka chat
+  // atau tautan dan tidak membatalkan pembukaan ini.
+  if (previewArmState !== "armed") {
+    const armedOk = await armPreview();
+    if (!armedOk || aborted()) {
+      if (seq === inboxPeekSeq) closeInboxPeek(false);
+      return;
+    }
+  }
   // The link popup is a native webview over the scrim: it
   // closes first, or an outside click would land on it.
   if (linkPopupOpen) await closeLinkPopup().catch(() => {});
@@ -6627,25 +6719,11 @@ async function openInboxPeek(n, svc, btn) {
     if (seq === inboxPeekSeq) closeInboxPeek(false);
     return;
   }
-  // Intent mendarat di Rust sebelum parkir antre: gerbang
-  // popup tertutup sejak momen ini, jadi invoke popup
-  // tautan tidak dapat menyalip antre parkir, membuka
-  // popup, lalu membuat parkir ditolak. Intent ditolak
-  // berarti kunci atau popup sudah menang: batal dan
-  // bersihkan isi, preview tidak pernah tampil.
-  const intentOk = await invoke("set_preview_intent", { open: true }).catch(() => false);
-  if (intentOk !== true || aborted()) {
-    if (seq === inboxPeekSeq) closeInboxPeek(false);
-    return;
-  }
-  // Park the panes before the preview shows: the outside
-  // click then lands on the UI scrim, never on a service
-  // page, so it can only close the preview. Hanya
-  // parkir efektif dari Rust yang membuka preview;
-  // parkir ditolak atau invoke gagal membatalkan dan
-  // membersihkan isi.
-  const parkedOk = await queuePreviewPark(true);
-  if (!parkedOk || aborted()) {
+  // Arm sudah membuktikan intent dan parkir efektif di
+  // Rust sebelum Baca aktif. Cek ulang keadaan yang
+  // dapat berubah selama await di atas; parkir yang
+  // ditolak tidak pernah sampai sini karena arm gagal.
+  if (aborted()) {
     if (seq === inboxPeekSeq) closeInboxPeek(false);
     return;
   }
@@ -6729,6 +6807,12 @@ el("inboxPeekOpen").addEventListener("click", async () => {
   const svc = services.find(x => x.id === n.service_id);
   await closeInboxPeek(false);
   if (svc && !disabled.has(svc.id)) switchTo(svc);
+});
+inboxPanel.addEventListener("pointerenter", () => clearTimeout(previewDisarmTimer));
+inboxPanel.addEventListener("pointerleave", () => scheduleDisarmPreview());
+inboxPanel.addEventListener("focusin", () => clearTimeout(previewDisarmTimer));
+inboxPanel.addEventListener("focusout", (e) => {
+  if (!inboxPanel.contains(e.relatedTarget)) scheduleDisarmPreview();
 });
 el("inboxPeekDelete").addEventListener("click", async () => {
   const n = inboxPeekItem;
@@ -6886,8 +6970,27 @@ function renderInboxInner() {
       readBtn.type = "button";
       readBtn.className = "inboxReadBtn";
       readBtn.textContent = t("inbox.read");
+      readBtn.setAttribute("aria-disabled", previewArmState === "armed" ? "false" : "true");
+      readBtn.addEventListener("pointerenter", () => { armPreview(); });
+      readBtn.addEventListener("focus", () => { if (!previewArmSuppressFocus) armPreview(); });
+      readBtn.addEventListener("keydown", (e) => {
+        if ((e.key === "Enter" || e.key === " ") && previewArmState !== "armed") {
+          e.preventDefault();
+          e.stopPropagation();
+          armPreview().then((ok) => { if (ok) openInboxPeek(n, s, readBtn); });
+        }
+      });
+      readBtn.addEventListener("pointerdown", (e) => {
+        e.stopPropagation();
+        if (previewArmState !== "armed") {
+          // Sentuh: arm dulu, buka sesudah parkir efektif.
+          // Klik yang menyusul ditelan guard di bawah.
+          armPreview().then((ok) => { if (ok) openInboxPeek(n, s, readBtn); });
+        }
+      });
       readBtn.addEventListener("click", (e) => {
         e.stopPropagation();
+        if (previewArmState !== "armed") return;
         openInboxPeek(n, s, readBtn);
       });
       readBtn.addEventListener("keydown", (e) => e.stopPropagation());
