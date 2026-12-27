@@ -41,6 +41,13 @@ fn startup_log(stage: &str) {
     eprintln!("sodium startup t_ms={} stage={}", epoch_ms(), stage);
 }
 
+fn startup_stage(stage: &str, started: std::time::Instant) {
+    eprintln!(
+        "sodium startup t_ms={} stage={} ms={}",
+        epoch_ms(), stage, started.elapsed().as_millis()
+    );
+}
+
 #[tauri::command]
 fn startup_log_command(stage: String, ms: Option<u64>) {
     // Hanya tahap yang dikenal UI; teks bebas tidak masuk log.
@@ -53,6 +60,7 @@ fn startup_log_command(stage: String, ms: Option<u64>) {
         "adblock_push_done_or_timeout", "adblock_push_late_done",
         "restore_start", "restore_done",
         "adblock_queue_wait_start", "adblock_queue_wait_done",
+        "shell_lite_off", "shell_responsive", "config_apply_done",
     ];
     if STAGES.contains(&stage.as_str()) {
         match ms {
@@ -11361,17 +11369,21 @@ pub fn run() {
             ..Default::default()
         })
         .setup(move |app| {
+            let setup_started = std::time::Instant::now();
+            startup_log("setup_enter");
             // Shared data guard (v0.19.5): refuse to start
             // while the other Sodium build runs on the same
             // data folder. Runs after single-instance, so a
             // second launch of this same build never lands
             // here.
+            let stage_started = std::time::Instant::now();
             if !claim_data_guard() {
                 startup_log("data_guard_refused");
                 data_guard_refused_message(saved_language_en(app.handle()));
                 std::process::exit(0);
             }
-            startup_log("data_guard_claimed");
+            startup_stage("data_guard_claimed", stage_started);
+            let stage_started = std::time::Instant::now();
             // Adblock seed before the first webview: the first
             // service document must meet a ready engine.
             // Config lama/rusak jatuh ke adblock nyala.
@@ -11388,11 +11400,17 @@ pub fn run() {
             // render lebih dulu, CPU build tidak menahan
             // thread utama. Antre layanan menunggu ready.
             let adblock_warm_claimed = app.state::<AppState>().adblock.begin_warm();
+            startup_stage("adblock_seed_done", stage_started);
+            let stage_started = std::time::Instant::now();
             // The main window is built here as a plain `tauri::Window`
             // (tauri.conf.json declares no windows) because only `Window`
             // supports `add_child`; a config-created window is a
             // WebviewWindow, which cannot host service webviews.
-            autostart::refresh_path(&app.config().identifier);
+            {
+                // Registry/file autostart tidak menahan shell.
+                let identifier = app.config().identifier.clone();
+                std::thread::spawn(move || autostart::refresh_path(&identifier));
+            }
             // Title bar varian A (Windows): frameless, the Sodium
             // toolbar is the title bar with 46px caption buttons.
             // Other platforms keep their native decorations.
@@ -11422,8 +11440,11 @@ pub fn run() {
             if open_maximized {
                 win_builder = win_builder.maximized(true);
             }
+            startup_stage("geometry_done", stage_started);
+            let stage_started = std::time::Instant::now();
             let window = win_builder.build()?;
-            startup_log("window_created");
+            startup_stage("window_created", stage_started);
+            let stage_started = std::time::Instant::now();
             {
                 use tauri_plugin_global_shortcut::GlobalShortcutExt;
                 let quick = parse_quick_shortcut(
@@ -11434,6 +11455,8 @@ pub fn run() {
                     .global_shortcut()
                     .register_multiple(focus_shortcuts(quick));
             }
+            startup_stage("shortcuts_done", stage_started);
+            let stage_started = std::time::Instant::now();
             let size = window.inner_size()?;
             let state = app.state::<AppState>();
             // The split gate's initial value, so the very first
@@ -11446,6 +11469,8 @@ pub fn run() {
             if !saved_notifs.is_empty() {
                 *state.page_notifications.lock().unwrap() = saved_notifs;
             }
+            startup_stage("notifications_load_done", stage_started);
+            let stage_started = std::time::Instant::now();
             // The UI webview gets the download handler too (source
             // "sodium-update") so update installers download inside
             // Sodium instead of opening the system browser.
@@ -11459,19 +11484,31 @@ pub fn run() {
                     "sodium-update".to_string(),
                 ));
             let ui_wv = window.add_child(ui_builder, LogicalPosition::new(0.0, 0.0), size)?;
-            startup_log("ui_webview_created");
+            startup_stage("ui_webview_created", stage_started);
+            let stage_started = std::time::Instant::now();
             // Download observer (v0.14.0) for the UI webview
             // too — but its downloads are the app's own
             // update installers (source "sodium-update"),
             // which keep their separate updater flow: the UI
             // never shows them in the downloads drawer.
-            attach_download_observer(app.handle(), &ui_wv, "sodium-update", None);
+            {
+                // Observer unduhan UI ditunda: registrasi COM
+                // tidak bersaing dengan paint shell pertama.
+                let observer_app = app.handle().clone();
+                let observer_wv = ui_wv.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(1200));
+                    let started = std::time::Instant::now();
+                    attach_download_observer(&observer_app, &observer_wv, "sodium-update", None);
+                    startup_stage("download_observer_attached", started);
+                });
+            }
             *state.main_window.lock().unwrap() = Some(window);
             if let Ok(dir) = app.path().download_dir() {
                 *state.download_dir.lock().unwrap() = dir;
             }
             if build_tray(app.handle()).is_ok() {
-                startup_log("tray_done");
+                startup_stage("tray_done", stage_started);
                 state
                     .tray_ok
                     .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -11486,12 +11523,28 @@ pub fn run() {
             // then start the auto-lock watcher. The tray menu
             // was built before this seeding, so rebuild it once
             // with the real lock state.
-            if read_lock_store(app.handle()).is_some() {
-                *state.lock_configured.lock().unwrap() = true;
-                refresh_tray_menu(app.handle(), &state);
+            {
+                // Seed lock dan refresh menu tray ditunda;
+                // gerbang PIN UI tetap membaca store sendiri
+                // lewat initLockGate sebelum restore layanan.
+                let lock_app = app.handle().clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(800));
+                    let started = std::time::Instant::now();
+                    if read_lock_store(&lock_app).is_some() {
+                        let state = lock_app.state::<AppState>();
+                        *state.lock_configured.lock().unwrap() = true;
+                        let refresh_app = lock_app.clone();
+                        let _ = lock_app.run_on_main_thread(move || {
+                            let state = refresh_app.state::<AppState>();
+                            refresh_tray_menu(&refresh_app, &state);
+                        });
+                    }
+                    startup_stage("lock_seed_done", started);
+                });
             }
             spawn_idle_watcher(app.handle().clone());
-            startup_log("setup_done");
+            startup_stage("setup_done", setup_started);
             spawn_adblock_warm(
                 app.handle().clone(),
                 app.state::<AppState>().adblock.clone(),

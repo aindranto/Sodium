@@ -10253,7 +10253,7 @@ async function reloadImportedState(oldUrls, oldPinned) {
   resyncLanguage(true);
   ytAdblockEnabled = localStorage.getItem("sodium.ytAdblock") !== "0";
   await invokeWithTimeout(pushAdblockToRust(), 2500, null, () => startupLog("adblock_push_late_done"));
-  startupLog("adblock_push_done_or_timeout");
+  startupLog("adblock_push_done_or_timeout", performance.now() - initStarted);
   await pushPrivacyToRust();
   await pushPrivacyToRust();
   repaintLanguageChrome();
@@ -10434,12 +10434,28 @@ function bootRestoreNote(last, isDisabled) {
 }
 
 async function init() {
-  startupLog("ui_init_enter");
+  const initStarted = performance.now();
+  startupLog("ui_init_enter", initStarted);
+  // Blur Glass/Graphite dan bayangan berat mati sampai
+  // shell sempat paint dan merespons; pulih otomatis.
+  setTimeout(() => {
+    document.body.classList.remove("startupLite");
+    startupLog("shell_lite_off", performance.now() - initStarted);
+  }, 1200);
   // Sidebar dari localStorage tampil sebelum await Rust apa pun.
   // Thread utama Rust yang macet tidak boleh meninggalkan
   // sidebar kosong; config yang lebih baru me-render ulang.
-  try { render(); renderDlBtn(); startupLog("render_first"); } catch { startupLog("render_first_failed"); }
+  const renderStarted = performance.now();
+  try {
+    render(); renderDlBtn();
+    startupLog("render_first", performance.now() - renderStarted);
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      startupLog("shell_responsive", performance.now() - initStarted);
+    }));
+  } catch { startupLog("render_first_failed"); }
+  const configStarted = performance.now();
   const configApplied = await applyConfigFromRust();
+  startupLog("config_apply_done", performance.now() - configStarted);
   resyncLanguage(configApplied || window.SodiumI18n.hadExistingData);
   try { render(); renderDlBtn(); startupLog("render_after_config"); } catch {}
 
@@ -10452,7 +10468,7 @@ async function init() {
     refreshSplitBtn();
     startupLog("split_gate_late_done");
   });
-  startupLog("split_gate_done_or_timeout");
+  startupLog("split_gate_done_or_timeout", performance.now() - initStarted);
   refreshSplitBtn();
 
   // Adblock state goes to Rust before any service webview is
@@ -10460,7 +10476,7 @@ async function init() {
   // webview-creation time.
   ytAdblockEnabled = localStorage.getItem("sodium.ytAdblock") !== "0";
   await invokeWithTimeout(pushAdblockToRust(), 2500, null, () => startupLog("adblock_push_late_done"));
-  startupLog("adblock_push_done_or_timeout");
+  startupLog("adblock_push_done_or_timeout", performance.now() - initStarted);
 
   // "Hidup bareng" setting: how many non-pinned services may stay
   // alive. Stored locally, pushed to Rust on startup and on change.
@@ -10548,7 +10564,7 @@ async function init() {
 
   // One-time favicon fetch for services that still have no icon image
   // (new custom services fetch theirs when they are added).
-  for (const s of services) fetchFaviconFor(s);
+  setTimeout(() => { for (const s of services) fetchFaviconFor(s); }, 2000);
 
   // Pinned services start hidden so their notifications work from
   // boot; the visible restore below reuses the webview if the
@@ -10618,7 +10634,7 @@ async function init() {
   // the lock or the first-run picker it stays suspended and
   // returns when they close.
   drawerBootReady = true;
-  await applyInboxPinnedPref();
+  setTimeout(() => { applyInboxPinnedPref().catch(() => {}); }, 600);
   scheduleAutoUpdateChecks();
   scheduleYtAdblockCheck();
   scheduleAdblockListCheck();
