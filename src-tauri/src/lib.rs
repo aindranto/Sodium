@@ -11606,6 +11606,7 @@ mod tests {
 
     #[test]
     fn preview_park_and_split_swap_gate() {
+        // Preview park dan tukar peran berbagi gerbang yang sama.
         // Preview parkir seperti modal untuk pane, popup,
         // dan fokus, tetapi flag-nya sendiri: modal mati
         // tidak membuka preview, preview mati tidak
