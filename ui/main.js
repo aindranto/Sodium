@@ -4392,7 +4392,7 @@ settingsPanel.querySelector(".settingsNav").addEventListener("keydown", (e) => {
 // only checked the settings panel, so Tab escaped every other
 // dialog (edit, confirm, group prompt, ...) to the sidebar and
 // topbar behind the scrim — the scrim starts at left:76px,
-// top:44px, so those controls sit outside it and stay
+// top:42px, so those controls sit outside it and stay
 // reachable. Drawers (inbox/dl, class "drawer") are not modal —
 // the services stay visible beside them — so they are exempt.
 // The focus trap (v0.12.1, T1): Tab inside an open panel must
@@ -6769,17 +6769,17 @@ function paintCrashPanel() {
     : name + " berhenti tiba-tiba dan pemulihan otomatisnya tidak berhasil. Sesi login tetap tersimpan, muat ulang untuk melanjutkan.";
   el("crashWait").hidden = kind !== "unresponsive";
   // Geometry mirrors layout_services in Rust: content starts
-  // after the 76px rail and 44px topbar; an occupied drawer
+  // after the 76px rail and 42px topbar; an occupied drawer
   // strip pushes the single-mode service (and this panel) by
   // its width, and in split mode both panes share what the
   // drawer leaves (v0.19.0) at splitRatio with a 6px divider.
   const W = window.innerWidth, H = window.innerHeight;
-  let left = railWidthFor(), top = 44, width = W - railWidthFor() - RIGHT_RAIL_W, height = H - 44;
+  let left = railWidthFor(), top = 42, width = W - railWidthFor() - RIGHT_RAIL_W, height = H - 42;
   if (splitOn && splitGateOk) {
     const avail = width - drawerWidthPx() - 6;
     let mainW = avail * splitRatio;
     mainW = Math.max(400, Math.min(avail - 400, mainW));
-    if (role === "companion") { left = railWidthFor() + mainW + 6; width = avail - mainW; top = 44 + 32; height = H - 44 - 32; }
+    if (role === "companion") { left = railWidthFor() + mainW + 6; width = avail - mainW; top = 42 + 32; height = H - 42 - 32; }
     else width = mainW;
   } else {
     width -= drawerWidthPx();
@@ -7125,6 +7125,8 @@ async function lockApp() {
   el("lockForgotText").hidden = true;
   el("lockHelloBtn").hidden = !lockHelloOn;
   el("lockScreen").hidden = false;
+  document.body.classList.add("locked");
+  document.title = t("topbar.lockedTitle");
   paintLoadBars();
   await invoke("set_services_visible", { visible: false }).catch(() => {});
   el("lockPin").focus();
@@ -7138,6 +7140,8 @@ async function unlockApp() {
   lockWaitUntil = 0;
   lockMuteHold = false;
   evaluateMute();
+  document.body.classList.remove("locked");
+  document.title = "Sodium Dev";
   el("lockScreen").hidden = true;
   el("lockPin").value = "";
   await invoke("set_services_visible", { visible: true }).catch(() => {});
@@ -7176,6 +7180,8 @@ async function initLockGate() {
   evaluateMute();
   el("lockHelloBtn").hidden = !lockHelloOn;
   el("lockScreen").hidden = false;
+  document.body.classList.add("locked");
+  document.title = t("topbar.lockedTitle");
   await invoke("set_services_visible", { visible: false }).catch(() => {});
   el("lockPin").focus();
 }
@@ -9916,3 +9922,44 @@ async function applyConfigFromRust() {
     return true;
   } catch { applyingConfig = false; return false; }
 }
+
+// Title bar varian A: caption buttons, drag area kosong, klik dua
+// kali maximize atau restore. Tombol HTML bukan caption native,
+// jadi snap flyout hover Windows 11 tidak muncul; Win+panah dan
+// seret ke tepi tetap ditangani Windows.
+(function wireWindowControls() {
+  const maxBtn = el("winMax");
+  function paintMaximized(maximized) {
+    el("winMaxIcon").hidden = !!maximized;
+    el("winRestoreIcon").hidden = !maximized;
+    const key = maximized ? "topbar.restoreWindow" : "topbar.maximizeWindow";
+    maxBtn.title = t(key);
+    maxBtn.setAttribute("aria-label", t(key));
+    maxBtn.dataset.i18nTitle = key;
+    maxBtn.dataset.i18nAriaLabel = key;
+  }
+  async function control(action) {
+    try { paintMaximized(await invoke("window_control", { action })); } catch { /* abaikan */ }
+  }
+  el("winMin").addEventListener("click", () => control("minimize"));
+  maxBtn.addEventListener("click", () => control("toggle-maximize"));
+  el("winClose").addEventListener("click", () => control("close"));
+  invoke("window_is_maximized").then(paintMaximized).catch(() => {});
+  let resizeTimer = null;
+  window.addEventListener("resize", () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      invoke("window_is_maximized").then(paintMaximized).catch(() => {});
+    }, 120);
+  });
+  const bar = el("topbar");
+  bar.addEventListener("mousedown", (e) => {
+    if (e.button !== 0) return;
+    if (e.target.closest("button, a, input, select, textarea, [role='button']")) return;
+    invoke("window_drag_start").catch(() => {});
+  });
+  bar.addEventListener("dblclick", (e) => {
+    if (e.target.closest("button, a, input, select, textarea, [role='button']")) return;
+    control("toggle-maximize");
+  });
+})();

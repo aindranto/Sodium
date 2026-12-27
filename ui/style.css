@@ -103,7 +103,7 @@ body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--
 .mgFormGrid{display:grid;grid-template-columns:minmax(130px,1fr) minmax(190px,1.6fr);gap:12px}
 @media (max-width:580px){.mgFormGrid{grid-template-columns:1fr}}
 .mgWarn{font-size:12px;color:var(--danger-text);line-height:1.45;margin:8px 0 0}
-#topbar{position:fixed;left:var(--rail);top:0;right:0;height:44px;background:var(--chrome);border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:flex-start;gap:12px;padding:0 14px;z-index:9}
+#topbar{position:fixed;left:var(--rail);top:0;right:0;height:42px;background:var(--chrome);border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:flex-start;gap:12px;padding:0 14px;z-index:9}
 /* Loading bar (v0.19.1): a 3px accent line on the bottom edge
    of the chrome that owns the pane (topbar, companion header,
    link bar), because an HTML bar over the native service area
@@ -113,9 +113,9 @@ body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--
    painted by paintLoadBars in main.js. */
 .loadBar{position:fixed;height:3px;background:var(--accent-dim);pointer-events:none;z-index:9;overflow:hidden}
 .loadBar[hidden]{display:none}
-#loadBarMain{left:var(--rail);top:41px}
-#loadBarCompanion{top:73px;z-index:8}
-#loadBarPopup{left:100px;top:81px}
+#loadBarMain{left:var(--rail);top:39px}
+#loadBarCompanion{top:71px;z-index:8}
+#loadBarPopup{left:100px;top:79px}
 .loadBarFill{height:100%;width:100%;background:var(--accent);border-radius:0 2px 2px 0;transform-origin:left;transform:scaleX(0);transition:transform .18s var(--ease-out),opacity .12s ease}
 .loadBar.creeping .loadBarFill{transition:transform 2.5s var(--ease-out),opacity .12s ease}
 .loadBar.waiting .loadBarFill{animation:loadPulse 1.6s ease-in-out infinite}
@@ -133,14 +133,14 @@ body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--
 .zoomCtl button{background:var(--raised);color:var(--text);border:1px solid var(--border-strong);border-radius:8px;min-width:32px;height:32px;font-weight:600;cursor:pointer}
 .zoomCtl button:hover{background:var(--hover)}
 #zoomLabel{min-width:54px;font-size:12px;font-variant-numeric:tabular-nums}
-#crashPanel{position:fixed;left:var(--rail);right:0;top:44px;bottom:0;z-index:7;background:var(--bg);display:flex;align-items:center;justify-content:center;padding:24px;overflow-y:auto}
+#crashPanel{position:fixed;left:var(--rail);right:0;top:42px;bottom:0;z-index:7;background:var(--bg);display:flex;align-items:center;justify-content:center;padding:24px;overflow-y:auto}
 #crashPanel[hidden]{display:none}
 .crashCard{max-width:420px;text-align:center}
 .crashCard h2{margin:0 0 10px;font-size:20px}
 .crashCard p{margin:0 0 20px;font-size:13px;line-height:1.55;color:var(--muted)}
 .crashBtns{display:flex;gap:10px;justify-content:center;flex-wrap:wrap}
 .crashBtns button{padding:9px 16px;border-radius:8px;border:0;font-weight:600;cursor:pointer;font-size:13px}
-#linkBar{position:fixed;left:var(--rail);right:0;top:44px;height:40px;background:var(--panel);border-bottom:1px solid var(--border-strong);display:flex;align-items:center;gap:12px;padding:0 12px;z-index:9}
+#linkBar{position:fixed;left:var(--rail);right:0;top:42px;height:40px;background:var(--panel);border-bottom:1px solid var(--border-strong);display:flex;align-items:center;gap:12px;padding:0 12px;z-index:9}
 #linkBar[hidden]{display:none}
 body.drawerOccupied #linkBar{right:min(var(--drawer-w,360px),calc(100vw - 108px))}
 body.drawerOccupied #welcome{margin-right:min(var(--drawer-w,360px),calc(100vw - 108px))}
@@ -221,7 +221,7 @@ body.drawerOccupied #welcome{margin-right:min(var(--drawer-w,360px),calc(100vw -
    is mirrored in Rust (drawer_width, shared with the
    downloads drawer since v0.14.0) — keep the two in step.
    The header stays fixed; only the list scrolls. */
-.drawer{position:fixed;top:44px;right:0;bottom:0;width:min(var(--drawer-w,360px),calc(100vw - 108px));background:var(--panel);color:var(--text);border-left:1px solid var(--border-strong);z-index:30;display:flex;flex-direction:column;box-shadow:var(--shadow)}
+.drawer{position:fixed;top:42px;right:0;bottom:0;width:min(var(--drawer-w,360px),calc(100vw - 108px));background:var(--panel);color:var(--text);border-left:1px solid var(--border-strong);z-index:30;display:flex;flex-direction:column;box-shadow:var(--shadow)}
 .drawer[hidden]{display:none}
 .drawer:not([hidden]){animation:drawerIn .18s var(--ease-out)}
 .drawer.noDrawerAnim:not([hidden]){animation:none}
@@ -256,7 +256,7 @@ body.drawerOccupied #welcome{margin-right:min(var(--drawer-w,360px),calc(100vw -
 .inboxEmptyTitle{font-size:14px;font-weight:600;color:var(--text-2)}
 .inboxEmptySub{font-size:12.5px;color:var(--muted);line-height:1.55}
 .updateBody{white-space:pre-wrap;font-size:13px;line-height:1.5;color:var(--text-2);overflow-y:auto;overscroll-behavior:contain;max-height:300px}
-#welcome{margin-left:var(--rail);margin-top:44px;height:calc(100vh - 44px);overflow-y:auto;display:flex;flex-direction:column;align-items:center;justify-content:safe center;text-align:center;padding:32px 24px}
+#welcome{margin-left:var(--rail);margin-top:42px;height:calc(100vh - 42px);overflow-y:auto;display:flex;flex-direction:column;align-items:center;justify-content:safe center;text-align:center;padding:32px 24px}
 #welcome h1{font-size:36px;margin:0 0 10px}
 .tagline{color:var(--muted);font-size:16px;line-height:1.55;margin:0;max-width:520px}
 .featureCards{display:flex;gap:12px;flex-wrap:wrap;justify-content:center;margin:30px 0 6px;max-width:780px}
@@ -286,12 +286,12 @@ body.drawerOccupied #welcome{margin-right:min(var(--drawer-w,360px),calc(100vw -
 #ramNote.error{color:var(--danger-text);font-weight:600}
 .pickerEmpty{grid-column:1/-1;color:var(--muted);font-size:13px;padding:18px 4px;line-height:1.5}
 
-.picker{position:fixed;left:calc(var(--rail) + (100vw - var(--rail))/2);top:calc(44px + (100vh - 44px)/2);transform:translate(-50%,-50%);width:min(620px,calc(100vw - 108px));max-height:min(640px,calc(100vh - 96px));background:var(--panel);color:var(--text);border:1px solid var(--border-strong);border-radius:16px;padding:20px;z-index:30;display:flex;flex-direction:column;box-shadow:var(--shadow)}
+.picker{position:fixed;left:calc(var(--rail) + (100vw - var(--rail))/2);top:calc(42px + (100vh - 42px)/2);transform:translate(-50%,-50%);width:min(620px,calc(100vw - 108px));max-height:min(640px,calc(100vh - 96px));background:var(--panel);color:var(--text);border:1px solid var(--border-strong);border-radius:16px;padding:20px;z-index:30;display:flex;flex-direction:column;box-shadow:var(--shadow)}
 .picker:not([hidden]){animation:panelIn .18s var(--ease-out)}
 #quickPanel:not([hidden]){animation:none}
 @keyframes panelIn{from{opacity:0;transform:translate(-50%,-50%) translateY(6px) scale(.95)}to{opacity:1;transform:translate(-50%,-50%) translateY(0) scale(1)}}
 #ctxPanel{width:min(340px,calc(100vw - 108px))}
-#scrim{position:fixed;left:var(--rail);top:44px;right:0;bottom:0;background:rgba(0,0,0,.5);z-index:25}
+#scrim{position:fixed;left:var(--rail);top:42px;right:0;bottom:0;background:rgba(0,0,0,.5);z-index:25}
 #scrim[hidden]{display:none}
 #scrim:not([hidden]){animation:fadeIn .14s var(--ease-out)}
 @keyframes fadeIn{from{opacity:0}}
@@ -544,11 +544,11 @@ body.drawerOccupied #welcome{margin-right:min(var(--drawer-w,360px),calc(100vw -
    panes are native webviews and move instantly. */
 #splitBtn.on{background:var(--accent-dim);color:var(--accent-text)}
 #splitBtn[hidden]{display:none}
-#splitDivider{position:fixed;top:44px;bottom:0;width:6px;cursor:ew-resize;z-index:8;touch-action:none}
+#splitDivider{position:fixed;top:42px;bottom:0;width:6px;cursor:ew-resize;z-index:8;touch-action:none}
 #splitDivider::after{content:"";position:absolute;left:2px;top:0;bottom:0;width:2px;border-radius:1px;background:var(--border-strong)}
 #splitDivider:hover::after,#splitDivider:focus-visible::after,#splitDivider.dragging::after{background:var(--accent)}
 #splitDivider[hidden]{display:none}
-#splitPicker{position:fixed;top:44px;right:0;bottom:0;background:var(--bg);z-index:7;padding:20px;display:flex;flex-direction:column}
+#splitPicker{position:fixed;top:42px;right:0;bottom:0;background:var(--bg);z-index:7;padding:20px;display:flex;flex-direction:column}
 #splitPicker[hidden]{display:none}
 #splitPicker h2{margin:0 0 6px;font-size:18px;font-weight:600}
 /* Compact tiles (v0.9.1): same tile as the catalog picker, but
@@ -569,7 +569,7 @@ body.drawerOccupied #welcome{margin-right:min(var(--drawer-w,360px),calc(100vw -
    width, exactly like the picker. It gives the companion a
    visible identity and the two controls split view lacked:
    Ganti (re-pick the companion) and Tutup (leave split). */
-#companionBar{position:fixed;top:44px;right:0;height:32px;background:var(--chrome);border-bottom:1px solid var(--border);display:flex;align-items:center;gap:8px;padding:0 8px 0 10px;z-index:7}
+#companionBar{position:fixed;top:42px;right:0;height:32px;background:var(--chrome);border-bottom:1px solid var(--border);display:flex;align-items:center;gap:8px;padding:0 8px 0 10px;z-index:7}
 #companionBar[hidden]{display:none}
 #companionIcon{width:20px;height:20px;border-radius:6px;display:flex;align-items:center;justify-content:center;overflow:hidden;flex:none;font-size:11px;font-weight:700}
 #companionName{flex:1;min-width:0;font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -705,7 +705,7 @@ body.drawerOccupied #welcome{margin-right:min(var(--drawer-w,360px),calc(100vw -
    radius, margin melayang, lebar rail, tinggi topbar tidak
    berubah antar tema, warna permukaan saja yang beda. */
 :root{
-  --rail-w:76px; --topbar-h:44px; --float-gap:10px;
+  --rail-w:76px; --topbar-h:42px; --float-gap:10px;
   --radius-s:8px; --radius-m:12px; --radius-l:16px; --radius-xl:18px;
   --control-h:36px; --text-s:12px; --text-m:13px; --text-l:14px;
   --opacity-off:.45; --opacity-sleep:.55; --opacity-dim:.72;
@@ -1076,7 +1076,7 @@ body.drawerOccupied #welcome{margin-right:min(var(--drawer-w,360px),calc(100vw -
    jadi tersisa celah 52. Custom berbasis Obsidian ikut
    aturan ini karena data-theme memakai tema dasarnya. */
 :root[data-theme="obsidian"] .drawer,
-:root[data-theme="obsidian-light"] .drawer{top:44px;right:var(--right-rail-w);bottom:0;border-radius:0;border-right:0;border-bottom:0}
+:root[data-theme="obsidian-light"] .drawer{top:42px;right:var(--right-rail-w);bottom:0;border-radius:0;border-right:0;border-bottom:0}
 @media (prefers-reduced-transparency: reduce){
   :root[data-theme="glass"] #sidebar,
   :root[data-theme="glass"] #topbar,
@@ -1192,7 +1192,7 @@ body[data-custom-theme="1"] .drawer,body[data-custom-theme="1"] .picker,body[dat
    selalu terlihat, panel membuka di kiri rel. Layanan selalu
    menyusut 52, panel terbuka menambah strip 360. */
 :root{--right-rail-w:52px}
-#rightRail{position:fixed;right:0;top:0;bottom:0;width:var(--right-rail-w);background:var(--chrome);border-left:1px solid var(--border);display:flex;flex-direction:column;align-items:center;padding:52px 0 10px;gap:4px;z-index:11}
+#rightRail{position:fixed;right:0;top:0;bottom:0;width:var(--right-rail-w);background:var(--chrome);border-left:1px solid var(--border);display:flex;flex-direction:column;align-items:center;padding:50px 0 10px;gap:4px;z-index:11}
 .rightRailBtn{position:relative;width:44px;min-width:44px;height:44px;border-radius:12px;flex:none}
 .rightRailBtn[aria-expanded="true"]{color:var(--text)}
 .rightRailBtn[aria-expanded="true"]::before{content:"";position:absolute;left:-4px;top:10px;bottom:10px;width:3px;border-radius:2px;background:var(--accent)}
@@ -1290,3 +1290,31 @@ body.drawerResizing *{cursor:ew-resize!important}
   .picker:not([hidden]),.picker.closing{animation:none}
   *{scroll-behavior:auto!important}
 }
+
+/* Title bar varian A: caption buttons standar Windows. Lebar 46,
+   tinggi penuh bar 42, close nempel ujung kanan tanpa celah.
+   Tombol tidak pernah menyusut; tab, pill, dan zoom yang mengalah
+   lebih dulu di jendela sempit. Stiker add-on tidak boleh menimpa
+   area ini (z-index di atas chrome, validator SVG tetap). */
+#winControls{position:fixed;top:0;right:0;height:42px;display:flex;z-index:40;background:var(--chrome)}
+.winBtn{width:46px;height:42px;flex:none;display:flex;align-items:center;justify-content:center;background:transparent;border:0;color:var(--text);cursor:pointer;padding:0}
+.winBtn:hover{background:var(--hover)}
+.winBtn:active{background:var(--pressed)}
+.winBtn:focus-visible{outline:2px solid var(--focus-ring);outline-offset:-2px}
+.winClose:hover{background:#c42b1c;color:#fff}
+.winClose:active{background:#b02318;color:#fff}
+:root[data-theme="obsidian-light"] .winBtn{color:#1c1a14}
+:root[data-theme="obsidian-light"] .winClose:hover{color:#fff}
+/* Glass: lapisan gelap di belakang ikon dan pill supaya tetap
+   terbaca di wallpaper terang. */
+:root[data-theme="glass"] #winControls{background:rgba(10,12,20,.55);backdrop-filter:blur(10px)}
+:root[data-theme="glass"] .winBtn{color:#fff}
+:root[data-theme="glass"] .versionBtn{background:rgba(10,12,20,.45);border-radius:99px;padding:4px 10px;color:#fff}
+/* Graphite dan Glass melayang: caption ikut kartu topbar. */
+:root[data-theme="graphite"] #winControls,:root[data-theme="glass"] #winControls{top:var(--float-gap);right:var(--float-gap);height:calc(var(--topbar-h) - var(--float-gap));border-radius:0 var(--radius-l) var(--radius-l) 0;overflow:hidden}
+:root[data-theme="graphite"] .winBtn,:root[data-theme="glass"] .winBtn{height:calc(var(--topbar-h) - var(--float-gap))}
+/* Sempit: pill versi hilang lebih dulu, zoom tinggal ikon label,
+   tab nama layanan dipotong. Caption tetap 46. */
+@media (max-width:1100px){.versionBtn{display:none}}
+@media (max-width:900px){#zoomOut,#zoomIn{display:none}}
+body.locked #inboxBadge,body.locked #dlCount{display:none!important}

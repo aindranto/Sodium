@@ -16,7 +16,7 @@ const SIDEBAR_W: f64 = 76.0;
 
 /// Height of the top bar rendered by Sodium's own UI (ui/index.html):
 /// active service name, zoom controls and the "Hidup bareng" setting.
-const TOPBAR_H: f64 = 44.0;
+const TOPBAR_H: f64 = 42.0;
 const RIGHT_RAIL_W: f64 = 52.0;
 
 /// Height of the link bar the UI shows above the link popup.
@@ -2655,47 +2655,230 @@ fn parse_unread(title: &str) -> usize {
 }
 
 /// Saved main-window geometry (logical pixels), restored on startup so
-/// Sodium reopens where and how big the user left it.
-#[derive(serde::Serialize, serde::Deserialize)]
+/// Sodium reopens where and how big the user left it. The maximized
+/// flag rides separately: the stored bounds are always the NORMAL
+/// bounds, never the maximized rectangle, so restore lands on a sane
+/// window. Old files without the flag read as not maximized.
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
 struct WindowStateFile {
     width: f64,
     height: f64,
     x: Option<f64>,
     y: Option<f64>,
+    #[serde(default)]
+    maximized: bool,
+}
+
+/// One monitor work area in logical pixels (taskbar excluded).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WorkArea {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+/// Clamp saved geometry into a real work area. Pure, so the unit
+/// tests cover the off-screen cases without a window.
+///
+/// Rules: pick the work area the saved rectangle overlaps most
+/// (second monitor included). No overlap at all, or damaged numbers,
+/// fall back to 1280x800 centred on the primary area. Size is capped
+/// to the area minus an 8px margin each side; the 900x600 minimum
+/// only applies when the area can hold it, a small screen never gets
+/// a window forced off its edges. Position is clamped so the whole
+/// title bar, close button included, stays inside the area.
+fn clamp_window_geometry(
+    saved: Option<&WindowStateFile>,
+    areas: &[WorkArea],
+    primary: usize,
+) -> (f64, f64, f64, f64) {
+    let fallback_area = areas.get(primary).or_else(|| areas.first()).copied();
+    let Some(primary_area) = fallback_area else {
+        return (0.0, 0.0, 1280.0, 800.0);
+    };
+    let centred = |area: WorkArea, w: f64, h: f64| {
+        let w = w.min((area.width - 16.0).max(320.0));
+        let h = h.min((area.height - 16.0).max(240.0));
+        (
+            area.x + ((area.width - w) / 2.0).max(0.0),
+            area.y + ((area.height - h) / 2.0).max(0.0),
+            w,
+            h,
+        )
+    };
+    let Some(saved) = saved else {
+        return centred(primary_area, 1280.0, 800.0);
+    };
+    let (sx, sy) = (saved.x.unwrap_or(f64::NAN), saved.y.unwrap_or(f64::NAN));
+    if !saved.width.is_finite()
+        || !saved.height.is_finite()
+        || saved.width < 300.0
+        || saved.height < 200.0
+        || saved.width > 10000.0
+        || saved.height > 10000.0
+    {
+        return centred(primary_area, 1280.0, 800.0);
+    }
+    if !sx.is_finite() || !sy.is_finite() {
+        // Size without a position: keep the size, centre it.
+        return centred(primary_area, saved.width, saved.height);
+    }
+    // The work area with the largest overlap wins; a saved rectangle
+    // that touches no current monitor is stale (monitor unplugged,
+    // resolution or scale changed) and falls back to centred.
+    let mut best: Option<(WorkArea, f64)> = None;
+    for area in areas {
+        let ox = (sx + saved.width).min(area.x + area.width) - sx.max(area.x);
+        let oy = (sy + saved.height).min(area.y + area.height) - sy.max(area.y);
+        if ox > 0.0 && oy > 0.0 {
+            let overlap = ox * oy;
+            if best.map(|(_, b)| overlap > b).unwrap_or(true) {
+                best = Some((*area, overlap));
+            }
+        }
+    }
+    let Some((area, _)) = best else {
+        return centred(primary_area, 1280.0, 800.0);
+    };
+    let max_w = (area.width - 16.0).max(320.0);
+    let max_h = (area.height - 16.0).max(240.0);
+    let w = saved.width.clamp(900.0_f64.min(max_w), max_w);
+    let h = saved.height.clamp(600.0_f64.min(max_h), max_h);
+    let x = sx.clamp(area.x + 8.0, (area.x + area.width - w - 8.0).max(area.x + 8.0));
+    let y = sy.clamp(area.y + 8.0, (area.y + area.height - h - 8.0).max(area.y + 8.0));
+    (x, y, w, h)
+}
+
+/// Logical work areas of every monitor plus the primary index.
+/// Physical rects are divided by each monitor's own scale factor,
+/// so a 150% laptop panel next to a 100% external monitor clamps in
+/// the right units on both.
+fn monitor_work_areas(app: &tauri::AppHandle) -> (Vec<WorkArea>, usize) {
+    let monitors = app.available_monitors().unwrap_or_default();
+    let primary_pos = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| (m.position().x, m.position().y));
+    let mut primary = 0usize;
+    let areas: Vec<WorkArea> = monitors
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            if primary_pos == Some((m.position().x, m.position().y)) {
+                primary = i;
+            }
+            let scale = if m.scale_factor() > 0.0 { m.scale_factor() } else { 1.0 };
+            let wa = m.work_area();
+            WorkArea {
+                x: wa.position.x as f64 / scale,
+                y: wa.position.y as f64 / scale,
+                width: wa.size.width as f64 / scale,
+                height: wa.size.height as f64 / scale,
+            }
+        })
+        .collect();
+    (areas, primary)
 }
 
 fn load_window_state(app: &tauri::AppHandle) -> Option<WindowStateFile> {
     let path = app.path().app_data_dir().ok()?.join("window-state.json");
     let text = std::fs::read_to_string(path).ok()?;
-    let saved: WindowStateFile = serde_json::from_str(&text).ok()?;
-    if saved.width < 900.0 || saved.height < 600.0 || saved.width > 10000.0 || saved.height > 10000.0
-    {
-        return None;
-    }
-    if let (Some(x), Some(y)) = (saved.x, saved.y) {
-        if x < -10000.0 || x > 10000.0 || y < -10000.0 || y > 10000.0 {
-            return None;
-        }
-    }
-    Some(saved)
+    // Damaged numbers are not rejected here; clamp_window_geometry
+    // decides the safe fallback in one place.
+    serde_json::from_str(&text).ok()
 }
 
 fn save_window_state(app: &tauri::AppHandle, window: &tauri::Window) {
-    let (Ok(size), Ok(pos)) = (window.inner_size(), window.outer_position()) else {
+    if window.is_minimized().unwrap_or(false) {
         return;
-    };
-    let scale = window.scale_factor().unwrap_or(1.0);
-    let saved = WindowStateFile {
-        width: size.width as f64 / scale,
-        height: size.height as f64 / scale,
-        x: Some(pos.x as f64 / scale),
-        y: Some(pos.y as f64 / scale),
+    }
+    let maximized = window.is_maximized().unwrap_or(false);
+    let saved = if maximized {
+        // Keep the previous NORMAL bounds; only the flag changes.
+        // Saving the maximized rectangle as normal bounds is what
+        // reopened Sodium huge and half off-screen.
+        match load_window_state(app) {
+            Some(prev) => WindowStateFile { maximized: true, ..prev },
+            None => WindowStateFile {
+                width: 1280.0,
+                height: 800.0,
+                x: None,
+                y: None,
+                maximized: true,
+            },
+        }
+    } else {
+        let (Ok(size), Ok(pos)) = (window.inner_size(), window.outer_position()) else {
+            return;
+        };
+        let scale = window.scale_factor().unwrap_or(1.0);
+        let scale = if scale > 0.0 { scale } else { 1.0 };
+        WindowStateFile {
+            width: size.width as f64 / scale,
+            height: size.height as f64 / scale,
+            x: Some(pos.x as f64 / scale),
+            y: Some(pos.y as f64 / scale),
+            maximized: false,
+        }
     };
     if let Ok(dir) = app.path().app_data_dir() {
         let _ = std::fs::create_dir_all(&dir);
         if let Ok(text) = serde_json::to_string(&saved) {
             let _ = std::fs::write(dir.join("window-state.json"), text);
         }
+    }
+}
+
+/// Caption buttons of the custom title bar (varian A). The UI owns
+/// the buttons; Rust owns the window. Returns the maximized state
+/// after the action so the icon can flip to restore. Close goes
+/// through the normal CloseRequested path (hide to tray).
+#[tauri::command]
+fn window_control(state: State<'_, AppState>, action: String) -> bool {
+    let Some(window) = state.main_window.lock().unwrap().clone() else {
+        return false;
+    };
+    match action.as_str() {
+        "minimize" => {
+            let _ = window.minimize();
+        }
+        "toggle-maximize" => {
+            if window.is_maximized().unwrap_or(false) {
+                let _ = window.unmaximize();
+            } else {
+                let _ = window.maximize();
+            }
+        }
+        "close" => {
+            let _ = window.close();
+        }
+        _ => {}
+    }
+    window.is_maximized().unwrap_or(false)
+}
+
+#[tauri::command]
+fn window_is_maximized(state: State<'_, AppState>) -> bool {
+    state
+        .main_window
+        .lock()
+        .unwrap()
+        .clone()
+        .map(|w| w.is_maximized().unwrap_or(false))
+        .unwrap_or(false)
+}
+
+/// Drag the window from an empty title-bar area. Native caption hit
+/// testing is not clean here: the UI webview covers the whole client
+/// area, so Windows never sees the HTML maximize button as a caption
+/// button and the Windows 11 snap flyout on hover does not appear.
+/// Win+arrow snapping and drag-to-edge snapping stay with the OS.
+#[tauri::command]
+fn window_drag_start(state: State<'_, AppState>) {
+    if let Some(window) = state.main_window.lock().unwrap().clone() {
+        let _ = window.start_dragging();
     }
 }
 
@@ -9513,16 +9696,26 @@ pub fn run() {
             // supports `add_child`; a config-created window is a
             // WebviewWindow, which cannot host service webviews.
             autostart::refresh_path(&app.config().identifier);
+            // Title bar varian A (Windows): frameless, the Sodium
+            // toolbar is the title bar with 46px caption buttons.
+            // Other platforms keep their native decorations.
+            // Saved geometry is clamped into a real work area
+            // before it is applied, so a stale huge or off-screen
+            // rectangle can no longer reopen half outside.
+            let saved_state = load_window_state(app.handle());
+            let (areas, primary) = monitor_work_areas(app.handle());
+            let (gx, gy, gw, gh) =
+                clamp_window_geometry(saved_state.as_ref(), &areas, primary);
             let mut win_builder = tauri::window::WindowBuilder::new(app, "main")
                 .title("Sodium Dev")
                 .visible(!start_tray)
-                .inner_size(1280.0, 800.0)
-                .min_inner_size(900.0, 600.0);
-            if let Some(saved) = load_window_state(app.handle()) {
-                win_builder = win_builder.inner_size(saved.width, saved.height);
-                if let (Some(x), Some(y)) = (saved.x, saved.y) {
-                    win_builder = win_builder.position(x, y);
-                }
+                .decorations(!cfg!(target_os = "windows"))
+                .shadow(true)
+                .inner_size(gw, gh)
+                .position(gx, gy)
+                .min_inner_size(900.0_f64.min(gw), 600.0_f64.min(gh));
+            if saved_state.as_ref().map(|s| s.maximized).unwrap_or(false) {
+                win_builder = win_builder.maximized(true);
             }
             let window = win_builder.build()?;
             {
@@ -9684,7 +9877,10 @@ pub fn run() {
             lock_forgot_hello_verify,
             lock_reset_pin,
             set_lock_idle,
-            set_app_locked
+            set_app_locked,
+            window_control,
+            window_is_maximized,
+            window_drag_start
         ])
         .on_window_event(|window, event| {
             if window.label() != "main" {
@@ -9799,7 +9995,8 @@ mod tests {
         is_loopback_host, layout_order, load_tick, load_transition, lock_verify_decision,
         main_pane_size, modal_park_active, pane_rect_for, parse_unread,
         cancel_restart_for_system_exit, claim_restart_pending, consume_restart_pending, data_guard_allows, download_guard_decision, download_guard_should_arm, download_settle_allows, download_unknown_total_decision, media_permission_response, record_notification, record_session_download, NotifRecord,
-        session_download_allowed, PageNotification, split_pane_widths,
+        clamp_window_geometry, session_download_allowed, PageNotification, split_pane_widths,
+        WindowStateFile, WorkArea,
         unresponsive_should_mark, valid_id, valid_url, validate_installer_registration,
         CrashAction, InstallerGate, LoadEvent, LoadPhase, LoadState, LockAttempts,
         LogicalPosition, LogicalSize, PaneRect, INSTALLER_MAX_BYTES, INSTALLER_MIN_BYTES,
@@ -10610,5 +10807,69 @@ mod tests {
         let note: PageNotification = serde_json::from_str(raw).unwrap();
         assert_eq!(note.source, "hook");
         assert_eq!(note.tag, "");
+    }
+    fn wa(x: f64, y: f64, w: f64, h: f64) -> WorkArea {
+        WorkArea { x, y, width: w, height: h }
+    }
+    fn saved(w: f64, h: f64, x: f64, y: f64) -> WindowStateFile {
+        WindowStateFile { width: w, height: h, x: Some(x), y: Some(y), maximized: false }
+    }
+
+    #[test]
+    fn window_geometry_bigger_than_screen_clamps_inside() {
+        let areas = [wa(0.0, 0.0, 1920.0, 1040.0)];
+        let (x, y, w, h) = clamp_window_geometry(Some(&saved(3000.0, 2000.0, -400.0, -200.0)), &areas, 0);
+        assert_eq!((x, y, w, h), (8.0, 8.0, 1904.0, 1024.0));
+    }
+
+    #[test]
+    fn window_geometry_negative_and_bottom_right_clamp() {
+        let areas = [wa(0.0, 0.0, 1920.0, 1040.0)];
+        let (x, y, _, _) = clamp_window_geometry(Some(&saved(1280.0, 800.0, -900.0, -500.0)), &areas, 0);
+        assert_eq!((x, y), (8.0, 8.0));
+        let (x, y, w, h) = clamp_window_geometry(Some(&saved(1280.0, 800.0, 1700.0, 900.0)), &areas, 0);
+        assert_eq!((x, y, w, h), (632.0, 232.0, 1280.0, 800.0));
+    }
+
+    #[test]
+    fn window_geometry_second_monitor_and_dpi_area() {
+        // Primary 1920x1040 logical; second monitor at x=1920 with a
+        // 150% scale already divided out: 2560x1440 physical becomes
+        // about 1707x960 logical, taskbar excluded.
+        let areas = [wa(0.0, 0.0, 1920.0, 1040.0), wa(1920.0, 0.0, 1707.0, 920.0)];
+        let (x, y, w, h) = clamp_window_geometry(Some(&saved(1400.0, 900.0, 2100.0, 100.0)), &areas, 0);
+        assert_eq!((x, y, w, h), (2100.0, 12.0, 1400.0, 900.0));
+    }
+
+    #[test]
+    fn window_geometry_stale_or_damaged_falls_back_centred() {
+        let areas = [wa(0.0, 0.0, 1920.0, 1040.0)];
+        // Monitor unplugged: no overlap anywhere.
+        let (x, y, w, h) = clamp_window_geometry(Some(&saved(1280.0, 800.0, 5000.0, 3000.0)), &areas, 0);
+        assert_eq!((x, y, w, h), (320.0, 120.0, 1280.0, 800.0));
+        // Damaged numbers.
+        let bad = WindowStateFile { width: f64::NAN, height: 800.0, x: Some(0.0), y: Some(0.0), maximized: false };
+        assert_eq!(clamp_window_geometry(Some(&bad), &areas, 0), (320.0, 120.0, 1280.0, 800.0));
+        // No saved state at all.
+        assert_eq!(clamp_window_geometry(None, &areas, 0), (320.0, 120.0, 1280.0, 800.0));
+    }
+
+    #[test]
+    fn window_geometry_small_screen_never_forced_out() {
+        let areas = [wa(0.0, 0.0, 1024.0, 560.0)];
+        let (x, y, w, h) = clamp_window_geometry(Some(&saved(1280.0, 800.0, 0.0, 0.0)), &areas, 0);
+        assert_eq!((x, y, w, h), (8.0, 8.0, 1008.0, 544.0));
+    }
+
+    #[test]
+    fn window_state_old_file_without_maximized_still_reads() {
+        let old: WindowStateFile =
+            serde_json::from_str(r#"{"width":1280.0,"height":800.0,"x":10.0,"y":10.0}"#).unwrap();
+        assert!(!old.maximized);
+        let new: WindowStateFile = serde_json::from_str(
+            r#"{"width":1280.0,"height":800.0,"x":10.0,"y":10.0,"maximized":true}"#,
+        )
+        .unwrap();
+        assert!(new.maximized);
     }
 }
