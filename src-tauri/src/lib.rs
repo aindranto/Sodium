@@ -7817,7 +7817,7 @@ fn evict_down_to(app: &tauri::AppHandle, state: &AppState, target: usize) {
 /// utama tetap bebas menyelesaikan pass-nya, karena
 /// perintah ini menunggu di thread pool.
 #[tauri::command]
-async fn set_services_visible(app: tauri::AppHandle, state: State<'_, AppState>, visible: bool) {
+async fn set_services_visible(app: tauri::AppHandle, state: State<'_, AppState>, visible: bool) -> Result<(), String> {
     *lock_recover(&state.services_hidden) = !visible;
     if !visible {
         *lock_recover(&state.services_parked) = false;
@@ -7847,7 +7847,7 @@ async fn set_services_visible(app: tauri::AppHandle, state: State<'_, AppState>,
             let layout_gen = layout_services(&app, &state, &window);
             wait_layout_applied(&state, layout_gen);
         }
-        return;
+        return Ok(());
     }
     if let Some(window) = lock_recover(&state.main_window).clone() {
         let layout_gen = layout_services(&app, &state, &window);
@@ -7856,6 +7856,7 @@ async fn set_services_visible(app: tauri::AppHandle, state: State<'_, AppState>,
     if let Some(wv) = app.get_webview(POPUP_LABEL) {
         let _ = wv.hide();
     }
+    Ok(())
 }
 
 /// Park or restore the service panes while a modal panel
@@ -7875,7 +7876,7 @@ async fn set_services_visible(app: tauri::AppHandle, state: State<'_, AppState>,
 /// set_services_visible: panel modal di UI baru tampil
 /// sesudah await ini, jadi pane wajib sudah parkir.
 #[tauri::command]
-async fn set_services_parked(app: tauri::AppHandle, state: State<'_, AppState>, parked: bool) {
+async fn set_services_parked(app: tauri::AppHandle, state: State<'_, AppState>, parked: bool) -> Result<(), String> {
     *lock_recover(&state.services_parked) = parked;
     if parked {
         if let Some(wv) = app.get_webview(POPUP_LABEL) {
@@ -7916,6 +7917,7 @@ async fn set_services_parked(app: tauri::AppHandle, state: State<'_, AppState>, 
             }
         }
     }
+    Ok(())
 }
 
 /// Take or free the right-side drawer strip (v0.11.1 as
@@ -8338,7 +8340,7 @@ async fn open_link_popup(
 /// and the close is deferred; settle_popup_close destroys
 /// it once its last download leaves dl_ops.
 #[tauri::command]
-async fn close_link_popup(app: tauri::AppHandle, state: State<'_, AppState>) {
+async fn close_link_popup(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     *lock_recover(&state.link_open) = false;
     let popup_busy = state
         .dl_ops
@@ -8357,7 +8359,7 @@ async fn close_link_popup(app: tauri::AppHandle, state: State<'_, AppState>) {
             let layout_gen = layout_services(&app, &state, &window);
             wait_layout_applied(&state, layout_gen);
         }
-        return;
+        return Ok(());
     }
     if let Some(wv) = app.get_webview(POPUP_LABEL) {
         let _ = wv.close();
@@ -8371,6 +8373,7 @@ async fn close_link_popup(app: tauri::AppHandle, state: State<'_, AppState>) {
         let layout_gen = layout_services(&app, &state, &window);
         wait_layout_applied(&state, layout_gen);
     }
+    Ok(())
 }
 
 /// Open a link in the user's default browser (the link bar's escape
