@@ -373,6 +373,10 @@ struct AppState {
     /// Satu worker layout sesudah fokus kembali, supaya jalur
     /// show dari tray/taskbar tidak menunggu layout webview.
     focus_layout_worker: std::sync::atomic::AtomicBool,
+    /// Generasi permintaan layout fokus. Worker wajib
+    /// menyusul generasi yang masuk selama ia tidur atau
+    /// layout, jadi wakeup fokus tidak hilang.
+    focus_layout_gen: std::sync::atomic::AtomicU64,
     /// True once a graceful shutdown has begun: further exit
     /// requests are no longer intercepted, so the exit scheduled by
     /// begin_graceful_shutdown can actually proceed.
@@ -1881,6 +1885,60 @@ fn modal_park_active(services_hidden: bool, link_open: bool, services_parked: bo
     services_parked && !services_hidden && !link_open
 }
 
+/// Kunci yang pulih dari poison: panic satu pass tidak
+/// boleh membuat handler berikutnya ikut panic di thread
+/// utama hanya karena mutex pernah dipegang saat panic.
+fn lock_recover<'a, T>(mutex: &'a Mutex<T>) -> std::sync::MutexGuard<'a, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Gerbang visibilitas layanan pada satu saat: kunci atau
+/// popup menyembunyikan semua, modal memarkir pane.
+/// Dibaca ulang tepat sebelum tiap show atau hide di pass
+/// layout, karena flag dapat naik di tengah pass lama.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct VisibilityGate {
+    blocked: bool,
+    park_blocked: bool,
+}
+
+fn visibility_gate(state: &AppState) -> VisibilityGate {
+    let services_hidden = *lock_recover(&state.services_hidden);
+    let link_open = *lock_recover(&state.link_open);
+    VisibilityGate {
+        blocked: services_hidden || link_open,
+        park_blocked: modal_park_active(
+            services_hidden,
+            link_open,
+            *lock_recover(&state.services_parked),
+        ),
+    }
+}
+
+/// Keputusan tampil satu webview layanan dari gerbang
+/// terbaru. Pane hanya tampil di layar bila tidak ada
+/// kunci, popup, atau modal. Layanan parkir tetap tampil
+/// di luar layar selama modal, tetapi tidak pernah tampil
+/// selama kunci atau popup.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ShowDecision {
+    OnScreen,
+    ParkedShown,
+    Hidden,
+}
+
+fn show_decision(gate: VisibilityGate, is_pane: bool) -> ShowDecision {
+    if gate.blocked {
+        ShowDecision::Hidden
+    } else if is_pane && gate.park_blocked {
+        ShowDecision::ParkedShown
+    } else if is_pane {
+        ShowDecision::OnScreen
+    } else {
+        ShowDecision::ParkedShown
+    }
+}
+
 /// A pane's rect while a modal owns the screen (v0.19.2):
 /// parked off-screen at its OWN final size, never resized.
 /// The companion keeps its narrower rect, so returning from
@@ -2135,6 +2193,12 @@ impl LayoutRequest {
 struct LayoutOwnerState {
     requested_gen: u64,
     applied_gen: u64,
+    /// Generasi yang pass-nya sudah selesai diproses,
+    /// termasuk pass degenerate yang dilewati dan pass
+    /// yang panic. Waiter menunggu ini, bukan applied,
+    /// supaya ia tidak menggantung dan tidak mengira
+    /// layout degenerate benar-benar diterapkan.
+    settled_gen: u64,
     running: bool,
     owner_thread: Option<std::thread::ThreadId>,
     pending: Option<(u64, LayoutRequest)>,
@@ -2171,8 +2235,11 @@ impl LayoutOwnerState {
     /// trailing, klaim dilepas atomik bersama generasi
     /// selesai, jadi permintaan berikutnya menjadi pemilik
     /// baru dan tidak ada generasi yang hilang di celah.
-    fn finish(&mut self, gen: u64) -> Option<(u64, LayoutRequest)> {
-        self.applied_gen = self.applied_gen.max(gen);
+    fn finish(&mut self, gen: u64, applied: bool) -> Option<(u64, LayoutRequest)> {
+        if applied {
+            self.applied_gen = self.applied_gen.max(gen);
+        }
+        self.settled_gen = self.settled_gen.max(gen);
         match self.pending.take() {
             Some(next) => Some(next),
             None => {
@@ -2193,9 +2260,9 @@ fn run_layout_pass(
     state: &AppState,
     window: &tauri::Window,
     request: LayoutRequest,
-) {
+) -> bool {
     if layout_is_degenerate(window) {
-        return;
+        return false;
     }
     match request {
         LayoutRequest::WindowFull | LayoutRequest::WindowPreview => {
@@ -2220,6 +2287,7 @@ fn run_layout_pass(
             layout_services_pass(app, state, window, true);
         }
     }
+    true
 }
 
 fn lock_layout_owner(
@@ -2256,22 +2324,25 @@ fn request_layout(
         // Jendela dibaca ulang tiap pass: trailing memakai
         // geometri dan keadaan terbaru, bukan salinan basi
         // dari saat permintaan pertama masuk.
-        let pass_window = state
-            .main_window
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or_else(|| window.clone());
         // Panic satu pass tidak boleh mengunci klaim selamanya
-        // atau menelan trailing modal dan kunci. Catat, lalu
-        // pemilik tetap menyelesaikan generasi berikutnya.
+        // atau menelan trailing modal dan kunci. Seluruh isi
+        // iterasi, termasuk klon jendela, di dalam catch:
+        // finish selalu jalan, klaim selalu lepas atau lanjut
+        // ke trailing, dan waiter selalu dibangunkan.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run_layout_pass(app, state, &pass_window, pass_request);
+            let pass_window = lock_recover(&state.main_window)
+                .clone()
+                .unwrap_or_else(|| window.clone());
+            run_layout_pass(app, state, &pass_window, pass_request)
         }));
-        if result.is_err() {
-            eprintln!("sodium layout pass panicked; trailing layout continues");
-        }
-        next = lock_layout_owner(state).finish(pass_gen);
+        let applied = match result {
+            Ok(applied) => applied,
+            Err(_) => {
+                eprintln!("sodium layout pass panicked; trailing layout continues");
+                false
+            }
+        };
+        next = lock_layout_owner(state).finish(pass_gen, applied);
         state.layout_done.notify_all();
     }
     gen
@@ -2289,7 +2360,7 @@ fn wait_layout_applied(state: &AppState, gen: u64) {
     if owner.owner_thread == Some(std::thread::current().id()) {
         return;
     }
-    while owner.applied_gen < gen {
+    while owner.settled_gen < gen {
         owner = state
             .layout_done
             .wait(owner)
@@ -2593,31 +2664,31 @@ fn layout_services_pass(
         return;
     }
     let (cpos, csize) = service_bounds(window, sidebar_w(state));
-    let active = state.active.lock().unwrap().clone();
-    let companion = state.companion.lock().unwrap().clone();
-    let split = *state.split_mode.lock().unwrap() && *state.gate_ok.lock().unwrap();
-    let picking = *state.companion_picking.lock().unwrap();
-    let drawer = *state.drawer_open.lock().unwrap();
-    let services_hidden = *state.services_hidden.lock().unwrap();
-    let link_open = *state.link_open.lock().unwrap();
-    let blocked = services_hidden || link_open;
-    let park_blocked = modal_park_active(
-        services_hidden,
-        link_open,
-        *state.services_parked.lock().unwrap(),
-    );
+    let active = lock_recover(&state.active).clone();
+    let companion = lock_recover(&state.companion).clone();
+    let split = *lock_recover(&state.split_mode) && *lock_recover(&state.gate_ok);
+    let picking = *lock_recover(&state.companion_picking);
+    let drawer = *lock_recover(&state.drawer_open);
+    // Salinan awal hanya untuk geometri dan pratinjau.
+    // Keputusan show atau hide tiap webview membaca ulang
+    // gerbang tepat sebelum aksinya, jadi pass lama tidak
+    // menampilkan layanan sesudah kunci, popup, atau modal
+    // naik di tengah pass.
+    let gate0 = visibility_gate(state);
+    let blocked = gate0.blocked;
+    let park_blocked = gate0.park_blocked;
     // Crashed services (v0.18.3) park like inactive ones,
     // whatever slot they hold: the UI's recovery panel owns
     // their pane until a reload succeeds.
-    let crashed = state.crashed.lock().unwrap().clone();
-    let drawer_w = if drawer { drawer_width(window, sidebar_w(state), *state.drawer_w.lock().unwrap()) } else { 0.0 };
-    let ratio = *state.split_ratio.lock().unwrap();
+    let crashed = lock_recover(&state.crashed).clone();
+    let drawer_w = if drawer { drawer_width(window, sidebar_w(state), *lock_recover(&state.drawer_w)) } else { 0.0 };
+    let ratio = *lock_recover(&state.split_ratio);
     // The link popup is sized here, in the same pass the
     // drawer toggle reaches through set_drawer_open
     // (v0.18.2): bounds only, never hidden or shown, and
     // one set_bounds so it cannot flash at a half size.
     if let Some(wv) = app.get_webview(POPUP_LABEL) {
-        let (ppos, psize) = popup_bounds(window, drawer, sidebar_w(state), *state.drawer_w.lock().unwrap());
+        let (ppos, psize) = popup_bounds(window, drawer, sidebar_w(state), *lock_recover(&state.drawer_w));
         set_bounds_logical(&wv, ppos, psize);
     }
     // Final rects for the visible panes. A drawer pushes
@@ -2642,16 +2713,8 @@ fn layout_services_pass(
             }
         }
     }
-    let was_visible = state
-        .layout_visible
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
-    let last_rects = state
-        .layout_rects
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
+    let was_visible = lock_recover(&state.layout_visible).clone();
+    let last_rects = lock_recover(&state.layout_rects).clone();
     // Pratinjau hanya aman bila pane terlihat tidak berubah
     // dan tidak ada keadaan sembunyi/parkir modal. Selain
     // itu layout penuh yang memutuskan.
@@ -2709,12 +2772,31 @@ fn layout_services_pass(
     } else {
         HashMap::new()
     };
-    let park = |label: &str, move_first: bool, applied: &mut HashMap<String, PaneRect>| {
+    // Gerbang berubah di tengah pass berarti keadaan akhir
+    // pass ini campuran: trailing penuh wajib menyusul dan
+    // membaca keadaan terbaru, siapa pun yang mengubah flag.
+    let mut gate_changed = false;
+    // Sembunyikan atau parkir dulu, tampilkan kemudian:
+    // parked_first dan parked_last yang terhalang gerbang
+    // terbaru di-hide sebelum pane mana pun di-show, dan
+    // pane yang terhalang tidak pernah di-show di layar.
+    let mut park = |label: &str,
+                    move_first: bool,
+                    applied: &mut HashMap<String, PaneRect>,
+                    gate_changed: &mut bool| {
         if let Some(wv) = webviews.get(label) {
-            // Sudah parkir di rect yang sama dan tidak
-            // terhalang kunci/popup: bounds dan show ulang
-            // hanya membebani WebView2 tanpa mengubah layar.
-            if !blocked
+            let gate = visibility_gate(state);
+            if gate != gate0 {
+                *gate_changed = true;
+            }
+            let decision = show_decision(gate, false);
+            // Sudah parkir di rect yang sama dan gerbang
+            // terbaru mengizinkan tampil di luar layar:
+            // bounds dan show ulang hanya membebani
+            // WebView2 tanpa mengubah layar. Bila gerbang
+            // terbaru menyembunyikan, skip tidak sah: hide
+            // wajib jalan walau rect tidak berubah.
+            if decision == ShowDecision::ParkedShown
                 && !was_visible.contains(label)
                 && last_rects.get(label).map(|r| r.close_to(&park_rect)).unwrap_or(false)
             {
@@ -2729,7 +2811,13 @@ fn layout_services_pass(
                 let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
             }
             set_bounds_logical(wv, park_rect.pos(), park_rect.size());
-            if blocked {
+            // Baca ulang sekali lagi tepat sebelum show:
+            // flag yang naik selama set_bounds tetap menang.
+            let gate = visibility_gate(state);
+            if gate != gate0 {
+                *gate_changed = true;
+            }
+            if show_decision(gate, false) == ShowDecision::Hidden {
                 let _ = wv.hide();
             } else {
                 let _ = wv.show();
@@ -2738,44 +2826,84 @@ fn layout_services_pass(
         }
     };
     for label in &parked_first {
-        park(label, false, &mut applied);
+        park(label, false, &mut applied, &mut gate_changed);
     }
     for (label, rect) in &panes {
         if let Some(wv) = webviews.get(label) {
+            let gate = visibility_gate(state);
+            if gate != gate0 {
+                gate_changed = true;
+            }
+            let decision = show_decision(gate, true);
             // Under a modal the pane parks shown at its own
             // final size (v0.19.2); the move back on close
-            // changes position only.
-            let rect = pane_rect_for(*rect, park_blocked);
-            let unchanged = !blocked
-                && !park_blocked
+            // changes position only. Under lock or popup the
+            // on-screen rect is kept and the webview hidden,
+            // so the restore is exact.
+            let rect = pane_rect_for(*rect, decision == ShowDecision::ParkedShown);
+            let unchanged = decision == ShowDecision::OnScreen
                 && was_visible.contains(label)
                 && last_rects.get(label).map(|r| r.close_to(&rect)).unwrap_or(false);
             if !unchanged {
-                set_bounds_logical(wv, rect.pos(), rect.size());
-                if blocked {
-                    let _ = wv.hide();
-                } else {
-                    let _ = wv.show();
+                if decision != ShowDecision::OnScreen {
+                    // Keluar layar atau sembunyi dulu sebelum
+                    // bounds akhir: tidak ada frame pane di
+                    // atas kunci, popup, atau modal.
+                    let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
+                    if decision == ShowDecision::Hidden {
+                        let _ = wv.hide();
+                    }
                 }
+                set_bounds_logical(wv, rect.pos(), rect.size());
+                // Keputusan akhir dari gerbang paling baru,
+                // tepat sebelum show. Bila gerbang naik
+                // selama set_bounds, hide atau parkir menang
+                // dan rect tercatat mengikuti keadaan nyata.
+                let gate = visibility_gate(state);
+                if gate != gate0 {
+                    gate_changed = true;
+                }
+                match show_decision(gate, true) {
+                    ShowDecision::OnScreen => {
+                        let _ = wv.show();
+                        applied.insert(label.clone(), rect);
+                    }
+                    ShowDecision::ParkedShown => {
+                        let parked_rect = pane_rect_for(rect, true);
+                        set_bounds_logical(wv, parked_rect.pos(), parked_rect.size());
+                        let _ = wv.show();
+                        applied.insert(label.clone(), parked_rect);
+                    }
+                    ShowDecision::Hidden => {
+                        let _ = wv.hide();
+                        applied.insert(label.clone(), rect);
+                    }
+                }
+            } else {
+                applied.insert(label.clone(), rect);
             }
-            applied.insert(label.clone(), rect);
         }
     }
     for label in &parked_last {
-        park(label, true, &mut applied);
+        park(label, true, &mut applied, &mut gate_changed);
     }
-    *state
-        .layout_rects
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = applied;
-    *state
-        .layout_visible
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = if blocked || park_blocked {
+    *lock_recover(&state.layout_rects) = applied;
+    let gate_end = visibility_gate(state);
+    if gate_end != gate0 {
+        gate_changed = true;
+    }
+    *lock_recover(&state.layout_visible) = if gate_end.blocked || gate_end.park_blocked {
         HashSet::new()
     } else {
         desired_labels
     };
+    if gate_changed {
+        // Trailing wajib: permintaan ini masuk pending
+        // pemilik yang sama dan berjalan sesudah pass ini,
+        // membaca flag terbaru. Pengubah flag yang sudah
+        // mengantre layout hanya tergabung, tidak dobel.
+        layout_services(app, state, window);
+    }
 }
 
 /// The split view double gate: the monitor the window sits on
@@ -7073,7 +7201,14 @@ async fn start_service_hidden(
         .ok_or("main window missing")?;
     create_service_webview(&app, &state, &window, &id, &url, InitialRole::Parked)?;
     if let Some(wv) = app.get_webview(&label) {
-        park_webview(&wv);
+        // Layanan baru tidak pernah di-show selama kunci
+        // atau popup, walau posisinya di luar layar.
+        if visibility_gate(&state).blocked {
+            let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
+            let _ = wv.hide();
+        } else {
+            park_webview(&wv);
+        }
     }
     // Same MRU discipline as switch_service (v0.16.3): newest
     // at the front. The old push() put a just-started service
@@ -7208,6 +7343,12 @@ fn show_main_window(app: &tauri::AppHandle) {
 /// dibaca saat worker jalan, jadi ukuran final yang menang.
 fn schedule_focus_layout(app: &tauri::AppHandle) {
     let state = app.state::<AppState>();
+    // Generasi dulu, klaim kemudian: permintaan yang masuk
+    // selama worker tidur atau layout terlihat worker dan
+    // disusul, tidak hilang di celah store false.
+    state
+        .focus_layout_gen
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if state
         .focus_layout_worker
         .swap(true, std::sync::atomic::Ordering::SeqCst)
@@ -7215,15 +7356,39 @@ fn schedule_focus_layout(app: &tauri::AppHandle) {
         return;
     }
     let handle = app.clone();
-    std::thread::spawn(move || {
+    std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_millis(60));
         let state = handle.state::<AppState>();
-        if let Some(window) = state.main_window.lock().unwrap().clone() {
+        let seen = state
+            .focus_layout_gen
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if let Some(window) = lock_recover(&state.main_window).clone() {
             apply_window_layout(&handle, &window);
+        }
+        if state
+            .focus_layout_gen
+            .load(std::sync::atomic::Ordering::SeqCst)
+            != seen
+        {
+            continue;
         }
         state
             .focus_layout_worker
             .store(false, std::sync::atomic::Ordering::SeqCst);
+        // Permintaan yang masuk tepat sesudah cek terakhir:
+        // bila generasi bergerak dan klaim masih bebas,
+        // worker ini lanjut; bila penjadwal baru sudah
+        // mengklaim, worker ini berhenti.
+        if state
+            .focus_layout_gen
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == seen
+            || state
+                .focus_layout_worker
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
     });
 }
 
@@ -7646,19 +7811,27 @@ fn evict_down_to(app: &tauri::AppHandle, state: &AppState, target: usize) {
 /// v0.19.2); locking from under a modal clears that park, so
 /// unlock restores the panes directly. While the link popup
 /// is open, the services stay hidden behind it.
+/// Async dan menunggu layout mendarat: await di UI
+/// berarti flag sudah diterapkan pass pemilik, bukan
+/// sekadar terdaftar. Pemilik yang berjalan di thread
+/// utama tetap bebas menyelesaikan pass-nya, karena
+/// perintah ini menunggu di thread pool.
 #[tauri::command]
-fn set_services_visible(app: tauri::AppHandle, state: State<'_, AppState>, visible: bool) {
-    *state.services_hidden.lock().unwrap() = !visible;
+async fn set_services_visible(app: tauri::AppHandle, state: State<'_, AppState>, visible: bool) {
+    *lock_recover(&state.services_hidden) = !visible;
     if !visible {
-        *state.services_parked.lock().unwrap() = false;
+        *lock_recover(&state.services_parked) = false;
     }
-    let link_open = *state.link_open.lock().unwrap();
+    let link_open = *lock_recover(&state.link_open);
     if !visible || link_open {
         for wv in app.webviews().values() {
             if wv.label().starts_with("service-") {
                 let _ = wv.hide();
             } else if wv.label() == POPUP_LABEL {
-                if visible && link_open {
+                // Popup hanya tampil lagi bila kunci lepas,
+                // popup memang terbuka, dan modal tidak
+                // sedang memarkir pane.
+                if visible && link_open && !*lock_recover(&state.services_parked) {
                     let _ = wv.show();
                 } else {
                     let _ = wv.hide();
@@ -7666,17 +7839,19 @@ fn set_services_visible(app: tauri::AppHandle, state: State<'_, AppState>, visib
             }
         }
         // Hide langsung di atas hanya lapisan pertama. Pass
-        // pemilik yang sedang berjalan dapat membaca keadaan
-        // lama dan show sesudah hide ini, jadi kunci wajib
-        // meninggalkan trailing layout yang membaca
-        // services_hidden terbaru dan menyembunyikan lagi.
-        if let Some(window) = state.main_window.lock().unwrap().clone() {
-            layout_services(&app, &state, &window);
+        // pemilik yang sedang berjalan membaca ulang gerbang
+        // sebelum tiap show, dan trailing layout di sini
+        // wajib menyusul dengan keadaan terbaru. Tunggu
+        // trailing itu sebelum menjawab UI.
+        if let Some(window) = lock_recover(&state.main_window).clone() {
+            let layout_gen = layout_services(&app, &state, &window);
+            wait_layout_applied(&state, layout_gen);
         }
         return;
     }
-    if let Some(window) = state.main_window.lock().unwrap().clone() {
-        layout_services(&app, &state, &window);
+    if let Some(window) = lock_recover(&state.main_window).clone() {
+        let layout_gen = layout_services(&app, &state, &window);
+        wait_layout_applied(&state, layout_gen);
     }
     if let Some(wv) = app.get_webview(POPUP_LABEL) {
         let _ = wv.hide();
@@ -7696,20 +7871,45 @@ fn set_services_visible(app: tauri::AppHandle, state: State<'_, AppState>, visib
 /// hiding like before: it is hidden while a modal is up and
 /// restored only if it is still open when the modal closes.
 /// The lock screen never parks; it hides (set_services_visible).
+/// Async dan menunggu layout mendarat, seperti
+/// set_services_visible: panel modal di UI baru tampil
+/// sesudah await ini, jadi pane wajib sudah parkir.
 #[tauri::command]
-fn set_services_parked(app: tauri::AppHandle, state: State<'_, AppState>, parked: bool) {
-    *state.services_parked.lock().unwrap() = parked;
+async fn set_services_parked(app: tauri::AppHandle, state: State<'_, AppState>, parked: bool) {
+    *lock_recover(&state.services_parked) = parked;
     if parked {
         if let Some(wv) = app.get_webview(POPUP_LABEL) {
             let _ = wv.hide();
         }
+        // Pindahkan pane keluar layar sekarang juga, tetap
+        // tampil pada ukuran akhirnya. Pass lama yang sudah
+        // memproses pane tidak dapat menampilkannya lagi di
+        // atas modal, dan pass yang belum memproses membaca
+        // gerbang modal sebelum show. Layout trailing lalu
+        // menetapkan rect parkir yang persis.
+        for label in [
+            lock_recover(&state.active).clone(),
+            lock_recover(&state.companion).clone(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(wv) = app.get_webview(&label) {
+                let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
+            }
+        }
     }
-    if let Some(window) = state.main_window.lock().unwrap().clone() {
-        layout_services(&app, &state, &window);
+    if let Some(window) = lock_recover(&state.main_window).clone() {
+        let layout_gen = layout_services(&app, &state, &window);
+        wait_layout_applied(&state, layout_gen);
     }
     if !parked {
         if let Some(wv) = app.get_webview(POPUP_LABEL) {
-            if *state.link_open.lock().unwrap() {
+            // Popup kembali hanya bila masih terbuka dan
+            // kunci tidak sedang menyembunyikan layanan.
+            if *lock_recover(&state.link_open)
+                && !*lock_recover(&state.services_hidden)
+            {
                 let _ = wv.show();
             } else {
                 let _ = wv.hide();
@@ -7943,7 +8143,7 @@ async fn open_link_popup(
         .clone()
         .ok_or("main window missing")?;
     let parsed = tauri::Url::parse(&url).map_err(|e| e.to_string())?;
-    *state.link_open.lock().unwrap() = true;
+    *lock_recover(&state.link_open) = true;
     // The popup is wanted again (v0.16.1): any deferred
     // close standing from a download still running in it
     // is cancelled — the webview stays in use.
@@ -7994,9 +8194,16 @@ async fn open_link_popup(
         attach_adblock(&app, &wv, POPUP_LABEL, None, None);
         attach_popup_watchers(&app, &wv, incarnation);
         let _ = wv.navigate(parsed);
-        let (pos, size) = popup_bounds(&window, *state.drawer_open.lock().unwrap(), sidebar_w(&state), *state.drawer_w.lock().unwrap());
+        let (pos, size) = popup_bounds(&window, *lock_recover(&state.drawer_open), sidebar_w(&state), *lock_recover(&state.drawer_w));
         set_bounds_logical(&wv, pos, size);
-        let _ = wv.show();
+        // Popup tidak tampil di atas layar kunci atau modal.
+        if *lock_recover(&state.services_hidden)
+            || *lock_recover(&state.services_parked)
+        {
+            let _ = wv.hide();
+        } else {
+            let _ = wv.show();
+        }
     } else {
         // The popup shares the profile of the service the link
         // came from (v0.18.2): its own empty profile asked for a
@@ -8131,8 +8338,8 @@ async fn open_link_popup(
 /// and the close is deferred; settle_popup_close destroys
 /// it once its last download leaves dl_ops.
 #[tauri::command]
-fn close_link_popup(app: tauri::AppHandle, state: State<'_, AppState>) {
-    *state.link_open.lock().unwrap() = false;
+async fn close_link_popup(app: tauri::AppHandle, state: State<'_, AppState>) {
+    *lock_recover(&state.link_open) = false;
     let popup_busy = state
         .dl_ops
         .lock()
@@ -8146,8 +8353,9 @@ fn close_link_popup(app: tauri::AppHandle, state: State<'_, AppState>) {
         if let Some(wv) = app.get_webview(POPUP_LABEL) {
             let _ = wv.hide();
         }
-        if let Some(window) = state.main_window.lock().unwrap().clone() {
-            layout_services(&app, &state, &window);
+        if let Some(window) = lock_recover(&state.main_window).clone() {
+            let layout_gen = layout_services(&app, &state, &window);
+            wait_layout_applied(&state, layout_gen);
         }
         return;
     }
@@ -8159,8 +8367,9 @@ fn close_link_popup(app: tauri::AppHandle, state: State<'_, AppState>) {
     // would never be observed again (v0.14.0).
     clear_download_state(&app, &state, POPUP_LABEL, "link-popup");
     clear_popup_load_state(&app, &state);
-    if let Some(window) = state.main_window.lock().unwrap().clone() {
-        layout_services(&app, &state, &window);
+    if let Some(window) = lock_recover(&state.main_window).clone() {
+        let layout_gen = layout_services(&app, &state, &window);
+        wait_layout_applied(&state, layout_gen);
     }
 }
 
@@ -10858,7 +11067,7 @@ mod tests {
     use super::{
         check_service_url, clamp_drawer_width, clamp_split_ratio, companion_rect, crash_action, drawer_drag_next_width, installer_gate,
         is_loopback_host, layout_order, load_tick, load_transition, lock_verify_decision,
-        main_pane_size, modal_park_active, pane_rect_for, parse_unread, resize_final_due, resize_preview_due,
+        main_pane_size, modal_park_active, pane_rect_for, parse_unread, resize_final_due, resize_preview_due, show_decision, visibility_gate, ShowDecision, VisibilityGate,
         ResizeAction, ResizeState, LayoutOwnerState, LayoutRequest, wait_layout_applied, AppState,
         cancel_restart_for_system_exit, claim_restart_pending, consume_restart_pending, data_guard_allows, download_guard_decision, download_guard_should_arm, download_settle_allows, download_unknown_total_decision, media_permission_response, record_notification, record_session_download, NotifRecord,
         clamp_window_geometry, center50_geometry, default_open_mode, open_geometry,
@@ -10970,10 +11179,10 @@ mod tests {
             (4, false)
         );
         // Pemilik wajib menjalankan trailing generasi terakhir.
-        assert_eq!(st.finish(1), Some((4, LayoutRequest::WindowFull)));
+        assert_eq!(st.finish(1, true), Some((4, LayoutRequest::WindowFull)));
         assert!(st.running);
         assert_eq!(st.applied_gen, 1);
-        assert_eq!(st.finish(4), None);
+        assert_eq!(st.finish(4, true), None);
         assert!(!st.running);
         assert_eq!(st.applied_gen, 4);
         // Permintaan sesudah klaim lepas menjadi pemilik baru.
@@ -10999,8 +11208,8 @@ mod tests {
         // mengambil klaim kedua dan tidak deadlock: kunci
         // masuk trailing dan dibaca pass berikutnya.
         assert_eq!(st.request(ServicesFull, thread), (2, false));
-        assert_eq!(st.finish(1), Some((2, ServicesFull)));
-        assert_eq!(st.finish(2), None);
+        assert_eq!(st.finish(1, true), Some((2, ServicesFull)));
+        assert_eq!(st.finish(2, true), None);
     }
 
     #[test]
@@ -11013,10 +11222,63 @@ mod tests {
         std::thread::sleep(Duration::from_millis(10));
         {
             let mut owner = state.layout_owner.lock().unwrap();
-            owner.applied_gen = 7;
+            owner.settled_gen = 7;
         }
         state.layout_done.notify_all();
         waiter.join().unwrap();
+    }
+
+    #[test]
+    fn visibility_gate_never_shows_pane_under_lock_popup_modal() {
+        let open = VisibilityGate { blocked: false, park_blocked: false };
+        assert_eq!(show_decision(open, true), ShowDecision::OnScreen);
+        assert_eq!(show_decision(open, false), ShowDecision::ParkedShown);
+        // Modal: pane parkir tampil di luar layar, layanan
+        // parkir tetap tampil di luar layar.
+        let modal = VisibilityGate { blocked: false, park_blocked: true };
+        assert_eq!(show_decision(modal, true), ShowDecision::ParkedShown);
+        assert_eq!(show_decision(modal, false), ShowDecision::ParkedShown);
+        // Kunci atau popup: tidak ada yang tampil, pane
+        // maupun parkir, modal atau bukan.
+        let blocked = VisibilityGate { blocked: true, park_blocked: false };
+        assert_eq!(show_decision(blocked, true), ShowDecision::Hidden);
+        assert_eq!(show_decision(blocked, false), ShowDecision::Hidden);
+        // Gerbang dari flag nyata: kunci menang atas modal.
+        let state = AppState::default();
+        *state.services_parked.lock().unwrap() = true;
+        assert_eq!(
+            visibility_gate(&state),
+            VisibilityGate { blocked: false, park_blocked: true }
+        );
+        *state.services_hidden.lock().unwrap() = true;
+        assert_eq!(
+            visibility_gate(&state),
+            VisibilityGate { blocked: true, park_blocked: false }
+        );
+        *state.services_hidden.lock().unwrap() = false;
+        *state.link_open.lock().unwrap() = true;
+        assert_eq!(
+            visibility_gate(&state),
+            VisibilityGate { blocked: true, park_blocked: false }
+        );
+    }
+
+    #[test]
+    fn layout_degenerate_or_panicked_pass_settles_without_applied() {
+        let thread = std::thread::current().id();
+        let mut st = LayoutOwnerState::default();
+        assert_eq!(st.request(LayoutRequest::ServicesFull, thread), (1, true));
+        // Pass degenerate dilewati: waiter bebas, tetapi
+        // applied tidak naik dan klaim lepas.
+        assert_eq!(st.finish(1, false), None);
+        assert_eq!(st.applied_gen, 0);
+        assert_eq!(st.settled_gen, 1);
+        assert!(!st.running);
+        // Pass berikutnya menjadi pemilik baru seperti biasa.
+        assert_eq!(st.request(LayoutRequest::ServicesFull, thread), (2, true));
+        assert_eq!(st.finish(2, true), None);
+        assert_eq!(st.applied_gen, 2);
+        assert_eq!(st.settled_gen, 2);
     }
 
     #[test]

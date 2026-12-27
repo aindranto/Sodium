@@ -7430,11 +7430,15 @@ async function lockApp() {
   el("lockMsg").hidden = true;
   el("lockForgotText").hidden = true;
   el("lockHelloBtn").hidden = !lockHelloOn;
-  el("lockScreen").hidden = false;
   document.body.classList.add("locked");
   document.title = t("topbar.lockedTitle");
   paintLoadBars();
+  // Layanan sembunyi dulu, layar kunci kemudian: await
+  // ini selesai hanya sesudah layout pemilik menerapkan
+  // hide, jadi tidak ada kilatan chat di atas layar kunci
+  // dan tidak ada pane yang menutupinya.
   await invoke("set_services_visible", { visible: false }).catch(() => {});
+  el("lockScreen").hidden = false;
   el("lockPin").focus();
 }
 
@@ -7485,10 +7489,10 @@ async function initLockGate() {
   lockMuteHold = true;
   evaluateMute();
   el("lockHelloBtn").hidden = !lockHelloOn;
-  el("lockScreen").hidden = false;
   document.body.classList.add("locked");
   document.title = t("topbar.lockedTitle");
   await invoke("set_services_visible", { visible: false }).catch(() => {});
+  el("lockScreen").hidden = false;
   el("lockPin").focus();
 }
 
