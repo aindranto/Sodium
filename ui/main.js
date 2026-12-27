@@ -1802,7 +1802,12 @@ async function openPanel(panel) {
     paintDrawer();
   }
   modalOpen = true;
+  const seq = panelSeq;
   await syncDrawerStrip();
+  // Kunci atau panel lain mengambil alih selama await:
+  // batal, jangan parkir pane atau tampilkan panel di
+  // atas layar kunci dan jangan curi fokus PIN.
+  if (appLocked || seq !== panelSeq) return;
   // Park the panes shown off-screen at their final size
   // (v0.19.2), never hide: the old hide/show cycle painted
   // a black first frame and reflowed the page on close.
@@ -1811,6 +1816,7 @@ async function openPanel(panel) {
   // langsung; kegagalan invoke tidak boleh membuat panel
   // modal macet tidak tampil dengan modalOpen true.
   await invoke("set_services_parked", { parked: true }).catch(() => {});
+  if (appLocked || seq !== panelSeq) return;
   panel.hidden = false;
   paintLoadBars();
   const f = panel.querySelector("input:not([type='file']), button:not([disabled])");
@@ -1876,7 +1882,7 @@ async function closePanels() {
   // the modal park in Rust, so there is nothing to restore.
   if (!appLocked) await invoke("set_services_parked", { parked: false }).catch(() => {});
   paintLoadBars();
-  if (lastFocus && document.contains(lastFocus) && !lastFocus.closest("[hidden]")) lastFocus.focus();
+  if (!appLocked && lastFocus && document.contains(lastFocus) && !lastFocus.closest("[hidden]")) lastFocus.focus();
 }
 
 // ------------------------------------------------------------------
@@ -5638,7 +5644,7 @@ const linkBar = el("linkBar");
 let linkPopupOpen = false;
 let currentLink = "";
 async function openLinkPopupFromUi(url, source) {
-  if (!url) return;
+  if (!url || appLocked || modalOpen) return;
   currentLink = url;
   el("linkUrlText").textContent = url;
   el("linkUrlText").title = url;
@@ -5647,7 +5653,12 @@ async function openLinkPopupFromUi(url, source) {
   linkPopupOpen = true;
   paintLoadBars();
   try { await invoke("open_link_popup", { url, source }); }
-  catch { /* popup failed to open; the bar still offers copy / external */ }
+  catch (e) {
+    // Gerbang kunci/modal menolak: bar ikut tutup, bukan
+    // tertinggal di atas layar kunci atau panel.
+    if (String(e).includes("gate-blocked")) { linkPopupOpen = false; linkBar.hidden = true; paintLoadBars(); }
+    /* popup failed to open; the bar still offers copy / external */
+  }
 }
 window.__TAURI__.event.listen("link-clicked", async (e) => {
   // Payload is [sourceId, url] since v0.18.2 (a plain string stays
