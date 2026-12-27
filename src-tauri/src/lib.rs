@@ -2067,7 +2067,16 @@ struct VisibilityGate {
 }
 
 fn visibility_gate(state: &AppState) -> VisibilityGate {
-    let services_hidden = *lock_recover(&state.services_hidden);
+    // Kunci dan gerbang boot adalah gerbang itu sendiri,
+    // bukan hanya flag services_hidden: unlock yang timeout
+    // sesudah services_hidden terbalik false tidak boleh
+    // membuat trailing pass menampilkan pane di atas layar
+    // kunci, dan pane tidak tampil sebelum status PIN boot
+    // terbukti. UI mengunci lagi di catch unlock; gerbang
+    // ini menutup jeda sebelum catch itu mendarat.
+    let lock_blocked = *lock_recover(&state.app_locked)
+        || !*lock_recover(&state.boot_gate_done);
+    let services_hidden = *lock_recover(&state.services_hidden) || lock_blocked;
     let link_open = *lock_recover(&state.link_open);
     let services_parked = *lock_recover(&state.services_parked);
     let preview_parked = *lock_recover(&state.preview_parked);
@@ -8237,6 +8246,12 @@ fn evict_down_to(app: &tauri::AppHandle, state: &AppState, target: usize) {
 /// perintah ini menunggu di thread pool.
 #[tauri::command]
 async fn set_services_visible(app: tauri::AppHandle, state: State<'_, AppState>, visible: bool) -> Result<(), String> {
+    // Show ditolak selama terkunci atau gerbang boot belum
+    // selesai: satu-satunya jalan show adalah unlock yang
+    // membuka gerbang Rust lebih dulu. Hide selalu boleh.
+    if visible && !boot_gate_open(&state) {
+        return Err("gate-blocked".to_string());
+    }
     // Flip flag di bawah kunci, fokus WebView2 di luar
     // kunci (anti siklus deadlock thread utama).
     transition_focus_gate(&state, || {
@@ -8280,6 +8295,20 @@ async fn set_services_visible(app: tauri::AppHandle, state: State<'_, AppState>,
     if let Some(window) = lock_recover(&state.main_window).clone() {
         let layout_gen = layout_services(&app, &state, &window);
         if !wait_layout_applied(&state, layout_gen) {
+            // Show belum terbukti = belum unlock. Sembunyikan
+            // lagi di Rust sekarang juga: UI tetap terkunci
+            // dan mengunci ulang, trailing pass berikutnya
+            // membaca gerbang tertutup, bukan menampilkan
+            // pane di atas layar kunci.
+            transition_focus_gate(&state, || {
+                *lock_recover(&state.services_hidden) = true;
+            });
+            for wv in app.webviews().values() {
+                if wv.label().starts_with("service-") || wv.label() == POPUP_LABEL {
+                    let _ = wv.hide();
+                }
+            }
+            layout_services(&app, &state, &window);
             return Err("layout-timeout".to_string());
         }
     }
@@ -11225,15 +11254,43 @@ fn set_lock_idle(state: State<'_, AppState>, minutes: u32) {
 /// The UI pushes its locked state so the idle watcher does
 /// not re-fire the lock event at a locked UI.
 #[tauri::command]
-fn set_app_locked(state: State<'_, AppState>, locked: bool) {
+async fn set_app_locked(app: tauri::AppHandle, state: State<'_, AppState>, locked: bool) -> Result<(), String> {
     if locked {
         *state.lock_reset_permit.lock().unwrap() = None;
     }
-    *state.app_locked.lock().unwrap() = locked;
-    // Laporan pertama dari gerbang boot UI (terkunci atau
-    // tidak) membuka gerbang Rust; sebelum itu switch dan
-    // popup ditolak fail-closed.
-    *lock_recover(&state.boot_gate_done) = true;
+    // Flip kunci dan flag sembunyi atomik terhadap grant
+    // fokus dan keputusan show pass layout: sejak titik
+    // ini tidak ada show yang dapat mendarat di atas layar
+    // kunci, walau hide layout sesudahnya timeout.
+    transition_focus_gate(&state, || {
+        *lock_recover(&state.app_locked) = locked;
+        if locked {
+            *lock_recover(&state.services_hidden) = true;
+            *lock_recover(&state.services_parked) = false;
+            *lock_recover(&state.preview_parked) = false;
+            *lock_recover(&state.preview_intent) = false;
+        }
+        // Laporan pertama dari gerbang boot UI (terkunci atau
+        // tidak) membuka gerbang Rust; sebelum itu switch dan
+        // popup ditolak fail-closed.
+        *lock_recover(&state.boot_gate_done) = true;
+    });
+    if locked {
+        // Hide langsung lapisan pertama, di luar focus_gate;
+        // pass pemilik trailing menetapkan rect hidden.
+        // UI tetap menunggu set_services_visible(false)
+        // sebagai bukti layout sebelum mengklaim terkunci.
+        focus_ui_webview(&app);
+        for wv in app.webviews().values() {
+            if wv.label().starts_with("service-") || wv.label() == POPUP_LABEL {
+                let _ = wv.hide();
+            }
+        }
+        if let Some(window) = lock_recover(&state.main_window).clone() {
+            layout_services(&app, &state, &window);
+        }
+    }
+    Ok(())
 }
 
 /// Seconds since the last keyboard/mouse input anywhere in
@@ -12104,6 +12161,17 @@ mod tests {
         assert_eq!(show_decision(blocked, false), ShowDecision::Hidden);
         // Gerbang dari flag nyata: kunci menang atas modal.
         let state = AppState::default();
+        // Boot belum dilaporkan: pane hidden fail-closed
+        // walau belum ada flag lain yang naik.
+        assert_eq!(show_decision(visibility_gate(&state), true), ShowDecision::Hidden);
+        assert!(!service_focus_allowed(visibility_gate(&state)));
+        *state.boot_gate_done.lock().unwrap() = true;
+        // Terkunci saja menutup gerbang walau
+        // services_hidden terbalik false (unlock timeout).
+        *state.app_locked.lock().unwrap() = true;
+        assert_eq!(show_decision(visibility_gate(&state), true), ShowDecision::Hidden);
+        assert!(!popup_showable(visibility_gate(&state)));
+        *state.app_locked.lock().unwrap() = false;
         *state.services_parked.lock().unwrap() = true;
         assert_eq!(
             visibility_gate(&state),
@@ -12157,6 +12225,7 @@ mod tests {
         // tidak membuka preview, preview mati tidak
         // membuka modal.
         let state = AppState::default();
+        *state.boot_gate_done.lock().unwrap() = true;
         *state.preview_parked.lock().unwrap() = true;
         let gate = visibility_gate(&state);
         assert_eq!(show_decision(gate, true), ShowDecision::ParkedShown);
@@ -12223,6 +12292,7 @@ mod tests {
     fn focus_grant_is_atomic_against_lock_transition() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let state = std::sync::Arc::new(AppState::default());
+        *state.boot_gate_done.lock().unwrap() = true;
         // Gerbang terbuka: grant jalan.
         let granted = std::sync::Arc::new(AtomicBool::new(false));
         let g = granted.clone();

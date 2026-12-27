@@ -1854,8 +1854,13 @@ async function openPanel(panel) {
   if (!stripOk) {
     // Strip drawer belum terbukti mendarat: panel tidak
     // tampil, modalOpen tetap true supaya closePanels
-    // (Esc/klik luar) atau klik ulang tombol yang sama
-    // menjadi jalan coba lagi yang aman.
+    // (Esc/klik luar/switch) atau klik ulang tombol yang
+    // sama menjadi jalan coba lagi yang aman. Scrim dan
+    // aria-expanded tidak mengklaim panel terbuka, fokus
+    // tidak pindah dari tombol pemanggil.
+    el("scrim").hidden = true;
+    el("muteBtn").setAttribute("aria-expanded", "false");
+    el("notifBtn").setAttribute("aria-expanded", "false");
     layoutTimeoutToast();
     return false;
   }
@@ -1870,7 +1875,12 @@ async function openPanel(panel) {
   try {
     await invoke("set_services_parked", { parked: true });
   } catch (err) {
-    if (seq === panelSeq && !appLocked) layoutTimeoutToast();
+    if (seq === panelSeq && !appLocked) {
+      el("scrim").hidden = true;
+      el("muteBtn").setAttribute("aria-expanded", "false");
+      el("notifBtn").setAttribute("aria-expanded", "false");
+      layoutTimeoutToast();
+    }
     return false;
   }
   if (appLocked || seq !== panelSeq) return false;
@@ -1957,7 +1967,11 @@ async function closePanels() {
     }
   }
   paintLoadBars();
-  if (!appLocked && lastFocus && document.contains(lastFocus) && !lastFocus.closest("[hidden]")) lastFocus.focus();
+  // Fokus hanya kembali ke elemen yang masih terlihat,
+  // tidak inert, dan shell tidak terkunci/boot: elemen di
+  // panel yang gagal buka atau sudah hidden tidak dicuri.
+  if (!appLocked && !bootGatePending && lastFocus && document.contains(lastFocus)
+      && !lastFocus.closest("[hidden]") && !lastFocus.closest("[inert]")) lastFocus.focus();
   return true;
 }
 
@@ -2399,6 +2413,14 @@ document.addEventListener("click", (e) => {
     if (open === groupNamePanel && groupNameIsDirty()) { askDiscardGroupName(); return; }
     if (open === settingsPanel && settingsReturnEditId) { closeSettingsOrReturn(); return; }
     if (open === quickPanel) { dismissQuickSwitch(); return; }
+    closePanels();
+    return;
+  }
+  // Modal gagal buka/tutup (panel hidden, pane parkir):
+  // klik luar adalah coba lagi unpark. Klik sidebar biar
+  // switch yang mengulang closePanels lebih dulu, klik
+  // tombol rel/topbar biar handler tombolnya yang jalan.
+  if (modalOpen && !path.some(n => n && (n.id === "sidebar" || n.id === "topbar" || n.id === "rightRail"))) {
     closePanels();
     return;
   }
@@ -3252,7 +3274,7 @@ async function swapSplitRolesNow(s) {
   if (settled === false) { layoutTimeoutToast(); return false; }
   if (appLocked || modalOpen || linkPopupOpen || !isSplitCompanion(s)) return false;
   if (editIsDirty()) { confirmDiscardEdit(() => enqueueService(s, "swap")); return true; }
-  if (allPanels.some(p => !p.hidden) && !(await closePanels())) return false;
+  if ((modalOpen || allPanels.some(p => !p.hidden)) && !(await closePanels())) return false;
   if (drawerState === "inbox" || drawerState === "downloads") { if (!(await closeDrawer())) return false; }
   else if (drawerState === "downloadsOverPin") { if (!(await showDrawer("inboxPinned", { noAnim: true }))) return false; }
   if (!isSplitCompanion(s)) return false;
@@ -3368,7 +3390,7 @@ async function switchToNow(s) {
   // Switching away would close the panels: a dirty edit draft
   // asks first instead of being discarded silently.
   if (editIsDirty()) { confirmDiscardEdit(() => switchTo(s)); return false; }
-  if (allPanels.some(p => !p.hidden) && !(await closePanels())) return false;
+  if ((modalOpen || allPanels.some(p => !p.hidden)) && !(await closePanels())) return false;
   // Drawer on a switch (v0.19.0): a temporary drawer closes
   // as it always did; downloads over the pin collapse back to
   // the pinned notifications; the pinned panel itself stays
@@ -5903,17 +5925,18 @@ window.__TAURI__.event.listen("link-clicked", async (e) => {
 });
 async function closeLinkPopup() {
   if (!linkPopupOpen) return true;
-  linkPopupOpen = false;
   linkBar.hidden = true;
   paintLoadBars();
   try {
     await invoke("close_link_popup");
+    linkPopupOpen = false;
     return true;
   } catch (err) {
-    // Layout sesudah popup tutup belum terbukti: pemanggil
-    // yang mau switch/preview wajib berhenti. Bar tetap
-    // tutup karena gerbang popup Rust sudah tertutup;
-    // klik layanan lagi mengulang switch dari awal.
+    // Layout sesudah popup tutup belum terbukti: bar tetap
+    // tutup, tetapi linkPopupOpen tetap true supaya
+    // switch/Esc/unlock berikutnya mengulang invoke tutup
+    // yang sama, bukan mengira popup sudah selesai dan
+    // lanjut ke pane yang belum terbukti kembali.
     layoutTimeoutToast();
     return false;
   }
@@ -7964,6 +7987,13 @@ function paintLockNote() {
 async function lockApp() {
   if (!lockConfigured || appLocked) return;
   appLocked = true;
+  // Shell inert dan layar kunci tampil sejak transisi
+  // mulai, bukan sesudah hide terbukti: klik selama jeda
+  // layout tidak menyentuh layanan atau Pengaturan, dan
+  // gerbang Rust di bawah menutup show pane native.
+  setShellInert(true);
+  el("bootGate").hidden = true;
+  el("lockScreen").hidden = false;
   // The drawer hides for the lock (v0.19.0): a temporary
   // drawer ends, downloads over the pin collapse back to it,
   // and the pinned panel itself waits behind the lock screen
@@ -7986,6 +8016,10 @@ async function lockApp() {
   el("lockPin").disabled = false;
   el("lockUnlockBtn").disabled = false;
   await closePanels();
+  // Popup tautan ikut ditutup; timeout mempertahankan
+  // linkPopupOpen supaya unlock mengulang tutupnya
+  // sebelum layanan ditampilkan lagi.
+  if (linkPopupOpen) await closeLinkPopup();
   lockMuteHold = true;
   evaluateMute();
   el("lockPin").value = "";
@@ -8007,6 +8041,10 @@ async function lockApp() {
   let hideOk = true;
   try { await invoke("set_services_visible", { visible: false }); }
   catch (err) { hideOk = false; }
+  // Hide timeout bukan klaim terkunci yang bersih: layar
+  // kunci tetap tampil, shell inert, gerbang Rust tetap
+  // tertutup (trailing pass tidak dapat show pane), pesan
+  // layout terbaca, PIN tetap menerima ketikan.
   setShellInert(true);
   el("bootGate").hidden = true;
   el("lockScreen").hidden = false;
@@ -8024,9 +8062,25 @@ async function unlockApp() {
   // tampil, PIN dikosongkan, pengguna mengulang PIN
   // sebagai coba lagi yang aman.
   try {
+    // Popup yang gagal ditutup saat lock ditutup ulang
+    // lebih dulu; timeout berarti tetap terkunci.
+    if (linkPopupOpen && !(await closeLinkPopup())) throw new Error("layout-timeout");
     await invoke("set_app_locked", { locked: false });
     await invoke("set_services_visible", { visible: true });
   } catch (err) {
+    // Fail-closed penuh: kunci lagi di Rust dan sembunyikan
+    // layanan lagi, supaya trailing pass tidak menampilkan
+    // pane di atas layar kunci. Shell tetap inert, drawer
+    // dan Senyap tetap tertahan kunci, PIN dikosongkan.
+    try { await invoke("set_app_locked", { locked: true }); } catch {}
+    try { await invoke("set_services_visible", { visible: false }); } catch {}
+    drawerLocked = true;
+    lockMuteHold = true;
+    evaluateMute();
+    document.body.classList.add("locked");
+    setShellInert(true);
+    el("bootGate").hidden = true;
+    el("lockScreen").hidden = false;
     el("lockPin").value = "";
     lockMsg(t("layout.timeout"));
     el("lockPin").focus();
@@ -8113,9 +8167,10 @@ async function initLockGate() {
   // pesan layout terbaca. Laporan gerbang ke Rust gagal
   // berarti overlay boot tetap tampil dengan coba lagi;
   // PIN tidak bisa diisi sebelum gerbang terbukti.
-  let hideOk = true;
-  try { await invoke("set_services_visible", { visible: false }); }
-  catch (err) { hideOk = false; }
+  // Gerbang Rust ditutup lebih dulu (flag sembunyi atomik
+  // + hide langsung), baru hide layout ditunggu sebagai
+  // bukti. Laporan gagal: overlay boot tetap tampil,
+  // shell inert, gerbang boot Rust tetap tertutup.
   try {
     await invoke("set_app_locked", { locked: true });
   } catch (err) {
@@ -8124,6 +8179,9 @@ async function initLockGate() {
     el("bootGateRetry").focus();
     return;
   }
+  let hideOk = true;
+  try { await invoke("set_services_visible", { visible: false }); }
+  catch (err) { hideOk = false; }
   bootGatePending = false;
   el("bootGate").hidden = true;
   el("lockScreen").hidden = false;
@@ -10567,6 +10625,10 @@ window.addEventListener("keydown", async (e) => {
       settingsSearchQuery = ""; paintSettingsSearch(); el("settingsSearch").focus(); return;
     }
     const open = allPanels.find(p => !p.hidden);
+    // Modal gagal buka/tutup: panel hidden tetapi pane
+    // masih parkir. Esc adalah coba lagi unpark, bukan
+    // perintah drawer di geometri parkir.
+    if (!open && modalOpen) { await closePanels(); return; }
     if (open) {
       // Same implicit-dismiss guards as the outside-click path:
       // Escape on the discard confirmation cancels back to the
