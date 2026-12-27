@@ -61,9 +61,9 @@ function healthyServicesRaw(raw) {
     return list;
   } catch { return null; }
 }
-function startupLog(stage) {
-  try { console.info("[sodium startup]", Date.now(), stage); } catch {}
-  try { invoke("startup_log_command", { stage }).catch(() => {}); } catch {}
+function startupLog(stage, ms) {
+  try { console.info("[sodium startup]", Date.now(), stage, ms == null ? "" : Math.round(ms)); } catch {}
+  try { invoke("startup_log_command", { stage, ms: ms == null ? null : Math.round(ms) }).catch(() => {}); } catch {}
 }
 function invokeWithTimeout(promise, ms, fallback, onLate) {
   let timedOut = false;
@@ -3014,6 +3014,7 @@ function paintQueue(item) {
 async function waitAdblockReady(item) {
   if (adblockPausedUntil > Date.now() || serviceAdblockExcluded(item.service)) return true;
   const started = performance.now();
+  startupLog("adblock_queue_wait_start");
   for (;;) {
     if (item.cancelled) return false;
     let status = null;
@@ -3024,7 +3025,7 @@ async function waitAdblockReady(item) {
       // on while this item waited must still gate the document,
       // and on to off must release it without a stale local flag.
       if (!status.enabled || status.ready) {
-        console.log("Sodium adblock wait ms", Math.round(performance.now() - started), item.service.id);
+        startupLog("adblock_queue_wait_done", performance.now() - started);
         return true;
       }
       if (status.engineState === "failed") {

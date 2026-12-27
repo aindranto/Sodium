@@ -241,6 +241,7 @@ fn load_resources() -> Result<Vec<adblock::resources::Resource>, String> {
 }
 
 fn build_engine(texts: &[String]) -> Result<(adblock::Engine, u64), String> {
+    let total_started = Instant::now();
     if texts.len() != LIST_SPECS.len() {
         return Err("filter list count mismatch".to_string());
     }
@@ -255,6 +256,7 @@ fn build_engine(texts: &[String]) -> Result<(adblock::Engine, u64), String> {
         } else {
             adblock::resources::PermissionMask::default()
         };
+        let list_started = Instant::now();
         filter_set.add_filter_list(
             text.clone(),
             adblock::lists::ParseOptions {
@@ -262,9 +264,19 @@ fn build_engine(texts: &[String]) -> Result<(adblock::Engine, u64), String> {
                 ..Default::default()
             },
         );
+        eprintln!(
+            "sodium adblock stage=list_parse index={} bytes={} ms={}",
+            index, text.len(), list_started.elapsed().as_millis()
+        );
     }
     let mut engine = adblock::Engine::new_with_filter_set(filter_set);
+    let resources_started = Instant::now();
     engine.use_resources(load_resources()?);
+    eprintln!(
+        "sodium adblock stage=resources ms={} total_ms={}",
+        resources_started.elapsed().as_millis(),
+        total_started.elapsed().as_millis()
+    );
     Ok((engine, started.elapsed().as_millis() as u64))
 }
 
@@ -274,7 +286,13 @@ fn engine_from_cache(bytes: &[u8]) -> Result<(adblock::Engine, u64), String> {
     engine
         .deserialize(bytes)
         .map_err(|error| format!("compiled adblock cache invalid: {error:?}"))?;
+    let deserialize_ms = started.elapsed().as_millis();
+    let resources_started = Instant::now();
     engine.use_resources(load_resources()?);
+    eprintln!(
+        "sodium adblock stage=cache_deserialize bytes={} ms={} resources_ms={}",
+        bytes.len(), deserialize_ms, resources_started.elapsed().as_millis()
+    );
     Ok((engine, started.elapsed().as_millis() as u64))
 }
 
@@ -568,9 +586,20 @@ impl AdblockState {
     }
 
     fn load_from_cache(&self, suffix: &str) -> Result<bool, String> {
+        let lists_started = Instant::now();
         let Some((texts, metas, mut meta)) = self.read_cached_lists(suffix) else {
+            eprintln!(
+                "sodium adblock stage=cache_lists_miss suffix={} ms={}",
+                suffix, lists_started.elapsed().as_millis()
+            );
             return Ok(false);
         };
+        eprintln!(
+            "sodium adblock stage=cache_lists_read suffix={} bytes={} ms={}",
+            suffix,
+            texts.iter().map(|t| t.len()).sum::<usize>(),
+            lists_started.elapsed().as_millis()
+        );
         let dir = self.cache_dir().ok_or("adblock cache dir missing")?;
         let cache_name = if suffix.is_empty() {
             "engine.bin".to_string()
@@ -593,16 +622,26 @@ impl AdblockState {
         };
         meta.lists = metas;
         meta.source = if suffix.is_empty() { "cache" } else { "rollback" }.to_string();
+        let validate_started = Instant::now();
         validate_engine_core(&engine)?;
+        eprintln!(
+            "sodium adblock stage=validate_core ms={} build_ms={}",
+            validate_started.elapsed().as_millis(), build_ms
+        );
         if cache_hit_bytes > 0 {
             // Warm cache: the file on disk is already this engine.
             // Serializing and rewriting it on every startup was
             // pure CPU and disk churn before the first window.
             meta.engine_bytes = cache_hit_bytes;
         } else {
+            let serialize_started = Instant::now();
             let serialized = engine.serialize();
             meta.engine_bytes = serialized.len();
             let _ = atomic_write(&cache_path, &serialized);
+            eprintln!(
+                "sodium adblock stage=serialize_write bytes={} ms={}",
+                serialized.len(), serialize_started.elapsed().as_millis()
+            );
         }
         self.install_engine(engine, meta, build_ms);
         Ok(true)
@@ -613,6 +652,8 @@ impl AdblockState {
     /// Kegagalan cache tidak pernah mengosongkan engine yang
     /// sudah jalan.
     pub fn ensure_engine(&self) -> Result<Arc<adblock::Engine>, String> {
+        let ensure_started = Instant::now();
+        eprintln!("sodium adblock stage=ensure_enter");
         if let Some(engine) = read_recover(&self.engine).clone() {
             self.end_warm();
             return Ok(engine);
@@ -635,6 +676,10 @@ impl AdblockState {
             }
         }
         self.end_warm();
+        eprintln!(
+            "sodium adblock stage=ensure_done ok={} ms={}",
+            result.is_ok(), ensure_started.elapsed().as_millis()
+        );
         result
     }
 
@@ -889,7 +934,12 @@ pub fn check_network(
     ) else {
         return NetworkDecision::Allow;
     };
+    let check_started = Instant::now();
     let result = engine.check_network_request(&request);
+    let check_ms = check_started.elapsed().as_millis();
+    if check_ms > 20 {
+        eprintln!("sodium adblock stage=check_network_slow ms={}", check_ms);
+    }
     if result.should_block() {
         if let Some(redirect) = result.redirect.as_deref() {
             if let Some((mime, body)) = decode_redirect(redirect) {
@@ -923,6 +973,22 @@ pub struct CosmeticPayload {
 }
 
 pub fn cosmetic_payload(engine: &adblock::Engine, url: &str) -> CosmeticPayload {
+    let cosmetic_started = Instant::now();
+    let payload = cosmetic_payload_inner(engine, url);
+    let cosmetic_ms = cosmetic_started.elapsed().as_millis();
+    if cosmetic_ms > 20 {
+        eprintln!(
+            "sodium adblock stage=cosmetic_slow ms={} selectors={} procedural={} script_bytes={}",
+            cosmetic_ms,
+            payload.hide_selectors.len(),
+            payload.procedural_actions.len(),
+            payload.injected_script.len()
+        );
+    }
+    payload
+}
+
+fn cosmetic_payload_inner(engine: &adblock::Engine, url: &str) -> CosmeticPayload {
     if protected_core_host(url) { return CosmeticPayload{hide_selectors:vec![],procedural_actions:vec![],injected_script:String::new(),generichide:true,exceptions:HashSet::new(),csp:None}; }
     let resources = engine.url_cosmetic_resources(url);
     let csp = adblock::request::Request::new(url, url, "document", "get")

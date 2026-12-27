@@ -42,7 +42,7 @@ fn startup_log(stage: &str) {
 }
 
 #[tauri::command]
-fn startup_log_command(stage: String) {
+fn startup_log_command(stage: String, ms: Option<u64>) {
     // Hanya tahap yang dikenal UI; teks bebas tidak masuk log.
     const STAGES: &[&str] = &[
         "ui_init_enter", "render_first", "render_first_failed",
@@ -52,9 +52,15 @@ fn startup_log_command(stage: String) {
         "adblock_push_enabled_done", "adblock_push_done",
         "adblock_push_done_or_timeout", "adblock_push_late_done",
         "restore_start", "restore_done",
+        "adblock_queue_wait_start", "adblock_queue_wait_done",
     ];
     if STAGES.contains(&stage.as_str()) {
-        startup_log(&stage);
+        match ms {
+            Some(ms) if ms <= 600_000 => {
+                eprintln!("sodium startup t_ms={} stage={} ms={}", epoch_ms(), stage, ms)
+            }
+            _ => startup_log(&stage),
+        }
     }
 }
 
@@ -74,6 +80,55 @@ fn spawn_main_heartbeat_watchdog() {
         } else if MAIN_HEARTBEAT_STALE.swap(false, std::sync::atomic::Ordering::SeqCst) {
             startup_log("main_heartbeat_recovered");
         }
+    });
+}
+
+#[cfg(target_os = "windows")]
+fn lower_current_thread_priority() {
+    extern "system" {
+        fn GetCurrentThread() -> isize;
+        fn SetThreadPriority(thread: isize, priority: i32) -> i32;
+    }
+    // THREAD_PRIORITY_BELOW_NORMAL: engine build tidak
+    // merebut CPU dari thread utama dan render shell.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), -1);
+    }
+}
+#[cfg(not(target_os = "windows"))]
+fn lower_current_thread_priority() {}
+
+/// Warm adblock selalu di thread latar prioritas rendah.
+/// Delay startup memberi shell kesempatan render sidebar
+/// dan title bar lebih dulu; antre layanan tetap menunggu
+/// status ready, jadi dokumen tidak jalan tanpa filter.
+fn spawn_adblock_warm(
+    app_handle: tauri::AppHandle,
+    adblock: std::sync::Arc<privacy::AdblockState>,
+    claimed: bool,
+    delay_ms: u64,
+) {
+    startup_log("adblock_warm_scheduled");
+    std::thread::spawn(move || {
+        lower_current_thread_priority();
+        if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+        startup_log("adblock_warm_start");
+        let started = std::time::Instant::now();
+        let result = if claimed {
+            adblock.ensure_engine().map(|_| ())
+        } else {
+            Ok(())
+        };
+        eprintln!(
+            "sodium adblock warm: state={} delay_ms={} ms={} ok={}",
+            adblock.engine_state(),
+            delay_ms,
+            started.elapsed().as_millis(),
+            result.is_ok()
+        );
+        let _ = app_handle.emit_to(UI_LABEL, "adblock-ready", adblock.status());
     });
 }
 
@@ -10101,8 +10156,16 @@ fn restart_app(app: tauri::AppHandle, state: State<'_, AppState>) {
 }
 
 #[tauri::command]
-fn adblock_status(state: State<'_, AppState>) -> privacy::AdblockStatus {
-    state.adblock.status()
+async fn adblock_status(state: State<'_, AppState>) -> Result<privacy::AdblockStatus, String> {
+    // Async: polling antre tiap 300 ms tidak membebani
+    // thread utama yang menggambar shell.
+    let started = std::time::Instant::now();
+    let status = state.adblock.status();
+    let ms = started.elapsed().as_millis();
+    if ms > 50 {
+        eprintln!("sodium adblock stage=status_slow ms={}", ms);
+    }
+    Ok(status)
 }
 
 #[tauri::command]
@@ -10126,19 +10189,7 @@ async fn set_full_adblock_enabled(
     // queue waiting forever on an engine nobody started.
     // Build in the background and signal the UI when done.
     if enabled && state.adblock.begin_warm() {
-        let app_handle = app.clone();
-        let adblock = state.adblock.clone();
-        std::thread::spawn(move || {
-            let started = std::time::Instant::now();
-            let result = adblock.ensure_engine().map(|_| ());
-            eprintln!(
-                "sodium adblock warm: state={} ms={} ok={}",
-                adblock.engine_state(),
-                started.elapsed().as_millis(),
-                result.is_ok()
-            );
-            let _ = app_handle.emit_to(UI_LABEL, "adblock-ready", adblock.status());
-        });
+        spawn_adblock_warm(app.clone(), state.adblock.clone(), true, 0);
     } else {
         let _ = app.emit_to(UI_LABEL, "adblock-ready", state.adblock.status());
     }
@@ -11332,32 +11383,11 @@ pub fn run() {
                     .set_paused_until(privacy::saved_adblock_paused_until(&dir));
                 state.adblock.set_enabled(privacy::saved_adblock_enabled(&dir));
             }
-            // Warm the engine on a background thread. The shell,
-            // sidebar, and title bar paint first; the service
-            // queue waits for this signal before any document
-            // runs. Failure is reported, never silent.
-            {
-                let app_handle = app.handle().clone();
-                let adblock = app.state::<AppState>().adblock.clone();
-                // Klaim slot warm yang sama dengan saklar UI,
-                // supaya toggle awal tidak menumpuk thread bangun.
-                let claimed = adblock.begin_warm();
-                std::thread::spawn(move || {
-                    let started = std::time::Instant::now();
-                    let result = if claimed {
-                        adblock.ensure_engine().map(|_| ())
-                    } else {
-                        Ok(())
-                    };
-                    eprintln!(
-                        "sodium adblock warm: state={} ms={} ok={}",
-                        adblock.engine_state(),
-                        started.elapsed().as_millis(),
-                        result.is_ok()
-                    );
-                    let _ = app_handle.emit_to(UI_LABEL, "adblock-ready", adblock.status());
-                });
-            }
+            // Klaim slot warm sekarang, bangun engine sesudah
+            // setup selesai plus jeda: shell dan sidebar
+            // render lebih dulu, CPU build tidak menahan
+            // thread utama. Antre layanan menunggu ready.
+            let adblock_warm_claimed = app.state::<AppState>().adblock.begin_warm();
             // The main window is built here as a plain `tauri::Window`
             // (tauri.conf.json declares no windows) because only `Window`
             // supports `add_child`; a config-created window is a
@@ -11462,6 +11492,12 @@ pub fn run() {
             }
             spawn_idle_watcher(app.handle().clone());
             startup_log("setup_done");
+            spawn_adblock_warm(
+                app.handle().clone(),
+                app.state::<AppState>().adblock.clone(),
+                adblock_warm_claimed,
+                1000,
+            );
             Ok(())
         })
         // Allow notification requests (unanswered, WebView2 denies
