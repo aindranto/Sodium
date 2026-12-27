@@ -8592,9 +8592,8 @@ async fn set_full_adblock_enabled(
     enabled: bool,
 ) -> Result<privacy::AdblockStatus, String> {
     let adblock = state.adblock.clone();
-    let status = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
         adblock.set_enabled(enabled);
-        adblock.status()
     })
     .await
     .map_err(|error| error.to_string())?;
@@ -8623,7 +8622,9 @@ async fn set_full_adblock_enabled(
     } else {
         let _ = app.emit_to(UI_LABEL, "adblock-ready", state.adblock.status());
     }
-    Ok(status)
+    // Status sesudah begin_warm, bukan sebelum: retry dari
+    // failed harus terbaca loading, bukan failed basi.
+    Ok(state.adblock.status())
 }
 
 #[tauri::command]
@@ -9741,9 +9742,12 @@ pub fn run() {
             {
                 let app_handle = app.handle().clone();
                 let adblock = app.state::<AppState>().adblock.clone();
+                // Klaim slot warm yang sama dengan saklar UI,
+                // supaya toggle awal tidak menumpuk thread bangun.
+                let claimed = adblock.begin_warm();
                 std::thread::spawn(move || {
                     let started = std::time::Instant::now();
-                    let result = if adblock.enabled() {
+                    let result = if claimed {
                         adblock.ensure_engine().map(|_| ())
                     } else {
                         Ok(())

@@ -386,6 +386,11 @@ pub struct AdblockState {
     exempt: Mutex<HashMap<String, bool>>,
     engine: RwLock<Option<Arc<adblock::Engine>>>,
     engine_state: Mutex<String>,
+    /// Satu thread bangun engine saja. begin_warm mengklaim
+    /// slot ini; ensure_engine melepasnya saat selesai, jadi
+    /// saklar mati-nyala dan retry tidak menumpuk thread yang
+    /// antre di build_lock.
+    warming: AtomicBool,
     build_lock: Mutex<()>,
     meta: RwLock<AdblockMeta>,
     data_dir: Mutex<Option<PathBuf>>,
@@ -433,8 +438,22 @@ impl AdblockState {
         if !self.enabled() || self.engine_if_ready().is_some() {
             return false;
         }
+        if self
+            .warming
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            // A build is already running; its adblock-ready
+            // signal and the queue poll carry the outcome.
+            self.set_engine_state("loading");
+            return false;
+        }
         self.set_engine_state("loading");
         true
+    }
+
+    fn end_warm(&self) {
+        self.warming.store(false, Ordering::SeqCst);
     }
 
     pub fn engine_if_ready(&self) -> Option<Arc<adblock::Engine>> {
@@ -595,7 +614,16 @@ impl AdblockState {
     /// sudah jalan.
     pub fn ensure_engine(&self) -> Result<Arc<adblock::Engine>, String> {
         if let Some(engine) = read_recover(&self.engine).clone() {
+            self.end_warm();
             return Ok(engine);
+        }
+        if !self.enabled() {
+            // Turned off while a warm was queued: do not build
+            // (or report loading) for a switch that is off.
+            // The queue gate reads enabled first and releases.
+            self.end_warm();
+            self.set_engine_state("off");
+            return Err("adblock off".to_string());
         }
         self.set_engine_state("loading");
         let result = self.ensure_engine_locked();
@@ -606,6 +634,7 @@ impl AdblockState {
                 self.set_meta_error(error.clone());
             }
         }
+        self.end_warm();
         result
     }
 
@@ -1045,12 +1074,17 @@ mod tests {
         state.set_enabled(true);
         assert_eq!(state.engine_state(), "loading");
         assert!(state.begin_warm());
+        // A second warm claim while building must not spawn
+        // another build thread.
+        assert!(!state.begin_warm());
+        state.end_warm();
         // Simulated build failure, then explicit retry.
         state.set_engine_state("failed");
         assert_eq!(state.engine_state(), "failed");
         state.set_enabled(true);
         assert_eq!(state.engine_state(), "loading");
         assert!(state.begin_warm());
+        state.end_warm();
         // Explicit off releases the gate and reports off.
         state.set_enabled(false);
         assert_eq!(state.engine_state(), "off");

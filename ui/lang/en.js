@@ -89,6 +89,7 @@ window.SODIUM_LANG_EN = {
   "queue.failed": "Failed: {name}",
   "queue.adblockWaiting": "Waiting for adblock: {name}",
   "queue.adblockFailed": "Adblock failed to start. {name} was not opened.",
+  "queue.cancelled": "Cancelled: {name}",
   "queue.cancel": "Cancel",
   "queue.retry": "Retry",
   "queue.offAdblock": "Turn off adblock",

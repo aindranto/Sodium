@@ -1351,3 +1351,23 @@ body.locked #inboxBadge,body.locked #dlCount{display:none!important}
 }
 #queueStatus button{min-height:28px}
 body.locked #queueStatus{display:none!important}
+
+/* Patch Aurum lengkap: caption tidak pernah tertimpa isi
+   topbar. topTools boleh menyusut dan memotong isinya sendiri;
+   pill unduhan dan pill versi yang mengalah, Senyap dan zoom
+   tetap utuh, caption 138 tetap di ujung kanan sebagai item
+   flex terakhir. Toast dibatasi sebelum area caption dan
+   tidak menerima klik. */
+.topLeft{flex:1 1 auto;overflow:hidden}
+.topTools{flex:0 1 auto;overflow:hidden;justify-content:flex-end}
+.topTools .zoomCtl,.topTools #muteBtn{flex:none}
+.topTools #dlPill,.topTools .versionBtn{flex:0 1 auto;min-width:0}
+#winControls{flex:0 0 138px;position:relative;z-index:2}
+#toast{pointer-events:none;max-width:min(520px,calc(100% - 340px))}
+@media (max-width:1100px){
+  #dlPill{max-width:96px}
+}
+@media (max-width:900px){
+  #dlPill{max-width:64px}
+  .topTools{gap:6px}
+}

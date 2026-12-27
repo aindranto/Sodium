@@ -89,6 +89,7 @@ window.SODIUM_LANG_ID = {
   "queue.failed": "Gagal: {name}",
   "queue.adblockWaiting": "Menunggu adblock siap: {name}",
   "queue.adblockFailed": "Adblock gagal siap. {name} belum dibuka.",
+  "queue.cancelled": "Dibatalkan: {name}",
   "queue.cancel": "Batal",
   "queue.retry": "Coba lagi",
   "queue.offAdblock": "Matikan adblock",

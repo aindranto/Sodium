@@ -2871,7 +2871,8 @@ function paintQueue(item) {
   if (!item) { box.hidden = true; return; }
   clearTimeout(queueHideTimer);
   box.hidden = false;
-  const key = item.state === "adblock-wait" ? "queue.adblockWaiting"
+  const key = item.cancelled ? "queue.cancelled"
+    : item.state === "adblock-wait" ? "queue.adblockWaiting"
     : item.state === "adblock-failed" ? "queue.adblockFailed"
     : "queue." + item.state;
   const more = svcQueue.length > 1 ? t("queue.more", { count: svcQueue.length - 1 }) : "";
@@ -2879,11 +2880,12 @@ function paintQueue(item) {
   el("queueCancel").textContent = t("queue.cancel");
   el("queueRetry").textContent = t("queue.retry");
   el("queueOff").textContent = t("queue.offAdblock");
-  el("queueCancel").hidden = !(item.state === "waiting" || item.state === "adblock-wait" || item.state === "adblock-failed");
-  el("queueRetry").hidden = !(item.state === "failed" || item.state === "adblock-failed");
-  el("queueOff").hidden = item.state !== "adblock-failed";
+  el("queueCancel").hidden = item.cancelled || !(item.state === "waiting" || item.state === "adblock-wait" || item.state === "adblock-failed");
+  el("queueRetry").hidden = item.cancelled || !(item.state === "failed" || item.state === "adblock-failed");
+  el("queueOff").hidden = item.cancelled || item.state !== "adblock-failed";
   box.dataset.queueId = item.service.id;
   box.dataset.queueKind = item.kind;
+  box.dataset.queueState = item.cancelled ? "cancelled" : item.state;
   if (item.state === "ready") {
     queueHideTimer = setTimeout(() => { box.hidden = true; }, 1600);
   }
@@ -2941,8 +2943,8 @@ async function processSvcQueue() {
       if (!(await waitAdblockReady(item))) {
         // Cancel is not a failure and never changes the
         // adblock setting; only the explicit off choice does.
-        item.state = item.cancelled ? "waiting" : "failed";
-        if (!item.cancelled) paintQueue(item);
+        item.state = item.cancelled ? "cancelled" : "failed";
+        paintQueue(item);
         item.resolve(false);
       } else {
         item.state = "loading"; paintQueue(item);
@@ -2964,8 +2966,13 @@ async function processSvcQueue() {
       item.state = "failed"; paintQueue(item);
       item.resolve(false);
     }
-    svcQueue.shift();
-    svcQueueById.delete(item.service.id);
+    // Remove this exact item, never blindly shift: a cancel
+    // that spliced the head used to make shift() drop the
+    // next waiting service without opening it.
+    const doneIdx = svcQueue.indexOf(item);
+    if (doneIdx >= 0) svcQueue.splice(doneIdx, 1);
+    if (svcQueueById.get(item.service.id) === item) svcQueueById.delete(item.service.id);
+    if (svcQueue.length && item.state !== "ready" && item.state !== "failed") paintQueue(svcQueue[0]);
     // Jeda napas antar pembuatan webview supaya shell dan
     // title bar tetap responsif di mesin lambat.
     await new Promise((r) => setTimeout(r, 60));
@@ -3004,29 +3011,61 @@ function enqueueHidden(s) {
   return enqueueService(s, "hidden");
 }
 
+function takeAdblockChoice(item, choice) {
+  // One choice, once, only for the head item that is actually
+  // parked on the failed-engine prompt. A stale button for a
+  // waiting or cancelled item must not resolve anything.
+  if (!item || item.cancelled || svcQueue[0] !== item) return false;
+  if (item.state !== "adblock-failed" || !item.adblockChoice) return false;
+  const resolve = item.adblockChoice;
+  item.adblockChoice = null;
+  resolve(choice);
+  return true;
+}
 el("queueCancel").addEventListener("click", () => {
   const item = svcQueueById.get(el("queueStatus").dataset.queueId);
-  if (!item) return;
-  if (item.adblockChoice) { item.adblockChoice("cancel"); return; }
+  if (!item || item.cancelled) return;
   const idx = svcQueue.indexOf(item);
-  if (idx > 0 || (idx === 0 && item.state === "waiting")) {
+  if (idx < 0) return;
+  if (idx > 0) {
+    // Not the head: nobody is awaiting this item yet, so it
+    // can leave the queue at once.
     svcQueue.splice(idx, 1);
-    svcQueueById.delete(item.service.id);
+    if (svcQueueById.get(item.service.id) === item) svcQueueById.delete(item.service.id);
     item.cancelled = true;
     item.resolve(false);
     paintQueue(svcQueue[0] || null);
+    return;
+  }
+  // Head item: processSvcQueue owns removing it. Splicing it
+  // here made the loop shift() the next waiting service away.
+  // Mark cancelled instead; the wait loop (or the parked
+  // adblock choice) settles it and the loop removes exactly
+  // this item. This also makes Batal work while the head is
+  // in adblock-wait, where it used to do nothing.
+  if (item.state === "loading" || item.state === "ready" || item.state === "failed") return;
+  item.cancelled = true;
+  paintQueue(item);
+  if (item.adblockChoice) {
+    const resolve = item.adblockChoice;
+    item.adblockChoice = null;
+    resolve("cancel");
   }
 });
 el("queueRetry").addEventListener("click", () => {
   const box = el("queueStatus");
   const item = svcQueueById.get(box.dataset.queueId);
-  if (item && item.adblockChoice) { item.adblockChoice("retry"); return; }
+  if (takeAdblockChoice(item, "retry")) return;
+  // A failed service item has already left the queue and the
+  // by-id map; retry from the painted dataset instead of a
+  // lookup that can never find it.
+  if (box.dataset.queueState !== "failed") return;
   const s = services.find((x) => x.id === box.dataset.queueId);
   if (s) enqueueService(s, box.dataset.queueKind || "switch");
 });
 el("queueOff").addEventListener("click", () => {
   const item = svcQueueById.get(el("queueStatus").dataset.queueId);
-  if (item && item.adblockChoice) item.adblockChoice("off");
+  takeAdblockChoice(item, "off");
 });
 window.__TAURI__.event.listen("adblock-ready", (e) => {
   if (e.payload) { adblockStatusCache = e.payload; paintAdblockStatus(e.payload); }
