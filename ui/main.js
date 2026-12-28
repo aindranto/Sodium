@@ -167,6 +167,7 @@ function scheduleConfigSave() {
   if (applyingConfig) return;
   clearTimeout(cfgTimer);
   cfgTimer = setTimeout(() => {
+    if (applyingConfig) { scheduleConfigSave(); return; }
     cfgRev += 1;
     storageSet("sodium.cfgRev", String(cfgRev));
     const data = {};
@@ -1174,7 +1175,7 @@ async function closePanels() {
   // the modal park in Rust, so there is nothing to restore.
   if (!appLocked) await invoke("set_services_parked", { parked: false });
   paintLoadBars();
-  if (lastFocus && document.contains(lastFocus) && !lastFocus.closest("[hidden]")) lastFocus.focus();
+  if (!appLocked && lastFocus && document.contains(lastFocus) && !lastFocus.closest("[hidden]")) lastFocus.focus();
 }
 
 // ------------------------------------------------------------------
@@ -1903,6 +1904,7 @@ function scrollActiveTileIntoView() {
 }
 
 async function switchTo(s) {
+  if (appLocked) return;
   const mySwitch = ++switchSeq;
   if (disabled.has(s.id)) return;
   if (linkPopupOpen) await closeLinkPopup();
@@ -2001,6 +2003,7 @@ function instanceCount(cat) {
 // add, producing a duplicate. Each instance is its own service with
 // its own empty profile folder, so logins never mix.
 function addCatalogService(cat) {
+  if (appLocked) return instanceCount(cat);
   let id = cat.id;
   let name = cat.name;
   if (instanceCount(cat) > 0) {
@@ -2068,6 +2071,7 @@ function renderPicker() {
 function markOnboarded() { localStorage.setItem("sodium.onboarded", "1"); scheduleConfigSave(); }
 
 async function openPicker() {
+  if (appLocked) return;
   searchInput.value = "";
   el("pickerSkip").textContent = localStorage.getItem("sodium.onboarded") ? "Tutup" : "Lewati";
   renderPicker();
@@ -2218,6 +2222,7 @@ el("customAdd").addEventListener("click", async () => {
   await save();
 });
 async function addCustomService(name, url, httpAck) {
+  if (appLocked) return;
   const id = mintServiceId(slugPrefix(name) + "-", new Set(services.map(s => s.id)));
   const svc = { id, name, url, icon: name.slice(0, 2) };
   if (httpAck) svc.httpAck = true;
@@ -5464,7 +5469,9 @@ async function lockApp() {
   lockWaitUntil = 0;
   el("lockPin").disabled = lockInvalid;
   el("lockUnlockBtn").disabled = lockInvalid;
-  await closePanels().catch(() => {});
+  // Lock screen and inert shell land before any await. The
+  // old order closed panels first, leaving the shell and
+  // service panes live during the exit animation.
   lockMuteHold = true;
   evaluateMute();
   el("lockPin").value = "";
@@ -5475,7 +5482,9 @@ async function lockApp() {
   setShellInert(true);
   if (lockInvalid) lockMsg("Data kunci rusak atau tidak terbaca. PIN tidak direset. Tutup Sodium Dev dan periksa config.json di %APPDATA%\\id.sodium.dev, atau hapus kunci sodium.lock dari berkas itu untuk mengatur ulang.");
   paintLoadBars();
-  await invoke("set_services_visible", { visible: false }).catch(() => {});
+  const hideServices = invoke("set_services_visible", { visible: false }).catch(() => {});
+  await closePanels().catch(() => {});
+  await hideServices;
   if (lockInvalid) el("lockForgot").focus();
   else el("lockPin").focus();
 }
@@ -6234,6 +6243,7 @@ async function checkYtAdblock(manual) {
     const res = await fetch(ADBLOCK_MANIFEST_URL);
     if (!res.ok) throw new Error("http " + res.status);
     const man = await res.json();
+    if (appLocked) return;
     const latest = String(man.version || "").trim();
     if (!latest) throw new Error("no version");
     const info = ytAdblockInfo();
@@ -6242,6 +6252,7 @@ async function checkYtAdblock(manual) {
       const sres = await fetch(ADBLOCK_SCRIPT_URL);
       if (!sres.ok) throw new Error("http " + sres.status);
       const text = await sres.text();
+      if (appLocked) return;
       if (!text || !text.includes("youtube.com")) throw new Error("bad script");
       // S6: the download is only trusted when its SHA-256
       // matches the hash pinned above; anything else is refused
@@ -6324,7 +6335,7 @@ window.__TAURI__.event.listen("unread-changed", (e) => {
 // palette and the global Rust shortcut all share it, so the
 // S17 rule cannot drift apart again.
 async function switchOrOpenCtx(s) {
-  if (!s) return;
+  if (!s || appLocked) return;
   if (disabled.has(s.id)) { await openCtx(s); return; }
   await switchTo(s);
 }
@@ -7041,6 +7052,13 @@ function validateImport(snap) {
   // inside data, whatever spelling the file used.
   delete snap["sodium.lock"];
   delete snap.data["sodium.lock"];
+  // Known config values are strings in every snapshot this
+  // app writes. A number, object, or array here would be
+  // coerced by localStorage into garbage such as
+  // "[object Object]"; refuse the file instead.
+  for (const k of CFG_KEYS) {
+    if (k in snap.data && typeof snap.data[k] !== "string") throw new Error("cfg-type");
+  }
   const raw = snap.data["sodium.services"];
   if (typeof raw !== "string") throw new Error("services");
   const list = JSON.parse(raw);
@@ -7068,6 +7086,9 @@ function validateImport(snap) {
     }
     if (s.color !== undefined && !hex.test(String(s.color))) s.color = "#262a33";
     if (s.iconColor !== undefined && !hex.test(String(s.iconColor))) s.iconColor = "#ffffff";
+    for (const k of ["icon", "brand", "glyph", "group", "media", "notif"]) {
+      if (s[k] !== undefined && typeof s[k] !== "string") delete s[k];
+    }
   }
   // Duplicate ids inside the file are healed, not rejected
   // (v0.16.6) — the same coercive style as the colour fields
@@ -7579,6 +7600,14 @@ async function init() {
   await applyConfigFromRust();
   startupLog("ui_config_done");
 
+  // Mode Senyap first, then the lock gate, before split,
+  // adblock, policies, or render touch the shell. Service
+  // names must not flash and no service work starts before
+  // lock status is known.
+  resyncMute();
+  await initLockGate();
+  startupLog("ui_lock_done");
+
   // Split gate, asked once up front; Rust recomputes it on
   // resize / move / scale changes and reports flips as
   // "split-gate" events.
@@ -7610,40 +7639,24 @@ async function init() {
   // service webview is created below: the permission handler on
   // each webview reads them on every request.
   for (const s of services) { pushNotifPolicy(s); pushMediaPolicy(s); }
-  // Mode Senyap (v0.13.0): config.json may have replaced the
-  // stored model during applyConfigFromRust, so reload it and
-  // push the effective bool before any webview exists.
-  resyncMute();
-
-  // App lock gate before first render: service names must
-  // not flash in the sidebar before lock status is known.
-  await initLockGate();
-  startupLog("ui_lock_done");
   render();
   requestAnimationFrame(() => startupLog("ui_render"));
   renderDlBtn();
-
-  // One-time favicon fetch for services that still have no icon image
-  // (new custom services fetch theirs when they are added).
-  for (const s of services) fetchFaviconFor(s);
-
-  // Pinned services start hidden so their notifications work from
-  // boot; the visible restore below reuses the webview if the
-  // restored service is the pinned one.
-  for (const id of pinned) {
-    const s = services.find(x => x.id === id);
-    if (s && !disabled.has(id)) {
-      try { await invokeServiceOpen("start_service_hidden", s); } catch {}
-    }
-  }
 
   // First run: show the service picker once. Otherwise reopen the
   // service that was active when Sodium was closed, like Ferdium
   // does, instead of landing on the welcome screen. When the
   // boot gate locked the app, the whole restore is deferred and
-  // runs on unlock (pinned services above still start hidden —
-  // they are parked, never shown, while locked).
+  // runs on unlock. Pinned services and favicon fetches wait
+  // with it: no service shell lives behind the lock screen.
   const restoreSession = async () => {
+    for (const s of services) fetchFaviconFor(s);
+    for (const id of pinned) {
+      const s = services.find(x => x.id === id);
+      if (s && !disabled.has(id)) {
+        try { await invokeServiceOpen("start_service_hidden", s); } catch {}
+      }
+    }
     if (!localStorage.getItem("sodium.onboarded")) {
       openPicker();
     } else {

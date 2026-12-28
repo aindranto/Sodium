@@ -110,9 +110,24 @@ fn startup_log_init(dir: PathBuf) {
 }
 
 fn path_is_symlink(path: &Path) -> bool {
-    std::fs::symlink_metadata(path)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    // Windows junctions and other reparse points are not
+    // always reported as symlinks by file_type. The reparse
+    // attribute is the durable-data refusal signal.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(windows)]
@@ -148,7 +163,7 @@ fn file_has_multiple_links(_file: &std::fs::File) -> bool {
     false
 }
 
-fn open_startup_log(dir: &Path) -> Option<std::fs::File> {
+fn open_startup_log(dir: &Path) -> Option<(std::fs::File, u64)> {
     if std::fs::create_dir_all(dir).is_err() {
         return None;
     }
@@ -184,7 +199,8 @@ fn open_startup_log(dir: &Path) -> Option<std::fs::File> {
     if file_has_multiple_links(&file) {
         return None;
     }
-    Some(file)
+    let existing = file.metadata().map(|m| m.len()).unwrap_or(0);
+    Some((file, existing))
 }
 
 fn startup_log_writer(rx: mpsc::Receiver<StartupLogMsg>) {
@@ -216,9 +232,12 @@ fn startup_log_writer(rx: mpsc::Receiver<StartupLogMsg>) {
                     .unwrap_or(true);
                 if retry_ok {
                     last_open_try = Some(Instant::now());
-                    file = open_startup_log(d);
-                    if file.is_some() {
-                        written_since_rotate = 0;
+                    if let Some((opened, existing)) = open_startup_log(d) {
+                        file = Some(opened);
+                        // Count bytes already in the file, or a
+                        // near-cap log grows another full cap
+                        // before the in-run rotation fires.
+                        written_since_rotate = existing;
                         pending.push_back(startup_log_line("startup_log_ready", None));
                     }
                 }
@@ -516,6 +535,18 @@ fn merge_preserving_foreign_config(
         }
     }
     Ok(incoming)
+}
+
+fn serialize_config_capped(value: &serde_json::Value) -> Result<String, String> {
+    let text = serde_json::to_string(value).map_err(|e| e.to_string())?;
+    // Merge can combine a near-cap incoming snapshot with
+    // near-cap foreign keys from disk. Writing that result
+    // would create a config the next load refuses as
+    // oversize, including its lock credential.
+    if text.len() as u64 > CONFIG_MAX_BYTES {
+        return Err("config hasil gabungan terlalu besar".to_string());
+    }
+    Ok(text)
 }
 
 #[derive(Default)]
@@ -2500,6 +2531,12 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
     let mut applied: HashMap<String, PaneRect> = HashMap::new();
     let park = |label: &str, move_first: bool, applied: &mut HashMap<String, PaneRect>| {
         if let Some(wv) = webviews.get(label) {
+            if blocked {
+                // Hide before any bounds change: a pane must
+                // never flash over the lock or popup while
+                // layout is moving it.
+                let _ = wv.hide();
+            }
             if move_first {
                 // The outgoing service: leave the screen at
                 // its current size first, resize only once
@@ -2508,9 +2545,7 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
                 let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
             }
             set_bounds_logical(wv, park_rect.pos(), park_rect.size());
-            if blocked {
-                let _ = wv.hide();
-            } else {
+            if !blocked {
                 let _ = wv.show();
             }
             applied.insert(label.to_string(), park_rect);
@@ -2525,10 +2560,11 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
             // final size (v0.19.2); the move back on close
             // changes position only.
             let rect = pane_rect_for(*rect, park_blocked);
-            set_bounds_logical(wv, rect.pos(), rect.size());
             if blocked {
                 let _ = wv.hide();
-            } else {
+            }
+            set_bounds_logical(wv, rect.pos(), rect.size());
+            if !blocked {
                 let _ = wv.show();
             }
             applied.insert(label.clone(), rect);
@@ -4899,6 +4935,18 @@ fn data_guard_allows(already_exists: bool) -> bool {
     !already_exists
 }
 
+/// Stable FNV-1a for the data-folder mutex name. DefaultHasher
+/// does not promise the same output across Rust releases, and
+/// Dev and standard builds may not share a toolchain.
+fn stable_path_hash(key: &str) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in key.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
 /// Shared data guard (v0.19.5): Dev and standard builds
 /// refuse to run at the same time, because a junction can
 /// point both at one data folder and two processes on one
@@ -4911,8 +4959,6 @@ fn data_guard_allows(already_exists: bool) -> bool {
 /// process dies, crash included.
 #[cfg(target_os = "windows")]
 fn claim_data_guard(app: &tauri::AppHandle) -> bool {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
     use windows::core::HSTRING;
     use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows::Win32::System::Threading::CreateMutexW;
@@ -4939,9 +4985,10 @@ fn claim_data_guard(app: &tauri::AppHandle) -> bool {
     while key.len() > 3 && key.ends_with('\\') {
         key.pop();
     }
-    let mut hasher = DefaultHasher::new();
-    key.hash(&mut hasher);
-    let name = HSTRING::from(format!("Local\\SodiumDataGuard-{:016x}", hasher.finish()));
+    let name = HSTRING::from(format!(
+        "Local\\SodiumDataGuard-{:016x}",
+        stable_path_hash(&key)
+    ));
     let handle = unsafe { CreateMutexW(None, false, &name) };
     match handle {
         Ok(h) => {
@@ -7110,15 +7157,21 @@ fn save_config(app: tauri::AppHandle, data: String) -> Result<(), String> {
     }
     let incoming: serde_json::Value =
         serde_json::from_str(&data).map_err(|_| "config tidak valid".to_string())?;
+    let known_values_ok = incoming
+        .get("data")
+        .and_then(|v| v.as_object())
+        .map(|data| {
+            KNOWN_CFG_KEYS
+                .iter()
+                .all(|key| data.get(*key).map(|v| v.is_string()).unwrap_or(true))
+        })
+        .unwrap_or(false);
     if !incoming.is_object()
-        || incoming
-            .get("data")
-            .map(|v| !v.is_object())
-            .unwrap_or(false)
+        || !known_values_ok
         || incoming
             .get("schemaVersion")
-            .map(|v| v.as_u64().map(|n| n < 1).unwrap_or(true))
-            .unwrap_or(false)
+            .map(|v| v.as_u64() != Some(1))
+            .unwrap_or(true)
         || incoming
             .get("rev")
             .map(|v| {
@@ -7126,7 +7179,7 @@ fn save_config(app: tauri::AppHandle, data: String) -> Result<(), String> {
                     .map(|n| !n.is_finite() || n < 0.0)
                     .unwrap_or(true)
             })
-            .unwrap_or(false)
+            .unwrap_or(true)
     {
         return Err("config tidak valid".to_string());
     }
@@ -7135,8 +7188,30 @@ fn save_config(app: tauri::AppHandle, data: String) -> Result<(), String> {
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let path = dir.join("config.json");
     let existing = read_config_file(&path)?;
+    // If this process started with a lock credential, a
+    // config save must not silently recreate config.json
+    // without it after the file or sodium.lock was removed
+    // externally. The documented reset happens while the
+    // app is closed; while it runs, fail honestly instead.
+    if *state.lock_configured.lock().unwrap() {
+        let lock_present = existing
+            .as_ref()
+            .and_then(|cfg| cfg.get("sodium.lock"))
+            .map(|raw| {
+                serde_json::from_value::<LockStore>(raw.clone())
+                    .map(|store| store.v == 1 && !store.pin.is_empty())
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if !lock_present {
+            return Err(
+                "config tidak disimpan: data kunci hilang atau rusak saat aplikasi berjalan"
+                    .to_string(),
+            );
+        }
+    }
     let merged = merge_preserving_foreign_config(existing.as_ref(), incoming)?;
-    let text = serde_json::to_string(&merged).map_err(|e| e.to_string())?;
+    let text = serialize_config_capped(&merged)?;
     write_atomic(&path, text.as_bytes(), true)
 }
 
@@ -7191,7 +7266,7 @@ fn read_config_value(app: &tauri::AppHandle) -> Result<Option<serde_json::Value>
 
 fn write_config_value(app: &tauri::AppHandle, value: &serde_json::Value) -> Result<(), String> {
     let path = config_file_path(app).ok_or("folder data tidak tersedia")?;
-    let text = serde_json::to_string(value).map_err(|e| e.to_string())?;
+    let text = serialize_config_capped(value)?;
     write_atomic(&path, text.as_bytes(), true)
 }
 
@@ -7515,6 +7590,10 @@ fn lock_verify(
     state: State<'_, AppState>,
     pin: String,
 ) -> LockVerifyResult {
+    // Hold the config lock across read and verify so a
+    // concurrent PIN change or disable cannot make this
+    // answer succeed against a stale credential.
+    let _config_guard = state.config_lock.lock().unwrap();
     let Some(store) = read_lock_store(&app) else {
         return LockVerifyResult {
             ok: false,
@@ -7752,6 +7831,19 @@ fn lock_hello_verify(app: tauri::AppHandle, state: State<'_, AppState>) -> bool 
         }
     }
     #[cfg(not(windows))]
+    {
+        return false;
+    }
+    // The Hello prompt can stay open while the credential
+    // changes through another path. Re-read under the config
+    // lock and require the exact same store before opening.
+    let _config_guard = state.config_lock.lock().unwrap();
+    let Some(current) = read_lock_store(&app) else {
+        return false;
+    };
+    if !current.hello_on
+        || current.pin != store.pin
+        || current.hello.as_deref() != Some(blob_b64.as_str())
     {
         return false;
     }
@@ -8289,7 +8381,7 @@ mod tests {
         is_loopback_host, layout_order, load_tick, load_transition, lock_verify_decision,
         main_pane_size, modal_park_active, pane_rect_for, parse_unread,
         data_guard_allows, download_guard_decision, download_guard_should_arm, media_permission_response, record_notification, record_session_download, NotifRecord,
-        merge_preserving_foreign_config, read_config_file, session_download_allowed,
+        merge_preserving_foreign_config, read_config_file, serialize_config_capped, stable_path_hash, session_download_allowed,
         startup_log_line, write_atomic, PageNotification, split_pane_widths,
         unresponsive_should_mark, valid_id, valid_url, validate_installer_registration,
         CrashAction, InstallerGate, LoadEvent, LoadPhase, LoadState, LockAttempts,
@@ -8300,6 +8392,19 @@ mod tests {
     use std::collections::{HashMap, HashSet, VecDeque};
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn stable_path_hash_is_fixed() {
+        assert_eq!(stable_path_hash(""), 0xcbf29ce484222325);
+        assert_eq!(stable_path_hash("a"), 0xaf63dc4c8601ec8c);
+    }
+
+    #[test]
+    fn merged_config_over_cap_is_refused() {
+        let big = "x".repeat(17 * 1024 * 1024);
+        let value = serde_json::json!({"data": {"sodium.future": big}});
+        assert!(serialize_config_capped(&value).is_err());
+    }
 
     #[test]
     fn foreign_config_keys_survive_base_save() {
