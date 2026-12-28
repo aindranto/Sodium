@@ -6103,7 +6103,7 @@ fn schedule_persist_notifications(app: &tauri::AppHandle) {
 /// The notification panel's snapshot (v0.11.0): newest first,
 /// the order the panel renders.
 #[tauri::command]
-async fn notifications_list(app: tauri::AppHandle, state: State<'_, AppState>) -> Vec<PageNotification> {
+async fn notifications_list(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<Vec<PageNotification>, String> {
     if !state.notifications_loaded.swap(true, Ordering::SeqCst) {
         let started = Instant::now();
         let saved = load_notifications(&app);
@@ -6121,7 +6121,7 @@ async fn notifications_list(app: tauri::AppHandle, state: State<'_, AppState>) -
         }
     }
     let list = state.page_notifications.lock().unwrap();
-    list.iter().rev().cloned().collect()
+    Ok(list.iter().rev().cloned().collect())
 }
 
 /// Empty the notification store (v0.11.0) and its file. The
@@ -8368,7 +8368,7 @@ struct StartupState {
 /// Config berasal dari satu baca setup; snapshot dikonsumsi
 /// sekali supaya save/import sesudahnya membaca disk segar.
 #[tauri::command]
-async fn startup_state(app: tauri::AppHandle, state: State<'_, AppState>) -> StartupState {
+async fn startup_state(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<StartupState, String> {
     let started = Instant::now();
     let snapshot = state.startup_config.lock().unwrap().take();
     let (config, config_error, lock) = match snapshot {
@@ -8395,13 +8395,13 @@ async fn startup_state(app: tauri::AppHandle, state: State<'_, AppState>) -> Sta
     }
     startup_log_metric("startup_state_ms", started.elapsed().as_millis() as u64);
     let window = state.main_window.lock().unwrap().clone();
-    StartupState {
+    Ok(StartupState {
         config,
         config_error,
         lock,
         split_gate: *state.gate_ok.lock().unwrap(),
         maximized: window.as_ref().map(|w| w.is_maximized().unwrap_or(false)).unwrap_or(false),
-    }
+    })
 }
 #[derive(serde::Deserialize)]
 struct StartupPolicy {
@@ -8460,7 +8460,8 @@ async fn load_config(app: tauri::AppHandle) -> Result<Option<String>, String> {
     let started = Instant::now();
     let snapshot = {
         let state = app.state::<AppState>();
-        state.startup_config.lock().unwrap().take()
+        let snapshot = state.startup_config.lock().unwrap().take();
+        snapshot
     };
     let value = match snapshot {
         Some(result) => result?,
@@ -9856,7 +9857,6 @@ pub fn run() {
                 _ => {}
             }
             {
-                use tauri_plugin_global_shortcut::GlobalShortcutExt;
                 match event {
                     // Ctrl+1..9, Alt+Space and Ctrl+, belong to Sodium only
                     // while its window is focused; release them when
