@@ -2195,7 +2195,7 @@ function renderSplitPicker() {
     const t = document.createElement("button");
     t.type = "button";
     t.className = "tile";
-    t.title = t("pattern.makeCompanion", { name: s.name });
+    t.title = window.SodiumI18n.t("pattern.makeCompanion", { name: s.name });
     const ic = document.createElement("span");
     ic.className = "tileIcon";
     if (s.img) {
