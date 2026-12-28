@@ -7931,14 +7931,21 @@ async function runLockTransition(fn) {
     if (which) focusLockControl(which);
   }
 }
-async function proveLockedHide() {
+async function proveLockedHide(boot) {
   // Bukti dua lapis: gerbang Rust tertutup + hide langsung
   // + fokus OS ke UI (set_app_locked), lalu layout hide
   // mendarat (set_services_visible). Satu gagal = belum
   // terbukti, walau invoke lain Ok.
   try {
-    await invoke("set_app_locked", { locked: true });
-    await invoke("set_services_visible", { visible: false });
+    if (boot) {
+      await bootSetLocked(true);
+      await bootInvoke("set_services_visible", { visible: false },
+        "boot_set_locked_enter", "boot_set_locked_done",
+        "boot_set_locked_timeout");
+    } else {
+      await invoke("set_app_locked", { locked: true });
+      await invoke("set_services_visible", { visible: false });
+    }
     return true;
   } catch { return false; }
 }
@@ -8188,6 +8195,41 @@ async function unlockAppInner() {
   return true;
 }
 
+// Invoke gerbang boot berbatas waktu: thread utama Rust
+// yang macet tidak boleh meninggalkan teks Checking
+// selamanya tanpa tombol coba lagi. Timeout atau gagal
+// sama-sama jatuh ke overlay fail-closed yang sudah ada,
+// shell tetap inert. Invoke yang terlambat mendarat
+// sesudah timeout dicatat tahapnya; retry mengulang
+// keputusan dari lock_status, bukan dari hasil basi.
+const BOOT_INVOKE_TIMEOUT_MS = 6000;
+async function bootInvoke(cmd, args, enterStage, doneStage, timeoutStage) {
+  startupLog(enterStage);
+  let timedOut = false;
+  const guarded = invoke(cmd, args).then(
+    value => { startupLog(doneStage); return value; },
+    err => { if (!timedOut) startupLog(timeoutStage); throw err; }
+  );
+  return Promise.race([
+    guarded,
+    new Promise((_, reject) => setTimeout(() => {
+      timedOut = true;
+      startupLog(timeoutStage);
+      reject(new Error("boot-invoke-timeout"));
+    }, BOOT_INVOKE_TIMEOUT_MS)),
+  ]);
+}
+function bootLockStatus() {
+  return bootInvoke("lock_status", undefined,
+    "boot_lock_status_enter", "boot_lock_status_done",
+    "boot_lock_status_timeout");
+}
+function bootSetLocked(locked) {
+  return bootInvoke("set_app_locked", { locked },
+    "boot_set_locked_enter", "boot_set_locked_done",
+    "boot_set_locked_timeout");
+}
+
 // The boot gate: asked BEFORE the pinned services start and
 // before the session restore, so a locked startup never shows
 // a frame of chat content — the restore is deferred whole and
@@ -8201,7 +8243,7 @@ async function initLockGateInner() {
   el("bootGateText").textContent = t("lock.checking");
   el("bootGateRetry").hidden = true;
   let st = null;
-  try { st = await invoke("lock_status"); } catch { st = null; }
+  try { st = await bootLockStatus(); } catch { st = null; }
   if (!st) {
     el("bootGateText").textContent = t("lock.checkFailed");
     el("bootGateRetry").hidden = false;
@@ -8225,7 +8267,7 @@ async function initLockGateInner() {
     // selesai dan shell bebas seperti biasa.
     let reportOk = true;
     try {
-      await invoke("set_app_locked", { locked: false });
+      await bootSetLocked(false);
     } catch (err) { reportOk = false; }
     if (!reportOk) {
       el("bootGateText").textContent = t("lock.checkFailed");
@@ -8282,14 +8324,14 @@ async function initLockGateInner() {
   // bukti. Laporan gagal: overlay boot tetap tampil,
   // shell inert, gerbang boot Rust tetap tertutup.
   try {
-    await invoke("set_app_locked", { locked: true });
+    await bootSetLocked(true);
   } catch (err) {
     el("bootGateText").textContent = t("lock.checkFailed");
     el("bootGateRetry").hidden = false;
     focusLockControl("bootRetry");
     return;
   }
-  const hideOk = await proveLockedHide();
+  const hideOk = await proveLockedHide(true);
   pendingLockIntent = false;
   bootGatePending = false;
   el("bootGate").hidden = true;

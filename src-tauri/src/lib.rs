@@ -256,6 +256,9 @@ fn startup_log_command(stage: String, ms: Option<u64>) {
         "yt_script_push_done_or_timeout", "yt_script_push_late_done",
         "restore_start", "restore_done",
         "shell_lite_off", "shell_responsive", "config_apply_done",
+        "boot_lock_status_enter", "boot_lock_status_done",
+        "boot_lock_status_timeout", "boot_set_locked_enter",
+        "boot_set_locked_done", "boot_set_locked_timeout",
     ];
     if STAGES.contains(&stage.as_str()) {
         match ms {
@@ -729,6 +732,21 @@ struct AppState {
     /// menyusul generasi yang masuk selama ia tidur atau
     /// layout, jadi wakeup fokus tidak hilang.
     focus_layout_gen: std::sync::atomic::AtomicU64,
+    /// Keadaan fokus terakhir yang diminta handler event
+    /// untuk shortcut fokus. Setup mendaftarkan shortcut
+    /// dan menandai true, jadi Focused(true) pertama
+    /// sesudah setup dilewati: register plugin memblokir
+    /// menunggu thread utama, dan handler event adalah
+    /// thread utama itu sendiri.
+    focus_shortcut_desired: Mutex<bool>,
+    /// Satu worker register/unregister shortcut fokus.
+    /// Panggilan plugin dari worker mengantre ke thread
+    /// utama dan menunggu di worker, bukan di handler.
+    focus_shortcut_worker: std::sync::atomic::AtomicBool,
+    /// Generasi permintaan shortcut fokus; worker wajib
+    /// menyusul keadaan terakhir yang masuk selama ia
+    /// menunggu thread utama.
+    focus_shortcut_gen: std::sync::atomic::AtomicU64,
     /// True once a graceful shutdown has begun: further exit
     /// requests are no longer intercepted, so the exit scheduled by
     /// begin_graceful_shutdown can actually proceed.
@@ -2912,6 +2930,13 @@ struct ResizeState {
     final_applied_gen: u64,
     active: bool,
     worker: bool,
+    /// Maximize/snap menunggu layout final oleh worker.
+    /// Handler event thread utama tidak menjalankan pass
+    /// sendiri: set_bounds WebView2 sinkron di handler
+    /// dapat mengunci thread utama pada startup
+    /// maximized (bukti startup.log 28 Des: heartbeat
+    /// basi tepat sesudah setup_done).
+    final_pending: bool,
     last_event_ms: u64,
     last_preview_ms: u64,
 }
@@ -2933,6 +2958,9 @@ impl ResizeState {
     fn on_event(&mut self, now_ms: u64) -> (u64, bool, bool) {
         self.gen += 1;
         self.last_event_ms = now_ms;
+        // Resize biasa sesudah maximize kembali ke jalur
+        // preview per frame lalu final sesudah diam.
+        self.final_pending = false;
         let emit_true = !self.active;
         self.active = true;
         let spawn = !self.worker;
@@ -2940,20 +2968,24 @@ impl ResizeState {
         (self.gen, emit_true, spawn)
     }
 
-    /// Maximize atau snap adalah keadaan final: layout penuh
-    /// langsung oleh handler. Bila worker masih jalan, final
-    /// generasi ini tetap utang worker, supaya layout worker
-    /// yang basi tidak mendarat sesudah layout maximize.
-    fn on_maximize(&mut self, now_ms: u64) -> (u64, bool) {
+    /// Maximize atau snap adalah keadaan final, tetapi
+    /// layout finalnya utang worker, bukan handler event:
+    /// handler thread utama hanya mencatat generasi dan
+    /// memastikan worker ada. Ukuran dibaca worker saat
+    /// pass jalan, jadi ukuran terakhir yang menang.
+    /// Bila worker masih jalan, final generasi ini tetap
+    /// utang worker yang sama, supaya layout worker yang
+    /// basi tidak mendarat sesudah layout maximize.
+    fn on_maximize(&mut self, now_ms: u64) -> (u64, bool, bool) {
         self.gen += 1;
         self.last_event_ms = now_ms;
         self.preview_applied_gen = self.gen;
-        if !self.worker {
-            self.final_applied_gen = self.gen;
-        }
+        self.final_pending = true;
         let emit_false = self.active;
         self.active = false;
-        (self.gen, emit_false)
+        let spawn = !self.worker;
+        self.worker = true;
+        (self.gen, emit_false, spawn)
     }
 
     fn claim_preview(&mut self, now_ms: u64) -> bool {
@@ -2980,7 +3012,9 @@ impl ResizeState {
             self.worker = false;
             return ResizeAction::Exit;
         }
-        if resize_final_due(now_ms.saturating_sub(self.last_event_ms)) {
+        if self.final_pending
+            || resize_final_due(now_ms.saturating_sub(self.last_event_ms))
+        {
             return ResizeAction::Final(self.gen);
         }
         if self.gen > self.preview_applied_gen && self.claim_preview(now_ms) {
@@ -3000,6 +3034,7 @@ impl ResizeState {
         if self.gen == claimed_gen {
             self.active = false;
             self.worker = false;
+            self.final_pending = false;
             true
         } else {
             false
@@ -3020,43 +3055,15 @@ fn emit_resize_class(app: &tauri::AppHandle, on: bool, gen: u64) {
     let _ = app.emit_to(UI_LABEL, "window-resizing", ResizeClassEvent { on, gen });
 }
 
-/// Event Resized digabung per frame, ukuran terakhir menang.
-/// Preview langsung bila slot frame bebas, sisanya trailing
-/// oleh satu worker. Sesudah burst diam 96 ms, layout penuh
-/// sekali dan class resizing UI dilepas. Maximize dan snap
-/// adalah keadaan final, jadi layout penuh langsung tanpa
-/// preview. Keadaan modal, kunci, dan popup membuat preview
-/// menyerah ke layout penuh di layout_services_drag_preview,
-/// dan layout final selalu penuh termasuk webview parkir.
-fn handle_window_resized(app: &tauri::AppHandle, window: &tauri::Window) {
-    if layout_is_degenerate(window) {
-        return;
-    }
-    let state = app.state::<AppState>();
-    if window.is_maximized().unwrap_or(false) {
-        let (gen, emit_false) = state
-            .resize_state
-            .lock()
-            .unwrap()
-            .on_maximize(epoch_ms());
-        if emit_false {
-            emit_resize_class(app, false, gen);
-        }
-        apply_window_layout(app, window);
-        return;
-    }
-    let (gen, emit_true, spawn) = state.resize_state.lock().unwrap().on_event(epoch_ms());
-    if emit_true {
-        emit_resize_class(app, true, gen);
-    }
-    let claim = state.resize_state.lock().unwrap().claim_preview(epoch_ms());
-    if claim {
-        apply_window_layout_preview(app, window);
-        state.resize_state.lock().unwrap().mark_preview(gen);
-    }
-    if !spawn {
-        return;
-    }
+/// Satu worker resize: preview per frame dan layout
+/// final, termasuk final maximize/snap. Handler event
+/// thread utama tidak pernah menjalankan pass layout
+/// sendiri, karena set_bounds WebView2 sinkron di handler
+/// dapat menunggu antrean pesan yang sama dan mengunci
+/// thread utama (startup maximized, bukti startup.log
+/// 28 Des). Ukuran dibaca dari jendela saat worker
+/// menjalankan pass, jadi ukuran terakhir yang menang.
+fn spawn_resize_worker(app: &tauri::AppHandle) {
     let handle = app.clone();
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_millis(16));
@@ -3066,7 +3073,7 @@ fn handle_window_resized(app: &tauri::AppHandle, window: &tauri::Window) {
             ResizeAction::Exit => return,
             ResizeAction::Wait => continue,
             ResizeAction::Preview(gen) => {
-                if let Some(window) = state.main_window.lock().unwrap().clone() {
+                if let Some(window) = lock_recover(&state.main_window).clone() {
                     apply_window_layout_preview(&handle, &window);
                 }
                 state.resize_state.lock().unwrap().mark_preview(gen);
@@ -3074,7 +3081,7 @@ fn handle_window_resized(app: &tauri::AppHandle, window: &tauri::Window) {
             ResizeAction::Final(gen) => {
                 // Layout penuh sekali: parkir menyusul ukuran
                 // akhir, gate dicek, geometri final persis.
-                if let Some(window) = state.main_window.lock().unwrap().clone() {
+                if let Some(window) = lock_recover(&state.main_window).clone() {
                     let layout_gen = apply_window_layout(&handle, &window);
                     // Final resize hanya selesai sesudah pass
                     // pemilik atau trailing-nya benar-benar
@@ -3093,6 +3100,45 @@ fn handle_window_resized(app: &tauri::AppHandle, window: &tauri::Window) {
             }
         }
     });
+}
+
+/// Event Resized digabung per frame, ukuran terakhir menang.
+/// Handler hanya mencatat generasi, emit class resizing,
+/// dan memastikan worker ada; preview dan final keduanya
+/// oleh worker. Maximize dan snap menandai final pending
+/// yang worker ambil pada putaran berikutnya tanpa
+/// menunggu diam 96 ms. Keadaan modal, kunci, dan popup
+/// membuat preview menyerah ke layout penuh di
+/// layout_services_drag_preview, dan layout final selalu
+/// penuh termasuk webview parkir.
+fn handle_window_resized(app: &tauri::AppHandle, window: &tauri::Window) {
+    if layout_is_degenerate(window) {
+        return;
+    }
+    let state = app.state::<AppState>();
+    if window.is_maximized().unwrap_or(false) {
+        startup_log_once("window_event_resized_maximized_enter");
+        let (gen, emit_false, spawn) = state
+            .resize_state
+            .lock()
+            .unwrap()
+            .on_maximize(epoch_ms());
+        if emit_false {
+            emit_resize_class(app, false, gen);
+        }
+        if spawn {
+            spawn_resize_worker(app);
+        }
+        startup_log_once("window_event_resized_maximized_done");
+        return;
+    }
+    let (gen, emit_true, spawn) = state.resize_state.lock().unwrap().on_event(epoch_ms());
+    if emit_true {
+        emit_resize_class(app, true, gen);
+    }
+    if spawn {
+        spawn_resize_worker(app);
+    }
 }
 
 /// The one layout pass for service webviews: who sits where.
@@ -5441,7 +5487,7 @@ fn recreate_service_webview(
         let at = mru_index.unwrap_or(0).min(mru.len());
         mru.insert(at, label.clone());
     }
-    let layout_gen = layout_services(app, state, &window);
+    let layout_gen = layout_services(&app, &state, &window);
     wait_layout_applied(state, layout_gen);
     result
 }
@@ -7130,6 +7176,84 @@ fn show_main_window(app: &tauri::AppHandle) {
         started.elapsed().as_millis(),
         window.is_visible().unwrap_or(false)
     );
+}
+
+/// Register/unregister shortcut fokus di luar handler
+/// event. Panggilan plugin global-shortcut mengantre ke
+/// thread utama dan memblokir pemanggil sampai selesai;
+/// dari handler Focused (thread utama) itu menunggu
+/// dirinya sendiri pada startup. Keadaan fokus yang
+/// belum berubah dilewati seluruhnya: setup sudah
+/// mendaftarkan shortcut, jadi Focused(true) pertama
+/// tidak memanggil plugin sama sekali. Worker tunggal
+/// menyusul keadaan terakhir yang masuk selama ia
+/// menunggu, jadi blur/fokus cepat berakhir di keadaan
+/// fokus yang benar.
+fn schedule_focus_shortcuts(app: &tauri::AppHandle, focused: bool) {
+    let state = app.state::<AppState>();
+    {
+        let mut desired = lock_recover(&state.focus_shortcut_desired);
+        if *desired == focused {
+            return;
+        }
+        *desired = focused;
+    }
+    state
+        .focus_shortcut_gen
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if state
+        .focus_shortcut_worker
+        .swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        return;
+    }
+    let handle = app.clone();
+    std::thread::spawn(move || loop {
+        let state = handle.state::<AppState>();
+        let seen = state
+            .focus_shortcut_gen
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let focused = *lock_recover(&state.focus_shortcut_desired);
+        {
+            use tauri_plugin_global_shortcut::GlobalShortcutExt;
+            let quick = parse_quick_shortcut(
+                &lock_recover(&state.quick_shortcut),
+            );
+            if focused {
+                let _ = handle
+                    .global_shortcut()
+                    .register_multiple(focus_shortcuts(quick));
+            } else {
+                let _ = handle
+                    .global_shortcut()
+                    .unregister_multiple(focus_shortcuts(quick));
+            }
+        }
+        if state
+            .focus_shortcut_gen
+            .load(std::sync::atomic::Ordering::SeqCst)
+            != seen
+        {
+            continue;
+        }
+        state
+            .focus_shortcut_worker
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        // Permintaan yang masuk tepat sesudah cek terakhir:
+        // generasi bergerak dan klaim bebas berarti worker
+        // ini lanjut; penjadwal baru yang sudah mengklaim
+        // berarti worker ini berhenti.
+        if state
+            .focus_shortcut_gen
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == seen
+            || state
+                .focus_shortcut_worker
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+    });
 }
 
 /// Layout sesudah fokus kembali ditunda ke worker tunggal:
@@ -10162,7 +10286,8 @@ struct LockStatus {
 /// gate) and whenever Settings → Umum is painted.
 #[tauri::command]
 async fn lock_status(app: tauri::AppHandle) -> LockStatus {
-    match read_lock_store(&app) {
+    startup_log_once("boot_lock_status_enter");
+    let status = match read_lock_store(&app) {
         Some(s) => LockStatus {
             configured: true,
             hello_on: s.hello_on && s.hello.is_some(),
@@ -10171,7 +10296,9 @@ async fn lock_status(app: tauri::AppHandle) -> LockStatus {
             configured: false,
             hello_on: false,
         },
-    }
+    };
+    startup_log_once("boot_lock_status_done");
+    status
 }
 
 /// Create the credential: mint the token, encrypt it with the
@@ -10551,6 +10678,22 @@ fn set_lock_idle(state: State<'_, AppState>, minutes: u32) {
 /// not re-fire the lock event at a locked UI.
 #[tauri::command]
 async fn set_app_locked(app: tauri::AppHandle, state: State<'_, AppState>, locked: bool) -> Result<(), String> {
+    startup_log_once(if locked {
+        "boot_set_locked_true_enter"
+    } else {
+        "boot_set_locked_false_enter"
+    });
+    let result = set_app_locked_inner(&app, &state, locked);
+    startup_log_once(match (locked, result.is_ok()) {
+        (true, true) => "boot_set_locked_true_done",
+        (true, false) => "boot_set_locked_true_failed",
+        (false, true) => "boot_set_locked_false_done",
+        (false, false) => "boot_set_locked_false_failed",
+    });
+    result
+}
+
+fn set_app_locked_inner(app: &tauri::AppHandle, state: &AppState, locked: bool) -> Result<(), String> {
     if locked {
         *state.lock_reset_permit.lock().unwrap() = None;
     }
@@ -10558,7 +10701,7 @@ async fn set_app_locked(app: tauri::AppHandle, state: State<'_, AppState>, locke
     // fokus dan keputusan show pass layout: sejak titik
     // ini tidak ada show yang dapat mendarat di atas layar
     // kunci, walau hide layout sesudahnya timeout.
-    transition_focus_gate(&state, || {
+    transition_focus_gate(state, || {
         *lock_recover(&state.app_locked) = locked;
         if locked {
             *lock_recover(&state.services_hidden) = true;
@@ -10576,7 +10719,7 @@ async fn set_app_locked(app: tauri::AppHandle, state: State<'_, AppState>, locke
         // fokus OS ke UI, dan layout trailing mendarat.
         // Timeout/gagal = Err, gerbang tetap tertutup,
         // UI menonaktifkan PIN dan menawarkan coba lagi.
-        let focus_ok = focus_ui_webview(&app);
+        let focus_ok = focus_ui_webview(app);
         let mut hide_ok = true;
         for wv in app.webviews().values() {
             if wv.label().starts_with("service-") || wv.label() == POPUP_LABEL {
@@ -10592,14 +10735,14 @@ async fn set_app_locked(app: tauri::AppHandle, state: State<'_, AppState>, locke
         let Some(window) = lock_recover(&state.main_window).clone() else {
             return Err("layout-unavailable".to_string());
         };
-        let layout_gen = layout_services(&app, &state, &window);
-        if !wait_layout_applied(&state, layout_gen) {
+        let layout_gen = layout_services(app, state, &window);
+        if !wait_layout_applied(state, layout_gen) {
             return Err("layout-timeout".to_string());
         }
         // Fokus OS ke UI dibuktikan sesudah layout
         // trailing, bukan hanya sebelum hide. Ok berarti
         // hide + layout + fokus terakhir terbukti.
-        if !focus_ui_webview(&app) {
+        if !focus_ui_webview(app) {
             return Err("focus-failed".to_string());
         }
     }
@@ -10950,6 +11093,9 @@ pub fn run() {
                     .handle()
                     .global_shortcut()
                     .register_multiple(focus_shortcuts(quick));
+                // Shortcut terdaftar sejak setup: Focused(true)
+                // pertama dilewati schedule_focus_shortcuts.
+                *lock_recover(&app.state::<AppState>().focus_shortcut_desired) = true;
             }
             startup_stage("shortcuts_done", stage_started);
             startup_log("notifications_load_start");
@@ -11158,18 +11304,13 @@ pub fn run() {
                     // while its window is focused; release them when
                     // it blurs.
                     WindowEvent::Focused(true) => {
-                        let quick = parse_quick_shortcut(
-                            &window
-                                .app_handle()
-                                .state::<AppState>()
-                                .quick_shortcut
-                                .lock()
-                                .unwrap(),
-                        );
-                        let _ = window
-                            .app_handle()
-                            .global_shortcut()
-                            .register_multiple(focus_shortcuts(quick));
+                        startup_log_once("window_event_focused_true_enter");
+                        // Register shortcut oleh worker, bukan
+                        // handler: panggilan plugin memblokir
+                        // menunggu thread utama. Fokus yang
+                        // belum berubah dilewati di dalam
+                        // schedule_focus_shortcuts.
+                        schedule_focus_shortcuts(&window.app_handle(), true);
                         // v0.18.0: re-run the layout pass on focus
                         // regain (alt-tab back, tray restore,
                         // restore from minimize). A restore first
@@ -11182,20 +11323,12 @@ pub fn run() {
                         // Ditunda ke worker: jalur show/restore
                         // tidak menunggu layout webview.
                         schedule_focus_layout(&window.app_handle());
+                        startup_log_once("window_event_focused_true_done");
                     }
                     WindowEvent::Focused(false) => {
-                        let quick = parse_quick_shortcut(
-                            &window
-                                .app_handle()
-                                .state::<AppState>()
-                                .quick_shortcut
-                                .lock()
-                                .unwrap(),
-                        );
-                        let _ = window
-                            .app_handle()
-                            .global_shortcut()
-                            .unregister_multiple(focus_shortcuts(quick));
+                        startup_log_once("window_event_focused_false_enter");
+                        schedule_focus_shortcuts(&window.app_handle(), false);
+                        startup_log_once("window_event_focused_false_done");
                     }
                     WindowEvent::CloseRequested { api, .. } => {
                         save_window_state(&window.app_handle(), window);
@@ -11230,6 +11363,7 @@ pub fn run() {
         .expect("error while building Sodium")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::MainEventsCleared) {
+                startup_log_once("main_events_cleared_first");
                 MAIN_HEARTBEAT_MS.store(epoch_ms(), std::sync::atomic::Ordering::SeqCst);
             }
             // Intercept exit requests (Windows shutdown/logoff and
@@ -11331,20 +11465,33 @@ mod tests {
 
     #[test]
     fn resize_maximize_final_debt_and_idle() {
-        // Tanpa worker: maximize final langsung selesai.
+        // Tanpa worker: maximize menandai final pending dan
+        // spawn worker; handler tidak menjalankan layout.
+        // Worker mengambil final segera, tanpa diam 96 ms.
         let mut idle = ResizeState::default();
-        let (gen, emit_false) = idle.on_maximize(500);
-        assert_eq!((gen, emit_false), (1, false));
-        assert_eq!(idle.final_applied_gen, gen);
-        // Dengan worker: final tetap utang worker, supaya
-        // layout basi worker tidak menang atas maximize.
+        let (gen, emit_false, spawn) = idle.on_maximize(500);
+        assert_eq!((gen, emit_false, spawn), (1, false, true));
+        assert!(idle.final_pending && idle.final_applied_gen < gen);
+        assert!(matches!(idle.worker_action(500), ResizeAction::Final(1)));
+        assert!(idle.finish_final(gen));
+        assert!(!idle.worker && !idle.final_pending);
+        // Dengan worker: final tetap utang worker yang sama,
+        // supaya layout basi worker tidak menang atas
+        // maximize, dan tidak ada spawn kedua.
         let mut st = ResizeState::default();
         let _ = st.on_event(0);
-        let (gen2, emit_false2) = st.on_maximize(50);
-        assert!(emit_false2 && !st.active);
+        let (gen2, emit_false2, spawn2) = st.on_maximize(50);
+        assert!(emit_false2 && !spawn2 && !st.active);
         assert!(st.final_applied_gen < gen2);
-        assert!(matches!(st.worker_action(146), ResizeAction::Final(2)));
-        assert!(st.finish_final(gen2));
+        assert!(matches!(st.worker_action(50), ResizeAction::Final(2)));
+        // Resize biasa sesudah maximize membatalkan final
+        // pending: kembali preview per frame, final diam.
+        let (gen3, _, _) = st.on_event(60);
+        assert!(!st.final_pending);
+        assert!(matches!(st.worker_action(74), ResizeAction::Preview(3)));
+        st.mark_preview(gen3);
+        assert!(matches!(st.worker_action(156), ResizeAction::Final(3)));
+        assert!(st.finish_final(gen3));
         assert!(!st.worker);
     }
 
