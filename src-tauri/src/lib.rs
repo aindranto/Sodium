@@ -478,6 +478,8 @@ const KNOWN_CFG_KEYS: &[&str] = &[
     "sodium.lockAuto",
     "sodium.lockTrigger",
     "sodium.theme",
+    "sodium.customTheme",
+    "sodium.newYearStickers",
     "sodium.quickShortcut",
     "sodium.language",
     "sodium.windowOpenMode",
@@ -9143,6 +9145,84 @@ fn import_config() -> Result<Option<String>, String> {
     Ok(Some(text))
 }
 
+
+/// Import one custom theme file (tahap akhir, pola Dev).
+/// The UI validates the JSON token schema; Rust only caps
+/// the size at 128 KB and reads text, refusing links like
+/// every other durable read in this build.
+#[tauri::command]
+fn import_theme_file(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    let en = state.language.lock().unwrap().as_str() == "en";
+    let Some(path) = rfd::FileDialog::new()
+        .set_title(if en { "Import theme" } else { "Impor tema" })
+        .add_filter(if en { "Sodium theme" } else { "Tema Sodium" }, &["json"])
+        .pick_file()
+    else {
+        return Ok(None);
+    };
+    let bytes = read_capped_file(&path, 128 * 1024)
+        .map_err(|_| {
+            if en {
+                "Theme file is too large, maximum 128 KB.".to_string()
+            } else {
+                "File tema terlalu besar, maksimal 128 KB.".to_string()
+            }
+        })?
+        .ok_or(if en {
+            "Theme file could not be read."
+        } else {
+            "File tema tidak bisa dibaca."
+        })?;
+    let text = String::from_utf8(bytes).map_err(|_| {
+        if en {
+            "Theme file is not valid.".to_string()
+        } else {
+            "File tema tidak valid.".to_string()
+        }
+    })?;
+    Ok(Some(text))
+}
+
+/// Export the active custom theme. Capped at 128 KB like
+/// the import; the suggested file name is sanitised to a
+/// plain basename before the save dialog, and the write
+/// is atomic like export_config.
+#[tauri::command]
+fn export_theme_file(
+    state: State<'_, AppState>,
+    data: String,
+    file_name: String,
+) -> Result<bool, String> {
+    let en = state.language.lock().unwrap().as_str() == "en";
+    if data.len() > 128 * 1024 {
+        return Err(if en {
+            "Theme is too large to export.".to_string()
+        } else {
+            "Tema terlalu besar untuk diekspor.".to_string()
+        });
+    }
+    let safe: String = file_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(80)
+        .collect();
+    let safe = if safe.is_empty() || safe.starts_with('.') {
+        "custom.sodium-theme.json".to_string()
+    } else {
+        safe
+    };
+    let Some(path) = rfd::FileDialog::new()
+        .set_title(if en { "Export active theme" } else { "Ekspor tema aktif" })
+        .set_file_name(&safe)
+        .add_filter(if en { "Sodium theme" } else { "Tema Sodium" }, &["json"])
+        .save_file()
+    else {
+        return Ok(false);
+    };
+    write_atomic(&path, data.as_bytes(), false)?;
+    Ok(true)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = process_start();
@@ -9441,6 +9521,8 @@ pub fn run() {
             save_config,
             export_config,
             import_config,
+            export_theme_file,
+            import_theme_file,
             set_adblock_script,
             set_adblock_enabled,
             notifications_list,

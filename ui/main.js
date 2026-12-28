@@ -157,7 +157,7 @@ function healDuplicateIds(list) {
 // version metadata (sodium.ytAdblockInfo, no script content) stay
 // in CFG_KEYS as ordinary settings.
 const t = window.SodiumI18n.t;
-const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.showNames", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.inboxPinned", "sodium.drawerWidth", "sodium.mute", "sodium.lockAuto", "sodium.lockTrigger", "sodium.theme", "sodium.quickShortcut", "sodium.language", "sodium.windowOpenMode"];
+const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.showNames", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.inboxPinned", "sodium.drawerWidth", "sodium.mute", "sodium.lockAuto", "sodium.lockTrigger", "sodium.theme", "sodium.customTheme", "sodium.newYearStickers", "sodium.quickShortcut", "sodium.language", "sodium.windowOpenMode"];
 let cfgRev = parseInt(localStorage.getItem("sodium.cfgRev") || "0", 10) || 0;
 function startupLog(stage) {
   try { invoke("startup_log_stage", { stage }).catch(() => {}); } catch {}
@@ -362,13 +362,368 @@ function applyIconSize() {
 function svcGlyphPx() { return Math.round(iconSize * 26 / 48); }
 applyIconSize();
 
-// Tema tampilan (v0.18.1): Obsidian Na (bawaan, opak) atau Glass
-// (chrome blur, CSS saja). Nilai liar dari impor/config lama
-// jatuh ke obsidian, jadi tampilan lama tidak pernah rusak.
+// Tema tiga tingkat (v0.20.0): Basic Obsidian Gelap/Terang,
+// Medium Graphite, High Glass Berlapis. Legacy glass migrates to
+// the layered Glass; legacy obsidian stays Obsidian Gelap.
+const BASE_THEMES = ["obsidian", "obsidian-light", "graphite", "glass"];
+const THEMES = [...BASE_THEMES];
+// Stiker add-on tema: hanya dari paket custom yang aktif
+// atau sedang pratinjau. Saklar tersimpan, mati = bersih.
+let themeStickers = localStorage.getItem("sodium.newYearStickers") !== "0";
+function activeThemePackage() {
+  return previewCustomTheme || (theme === "custom" ? customTheme : null);
+}
+function themeStickersOn() {
+  const pkg = activeThemePackage();
+  return !!(pkg && pkg.stickers && themeStickers);
+}
+function paintThemeStickers() {
+  const on = themeStickersOn();
+  if (document.body) document.body.dataset.nyStickers = on ? "1" : "0";
+  const tgl = document.getElementById("newYearStickersToggle");
+  if (tgl) { tgl.checked = themeStickers; tgl.disabled = !on && !themeStickers ? true : !(activeThemePackage() && activeThemePackage().stickers); }
+  const pkg = activeThemePackage();
+  for (const [id, slot] of [["stickerSidebar","sidebar"],["stickerSettings","settings"]]) {
+    const host = document.getElementById(id);
+    if (host) host.innerHTML = on && pkg.stickers[slot] ? pkg.stickers[slot] : "";
+  }
+}
+function themeEmptySticker(slot) {
+  if (!themeStickersOn()) return null;
+  const svg = activeThemePackage().stickers[slot];
+  if (!svg) return null;
+  const d = document.createElement("div");
+  d.className = "nySticker nyEmpty";
+  d.setAttribute("aria-hidden", "true");
+  d.innerHTML = svg;
+  return d;
+}
 let theme = localStorage.getItem("sodium.theme") || "obsidian";
-if (!["obsidian","obsidian-light","graphite","glass"].includes(theme)) theme = "obsidian";
+if (!THEMES.includes(theme) && theme !== "custom") theme = "obsidian";
+// Custom theme (v0.22.0): satu tema aktif, file JSON token
+// saja dari galeri website. Tema adalah data bukan program:
+// daftar kunci diizinkan, nilai warna divalidasi, token
+// diterapkan setProperty satu per satu. Geometri rail,
+// topbar, float-gap, panel, ikon tidak dibuka.
+const CUSTOM_THEME_MAX_BYTES = 128 * 1024;
+const CUSTOM_THEME_COLOR_TOKENS = {
+  bg: "--bg", chrome: "--chrome", panel: "--panel", raised: "--raised",
+  hover: "--hover", pressed: "--pressed", border: "--border",
+  borderStrong: "--border-strong", borderDash: "--border-dash",
+  text: "--text", text2: "--text-2", muted: "--muted", faint: "--faint",
+  accent: "--accent", accentDim: "--accent-dim", accentText: "--accent-text",
+  focusRing: "--focus-ring", dangerBg: "--danger-bg",
+  dangerBgHover: "--danger-bg-hover", dangerText: "--danger-text",
+  accentHover: "--accent-hover", accentPress: "--accent-press",
+  onAccent: "--on-accent", badge: "--badge",
+};
+const CUSTOM_THEME_REQUIRED = ["bg","chrome","panel","raised","hover","pressed","border","borderStrong","borderDash","text","text2","muted","faint","accent","accentDim","accentText","focusRing","dangerBg","dangerBgHover","dangerText","radiusS","radiusM","radiusL","radiusXl","blur"];
+const CUSTOM_THEME_RADIUS = { radiusS: "--radius-s", radiusM: "--radius-m", radiusL: "--radius-l", radiusXl: "--radius-xl" };
+function parseThemeColor(value) {
+  if (typeof value !== "string") return null;
+  const v = value.trim().toLowerCase();
+  if (/url|expression|;|{|}|<|>|\\|var\(|calc\(/.test(v)) return null;
+  let m = v.match(/^#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/);
+  if (m) {
+    let h = m[1];
+    if (h.length <= 4) h = [...h].map(c => c + c).join("");
+    return { r: parseInt(h.slice(0,2),16), g: parseInt(h.slice(2,4),16), b: parseInt(h.slice(4,6),16),
+      a: h.length === 8 ? parseInt(h.slice(6,8),16) / 255 : 1 };
+  }
+  m = v.match(/^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*(0|1|0?\.\d+))?\s*\)$/);
+  if (m) {
+    const r = +m[1], g = +m[2], b = +m[3], a = m[4] === undefined ? 1 : +m[4];
+    if (r > 255 || g > 255 || b > 255 || a > 1) return null;
+    if (v.startsWith("rgba") !== (m[4] !== undefined)) return null;
+    return { r, g, b, a };
+  }
+  m = v.match(/^hsla?\(\s*(\d{1,3}(?:\.\d+)?)\s*,\s*(\d{1,3}(?:\.\d+)?)%\s*,\s*(\d{1,3}(?:\.\d+)?)%(?:\s*,\s*(0|1|0?\.\d+))?\s*\)$/);
+  if (m) {
+    const h = +m[1] % 360, s = +m[2] / 100, l = +m[3] / 100, a = m[4] === undefined ? 1 : +m[4];
+    if (+m[1] > 360 || s > 1 || l > 1 || a > 1) return null;
+    if (v.startsWith("hsla") !== (m[4] !== undefined)) return null;
+    const c = (1 - Math.abs(2*l - 1)) * s, x = c * (1 - Math.abs((h/60) % 2 - 1)), mm = l - c/2;
+    let rgb = h < 60 ? [c,x,0] : h < 120 ? [x,c,0] : h < 180 ? [0,c,x] : h < 240 ? [0,x,c] : h < 300 ? [x,0,c] : [c,0,x];
+    return { r: Math.round((rgb[0]+mm)*255), g: Math.round((rgb[1]+mm)*255), b: Math.round((rgb[2]+mm)*255), a };
+  }
+  return null;
+}
+function themeColorCss(c) { return "rgba(" + c.r + "," + c.g + "," + c.b + "," + c.a + ")"; }
+function compositeOver(fg, bg) {
+  return { r: fg.r*fg.a + bg.r*(1-fg.a), g: fg.g*fg.a + bg.g*(1-fg.a), b: fg.b*fg.a + bg.b*(1-fg.a), a: 1 };
+}
+function luminance(c) {
+  const f = (v) => { v /= 255; return v <= 0.03928 ? v/12.92 : Math.pow((v+0.055)/1.055, 2.4); };
+  return 0.2126*f(c.r) + 0.7152*f(c.g) + 0.0722*f(c.b);
+}
+function contrastRatio(a, b) {
+  const x = luminance(a), y = luminance(b);
+  return (Math.max(x,y) + 0.05) / (Math.min(x,y) + 0.05);
+}
+
+const THEME_STICKER_SLOTS = ["sidebar","settings","notifications","downloads"];
+const THEME_SVG_TAGS = new Set(["svg","g","defs","linearGradient","radialGradient","stop","path","circle","ellipse","rect","line","polyline","polygon"]);
+// Atribut id sengaja TIDAK diizinkan: stiker dirender lewat
+// innerHTML di chrome aplikasi, jadi id paket (mis. lockScreen)
+// bisa menimpa elemen aplikasi dan menyembunyikan layar kunci
+// atau panel. class/style/href/event/tabindex juga tidak ada
+// di daftar ini. aria-hidden/focusable dipaksa di root saja.
+const THEME_SVG_ATTRS = new Set(["viewBox","width","height","d","cx","cy","r","rx","ry","x","y","x1","y1","x2","y2","points","fill","stroke","stroke-width","stroke-linecap","stroke-linejoin","stroke-dasharray","opacity","fill-opacity","stroke-opacity","transform","offset","stop-color","stop-opacity","gradientUnits","gradientTransform","spreadMethod"]);
+function sanitizeThemeSvg(svg, slot) {
+  const fail = (m) => { throw new Error(t("theme.packageInvalid", { slot })); };
+  if (typeof svg !== "string" || !svg.trim()) fail("invalid-svg");
+  if (new Blob([svg]).size > 16 * 1024) fail("invalid-svg");
+  if (/<!|<\?|&[a-z#][^;]*;|url\s*\(|@import|javascript:|data:|https?:/i.test(svg)) fail("invalid-svg");
+  let nodes = 0; const stack = []; let out = ""; let pos = 0; let rootSeen = false;
+  const esc = (v) => v.replace(/&/g,"&amp;").replace(/"/g,"&quot;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+  while (pos < svg.length) {
+    const lt = svg.indexOf("<", pos);
+    if (lt < 0) { if (svg.slice(pos).trim()) fail("invalid-svg"); break; }
+    if (svg.slice(pos, lt).trim()) fail("invalid-svg");
+    const gt = svg.indexOf(">", lt);
+    if (gt < 0) fail("invalid-svg");
+    let inside = svg.slice(lt + 1, gt).trim();
+    pos = gt + 1;
+    if (inside.startsWith("/")) {
+      const tag = inside.slice(1).trim();
+      if (!THEME_SVG_TAGS.has(tag) || stack.pop() !== tag) fail("invalid-svg");
+      out += "</" + tag + ">"; continue;
+    }
+    const selfClose = inside.endsWith("/");
+    if (selfClose) inside = inside.slice(0, -1).trim();
+    const m = inside.match(/^([A-Za-z][A-Za-z0-9]*)([\s\S]*)$/);
+    if (!m || !THEME_SVG_TAGS.has(m[1])) fail("invalid-svg");
+    const tag = m[1]; nodes++;
+    if (nodes > 80) fail("invalid-svg");
+    if (!rootSeen) { if (tag !== "svg") fail("invalid-svg"); rootSeen = true; }
+    else if (tag === "svg") fail("invalid-svg");
+    if (stack.length > 8) fail("invalid-svg");
+    let rest = m[2]; const attrs = []; const seenAttrs = new Set();
+    while (rest.trim()) {
+      const am = rest.match(/^\s+([A-Za-z][A-Za-z0-9-]*)\s*=\s*"([^"]*)"/);
+      if (!am) fail("invalid-svg");
+      const name = am[1], value = am[2]; rest = rest.slice(am[0].length);
+      if (!THEME_SVG_ATTRS.has(name) || /^on/i.test(name) || /^(id|class|style|href|tabindex|role)$/i.test(name) || /href/i.test(name)) fail("atribut " + name + " ditolak.");
+      if (seenAttrs.has(name)) fail("invalid-svg");
+      seenAttrs.add(name);
+      if (/[<>"'`\\]/.test(value)) fail("invalid-svg");
+      if (["fill","stroke","stop-color"].includes(name) && !/^(none|currentColor|#[0-9a-fA-F]{3,8}|rgba?\([\d\s.,%]+\))$/.test(value)) fail("invalid-svg");
+      if (["width","height","r","rx","ry","stroke-width"].includes(name) && !/^\d+(?:\.\d+)?%?$/.test(value)) fail("invalid-svg");
+      if (["cx","cy","x","y","x1","y1","x2","y2"].includes(name) && !/^-?\d+(?:\.\d+)?%?$/.test(value)) fail("invalid-svg");
+      if (["opacity","fill-opacity","stroke-opacity","stop-opacity","offset"].includes(name) && !/^(?:0|1|0?\.\d+|\d{1,3}%)$/.test(value)) fail("invalid-svg");
+      if (name === "stroke-linecap" && !/^(butt|round|square)$/.test(value)) fail("invalid-svg");
+      if (name === "stroke-linejoin" && !/^(miter|round|bevel)$/.test(value)) fail("invalid-svg");
+      if (name === "stroke-dasharray" && !/^(none|[0-9\s.,%+-]+)$/.test(value)) fail("invalid-svg");
+      if (name === "gradientUnits" && !/^(userSpaceOnUse|objectBoundingBox)$/.test(value)) fail("invalid-svg");
+      if (name === "spreadMethod" && !/^(pad|reflect|repeat)$/.test(value)) fail("invalid-svg");
+      if (name === "d" && (value.length > 4000 || !/^[MmLlHhVvCcSsQqTtAaZz0-9\s.,+-]+$/.test(value))) fail("invalid-svg");
+      if (name === "points" && (value.length > 2000 || !/^[0-9\s.,+-]+$/.test(value))) fail("invalid-svg");
+      if ((name === "transform" || name === "gradientTransform") && !/^(translate|scale|rotate|matrix)\([0-9\s.,+-]+\)$/.test(value)) fail("invalid-svg");
+      if (name === "viewBox" && !/^-?\d+(?:\.\d+)?(?:\s+-?\d+(?:\.\d+)?){3}$/.test(value)) fail("invalid-svg");
+      attrs.push(name + '="' + esc(value) + '"');
+    }
+    if (tag === "svg") {
+      if (!attrs.some(a => a.startsWith('viewBox='))) fail("invalid-svg");
+      attrs.push('aria-hidden="true"','focusable="false"');
+    }
+    out += "<" + tag + (attrs.length ? " " + attrs.join(" ") : "") + (selfClose ? "/>" : ">");
+    if (!selfClose) stack.push(tag);
+  }
+  if (!rootSeen || stack.length) fail("invalid-svg");
+  return out;
+}
+function validateThemeStickers(obj) {
+  if (obj === undefined) return undefined;
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) throw new Error(t("theme.packageInvalid", { slot: "stickers" }));
+  const out = {};
+  for (const k of Object.keys(obj)) {
+    if (!THEME_STICKER_SLOTS.includes(k)) throw new Error(t("theme.packageInvalid", { slot: k }));
+    out[k] = sanitizeThemeSvg(obj[k], k);
+  }
+  if (!Object.keys(out).length) throw new Error(t("theme.packageInvalid", { slot: "stickers" }));
+  return out;
+}
+function validateCustomTheme(obj) {
+  const fail = (msg) => { throw new Error(msg); };
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) fail("File tema bukan objek JSON.");
+  for (const k of Object.keys(obj)) {
+    if (["__proto__","constructor","prototype"].includes(k)) fail("Kunci berbahaya ditolak: " + k);
+    if (!["schemaVersion","name","author","version","license","baseTheme","tokens","stickers"].includes(k)) fail("Kunci tidak dikenal: " + k);
+  }
+  if (![1,2].includes(obj.schemaVersion)) fail(obj.schemaVersion > 2
+    ? "File tema ini dari versi skema yang lebih baru. Perbarui Sodium dulu."
+    : "schemaVersion tema harus 1 atau 2.");
+  if (!BASE_THEMES.includes(obj.baseTheme)) fail("baseTheme harus obsidian, obsidian-light, graphite, atau glass.");
+  const name = typeof obj.name === "string" ? obj.name.trim() : "";
+  if (!name || name.length > 60) fail("Nama tema wajib diisi, maksimal 60 karakter.");
+  const author = obj.author === undefined ? "" : (typeof obj.author === "string" ? obj.author.trim() : null);
+  if (author === null || author.length > 60) fail("Penulis tema maksimal 60 karakter teks.");
+  const version = obj.version === undefined ? "" : (typeof obj.version === "string" ? obj.version.trim() : null);
+  if (version === null || version.length > 20 || (version && !/^[0-9A-Za-z.+-]+$/.test(version))) fail(t("theme.packageVersion"));
+  const license = obj.license === undefined ? "" : (typeof obj.license === "string" ? obj.license.trim() : null);
+  if (license === null || license.length > 40) fail("Lisensi tema maksimal 40 karakter teks.");
+  if (obj.schemaVersion === 1 && obj.stickers !== undefined) fail(t("theme.packageSchema"));
+  const stickers = validateThemeStickers(obj.stickers);
+  const tok = obj.tokens;
+  if (!tok || typeof tok !== "object" || Array.isArray(t)) fail("Token tema hilang.");
+  const allowed = new Set([...Object.keys(CUSTOM_THEME_COLOR_TOKENS), ...Object.keys(CUSTOM_THEME_RADIUS), "blur", "shadow"]);
+  for (const k of Object.keys(tok)) {
+    if (["__proto__","constructor","prototype"].includes(k)) fail("Kunci token berbahaya ditolak: " + k);
+    if (!allowed.has(k)) fail("Token tidak dikenal: " + k);
+  }
+  for (const k of CUSTOM_THEME_REQUIRED) if (!(k in tok)) fail("Token wajib hilang: " + k);
+  const colors = {};
+  for (const k of Object.keys(CUSTOM_THEME_COLOR_TOKENS)) {
+    if (k in tok) {
+      colors[k] = parseThemeColor(tok[k]);
+      if (!colors[k]) fail("Warna token " + k + " tidak sah.");
+    }
+  }
+  for (const k of Object.keys(CUSTOM_THEME_RADIUS)) {
+    if (typeof tok[k] !== "number" || !Number.isFinite(tok[k]) || tok[k] < 0 || tok[k] > 28) fail("Radius " + k + " harus angka 0 sampai 28.");
+  }
+  if (typeof tok.blur !== "number" || !Number.isFinite(tok.blur) || tok.blur < 0 || tok.blur > 24) fail("Blur harus angka 0 sampai 24.");
+  if (tok.blur > 0) for (const k of ["chrome","panel","raised"]) {
+    if (colors[k].a < 0.55) fail("Permukaan " + k + " terlalu tembus untuk blur, alpha minimal 0,55.");
+  }
+  let shadow = null;
+  if (tok.shadow !== undefined) {
+    const sh = tok.shadow;
+    if (!sh || typeof sh !== "object" || Array.isArray(sh)) fail("Bayangan harus objek terstruktur.");
+    for (const k of Object.keys(sh)) if (!["x","y","blur","color"].includes(k)) fail("Kunci bayangan tidak dikenal: " + k);
+    if (![sh.x, sh.y, sh.blur].every(v => typeof v === "number" && Number.isFinite(v))) fail("Bayangan x, y, blur harus angka.");
+    if (Math.abs(sh.x) > 32 || Math.abs(sh.y) > 32 || sh.blur < 0 || sh.blur > 64) fail("Bayangan di luar rentang aman.");
+    const sc = parseThemeColor(sh.color);
+    if (!sc) fail("Warna bayangan tidak sah.");
+    shadow = { x: sh.x, y: sh.y, blur: sh.blur, color: themeColorCss(sc) };
+  }
+  // Kontras: peringatan di bawah target, blokir hanya bila
+  // aplikasi tidak bisa dipakai.
+  const bg = compositeOver(colors.bg, { r:0,g:0,b:0,a:1 });
+  const surf = {};
+  for (const k of ["chrome","panel","raised","hover","pressed"]) surf[k] = compositeOver(colors[k], bg);
+  const warnings = [];
+  const pair = (fgKey, bgColor, bgName, target, label) => {
+    const fg = compositeOver(colors[fgKey], bgColor);
+    const ratio = contrastRatio(fg, bgColor);
+    if (ratio < target) warnings.push(label + " di atas " + bgName + " kontrasnya " + ratio.toFixed(2).replace(".", ",") + " banding 1, target " + String(target).replace(".", ",") + ".");
+    return ratio;
+  };
+  let textMin = 99;
+  for (const [c, n] of [[bg,"latar"],[surf.chrome,"chrome"],[surf.panel,"panel"],[surf.raised,"kartu"]]) {
+    textMin = Math.min(textMin, pair("text", c, n, 4.5, "Teks utama"));
+    pair("text2", c, n, 4.5, "Teks kedua");
+    pair("muted", c, n, 4.5, "Teks redup");
+    pair("faint", c, n, 4.5, "Teks paling redup");
+  }
+  pair("accentText", surf.panel, "panel", 4.5, "Teks aksen");
+  pair("dangerText", compositeOver(colors.dangerBg, surf.panel), "panel bahaya", 4.5, "Teks bahaya");
+  const badgeColor = colors.badge ? compositeOver(colors.badge, bg) : { r:214,g:58,b:64,a:1 };
+  const badgeRatio = contrastRatio({ r:255,g:255,b:255,a:1 }, badgeColor);
+  if (badgeRatio < 4.5) warnings.push("Angka badge putih kontrasnya " + badgeRatio.toFixed(2).replace(".", ",") + " banding 1, target 4,5.");
+  let focusMax = 0;
+  for (const [c, n] of [[bg,"latar"],[surf.chrome,"chrome"],[surf.panel,"panel"]]) {
+    focusMax = Math.max(focusMax, pair("focusRing", c, n, 3, "Cincin fokus"));
+  }
+  if (textMin <= 1.2) fail("Tema ditolak: teks utama hampir sama dengan latar, aplikasi tidak bisa dibaca.");
+  if (focusMax <= 1.5) fail("Tema ditolak: cincin fokus keyboard tidak terlihat.");
+  const dText = compositeOver(colors.dangerText, surf.panel);
+  const pText = compositeOver(colors.text, surf.panel);
+  const dist = Math.hypot(dText.r-pText.r, dText.g-pText.g, dText.b-pText.b);
+  if (dist < 30) fail("Tema ditolak: teks bahaya tidak beda dari teks biasa.");
+  const tokens = {};
+  for (const k of Object.keys(tok)) tokens[k] = k === "shadow" ? shadow : tok[k];
+  return { schemaVersion: obj.schemaVersion, name, author, ...(version ? { version } : {}), ...(license ? { license } : {}), baseTheme: obj.baseTheme, tokens, ...(stickers ? { stickers } : {}), warnings };
+}
+function loadStoredCustomTheme() {
+  try {
+    const raw = localStorage.getItem("sodium.customTheme");
+    if (!raw) return null;
+    const parsed = validateCustomTheme(JSON.parse(raw));
+    delete parsed.warnings;
+    return parsed;
+  } catch { return null; }
+}
+let customTheme = loadStoredCustomTheme();
+let previewCustomTheme = null;
+const CUSTOM_THEME_VARS = [...Object.values(CUSTOM_THEME_COLOR_TOKENS), ...Object.values(CUSTOM_THEME_RADIUS), "--custom-blur", "--shadow"];
+function clearCustomThemeVars() {
+  const root = document.documentElement;
+  for (const v of CUSTOM_THEME_VARS) root.style.removeProperty(v);
+  if (document.body) delete document.body.dataset.customTheme;
+}
+function shadeColor(c, f) {
+  return { r: Math.max(0,Math.min(255,Math.round(c.r*f))), g: Math.max(0,Math.min(255,Math.round(c.g*f))), b: Math.max(0,Math.min(255,Math.round(c.b*f))), a: c.a };
+}
+function applyCustomThemeVars(ct) {
+  clearCustomThemeVars();
+  const root = document.documentElement;
+  for (const [k, cssVar] of Object.entries(CUSTOM_THEME_COLOR_TOKENS)) {
+    if (k in ct.tokens) root.style.setProperty(cssVar, themeColorCss(parseThemeColor(ct.tokens[k])));
+  }
+  const accent = parseThemeColor(ct.tokens.accent);
+  if (!("accentHover" in ct.tokens)) root.style.setProperty("--accent-hover", themeColorCss(shadeColor(accent, 1.12)));
+  if (!("accentPress" in ct.tokens)) root.style.setProperty("--accent-press", themeColorCss(shadeColor(accent, 0.88)));
+  if (!("onAccent" in ct.tokens)) {
+    const black = { r:20,g:22,b:26,a:1 }, white = { r:255,g:255,b:255,a:1 };
+    root.style.setProperty("--on-accent", contrastRatio(black, accent) >= contrastRatio(white, accent) ? "#14161a" : "#ffffff");
+  }
+  for (const [k, cssVar] of Object.entries(CUSTOM_THEME_RADIUS)) root.style.setProperty(cssVar, ct.tokens[k] + "px");
+  root.style.setProperty("--custom-blur", ct.tokens.blur + "px");
+  if (ct.tokens.shadow) {
+    const sh = ct.tokens.shadow;
+    root.style.setProperty("--shadow", sh.x + "px " + sh.y + "px " + sh.blur + "px " + sh.color);
+  }
+  if (document.body) document.body.dataset.customTheme = "1";
+}
+function paintCustomThemeUi() {
+  const nameEl = document.getElementById("customThemeName");
+  if (!nameEl) return;
+  const active = theme === "custom" && customTheme;
+  nameEl.textContent = active ? customTheme.name + (customTheme.version ? " v" + customTheme.version : "") + (customTheme.author ? " oleh " + customTheme.author : "") : (customTheme ? customTheme.name + " (tidak aktif)" : "Belum ada");
+  document.getElementById("themeExportBtn").disabled = !customTheme;
+  document.getElementById("themeDeleteBtn").disabled = !customTheme;
+  const sel = document.getElementById("themeSel");
+  let opt = sel.querySelector('option[value="custom"]');
+  if (customTheme && !opt) {
+    opt = document.createElement("option");
+    opt.value = "custom";
+    sel.appendChild(opt);
+  }
+  if (opt) {
+    if (customTheme) opt.textContent = "Custom: " + customTheme.name;
+    else opt.remove();
+  }
+  sel.value = theme;
+  const cards = document.getElementById("themeCards");
+  if (cards) {
+    for (const card of cards.querySelectorAll(".themeCard")) {
+      const on = previewCustomTheme ? card.dataset.theme === "custom" : card.dataset.theme === theme;
+      card.classList.toggle("sel", on);
+      card.setAttribute("aria-checked", on ? "true" : "false");
+      card.tabIndex = on ? 0 : -1;
+      if (card.dataset.theme === "custom") card.disabled = !customTheme && !previewCustomTheme;
+    }
+    const cn = document.getElementById("themeCustomCardName");
+    if (cn) cn.textContent = customTheme ? customTheme.name : t("theme.customNone");
+  }
+}
+function paintThemeCards() { paintCustomThemeUi(); }
+if (theme === "custom" && !customTheme) theme = "obsidian";
 function applyTheme() {
-  document.documentElement.setAttribute("data-theme", theme);
+  const ct = previewCustomTheme || (theme === "custom" ? customTheme : null);
+  if (ct) {
+    document.documentElement.setAttribute("data-theme", ct.baseTheme);
+    applyCustomThemeVars(ct);
+  } else {
+    if (theme === "custom") theme = "obsidian";
+    document.documentElement.setAttribute("data-theme", theme);
+    clearCustomThemeVars();
+  }
+  const note = document.getElementById("glassMigrateNote");
+  if (note) note.hidden = document.documentElement.getAttribute("data-theme") !== "glass" || !!ct;
+  paintCustomThemeUi();
+  paintThemeStickers();
 }
 applyTheme();
 
@@ -2954,12 +3309,81 @@ function positionPill(instant) {
 // rail while more services sit below the fold, and at the top once
 // scrolled down. The fades are pointer-events:none, so tiles stay
 // clickable through them. The 1px slack absorbs sub-pixel rounding.
+let svcThumbTimer = null;
+function paintSvcThumb() {
+  const thumb = el("svcScrollThumb");
+  const canScroll = nav.scrollHeight > nav.clientHeight + 1;
+  thumb.hidden = !canScroll;
+  if (!canScroll) return;
+  const trackH = nav.clientHeight;
+  const h = Math.max(36, Math.round(trackH * trackH / nav.scrollHeight));
+  const maxTop = trackH - h;
+  const top = maxTop * nav.scrollTop / Math.max(1, nav.scrollHeight - trackH);
+  thumb.style.height = h + "px";
+  thumb.style.transform = "translateY(" + top + "px)";
+}
+function showSvcThumb() {
+  const thumb = el("svcScrollThumb");
+  thumb.classList.add("show");
+  clearTimeout(svcThumbTimer);
+  svcThumbTimer = setTimeout(() => thumb.classList.remove("show"), 900);
+}
 function updateSvcFades() {
   const canScroll = nav.scrollHeight > nav.clientHeight + 1;
   svcFadeTop.hidden = !canScroll || nav.scrollTop <= 1;
   svcFadeBottom.hidden = !canScroll || nav.scrollTop + nav.clientHeight >= nav.scrollHeight - 1;
+  paintSvcThumb();
 }
-nav.addEventListener("scroll", () => { positionPill(true); updateSvcFades(); });
+nav.addEventListener("scroll", () => { positionPill(true); updateSvcFades(); showSvcThumb(); });
+el("sidebar").addEventListener("focusin", showSvcThumb);
+// Tooltip nama lengkap hover dan fokus keyboard. Title bawaan
+// tetap ada sebagai cadangan, tooltip ini yang tampil cepat.
+function showSvcTip(btn) {
+  const tip = el("svcTip");
+  const label = btn.getAttribute("aria-label") || btn.title;
+  if (!label) { tip.hidden = true; return; }
+  tip.textContent = label;
+  const r = btn.getBoundingClientRect();
+  tip.hidden = false;
+  tip.style.left = (r.right + 10) + "px";
+  tip.style.top = Math.max(6, r.top + (r.height - tip.offsetHeight) / 2) + "px";
+}
+function hideSvcTip() { el("svcTip").hidden = true; }
+nav.addEventListener("mouseover", (e) => {
+  const b = e.target.closest(".svc[data-svc]");
+  if (b) showSvcTip(b);
+});
+nav.addEventListener("mouseleave", hideSvcTip);
+nav.addEventListener("focusin", (e) => {
+  const b = e.target.closest(".svc[data-svc]");
+  if (b) showSvcTip(b);
+});
+nav.addEventListener("focusout", hideSvcTip);
+nav.addEventListener("click", hideSvcTip);
+// Seret thumb melayang: gerak kursor dipetakan ke scrollTop
+// dengan rasio sisa trek, roda dan sentuh tetap jalur bawaan
+// daftar. Pointer capture menjaga seret di luar rel.
+el("svcScrollThumb").addEventListener("pointerdown", (e) => {
+  e.preventDefault();
+  const thumb = el("svcScrollThumb");
+  thumb.setPointerCapture(e.pointerId);
+  thumb.classList.add("show");
+  const startY = e.clientY;
+  const startScroll = nav.scrollTop;
+  const trackH = nav.clientHeight;
+  const h = thumb.offsetHeight;
+  const ratio = (nav.scrollHeight - trackH) / Math.max(1, trackH - h);
+  const move = (ev) => { nav.scrollTop = startScroll + (ev.clientY - startY) * ratio; };
+  const up = () => {
+    thumb.removeEventListener("pointermove", move);
+    thumb.removeEventListener("pointerup", up);
+    thumb.removeEventListener("pointercancel", up);
+    showSvcThumb();
+  };
+  thumb.addEventListener("pointermove", move);
+  thumb.addEventListener("pointerup", up);
+  thumb.addEventListener("pointercancel", up);
+});
 window.addEventListener("resize", () => { positionPill(true); updateSvcFades(); });
 
 // Session usage order for the command palette's "Terakhir
@@ -4217,6 +4641,8 @@ function paintSettings() {
   el("settingsVersion").textContent = appVer ? "Sodium Dev v" + appVer : "Sodium Dev";
   el("iconSizeSel").value = String(iconSize);
   el("themeSel").value = theme;
+  paintCustomThemeUi();
+  paintThemeStickers();
   el("showNamesToggle").checked = showNames;
   paintLanguageSel();
   paintUpdateStatus();
@@ -4321,7 +4747,8 @@ const SETTINGS_INDEX = [
   { id:"quiet-hours", idLabel:"Jadwal Tenang", enLabel:"Quiet hours", section:"notifikasi", group:"senyap", target:"#muteSchedOn", keys:"jam tenang malam quiet hours schedule jadwal tenang", help:"Jam mulai Start time Jam selesai End time Hari Days" },
   { id:"limit", idLabel:"Batas layanan hidup", enLabel:"Running service limit", section:"performa", group:"hidup", target:"#maxAliveSeg", keys:"hidup bareng lemot memori limit memory slow batas keep awake", help:"Hanya menghitung layanan non-pin Counts non-pinned services only" },
   { id:"free-ram", idLabel:"Bebaskan RAM", enLabel:"Free up RAM", section:"performa", group:"ram", target:"#freeRamBtn", keys:"bersihkan memori tutup layanan free memory close services ram", help:"Menutup layanan yang tidak sedang dipakai Closes services you are not using" },
-  { id:"theme", idLabel:"Tema", enLabel:"Theme", section:"tampilan", group:null, target:"#themeSel", keys:"warna gelap terang kaca theme dark light glass obsidian graphite", help:"Obsidian Gelap Obsidian Terang Graphite Glass" },
+  { id:"theme", idLabel:"Tema", enLabel:"Theme", section:"tampilan", group:null, target:"#themeCards", keys:"warna gelap terang kaca theme dark light glass obsidian graphite custom galeri gallery tengah malam midnight musiman seasonal tahun baru new year", help:"Tema custom Custom theme Impor tema Import theme Stiker tema Theme stickers" },
+  { id:"theme-stickers", idLabel:"Stiker tema", enLabel:"Theme stickers", section:"tampilan", group:null, target:"#newYearStickersToggle", keys:"stiker sticker tahun baru new year tengah malam midnight musiman seasonal balon balloon kembang api fireworks", help:"Stiker tampil hanya saat add-on tema aktif Stickers show only while a theme add-on is active" },
   { id:"icon-size", idLabel:"Ukuran ikon sidebar", enLabel:"Sidebar icon size", section:"tampilan", group:null, target:"#iconSizeSel", keys:"ikon kecil ikon besar icon size sidebar", help:"Sangat kecil Kecil Sedang Besar Extra small Small Medium Large" },
   { id:"zoom", idLabel:"Zoom bawaan", enLabel:"Default zoom", section:"tampilan", group:"zoom", target:"#defaultZoomSel", keys:"perbesar ukuran teks scale text size zoom default bawaan", help:"Layanan dengan zoom sendiri tidak berubah Services with their own zoom do not change" },
   { id:"lock", idLabel:"Kunci Aplikasi dengan PIN", enLabel:"App lock with PIN", section:"keamanan", group:"kunci", target:"#lockOnToggle", keys:"kunci lock pin keamanan security hello wajah face sidik jari fingerprint", help:"PIN bukan enkripsi A PIN is not encryption" },
@@ -4713,10 +5140,134 @@ el("iconSizeSel").addEventListener("change", () => {
   render();
 });
 el("themeSel").addEventListener("change", () => {
-  theme = ["obsidian","obsidian-light","graphite","glass"].includes(el("themeSel").value) ? el("themeSel").value : "obsidian";
+  previewCustomTheme = null;
+  document.getElementById("themePreviewBox").hidden = true;
+  const v = el("themeSel").value;
+  theme = THEMES.includes(v) || (v === "custom" && customTheme) ? v : "obsidian";
   localStorage.setItem("sodium.theme", theme); scheduleConfigSave();
   applyTheme();
+  el("themeSel").focus({ preventScroll: true });
 });
+el("themeCards").addEventListener("click", (e) => {
+  const card = e.target.closest(".themeCard"); if (!card || card.disabled) return;
+  const sel = el("themeSel"); sel.value = card.dataset.theme;
+  sel.dispatchEvent(new Event("change", { bubbles: true }));
+  card.focus({ preventScroll: true });
+});
+el("themeCards").addEventListener("keydown", (e) => {
+  if (!["ArrowRight","ArrowLeft","ArrowDown","ArrowUp"].includes(e.key)) return;
+  const items = [...el("themeCards").querySelectorAll(".themeCard:not([disabled])")];
+  const i = items.indexOf(document.activeElement); if (i < 0) return;
+  e.preventDefault();
+  const next = items[(i + (e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length];
+  next.focus(); next.click();
+});
+el("newYearStickersToggle").addEventListener("change", () => {
+  themeStickers = el("newYearStickersToggle").checked;
+  localStorage.setItem("sodium.newYearStickers", themeStickers ? "1" : "0");
+  scheduleConfigSave();
+  paintThemeStickers();
+  renderDownloads();
+  renderInbox();
+});
+el("glassBackBtn").addEventListener("click", () => {
+  theme = "obsidian";
+  el("themeSel").value = theme;
+  localStorage.setItem("sodium.theme", theme); scheduleConfigSave();
+  applyTheme();
+  el("themeSel").focus({ preventScroll: true });
+});
+// Custom theme UI (v0.22.0): galeri di website resmi alamat
+// tetap, impor file lokal, pratinjau, satu tema aktif.
+const THEME_GALLERY_URL = "https://aindranto.github.io/sodium-website/tema/";
+el("themeGalleryBtn").addEventListener("click", () => {
+  invoke("open_external", { url: THEME_GALLERY_URL }).catch(() => showToast("Galeri tema tidak bisa dibuka. Periksa koneksi internet."));
+});
+el("themeImportBtn").addEventListener("click", async () => {
+  let text;
+  try { text = await invoke("import_theme_file"); }
+  catch (e) { showToast(String(e || "File tema tidak bisa dibaca.")); return; }
+  if (!text) return;
+  if (new Blob([text]).size > CUSTOM_THEME_MAX_BYTES) { showToast(t("theme.packageTooLarge")); return; }
+  let parsed;
+  try { parsed = validateCustomTheme(JSON.parse(text)); }
+  catch (e) { showToast(e && e.message ? e.message : "File tema tidak valid."); return; }
+  previewCustomTheme = parsed;
+  applyTheme();
+  el("themePreviewTitle").textContent = "Pratinjau tema " + parsed.name + (parsed.version ? " v" + parsed.version : "") + " (basis " + parsed.baseTheme + (parsed.stickers ? ", dengan stiker" : "") + ")" + (customTheme ? ". Memakai tema ini menggantikan tema custom " + customTheme.name + "." : "");
+  el("themePreviewName").value = parsed.name;
+  const warn = el("themePreviewWarn");
+  warn.innerHTML = "";
+  for (const w of parsed.warnings) {
+    const li = document.createElement("li");
+    li.textContent = w;
+    warn.appendChild(li);
+  }
+  el("themePreviewBox").hidden = false;
+  el("themePreviewCancel").focus({ preventScroll: true });
+});
+el("themePreviewCancel").addEventListener("click", () => {
+  previewCustomTheme = null;
+  el("themePreviewBox").hidden = true;
+  applyTheme();
+  el("themeImportBtn").focus({ preventScroll: true });
+});
+el("themePreviewUse").addEventListener("click", () => {
+  if (!previewCustomTheme) return;
+  const name = el("themePreviewName").value.trim();
+  if (!name || name.length > 60) { showToast("Nama tema wajib diisi, maksimal 60 karakter."); return; }
+  const { warnings, ...saved } = previewCustomTheme;
+  saved.name = name;
+  customTheme = saved;
+  previewCustomTheme = null;
+  theme = "custom";
+  localStorage.setItem("sodium.customTheme", JSON.stringify(saved));
+  localStorage.setItem("sodium.theme", theme);
+  scheduleConfigSave();
+  el("themePreviewBox").hidden = true;
+  applyTheme();
+  showToast("Tema custom " + name + " dipakai.");
+  el("themeSel").focus({ preventScroll: true });
+});
+el("themeExportBtn").addEventListener("click", async () => {
+  if (!customTheme) return;
+  const slug = customTheme.name.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "custom";
+  try {
+    const done = await invoke("export_theme_file", { data: JSON.stringify(customTheme, null, 2), fileName: slug + ".sodium-theme.json" });
+    if (done) showToast("Tema custom diekspor.");
+  } catch { showToast("Gagal mengekspor tema custom."); }
+});
+el("themeDeleteBtn").addEventListener("click", () => {
+  if (!customTheme) return;
+  openConfirm({
+    title: t("theme.deleteCustom"),
+    body: "Tema custom " + customTheme.name + " dihapus dan tampilan kembali ke tema dasarnya. File tema di website atau folder unduhan tidak berubah.",
+    okLabel: "Hapus",
+    returnTo: settingsPanel,
+    onOk: () => {
+      const base = customTheme.baseTheme;
+      customTheme = null;
+      previewCustomTheme = null;
+      localStorage.removeItem("sodium.customTheme");
+      if (theme === "custom") theme = BASE_THEMES.includes(base) ? base : "obsidian";
+      localStorage.setItem("sodium.theme", theme);
+      scheduleConfigSave();
+      el("themePreviewBox").hidden = true;
+      applyTheme();
+      showToast("Tema custom dihapus.");
+    },
+  });
+});
+el("themeResetBtn").addEventListener("click", () => {
+  previewCustomTheme = null;
+  theme = "obsidian";
+  localStorage.setItem("sodium.theme", theme);
+  scheduleConfigSave();
+  el("themePreviewBox").hidden = true;
+  applyTheme();
+  el("themeSel").focus({ preventScroll: true });
+});
+paintCustomThemeUi();
 
 const MG_ICONS = {
   edit: '<path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/>',
@@ -5866,7 +6417,11 @@ function renderDownloads() {
   if (!running.length && !downloads.length) {
     const d = document.createElement("div");
     d.className = "dlEmpty";
-    d.textContent = "Belum ada unduhan.";
+    const ny = themeEmptySticker("downloads");
+    if (ny) d.appendChild(ny);
+    const tx = document.createElement("div");
+    tx.textContent = "Belum ada unduhan.";
+    d.appendChild(tx);
     list.appendChild(d);
     return;
   }
@@ -6274,7 +6829,8 @@ function renderInbox() {
     const sub = document.createElement("div");
     sub.className = "inboxEmptySub";
     sub.textContent = "Notifikasi dari semua layanan akan terkumpul di sini.";
-    wrap.append(ic, t, sub);
+    const ny = themeEmptySticker("notifications");
+    if (ny) wrap.append(ny, t, sub); else wrap.append(ic, t, sub);
     list.appendChild(wrap);
     return;
   }
@@ -7830,6 +8386,14 @@ function paintDataStatus(text) {
 }
 function refreshUpdateDot() {
   el("updateDot").hidden = !pendingLatest;
+  const btn = el("infoBtn");
+  const label = pendingLatest
+    ? t("rightRail.infoUpdate", { version: pendingLatest })
+    : t("rightRail.info");
+  btn.title = label;
+  btn.setAttribute("aria-label", label);
+  el("updateSr").textContent = pendingLatest
+    ? t("rightRail.infoUpdateSr", { version: pendingLatest }) : "";
 }
 function versionNewer(latest, current) {
   const a = String(latest).split(".").map(n => parseInt(n, 10) || 0);
@@ -8991,8 +9555,20 @@ function validateImport(snap) {
     const iz = parseInt(snap.data["sodium.iconSize"], 10);
     if (![32, 40, 48, 56].includes(iz)) delete snap.data["sodium.iconSize"];
   }
+  if (snap.data["sodium.customTheme"] !== undefined) {
+    try {
+      const ct = validateCustomTheme(JSON.parse(snap.data["sodium.customTheme"]));
+      delete ct.warnings;
+      snap.data["sodium.customTheme"] = JSON.stringify(ct);
+    } catch { delete snap.data["sodium.customTheme"]; }
+  }
+  if (snap.data["sodium.newYearStickers"] !== undefined
+      && !["0", "1"].includes(snap.data["sodium.newYearStickers"])) {
+    delete snap.data["sodium.newYearStickers"];
+  }
   if (snap.data["sodium.theme"] !== undefined) {
-    if (!["obsidian", "obsidian-light", "graphite", "glass"].includes(snap.data["sodium.theme"])) delete snap.data["sodium.theme"];
+    const tv = snap.data["sodium.theme"];
+    if (!THEMES.includes(tv) && !(tv === "custom" && snap.data["sodium.customTheme"])) delete snap.data["sodium.theme"];
   }
   if (snap.data["sodium.drawerWidth"] !== undefined) {
     const dw = parseFloat(snap.data["sodium.drawerWidth"]);
@@ -9002,10 +9578,8 @@ function validateImport(snap) {
   // Tahap 5-7: bahasa dinormalisasi, ukuran buka hanya tiga
   // nilai sah, combo disimpan apa adanya (invalid/reserved
   // ditangani jalur apply yang melepas combo lama di Rust).
-  // Tema custom, stiker, dan DNS tidak dibawa: kuncinya
-  // dibuang dari file mana pun.
-  delete snap.data["sodium.customTheme"];
-  delete snap.data["sodium.newYearStickers"];
+  // DNS tidak dibawa: kuncinya dibuang dari file mana pun.
+  // Tema custom dan stiker divalidasi di atas seperti Dev.
   delete snap.data["sodium.dnsMode"];
   if (snap.data["sodium.language"] !== undefined) {
     snap.data["sodium.language"] = window.SodiumI18n.normalizePref(snap.data["sodium.language"], true);
@@ -9233,8 +9807,11 @@ async function reloadImportedState(oldUrls, oldPinned) {
   iconSize = parseInt(localStorage.getItem("sodium.iconSize") || "48", 10) || 48;
   if (![32, 40, 48, 56].includes(iconSize)) iconSize = 48;
   applyIconSize();
+  customTheme = loadStoredCustomTheme();
+  previewCustomTheme = null;
   theme = localStorage.getItem("sodium.theme") || "obsidian";
-  if (!["obsidian","obsidian-light","graphite","glass"].includes(theme)) theme = "obsidian";
+  if (!THEMES.includes(theme) && !(theme === "custom" && customTheme)) theme = "obsidian";
+  themeStickers = localStorage.getItem("sodium.newYearStickers") !== "0";
   applyTheme();
   applyDrawerWidthPref();
   try { zoomByService = JSON.parse(localStorage.getItem("sodium.zoomByService") || "{}"); } catch { zoomByService = {}; }
@@ -9362,6 +9939,7 @@ window.addEventListener("keydown", async (e) => {
     if (!inboxMenu.hidden) { hideInboxMenu(); return; }
     if (!dlMenu.hidden) { hideDlMenu(); return; }
     if (linkPopupOpen) { await closeLinkPopup(); return; }
+    if (!settingsPanel.hidden && !el("themePreviewBox").hidden) { el("themePreviewCancel").click(); return; }
     const open = allPanels.find(p => !p.hidden);
     if (open) {
       // Same implicit-dismiss guards as the outside-click path:
@@ -9623,8 +10201,11 @@ async function applyConfigFromRust() {
     iconSize = parseInt(localStorage.getItem("sodium.iconSize") || "48", 10) || 48;
     if (![32, 40, 48, 56].includes(iconSize)) iconSize = 48;
     applyIconSize();
+    customTheme = loadStoredCustomTheme();
+    previewCustomTheme = null;
     theme = localStorage.getItem("sodium.theme") || "obsidian";
-    if (!["obsidian","obsidian-light","graphite","glass"].includes(theme)) theme = "obsidian";
+    if (!THEMES.includes(theme) && !(theme === "custom" && customTheme)) theme = "obsidian";
+    themeStickers = localStorage.getItem("sodium.newYearStickers") !== "0";
     applyTheme();
     applyDrawerWidthPref();
     try { zoomByService = JSON.parse(localStorage.getItem("sodium.zoomByService") || "{}"); } catch { zoomByService = {}; }

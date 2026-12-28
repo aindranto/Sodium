@@ -12,21 +12,23 @@
     <div id="activePill" hidden></div>
     <div id="servicesWrap">
       <nav id="services"></nav>
+      <div id="svcScrollThumb" aria-hidden="true" hidden></div>
       <div id="svcFadeTop" class="svcFade" aria-hidden="true" hidden></div>
       <div id="svcFadeBottom" class="svcFade" aria-hidden="true" hidden></div>
     </div>
     <button id="addBtn" title="Tambah layanan" aria-label="Tambah layanan" data-i18n-title="sidebar.addService" data-i18n-aria-label="sidebar.addService"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14"/><path d="M5 12h14"/></svg></button>
     <button id="parkedBtn" title="Layanan nonaktif" aria-label="Buka layanan nonaktif" aria-haspopup="dialog" hidden data-i18n-title="sidebar.inactiveServices" data-i18n-aria-label="sidebar.openInactiveServices"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 8v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8"/><path d="M3 3h18v5H3z"/><path d="M10 12h4"/></svg><span id="parkedCount" class="parkedCount" aria-hidden="true"></span></button>
+    <div class="nySticker nySidebar" id="stickerSidebar" aria-hidden="true"></div>
   </aside>
   <aside id="rightRail" aria-label="Panel kanan" data-i18n-aria-label="rightRail.aria">
     <button id="inboxBtn" class="toolBtn rightRailBtn" title="Notifikasi semua layanan" aria-label="Buka panel notifikasi semua layanan" data-i18n-title="topbar.allNotifications" data-i18n-aria-label="topbar.openNotifPanel"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg><span id="inboxBadge" class="inboxBadge" hidden></span></button>
     <button id="dlBtn" class="toolBtn rightRailBtn" title="Unduhan" aria-label="Buka panel unduhan" data-i18n-title="common.downloads" data-i18n-aria-label="topbar.openDownloadsPanel"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11"/><path d="m6.5 10.5 5.5 5.5 5.5-5.5"/><path d="M4.5 20h15"/></svg><svg id="dlRing" class="dlRing" viewBox="0 0 36 36" width="30" height="30" hidden aria-hidden="true"><circle class="dlRingTrack" cx="18" cy="18" r="16"/><circle id="dlRingFill" class="dlRingFill" cx="18" cy="18" r="16"/></svg><span id="dlCount" class="inboxBadge" hidden></span></button>
     <button id="muteBtn" class="toolBtn rightRailBtn" title="Mode Senyap" aria-label="Mode Senyap" aria-haspopup="menu" data-i18n-title="quiet.title" data-i18n-aria-label="quiet.title"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg></button>
-    <button id="splitBtn" class="toolBtn rightRailBtn" title="Tampilan split" aria-label="Aktifkan atau matikan tampilan split" aria-pressed="false" hidden data-i18n-title="topbar.splitView" data-i18n-aria-label="topbar.splitToggleAria"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M12 5v14"/></svg></button>
+      <button id="splitBtn" class="toolBtn rightRailBtn" title="Tampilan split" aria-label="Aktifkan atau matikan tampilan split" aria-pressed="false" hidden data-i18n-title="topbar.splitView" data-i18n-aria-label="topbar.splitToggleAria"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M12 5v14"/></svg></button>
     <div class="railSpacer" aria-hidden="true"></div>
-    <button id="settingsBtn" title="Pengaturan" aria-label="Pengaturan" data-i18n-title="common.settings" data-i18n-aria-label="common.settings"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
-    <button id="lockBtn" title="Kunci aplikasi" aria-label="Kunci aplikasi"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></button>
-    <button id="infoBtn" class="toolBtn rightRailBtn" title="Info, versi dan pembaruan" aria-label="Info, versi dan pembaruan" data-i18n-title="rightRail.info" data-i18n-aria-label="rightRail.info"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg><span id="updateDot" class="updateDot" hidden></span></button>
+    <button id="settingsBtn" class="toolBtn rightRailBtn" title="Pengaturan" aria-label="Pengaturan" data-i18n-title="common.settings" data-i18n-aria-label="common.settings"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
+    <button id="lockBtn" class="toolBtn rightRailBtn" title="Kunci aplikasi" aria-label="Kunci aplikasi"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></button>
+    <button id="infoBtn" class="toolBtn rightRailBtn" title="Info, versi dan pembaruan" aria-label="Info, versi dan pembaruan" data-i18n-title="rightRail.info" data-i18n-aria-label="rightRail.info"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg><span id="updateDot" class="updateDot" hidden></span><span id="updateSr" class="srOnly" role="status" aria-live="polite"></span></button>
   </aside>
   <header id="topbar">
     <div class="topLeft">
@@ -53,6 +55,7 @@
     </div>
   </header>
   <div id="loadBarMain" class="loadBar" aria-hidden="true" hidden><div class="loadBarFill"></div></div>
+  <div id="svcTip" role="tooltip" hidden></div>
   <div id="linkBar" hidden>
     <span id="linkUrlText"></span>
     <div class="linkBtns">
@@ -389,6 +392,7 @@
         </section>
         
         <section id="secTampilan" class="setSection" data-section="tampilan" role="tabpanel" aria-labelledby="setTab-tampilan" hidden>
+                    <div class="nySticker nySettings" id="stickerSettings" aria-hidden="true"></div>
           <h3 data-i18n="settings.sectionAppearance">Tampilan</h3>
           <div class="setScroll">
             <div class="setCard">
@@ -402,7 +406,16 @@
                   <option value="56" data-i18n="appearance.sizeLarge">Besar</option>
                 </select>
               </label>
-              <label class="mgSetItem"><span data-i18n="common.theme">Tema</span>
+              <div class="themeCards" id="themeCards" role="radiogroup" aria-label="Tema" data-i18n-aria-label="common.theme">
+                <button type="button" class="themeCard" role="radio" data-theme="obsidian"><span class="themeSwatch swObsidian"></span><strong data-i18n="theme.obsidianDarkShort">Obsidian Gelap</strong><span>Basic</span></button>
+                <button type="button" class="themeCard" role="radio" data-theme="obsidian-light"><span class="themeSwatch swLight"></span><strong data-i18n="theme.obsidianLightShort">Obsidian Terang</strong><span>Basic</span></button>
+                <button type="button" class="themeCard" role="radio" data-theme="graphite"><span class="themeSwatch swGraphite"></span><strong>Graphite</strong><span>Medium</span></button>
+                <button type="button" class="themeCard" role="radio" data-theme="glass"><span class="themeSwatch swGlass"></span><strong>Glass</strong><span>High</span></button>
+                <button type="button" class="themeCard" role="radio" data-theme="custom" id="themeCustomCard"><span class="themeSwatch swCustom"></span><strong data-i18n="theme.custom">Tema custom</strong><span id="themeCustomCardName" data-i18n="theme.customNone">Belum ada tema custom.</span></button>
+              </div>
+              <label class="mgSetItem nyToggleRow"><span data-i18n="theme.newYearStickers">Stiker tema</span><input type="checkbox" id="newYearStickersToggle"/><span class="switchVisual" aria-hidden="true"></span></label>
+              <p class="setHelp" data-i18n="theme.newYearStickersHelp">Stiker tampil hanya saat add-on tema dengan stiker aktif. Matikan untuk tampilan bersih.</p>
+              <label class="mgSetItem srOnly"><span data-i18n="common.theme">Tema</span>
                 <select id="themeSel" aria-label="Tema tampilan" data-i18n-aria-label="appearance.themeAria">
                   <option value="obsidian" data-i18n="theme.obsidianDark">Obsidian Gelap (Basic, datar dan ringan)</option>
                   <option value="obsidian-light" data-i18n="theme.obsidianLight">Obsidian Terang (Basic, datar dan ringan)</option>
@@ -410,6 +423,26 @@
                   <option value="glass" data-i18n="theme.glass">Glass (High, kaca dan blur panel)</option>
                 </select>
               </label>
+            </div>
+            <div class="customThemeBox">
+              <div class="setRow"><span data-i18n="theme.customActive">Tema custom aktif</span><strong id="customThemeName">Belum ada</strong></div>
+              <p class="setHelp" data-i18n="theme.customHelp">Galeri tema ada di website Sodium. Unduh file tema di sana, lalu impor di sini. Impor baru menggantikan satu tema custom aktif sesudah pratinjau disetujui.</p>
+              <div class="setBtnRow customThemeBtns">
+                <button id="themeGalleryBtn" class="btnGhost" type="button" data-i18n="theme.viewGallery">Galeri tema di website</button>
+                <button id="themeImportBtn" class="btnGhost" type="button" data-i18n="theme.import">Impor tema</button>
+                <button id="themeExportBtn" class="btnGhost" type="button" disabled data-i18n="theme.exportActive">Ekspor tema</button>
+                <button id="themeDeleteBtn" class="btnGhost" type="button" disabled data-i18n="theme.deleteCustom">Hapus tema</button>
+                <button id="themeResetBtn" class="btnGhost" type="button" data-i18n="theme.backObsidianDark">Kembali ke Obsidian Gelap</button>
+              </div>
+              <div id="themePreviewBox" class="themePreviewBox" hidden>
+                <strong id="themePreviewTitle">Pratinjau tema</strong>
+                <label class="mgSetItem"><span data-i18n="theme.nameLabel">Nama tema</span><input id="themePreviewName" maxlength="60" autocomplete="off"/></label>
+                <ul id="themePreviewWarn" class="themePreviewWarn"></ul>
+                <div class="setBtnRow">
+                  <button id="themePreviewUse" class="btnPrimary" type="button" data-i18n="theme.useAndSave">Pakai tema</button>
+                  <button id="themePreviewCancel" class="btnGhost" type="button" data-i18n="common.cancel">Batal</button>
+                </div>
+              </div>
             </div>
 <div class="setGroup" data-group="zoom" data-open="false">
               <button type="button" class="setLabel setGroupHead" aria-expanded="false" aria-controls="sgBody-zoom"><span class="setGroupChev" aria-hidden="true"></span><span data-i18n="zoom.defaultTitle">Zoom bawaan</span></button>
@@ -433,6 +466,10 @@
             </div></div>
             </div>
             <p class="setHelp" data-i18n="appearance.sidebarHelp">Sidebar ikon saja. Nama layanan tampil di tooltip saat kursor berhenti di ikon atau ikon difokuskan keyboard. Ukuran Sangat kecil membuat rel ikut menyusut. Basic datar dan ringan, Medium panel melayang, High kaca dengan blur di panel kecil.</p>
+            <div id="glassMigrateNote" class="glassMigrateNote" hidden>
+              <span data-i18n="appearance.glassMigrateNote">Glass sekarang berlapis dengan blur panel yang lebih terasa. Pengguna Glass lama otomatis pindah ke sini.</span>
+              <button id="glassBackBtn" class="btnGhost" type="button" data-i18n="theme.backObsidianDark">Kembali ke Obsidian Gelap</button>
+            </div>
             </div>
           </div>
         </section>
