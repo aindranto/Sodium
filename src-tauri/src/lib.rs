@@ -47,6 +47,12 @@ static MAIN_HEARTBEAT_STALE: std::sync::atomic::AtomicBool =
 /// same-user lain tidak dapat mengarahkan append log ke
 /// berkas lain lewat tautan yang ditanam di folder data.
 const STARTUP_LOG_MAX_BYTES: u64 = 256 * 1024;
+/// Cap keras baca config.json dari handle terbuka
+/// no-follow: config raksasa/rusak atau symlink yang
+/// ditanam same-user tidak dimuat tanpa batas dan
+/// tidak diikuti ke berkas lain, di jalur load, save,
+/// backup, bahasa, mode buka, dan kunci aplikasi.
+const CONFIG_MAX_BYTES: u64 = 16 * 1024 * 1024;
 struct StartupLogFile {
     file: std::fs::File,
     dir: PathBuf,
@@ -250,15 +256,33 @@ fn startup_log_write(line: String) {
     // rotasi sesudahnya tidak membatalkan sync baris ini.
     let mut sync_handle = None;
     let mut pending_line = None;
-    match slot.as_mut() {
-        Some(log) => {
+    let mut written = false;
+    if let Some(log) = slot.as_mut() {
+        if writeln!(log.file, "{line}").is_ok() {
+            log.bytes += line.len() as u64 + 1;
+            let _ = log.file.flush();
+            sync_handle = log.file.try_clone().ok();
+            written = true;
+        }
+    }
+    if !written && slot.is_some() {
+        // Tulis gagal (berkas diganti/dihapus same-user,
+        // disk penuh sesaat): buka ulang sekali lewat
+        // jalur no-follow yang sama dan coba lagi,
+        // bukan membuang baris tahap diam-diam.
+        let dir = slot.as_ref().map(|log| log.dir.clone());
+        *slot = dir.as_deref().and_then(open_startup_log_file);
+        if let Some(log) = slot.as_mut() {
             if writeln!(log.file, "{line}").is_ok() {
                 log.bytes += line.len() as u64 + 1;
                 let _ = log.file.flush();
                 sync_handle = log.file.try_clone().ok();
+                written = true;
             }
         }
-        None => pending_line = Some(line),
+    }
+    if !written {
+        pending_line = Some(line);
     }
     drop(slot);
     if let Some(file) = sync_handle {
@@ -283,16 +307,36 @@ fn startup_log_init(dir: &Path) {
             return;
         }
     }
-    let Some(log) = open_startup_log_file(dir) else {
-        // Gagal buka (symlink, direktori, izin): pending
-        // dipertahankan, tidak diklaim ready, eprintln saja.
-        eprintln!("sodium startup stage=startup_log_file_failed");
-        return;
+    // Slot dikunci selama pending ditulis: penulis
+    // bersamaan menunggu, jadi baris pending pra-init
+    // tidak disalip baris tahap yang lebih baru.
+    let sync_handle = {
+        use std::io::Write;
+        let mut slot = lock_recover(&STARTUP_LOG);
+        if slot.is_some() {
+            return;
+        }
+        let Some(mut log) = open_startup_log_file(dir) else {
+            // Gagal buka (symlink, direktori, izin):
+            // pending dipertahankan, tidak diklaim
+            // ready, eprintln saja.
+            eprintln!("sodium startup stage=startup_log_file_failed");
+            return;
+        };
+        let pending: Vec<String> =
+            lock_recover(&STARTUP_LOG_PENDING).drain(..).collect();
+        for line in &pending {
+            if writeln!(log.file, "{line}").is_ok() {
+                log.bytes += line.len() as u64 + 1;
+            }
+        }
+        let _ = log.file.flush();
+        let sync_handle = log.file.try_clone().ok();
+        *slot = Some(log);
+        sync_handle
     };
-    *lock_recover(&STARTUP_LOG) = Some(log);
-    let pending: Vec<String> = lock_recover(&STARTUP_LOG_PENDING).drain(..).collect();
-    for line in pending {
-        startup_log_write(line);
+    if let Some(file) = sync_handle {
+        let _ = file.sync_data();
     }
     startup_log("startup_log_file_ready");
 }
@@ -382,8 +426,16 @@ fn spawn_main_heartbeat_watchdog() {
 /// jadi tulisan tidak mengikuti tautan same-user ke berkas
 /// lain walau tautan ditanam di tengah (TOCTOU). Isi
 /// di-fsync sebelum rename mengganti tujuan.
+static DATA_FILE_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
 fn write_data_file_atomic(dir: &Path, file_name: &str, text: &str) -> std::io::Result<()> {
     use std::io::Write;
+    // Satu penulis atomik dalam proses: config, backup,
+    // notifikasi, dan window-state memakai pola .tmp
+    // yang sama; dua penulis bersamaan (mis. persist
+    // notifikasi debounce dan perintah hapus) tidak
+    // boleh saling menghapus .tmp di tengah tulis.
+    let _write_guard = lock_recover(&DATA_FILE_WRITE_LOCK);
     std::fs::create_dir_all(dir)?;
     let tmp = dir.join(format!("{file_name}.tmp"));
     // .tmp lama apa pun dibersihkan dulu (berkas biasa,
@@ -430,6 +482,14 @@ fn read_text_capped_no_follow(path: &Path, max_bytes: u64) -> Result<String, Str
     let file = open_no_follow(path, std::fs::OpenOptions::new().read(true))
         .map_err(|e| e.to_string())?;
     read_text_capped_handle(file, max_bytes)
+}
+
+/// Baca config.json di folder data dengan cap dan
+/// no-follow. None berarti tidak ada, terlalu besar,
+/// symlink/reparse, atau tidak terbaca: pemanggil
+/// memakai bawaan aman, bukan isi berkas lain.
+fn read_config_text(dir: &Path) -> Option<String> {
+    read_text_capped_no_follow(&dir.join("config.json"), CONFIG_MAX_BYTES).ok()
 }
 
 fn read_text_capped_handle(file: std::fs::File, max_bytes: u64) -> Result<String, String> {
@@ -876,6 +936,12 @@ struct AppState {
     /// dan keadaan applied selalu cocok dengan combo yang
     /// benar benar terdaftar.
     focus_shortcut_ops: Mutex<()>,
+    /// Urutan permintaan set_quick_shortcut dari UI.
+    /// Invoke yang timeout di UI dapat mendarat terlambat
+    /// sesudah permintaan lebih baru: seq yang lebih tua
+    /// dari yang sudah diklaim ditolak sebelum menyentuh
+    /// plugin, jadi combo basi tidak menimpa combo baru.
+    quick_shortcut_seq: Mutex<u64>,
     /// True once a graceful shutdown has begun: further exit
     /// requests are no longer intercepted, so the exit scheduled by
     /// begin_graceful_shutdown can actually proceed.
@@ -4277,7 +4343,7 @@ fn monitor_work_areas(app: &tauri::AppHandle) -> (Vec<WorkArea>, usize) {
 
 fn load_window_state(app: &tauri::AppHandle) -> Option<WindowStateFile> {
     let path = app.path().app_data_dir().ok()?.join("window-state.json");
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = read_text_capped_no_follow(&path, 64 * 1024).ok()?;
     // Damaged numbers are not rejected here; clamp_window_geometry
     // decides the safe fallback in one place.
     serde_json::from_str(&text).ok()
@@ -4296,7 +4362,7 @@ fn saved_window_open_mode(
         .path()
         .app_data_dir()
         .ok()
-        .and_then(|dir| std::fs::read_to_string(dir.join("config.json")).ok());
+        .and_then(|dir| read_config_text(&dir));
     let explicit = config_text.as_deref().and_then(|text| {
         let value: serde_json::Value = serde_json::from_str(text).ok()?;
         WindowOpenMode::parse(value.get("data")?.get("sodium.windowOpenMode")?.as_str())
@@ -4315,7 +4381,7 @@ fn window_open_mode(app: tauri::AppHandle, state: State<'_, AppState>) -> String
         .path()
         .app_data_dir()
         .ok()
-        .and_then(|dir| std::fs::read_to_string(dir.join("config.json")).ok())
+        .and_then(|dir| read_config_text(&dir))
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
         .and_then(|value| {
             WindowOpenMode::parse(value.get("data")?.get("sodium.windowOpenMode")?.as_str())
@@ -6869,7 +6935,7 @@ fn saved_language_en(app: &tauri::AppHandle) -> bool {
     let Ok(dir) = app.path().app_data_dir() else {
         return false;
     };
-    let Ok(text) = std::fs::read_to_string(dir.join("config.json")) else {
+    let Some(text) = read_config_text(&dir) else {
         return false;
     };
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
@@ -6988,7 +7054,7 @@ fn load_notifications(app: &tauri::AppHandle) -> Vec<PageNotification> {
     let Some(path) = notifications_path(app) else {
         return Vec::new();
     };
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(text) = read_text_capped_no_follow(&path, 4 * 1024 * 1024) else {
         return Vec::new();
     };
     let Ok(raw) = serde_json::from_str::<Vec<PageNotification>>(&text) else {
@@ -7344,6 +7410,64 @@ fn show_main_window(app: &tauri::AppHandle) {
 /// gagal sesudah retry meninggalkan applied None, jadi
 /// alt-tab kembali mencoba lagi, bukan shortcut mati
 /// sampai blur/fokus berikutnya mengubah desired.
+/// Klaim seq set_quick_shortcut: hanya seq yang tidak
+/// lebih tua dari klaim terakhir yang boleh jalan.
+/// Seq sama (retry percobaan yang sama) diterima.
+fn claim_quick_shortcut_seq(claimed: &mut u64, seq: u64) -> bool {
+    if seq < *claimed {
+        return false;
+    }
+    *claimed = seq;
+    true
+}
+
+/// Daftarkan set shortcut satu per satu, idempoten.
+/// register_multiple plugin berhenti di kegagalan pertama
+/// dan meninggalkan pendaftaran sebagian tanpa tanda:
+/// combo yang sudah terdaftar (swap baru saja
+/// mendaftarkannya) membuat seluruh set gagal, sisanya
+/// tidak pernah dicoba. Di sini yang sudah terdaftar
+/// dilewati, kegagalan satu tidak menghentikan yang
+/// lain, dan hasil akhir dibaca dari is_registered
+/// plugin (peta handler plugin hanya berisi yang
+/// benar-benar diterima OS).
+fn register_shortcut_set(
+    app: &tauri::AppHandle,
+    shortcuts: &[tauri_plugin_global_shortcut::Shortcut],
+) -> bool {
+    use tauri_plugin_global_shortcut::GlobalShortcutExt;
+    let gs = app.global_shortcut();
+    for shortcut in shortcuts {
+        if !gs.is_registered(*shortcut) {
+            let _ = gs.register(*shortcut);
+        }
+    }
+    shortcuts.iter().all(|shortcut| gs.is_registered(*shortcut))
+}
+
+/// Lepas set shortcut satu per satu, idempoten.
+/// unregister_multiple Windows berhenti di error pertama:
+/// satu combo yang memang belum terdaftar (combo baru
+/// hasil StoreOnly) membuat sisa set bocor tetap hidup
+/// di aplikasi lain dan peta handler plugin tidak
+/// dibersihkan. Di sini yang belum terdaftar dilewati,
+/// kegagalan satu tidak menghentikan yang lain.
+fn unregister_shortcut_set(
+    app: &tauri::AppHandle,
+    shortcuts: &[tauri_plugin_global_shortcut::Shortcut],
+) -> bool {
+    use tauri_plugin_global_shortcut::GlobalShortcutExt;
+    let gs = app.global_shortcut();
+    for shortcut in shortcuts {
+        if gs.is_registered(*shortcut) {
+            let _ = gs.unregister(*shortcut);
+        }
+    }
+    shortcuts
+        .iter()
+        .all(|shortcut| !gs.is_registered(*shortcut))
+}
+
 fn focus_shortcut_skip(desired: bool, applied: Option<bool>, focused: bool) -> bool {
     desired == focused && applied == Some(focused)
 }
@@ -7392,7 +7516,6 @@ fn schedule_focus_shortcuts(app: &tauri::AppHandle, focused: bool) {
                     break;
                 }
             }
-            use tauri_plugin_global_shortcut::GlobalShortcutExt;
             // Ops lock per percobaan saja, tidak selama
             // tidur backoff: command set_quick_shortcut
             // menunggu percobaan ini selesai, bukan retry.
@@ -7400,22 +7523,18 @@ fn schedule_focus_shortcuts(app: &tauri::AppHandle, focused: bool) {
             let quick = parse_quick_shortcut(
                 &lock_recover(&state.quick_shortcut),
             );
-            let result = if focused {
-                if attempt > 0 {
-                    let _ = handle
-                        .global_shortcut()
-                        .unregister_multiple(focus_shortcuts(quick));
-                }
-                handle
-                    .global_shortcut()
-                    .register_multiple(focus_shortcuts(quick))
+            let set = focus_shortcuts(quick);
+            // Satu per satu dan idempoten: pendaftaran
+            // sebagian dari percobaan gagal sebelumnya
+            // atau combo hasil swap tidak membuat set
+            // gagal total, dan unregister tidak berhenti
+            // di combo yang belum terdaftar.
+            applied_ok = if focused {
+                register_shortcut_set(&handle, &set)
             } else {
-                handle
-                    .global_shortcut()
-                    .unregister_multiple(focus_shortcuts(quick))
+                unregister_shortcut_set(&handle, &set)
             };
-            if result.is_ok() {
-                applied_ok = true;
+            if applied_ok {
                 break;
             }
         }
@@ -7433,6 +7552,15 @@ fn schedule_focus_shortcuts(app: &tauri::AppHandle, focused: bool) {
                     "focus_shortcut_unregister_failed"
                 });
             }
+            // UI wajib tahu hasil akhir worker: combo yang
+            // disimpan saat blur atau retry yang gagal
+            // tidak boleh tampil sebagai sukses di
+            // Pengaturan. Tanpa combo di payload/log.
+            let _ = handle.emit_to(
+                UI_LABEL,
+                "quick-shortcut-worker",
+                serde_json::json!({ "focused": focused, "ok": applied_ok }),
+            );
         }
         if state
             .focus_shortcut_gen
@@ -8488,6 +8616,18 @@ fn quick_shortcut_plan(
     }
 }
 
+/// Hasil set_quick_shortcut yang jujur ke UI: combo hanya
+/// "registered" bila plugin membuktikan terdaftar,
+/// "stored" bila disimpan saat jendela tidak fokus dan
+/// baru didaftarkan worker pada fokus berikutnya,
+/// "pending" bila worker retry yang menentukan hasil
+/// akhir (event quick-shortcut-worker), "stale" bila
+/// permintaan ini sudah digantikan yang lebih baru.
+#[derive(serde::Serialize)]
+struct QuickShortcutOutcome {
+    status: &'static str,
+}
+
 /// Set the quick-switcher shortcut (v0.19.10 gabungan). The
 /// new combo is registered for real: if another app already
 /// owns it, registration fails, the old combo is restored,
@@ -8499,106 +8639,187 @@ fn quick_shortcut_plan(
 /// diserialisasi dengan worker fokus lewat
 /// focus_shortcut_ops dan memperbarui applied, jadi
 /// keadaan worker tidak basi sesudah combo diganti.
+/// Seq dari UI menolak invoke basi yang mendarat
+/// terlambat sesudah timeout UI. Bukti terdaftar/lepas
+/// dibaca dari is_registered plugin, bukan dari Ok
+/// panggilan yang dapat berhenti di tengah set.
 #[tauri::command]
 async fn set_quick_shortcut(
     app: tauri::AppHandle,
-    state: State<'_, AppState>,
+    _state: State<'_, AppState>,
     combo: String,
-) -> Result<(), String> {
-    let invalid = pick(lang_is_en(&state), "kombinasi tidak valid", "invalid combination").to_string();
+    seq: u64,
+) -> Result<QuickShortcutOutcome, String> {
     if combo != "off" && parse_quick_shortcut(&combo).is_none() {
-        return Err(invalid);
+        return Err("quick-shortcut-invalid".to_string());
     }
     let handle = app.clone();
-    let outcome = tauri::async_runtime::spawn_blocking(move || -> Result<bool, String> {
-        use tauri_plugin_global_shortcut::GlobalShortcutExt;
-        let state = handle.state::<AppState>();
-        let _ops_guard = lock_recover(&state.focus_shortcut_ops);
-        let old_combo = lock_recover(&state.quick_shortcut).clone();
-        let desired = *lock_recover(&state.focus_shortcut_desired);
-        let applied = *lock_recover(&state.focus_shortcut_applied);
-        match quick_shortcut_plan(old_combo == combo, desired, applied) {
-            QuickShortcutPlan::Noop => Ok(false),
-            QuickShortcutPlan::RetryWorker => Ok(true),
-            QuickShortcutPlan::StoreOnly => {
-                // Combo lama bisa masih terdaftar bila
-                // unregister blur belum jalan/gagal
-                // (applied bukan Some(false)): lepas combo
-                // lama sekarang, worker menyusul melepas
-                // sisa set dengan combo baru. Tanpa ini
-                // combo lama bocor hidup di aplikasi lain.
-                if applied != Some(false) {
+    // Ok((status, jadwalkan_worker_desired)) atau
+    // Err((kode_error, jadwalkan_worker_desired)).
+    let outcome = tauri::async_runtime::spawn_blocking(
+        move || -> Result<(&'static str, Option<bool>), (String, Option<bool>)> {
+            use tauri_plugin_global_shortcut::GlobalShortcutExt;
+            let state = handle.state::<AppState>();
+            // Klaim seq sebelum menunggu ops: permintaan
+            // lebih baru yang datang selama swap lama
+            // berjalan membuat swap lama basi, dan cek
+            // ulang di bawah ops menolaknya sebelum
+            // menyentuh plugin.
+            if !claim_quick_shortcut_seq(
+                &mut lock_recover(&state.quick_shortcut_seq),
+                seq,
+            ) {
+                return Ok(("stale", None));
+            }
+            let _ops_guard = lock_recover(&state.focus_shortcut_ops);
+            if seq < *lock_recover(&state.quick_shortcut_seq) {
+                return Ok(("stale", None));
+            }
+            let gs = handle.global_shortcut();
+            let old_combo = lock_recover(&state.quick_shortcut).clone();
+            let desired = *lock_recover(&state.focus_shortcut_desired);
+            let applied = *lock_recover(&state.focus_shortcut_applied);
+            match quick_shortcut_plan(old_combo == combo, desired, applied) {
+                QuickShortcutPlan::Noop => Ok((
+                    if desired { "registered" } else { "stored" },
+                    None,
+                )),
+                QuickShortcutPlan::RetryWorker => Ok(("pending", Some(desired))),
+                QuickShortcutPlan::StoreOnly => {
+                    // Combo lama bisa masih terdaftar bila
+                    // unregister blur belum jalan/gagal:
+                    // lepas dan buktikan lepas sebelum combo
+                    // baru disimpan. Masih terdaftar berarti
+                    // combo lama tetap yang berlaku di Rust
+                    // dan UI, worker blur menyusul melepas
+                    // set penuh; combo baru tidak disimpan
+                    // diam-diam di atas kebocoran itu.
                     if let Some(old) = parse_quick_shortcut(&old_combo) {
-                        let _ = handle.global_shortcut().unregister(old);
+                        if gs.is_registered(old) {
+                            let _ = gs.unregister(old);
+                        }
+                        if gs.is_registered(old) {
+                            *lock_recover(&state.focus_shortcut_applied) = None;
+                            startup_log("quick_shortcut_store_old_still_registered");
+                            return Err((
+                                "quick-shortcut-old-still-registered".to_string(),
+                                Some(false),
+                            ));
+                        }
+                    }
+                    *lock_recover(&state.quick_shortcut) = combo;
+                    startup_log("quick_shortcut_stored_unfocused");
+                    // Sisa set fokus bisa masih terdaftar
+                    // (applied bukan Some(false)): worker
+                    // blur melepasnya satu per satu dan
+                    // melaporkan hasil akhir ke UI.
+                    if applied == Some(false) {
+                        Ok(("stored", None))
+                    } else {
+                        Ok(("pending", Some(false)))
                     }
                 }
-                *lock_recover(&state.quick_shortcut) = combo;
-                startup_log("quick_shortcut_stored_unfocused");
-                Ok(applied != Some(false))
-            }
-            QuickShortcutPlan::SwapRegistered => {
-                let old_shortcut = parse_quick_shortcut(&old_combo);
-                let new_shortcut = if combo == "off" {
-                    None
-                } else {
-                    parse_quick_shortcut(&combo)
-                };
-                let gs = handle.global_shortcut();
-                if let Some(old) = old_shortcut {
-                    let _ = gs.unregister(old);
-                }
-                if let Some(new_s) = new_shortcut {
-                    if let Err(e) = gs.register(new_s) {
-                        // Combo lama dipulihkan; gagal pulih
-                        // berarti applied tidak diketahui,
-                        // worker retry yang menyusul, bukan
-                        // klaim terdaftar palsu.
-                        let restored = old_shortcut
-                            .map(|old| gs.register(old).is_ok())
-                            .unwrap_or(true);
-                        *lock_recover(&state.focus_shortcut_applied) =
-                            if restored { Some(true) } else { None };
-                        startup_log("quick_shortcut_swap_failed");
-                        return if restored {
-                            Err(e.to_string())
-                        } else {
-                            // Err tetap ke UI, retry worker
-                            // dijadwalkan pemanggil di bawah
-                            // lewat penanda khusus ini.
-                            Err(format!("retry-worker:{}", e))
-                        };
+                QuickShortcutPlan::SwapRegistered => {
+                    let old_shortcut = parse_quick_shortcut(&old_combo);
+                    let new_shortcut = if combo == "off" {
+                        None
+                    } else {
+                        parse_quick_shortcut(&combo)
+                    };
+                    if let Some(old) = old_shortcut {
+                        if gs.is_registered(old) {
+                            let _ = gs.unregister(old);
+                        }
+                        if gs.is_registered(old) {
+                            // Combo lama tidak bisa dilepas:
+                            // jangan daftarkan combo baru di
+                            // atasnya (dua combo hidup) dan
+                            // jangan klaim combo baru berlaku.
+                            *lock_recover(&state.focus_shortcut_applied) = None;
+                            startup_log("quick_shortcut_swap_old_still_registered");
+                            return Err((
+                                "quick-shortcut-old-still-registered".to_string(),
+                                Some(true),
+                            ));
+                        }
+                    }
+                    if let Some(new_s) = new_shortcut {
+                        if !gs.is_registered(new_s) {
+                            let _ = gs.register(new_s);
+                        }
+                        if !gs.is_registered(new_s) {
+                            // Combo baru ditolak OS (dipakai
+                            // aplikasi lain): pulihkan combo
+                            // lama dan buktikan. Gagal pulih
+                            // dilaporkan apa adanya ke UI,
+                            // bukan janji combo lama berlaku.
+                            let restored = match old_shortcut {
+                                Some(old) => {
+                                    if !gs.is_registered(old) {
+                                        let _ = gs.register(old);
+                                    }
+                                    gs.is_registered(old)
+                                }
+                                None => true,
+                            };
+                            *lock_recover(&state.focus_shortcut_applied) =
+                                if restored && applied == Some(true) {
+                                    Some(true)
+                                } else {
+                                    None
+                                };
+                            startup_log("quick_shortcut_swap_failed");
+                            return if restored {
+                                Err((
+                                    "quick-shortcut-swap-failed-restored".to_string(),
+                                    if applied == Some(true) {
+                                        None
+                                    } else {
+                                        Some(true)
+                                    },
+                                ))
+                            } else {
+                                Err((
+                                    "quick-shortcut-swap-failed-unrestored".to_string(),
+                                    Some(true),
+                                ))
+                            };
+                        }
+                    }
+                    *lock_recover(&state.quick_shortcut) = combo;
+                    if applied == Some(true) {
+                        // Set fokus lain sudah terbukti
+                        // terdaftar dan combo baru terbukti
+                        // di atas: hasil akhir terbukti.
+                        *lock_recover(&state.focus_shortcut_applied) = Some(true);
+                        Ok(("registered", None))
+                    } else {
+                        // Set fokus lain belum terbukti
+                        // (applied None/false): worker
+                        // mendaftarkan set penuh satu per
+                        // satu, combo baru yang sudah
+                        // terdaftar dilewati, hasil akhir
+                        // dilaporkan event worker ke UI.
+                        Ok(("pending", Some(true)))
                     }
                 }
-                *lock_recover(&state.quick_shortcut) = combo;
-                if applied == Some(true) {
-                    *lock_recover(&state.focus_shortcut_applied) = Some(true);
-                    Ok(false)
-                } else {
-                    // Set shortcut lain belum terbukti
-                    // terdaftar (applied None): combo baru
-                    // sudah terdaftar, worker mendaftarkan
-                    // set penuh dan yang menentukan applied.
-                    Ok(true)
-                }
             }
-        }
-    })
+        },
+    )
     .await
     .map_err(|e| e.to_string())?;
     match outcome {
-        Ok(true) => {
-            let desired = *lock_recover(&state.focus_shortcut_desired);
-            schedule_focus_shortcuts(&app, desired);
-            Ok(())
-        }
-        Ok(false) => Ok(()),
-        Err(err) => {
-            if let Some(rest) = err.strip_prefix("retry-worker:") {
-                schedule_focus_shortcuts(&app, true);
-                Err(rest.to_string())
-            } else {
-                Err(err)
+        Ok((status, schedule)) => {
+            if let Some(desired) = schedule {
+                schedule_focus_shortcuts(&app, desired);
             }
+            Ok(QuickShortcutOutcome { status })
+        }
+        Err((code, schedule)) => {
+            if let Some(desired) = schedule {
+                schedule_focus_shortcuts(&app, desired);
+            }
+            Err(code)
         }
     }
 }
@@ -10229,7 +10450,7 @@ static CONFIG_BACKED_UP: std::sync::atomic::AtomicBool =
 
 /// Salin config.json sekali per proses sebelum save
 /// pertama menimpanya. Isi config tidak masuk log.
-const CONFIG_BACKUP_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const CONFIG_BACKUP_MAX_BYTES: u64 = CONFIG_MAX_BYTES;
 
 fn backup_config_capped(dir: &Path, max_bytes: u64) -> Result<bool, String> {
     let src = dir.join("config.json");
@@ -10249,11 +10470,19 @@ fn backup_config_capped(dir: &Path, max_bytes: u64) -> Result<bool, String> {
 }
 
 fn backup_config_once(dir: &Path) {
-    if CONFIG_BACKED_UP.swap(true, std::sync::atomic::Ordering::SeqCst) {
+    // Klaim hanya sesudah backup benar-benar terjadi:
+    // config belum ada, terlalu besar, atau gagal tulis
+    // tidak menghabiskan kesempatan proses ini, save
+    // berikut mencoba lagi. Pemanggil memegang
+    // config_lock, jadi tidak ada dua backup bersamaan.
+    if CONFIG_BACKED_UP.load(std::sync::atomic::Ordering::SeqCst) {
         return;
     }
     match backup_config_capped(dir, CONFIG_BACKUP_MAX_BYTES) {
-        Ok(true) => startup_log("config_backup_done"),
+        Ok(true) => {
+            CONFIG_BACKED_UP.store(true, std::sync::atomic::Ordering::SeqCst);
+            startup_log("config_backup_done");
+        }
         Ok(false) => {}
         Err(err) if err == "file-too-large" => {
             startup_log("config_backup_skipped_too_large")
@@ -10266,16 +10495,24 @@ fn backup_config_once(dir: &Path) {
 /// The UI keeps its working copy in localStorage, which dies with
 /// the webview profile data; this file survives that.
 #[tauri::command]
-fn load_config(app: tauri::AppHandle) -> Option<String> {
+async fn load_config(app: tauri::AppHandle) -> Option<String> {
+    // Async + spawn_blocking + cap no-follow: baca
+    // config sinkron tanpa batas di thread utama dapat
+    // menahan handler event (kelas hang startup yang
+    // sama) dan mengikuti symlink ke berkas lain.
     startup_log_once("config_load_enter");
-    let path = app.path().app_data_dir().ok()?.join("config.json");
-    let text = std::fs::read_to_string(path).ok();
-    startup_log_once(if text.is_some() {
-        "config_load_done"
-    } else {
-        "config_load_missing_or_failed"
+    let dir = app.path().app_data_dir().ok()?;
+    let text = tauri::async_runtime::spawn_blocking(move || {
+        read_text_capped_no_follow(&dir.join("config.json"), CONFIG_MAX_BYTES)
+    })
+    .await
+    .ok()?;
+    startup_log_once(match &text {
+        Ok(_) => "config_load_done",
+        Err(err) if err == "file-too-large" => "config_load_too_large",
+        Err(_) => "config_load_missing_or_failed",
     });
-    text
+    text.ok()
 }
 
 /// Write the settings file atomically (temp file + rename), so a
@@ -10289,37 +10526,42 @@ fn load_config(app: tauri::AppHandle) -> Option<String> {
 /// been disabled the key is absent from disk and nothing is
 /// resurrected.
 #[tauri::command]
-fn save_config(app: tauri::AppHandle, data: String) -> Result<(), String> {
-    // S27: serialize with write_lock_store — both write
-    // config.json through the same .tmp file.
-    // (E0716 fix: bind the state first so the guard's borrow
-    // outlives the temporary `app.state::<AppState>()`.)
-    let state = app.state::<AppState>();
-    let _config_guard = state.config_lock.lock().unwrap();
-    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    backup_config_once(&dir);
-    let existing = std::fs::read_to_string(dir.join("config.json")).ok();
-    let data = preserve_healthy_services(existing.as_deref(), data);
-    let data = preserve_lock_key(&dir.join("config.json"), data);
-    startup_log_once("config_save_enter");
-    match write_data_file_atomic(&dir, "config.json", &data) {
-        Ok(()) => {
-            startup_log_once("config_save_done");
-            Ok(())
+async fn save_config(app: tauri::AppHandle, data: String) -> Result<(), String> {
+    // Async + spawn_blocking: backup, baca config lama,
+    // tulis atomik, dan fsync tidak boleh menahan thread
+    // utama. Config_lock tetap menyerialisasi dengan
+    // write_lock_store di dalam worker ini.
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = handle.state::<AppState>();
+        let _config_guard = lock_recover(&state.config_lock);
+        let dir = handle.path().app_data_dir().map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        backup_config_once(&dir);
+        let existing = read_config_text(&dir);
+        let data = preserve_healthy_services(existing.as_deref(), data);
+        let data = preserve_lock_key(existing.as_deref(), data);
+        startup_log_once("config_save_enter");
+        match write_data_file_atomic(&dir, "config.json", &data) {
+            Ok(()) => {
+                startup_log_once("config_save_done");
+                Ok(())
+            }
+            Err(err) => {
+                startup_log_once("config_save_failed");
+                Err(err.to_string())
+            }
         }
-        Err(err) => {
-            startup_log_once("config_save_failed");
-            Err(err.to_string())
-        }
-    }
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Carry the top-level "sodium.lock" entry of the on-disk
 /// config over into an incoming UI snapshot that lacks it.
 /// Any parse failure along the way leaves the incoming data
 /// untouched (the pre-v0.15.0 behaviour).
-fn preserve_lock_key(path: &std::path::Path, data: String) -> String {
+fn preserve_lock_key(existing: Option<&str>, data: String) -> String {
     let Ok(mut incoming) = serde_json::from_str::<serde_json::Value>(&data) else {
         return data;
     };
@@ -10329,10 +10571,10 @@ fn preserve_lock_key(path: &std::path::Path, data: String) -> String {
     if obj.contains_key("sodium.lock") {
         return data;
     }
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Some(text) = existing else {
         return data;
     };
-    let Ok(existing) = serde_json::from_str::<serde_json::Value>(&text) else {
+    let Ok(existing) = serde_json::from_str::<serde_json::Value>(text) else {
         return data;
     };
     if let Some(lock) = existing.get("sodium.lock") {
@@ -10392,7 +10634,7 @@ fn read_config_value(app: &tauri::AppHandle) -> serde_json::Value {
     let Some(path) = config_file_path(app) else {
         return serde_json::Value::Null;
     };
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(text) = read_text_capped_no_follow(&path, CONFIG_MAX_BYTES) else {
         return serde_json::Value::Null;
     };
     serde_json::from_str(&text).unwrap_or(serde_json::Value::Null)
@@ -11449,23 +11691,37 @@ pub fn run() {
             startup_log("shortcuts_start");
             let stage_started = std::time::Instant::now();
             {
-                use tauri_plugin_global_shortcut::GlobalShortcutExt;
-                let quick = parse_quick_shortcut(
-                    &app.state::<AppState>().quick_shortcut.lock().unwrap(),
-                );
-                let registered = app
-                    .handle()
-                    .global_shortcut()
-                    .register_multiple(focus_shortcuts(quick))
-                    .is_ok();
-                // Shortcut terdaftar sejak setup: Focused(true)
-                // pertama dilewati schedule_focus_shortcuts.
-                // Register setup gagal: applied tetap None,
-                // Focused(true) pertama mencoba lagi lewat
-                // worker retry, bukan dilewati selamanya.
-                *lock_recover(&app.state::<AppState>().focus_shortcut_desired) = true;
-                *lock_recover(&app.state::<AppState>().focus_shortcut_applied) =
-                    if registered { Some(true) } else { None };
+                // Start di tray: jendela tersembunyi dan
+                // aplikasi lain yang fokus, jadi shortcut
+                // fokus tidak boleh terdaftar dan mencuri
+                // Ctrl+1..9/Alt+Space dari aplikasi itu.
+                // Desired false + applied Some(false):
+                // Focused(true) pertama saat jendela dibuka
+                // dari tray mendaftarkan set lewat worker.
+                // Jendela terlihat: daftar satu per satu
+                // (register_multiple berhenti di kegagalan
+                // pertama dan meninggalkan sebagian tanpa
+                // tanda), Focused(true) pertama dilewati
+                // bila terbukti penuh. Register setup
+                // gagal sebagian: applied None, Focused
+                // pertama mencoba lagi lewat worker retry.
+                if start_tray {
+                    *lock_recover(&app.state::<AppState>().focus_shortcut_desired) = false;
+                    *lock_recover(&app.state::<AppState>().focus_shortcut_applied) =
+                        Some(false);
+                    startup_log("focus_shortcut_setup_tray_unregistered");
+                } else {
+                    let quick = parse_quick_shortcut(
+                        &app.state::<AppState>().quick_shortcut.lock().unwrap(),
+                    );
+                    let registered = register_shortcut_set(
+                        app.handle(),
+                        &focus_shortcuts(quick),
+                    );
+                    *lock_recover(&app.state::<AppState>().focus_shortcut_desired) = true;
+                    *lock_recover(&app.state::<AppState>().focus_shortcut_applied) =
+                        if registered { Some(true) } else { None };
+                }
             }
             startup_stage("shortcuts_done", stage_started);
             startup_log("notifications_load_start");
@@ -11781,6 +12037,7 @@ mod tests {
         claim_boot_gen, focus_shortcut_skip, create_new_no_follow,
         open_append_no_follow, open_truncate_no_follow,
         quick_shortcut_plan, QuickShortcutPlan, backup_config_capped,
+        claim_quick_shortcut_seq, read_config_text,
     };
     use std::cell::Cell;
     use std::collections::{HashMap, HashSet, VecDeque};
@@ -13483,6 +13740,62 @@ mod tests {
         assert!(backup_config_capped(&dir, 1024).is_err());
         assert!(!dir.join("config.json.bak").exists());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "rahasia");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quick_shortcut_seq_rejects_stale_late_invoke() {
+        // Invoke timeout UI yang mendarat terlambat tidak
+        // boleh menimpa combo permintaan yang lebih baru.
+        let mut claimed = 0u64;
+        assert!(claim_quick_shortcut_seq(&mut claimed, 2));
+        assert!(!claim_quick_shortcut_seq(&mut claimed, 1));
+        assert_eq!(claimed, 2);
+        // Seq sama adalah retry percobaan yang sama.
+        assert!(claim_quick_shortcut_seq(&mut claimed, 2));
+        assert!(claim_quick_shortcut_seq(&mut claimed, 3));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_junction_reparse_refused_truncate_append_backup() {
+        // Junction tidak butuh hak admin dan adalah
+        // reparse point: truncate/append/backup wajib
+        // menolak tanpa menyentuh isi folder target.
+        let dir = temp_test_dir("junction");
+        let target_dir = dir.join("target-dir");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::write(target_dir.join("content.txt"), "jangan").unwrap();
+        let link = dir.join("startup.log");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target_dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(!startup_log_path_safe(&link));
+        assert!(open_append_no_follow(&link).is_err());
+        assert!(open_truncate_no_follow(&link).is_err());
+        assert_eq!(
+            std::fs::read_to_string(target_dir.join("content.txt")).unwrap(),
+            "jangan"
+        );
+        // config.json junction: baca config dan backup
+        // menolak, .bak tidak dibuat dari isi target.
+        let cfg_link = dir.join("config.json");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&cfg_link)
+            .arg(&target_dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(read_config_text(&dir).is_none());
+        assert!(backup_config_capped(&dir, 1024).is_err());
+        assert!(!dir.join("config.json.bak").exists());
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir(&cfg_link);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

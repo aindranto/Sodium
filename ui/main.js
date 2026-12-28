@@ -342,10 +342,10 @@ function normalizeQuickShortcut(raw) {
   return quickShortcutReserved(combo) ? null : combo;
 }
 function quickShortcutReserved(combo) {
-  if (/^Ctrl\+[1-9]$/.test(combo)) return "Ctrl+1 sampai 9 sudah dipakai berpindah layanan.";
-  if (combo === "Ctrl+Tab" || combo === "Ctrl+Shift+Tab") return combo + " sudah dipakai berpindah layanan.";
-  if (combo === "Ctrl+Comma") return "Ctrl+koma sudah dipakai membuka Pengaturan.";
-  if (combo === "Alt+Shift+L") return "Alt+Shift+L sudah dipakai mengunci Sodium.";
+  if (/^Ctrl\+[1-9]$/.test(combo)) return "hotkey.reservedCtrlNumber";
+  if (combo === "Ctrl+Tab" || combo === "Ctrl+Shift+Tab") return "pattern.hotkeyReservedSwitch";
+  if (combo === "Ctrl+Comma") return "hotkey.reservedCtrlComma";
+  if (combo === "Alt+Shift+L") return "hotkey.reservedLock";
   return "";
 }
 function storedQuickShortcut() {
@@ -353,47 +353,149 @@ function storedQuickShortcut() {
 }
 let quickShortcut = storedQuickShortcut();
 let quickShortcutCapturing = false;
+// Status bukti dari Rust, bukan klaim UI: registered =
+// plugin membuktikan terdaftar, stored = disimpan saat
+// jendela tidak fokus dan didaftarkan pada fokus
+// berikutnya, pending = worker retry menentukan hasil
+// akhir lewat event quick-shortcut-worker, failed =
+// pendaftaran terakhir gagal. null = belum terbukti.
+let quickShortcutStatus = null;
+let quickShortcutSeq = 0;
+let quickShortcutPending = false;
+let quickShortcutErrorState = null;
+let quickShortcutFailureToastKey = "";
 function quickShortcutLabel(combo) {
-  return combo === "off" ? "Nonaktif" : combo.replace("Comma", ",").replace("Period", ".");
+  return combo === "off" ? t("hotkey.off") : combo.replace("Comma", ",").replace("Period", ".");
+}
+function quickShortcutStatusText() {
+  if (quickShortcutPending) return t("hotkey.statusPending", { combo: quickShortcutLabel(quickShortcut) });
+  if (!quickShortcutStatus) return "";
+  if (quickShortcut === "off" && quickShortcutStatus !== "failed") return t("hotkey.statusOff");
+  const key = {
+    registered: "hotkey.statusActive",
+    stored: "hotkey.statusStored",
+    pending: "hotkey.statusPending",
+    failed: "hotkey.statusFailed",
+  }[quickShortcutStatus];
+  return key ? t(key, { combo: quickShortcutLabel(quickShortcut) }) : "";
 }
 function paintQuickShortcut() {
   const now = el("quickShortcutNow");
-  if (now) now.textContent = quickShortcutCapturing ? "Tekan kombinasi baru" : quickShortcutLabel(quickShortcut);
+  if (now) now.textContent = quickShortcutCapturing ? t("hotkey.pressNew") : quickShortcutLabel(quickShortcut);
   const hint = el("welcomeShortcut");
-  if (hint) hint.textContent = quickShortcut === "off" ? "Ganti cepat tanpa pintasan" : quickShortcutLabel(quickShortcut) + " ganti cepat";
+  if (hint) hint.textContent = quickShortcut === "off" ? t("hotkey.noShortcut") : t("pattern.hotkeyCombo", { combo: quickShortcutLabel(quickShortcut) });
   const toggle = el("quickShortcutToggle");
-  if (toggle) toggle.textContent = quickShortcut === "off" ? "Aktifkan pintasan" : "Matikan pintasan";
+  if (toggle) {
+    toggle.textContent = quickShortcut === "off" ? t("hotkey.turnOn") : t("hotkey.turnOff");
+    toggle.disabled = quickShortcutPending;
+  }
   const change = el("quickShortcutChange");
-  if (change) change.textContent = quickShortcutCapturing ? "Batalkan" : "Ubah";
+  if (change) {
+    change.textContent = quickShortcutCapturing ? t("hotkey.cancelCapture") : t("common.change");
+    change.disabled = quickShortcutPending;
+    change.setAttribute("aria-expanded", quickShortcutCapturing ? "true" : "false");
+    change.setAttribute("aria-pressed", quickShortcutCapturing ? "true" : "false");
+  }
+  const reset = el("quickShortcutReset");
+  if (reset) reset.disabled = quickShortcutPending;
+  const status = el("quickShortcutStatus");
+  if (status) {
+    const text = quickShortcutStatusText();
+    status.textContent = text;
+    status.hidden = !text;
+  }
+  const err = el("quickShortcutErr");
+  if (err) {
+    const text = quickShortcutErrorState
+      ? t(quickShortcutErrorState.key, quickShortcutErrorState.params)
+      : "";
+    err.hidden = !text;
+    err.textContent = text;
+  }
 }
-function quickShortcutError(text) {
-  const e = el("quickShortcutErr");
-  if (!e) return;
-  e.textContent = text || "";
-  e.hidden = !text;
+function quickShortcutError(key, params) {
+  quickShortcutErrorState = key ? { key, params: params || {} } : null;
+  paintQuickShortcut();
+}
+function quickShortcutToastOnce(key, params) {
+  const toastKey = key + "|" + ((params && params.combo) || "");
+  if (quickShortcutFailureToastKey === toastKey) return;
+  quickShortcutFailureToastKey = toastKey;
+  showToast(t(key, params));
 }
 async function applyQuickShortcut(combo, opts) {
   const clean = normalizeQuickShortcut(combo);
   if (!clean) {
-    const why = quickShortcutReserved(combo) || "Kombinasi itu tidak bisa dipakai. Wajib ada Ctrl, Alt, atau Shift.";
-    quickShortcutError(why);
+    const key = quickShortcutReserved(combo) || "hotkey.invalid";
+    quickShortcutError(key, { combo: quickShortcutLabel(String(combo || "")) });
     return false;
   }
-  try {
-    await invoke("set_quick_shortcut", { combo: clean });
-  } catch (err) {
-    const msg = "Pintasan " + quickShortcutLabel(clean) + " tidak bisa didaftarkan, kemungkinan sudah dipakai aplikasi lain. Kombinasi lama tetap berlaku.";
-    quickShortcutError(msg);
-    if (!opts || !opts.quiet) showToast(msg);
+  const seq = ++quickShortcutSeq;
+  quickShortcutPending = true;
+  paintQuickShortcut();
+  let settled = false;
+  const invokePromise = invoke("set_quick_shortcut", { combo: clean, seq });
+  const outcome = await Promise.race([
+    invokePromise.then(
+      value => ({ kind: "ok", value }),
+      err => ({ kind: "err", err })
+    ),
+    new Promise(resolve => setTimeout(() => resolve({ kind: "timeout" }), 6000)),
+  ]);
+  const finish = (result) => {
+    if (settled || seq !== quickShortcutSeq) return false;
+    settled = true;
+    quickShortcutPending = false;
+    if (result.kind === "timeout") {
+      // Invoke belum tentu gagal: plugin mengantre ke
+      // thread utama. Status pending jujur, hasil
+      // terlambat di bawah yang menentukan, dan seq
+      // Rust menolaknya bila sudah ada permintaan baru.
+      quickShortcutStatus = "pending";
+      quickShortcutError("hotkey.timeoutPending", { combo: quickShortcutLabel(clean) });
+      invokePromise.then(
+        value => { settled = false; finish({ kind: "ok", value }); },
+        err => { settled = false; finish({ kind: "err", err }); }
+      );
+      return false;
+    }
+    if (result.kind === "ok") {
+      const status = result.value && result.value.status;
+      if (status === "stale") { paintQuickShortcut(); return false; }
+      quickShortcut = clean;
+      localStorage.setItem("sodium.quickShortcut", clean);
+      scheduleConfigSave();
+      quickShortcutStatus = status === "registered" || status === "stored" || status === "pending"
+        ? status : "pending";
+      quickShortcutFailureToastKey = "";
+      quickShortcutError("");
+      return quickShortcutStatus !== "pending";
+    }
+    const code = String(result.err && result.err.message ? result.err.message : result.err || "");
+    if (code.includes("quick-shortcut-swap-failed-unrestored")) {
+      quickShortcutStatus = "pending";
+      quickShortcutError("hotkey.swapFailedUnrestored", { combo: quickShortcutLabel(clean) });
+      quickShortcutToastOnce("hotkey.swapFailedUnrestored", { combo: quickShortcutLabel(clean) });
+    } else if (code.includes("quick-shortcut-old-still-registered")) {
+      quickShortcutStatus = "pending";
+      quickShortcutError("hotkey.oldStillRegistered", { combo: quickShortcutLabel(quickShortcut) });
+      quickShortcutToastOnce("hotkey.oldStillRegistered", { combo: quickShortcutLabel(quickShortcut) });
+    } else if (code.includes("quick-shortcut-invalid")) {
+      quickShortcutError("hotkey.invalid");
+    } else {
+      // Swap gagal dan combo lama terbukti dipulihkan
+      // Rust, atau galat lain sebelum combo disimpan:
+      // combo lama tetap yang berlaku.
+      if (quickShortcutStatus !== "stored") quickShortcutStatus = "registered";
+      quickShortcutError("pattern.hotkeyRegisterFailed", { combo: quickShortcutLabel(clean) });
+      if (!opts || !opts.quiet) {
+        quickShortcutToastOnce("pattern.hotkeyRegisterFailed", { combo: quickShortcutLabel(clean) });
+      }
+    }
     paintQuickShortcut();
     return false;
-  }
-  quickShortcut = clean;
-  localStorage.setItem("sodium.quickShortcut", clean);
-  scheduleConfigSave();
-  quickShortcutError("");
-  paintQuickShortcut();
-  return true;
+  };
+  return finish(outcome);
 }
 function comboFromKeyEvent(e) {
   if (!QUICK_SHORTCUT_KEYS.has(e.code)) return "";
@@ -408,18 +510,26 @@ window.addEventListener("keydown", async (e) => {
   if (!quickShortcutCapturing) return;
   e.preventDefault();
   e.stopPropagation();
-  if (e.key === "Escape") { quickShortcutCapturing = false; paintQuickShortcut(); return; }
+  if (e.key === "Escape") {
+    quickShortcutCapturing = false;
+    quickShortcutError("");
+    const change = el("quickShortcutChange");
+    if (change) change.focus();
+    return;
+  }
   if (["Control", "Alt", "Shift", "Meta"].includes(e.key)) return;
   const combo = comboFromKeyEvent(e);
   if (!combo) {
-    quickShortcutError("Kombinasi itu tidak bisa dipakai. Wajib ada Ctrl, Alt, atau Shift, lalu satu tombol lain.");
+    quickShortcutError("hotkey.invalidKey");
     return;
   }
   const reserved = quickShortcutReserved(combo);
-  if (reserved) { quickShortcutError(reserved); return; }
+  if (reserved) { quickShortcutError(reserved, { combo: quickShortcutLabel(combo) }); return; }
   quickShortcutCapturing = false;
   paintQuickShortcut();
   await applyQuickShortcut(combo);
+  const change = el("quickShortcutChange");
+  if (change && !change.disabled) change.focus();
 }, true);
 
 let services = store.load();
@@ -9224,6 +9334,28 @@ async function switchOrOpenCtx(s) {
   await switchTo(s);
 }
 
+// Hasil akhir worker shortcut fokus: combo yang disimpan
+// saat blur, retry sesudah swap gagal, dan unregister
+// blur dilaporkan apa adanya. Kegagalan tidak tampil
+// sebagai sukses di Pengaturan dan toast tidak berulang
+// untuk kegagalan yang sama sampai ada sukses.
+window.__TAURI__.event.listen("quick-shortcut-worker", (e) => {
+  const payload = e.payload || {};
+  if (payload.ok) {
+    quickShortcutStatus = payload.focused ? "registered" : "stored";
+    quickShortcutFailureToastKey = "";
+    if (quickShortcutErrorState && quickShortcutErrorState.key !== "hotkey.pressNewNow") {
+      quickShortcutErrorState = null;
+    }
+  } else {
+    quickShortcutStatus = "failed";
+    const key = payload.focused ? "hotkey.workerFailed" : "hotkey.workerUnregisterFailed";
+    quickShortcutErrorState = { key, params: { combo: quickShortcutLabel(quickShortcut) } };
+    quickShortcutToastOnce(key, { combo: quickShortcutLabel(quickShortcut) });
+  }
+  paintQuickShortcut();
+});
+
 window.__TAURI__.event.listen("shortcut-switch", (e) => {
   if (appLocked) return; // v0.15.0: all global shortcuts are dead while locked
   // Ctrl+1..9 follows the main rail (v0.19.0), parked
@@ -10463,9 +10595,7 @@ async function reloadImportedState(oldUrls, oldPinned) {
   invoke("set_max_alive", { max: Number.isNaN(importedMax) ? 1 : importedMax });
   quickShortcut = storedQuickShortcut();
   paintQuickShortcut();
-  applyQuickShortcut(quickShortcut, { quiet: true }).then(ok => {
-    if (!ok) showToast("Pintasan ganti cepat dari konfigurasi tidak bisa didaftarkan, kemungkinan sudah dipakai aplikasi lain.");
-  });
+  applyQuickShortcut(quickShortcut);
   resyncMute();
   resyncLanguage(true);
   ytAdblockEnabled = localStorage.getItem("sodium.ytAdblock") !== "0";
@@ -10752,13 +10882,10 @@ async function init() {
   // supaya pendaftaran yang bentrok aplikasi lain dilaporkan,
   // bukan diam. Kegagalan tidak mengubah kombinasi tersimpan.
   paintQuickShortcut();
-  applyQuickShortcut(quickShortcut, { quiet: true }).then(ok => {
-    if (!ok) showToast("Pintasan ganti cepat " + quickShortcutLabel(quickShortcut) + " tidak bisa didaftarkan, kemungkinan sudah dipakai aplikasi lain. Ganti di Pengaturan, bagian Umum.");
-  });
+  applyQuickShortcut(quickShortcut);
   el("quickShortcutChange").addEventListener("click", () => {
     quickShortcutCapturing = !quickShortcutCapturing;
-    quickShortcutError(quickShortcutCapturing ? "Tekan kombinasi baru sekarang. Esc untuk batal." : "");
-    paintQuickShortcut();
+    quickShortcutError(quickShortcutCapturing ? "hotkey.pressNewNow" : "");
   });
   el("quickShortcutReset").addEventListener("click", () => applyQuickShortcut(QUICK_SHORTCUT_DEFAULT));
   el("quickShortcutToggle").addEventListener("click", () => {
