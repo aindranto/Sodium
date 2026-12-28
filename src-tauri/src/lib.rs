@@ -62,6 +62,9 @@ static STARTUP_LOG: Mutex<Option<StartupLogFile>> = Mutex::new(None);
 static STARTUP_LOG_PENDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static STARTUP_LOG_ONCE: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
 static STARTUP_LOG_INIT: Mutex<()> = Mutex::new(());
+static STARTUP_LOG_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+static STARTUP_LOG_RETRY_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 fn path_is_symlink_or_reparse(path: &Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
@@ -293,10 +296,26 @@ fn startup_log_write(line: String) {
     }
     if let Some(line) = pending_line {
         startup_log_push_pending(line);
+        // Init pertama gagal (symlink/izin sesaat) bukan
+        // berarti pending ditahan selamanya: coba init
+        // lagi paling cepat tiap 5 detik, pending lama
+        // ditulis urut oleh init yang berhasil.
+        let now = epoch_ms();
+        let last = STARTUP_LOG_RETRY_MS.load(std::sync::atomic::Ordering::SeqCst);
+        if now.saturating_sub(last) >= 5000
+            && STARTUP_LOG_RETRY_MS
+                .compare_exchange(last, now, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst)
+                .is_ok()
+        {
+            if let Some(dir) = lock_recover(&STARTUP_LOG_DIR).clone() {
+                startup_log_init(&dir);
+            }
+        }
     }
 }
 
 fn startup_log_init(dir: &Path) {
+    *lock_recover(&STARTUP_LOG_DIR) = Some(dir.to_path_buf());
     // Satu init saja: dua init bersamaan tidak boleh sama
     // sama membuka/merotasi lalu saling menimpa slot dan
     // membuang pending dua kali.
@@ -386,7 +405,8 @@ fn startup_log_command(stage: String, ms: Option<u64>) {
         "boot_lock_status_enter", "boot_lock_status_done",
         "boot_lock_status_timeout", "boot_set_locked_enter",
         "boot_set_locked_done", "boot_set_locked_timeout",
-        "boot_invoke_stale",
+        "boot_invoke_stale", "quick_shortcut_apply_timeout",
+        "quick_shortcut_worker_buffered", "quick_shortcut_state_stale",
     ];
     if STAGES.contains(&stage.as_str()) {
         match ms {
@@ -4054,32 +4074,62 @@ fn parse_quick_shortcut(
 /// bila swap kemudian gagal). Config tidak terbaca atau
 /// combo tidak sah/reserved: off sampai UI membuktikan
 /// combo sah lewat set_quick_shortcut.
+struct SavedQuickShortcut {
+    effective: String,
+    display: String,
+    invalid: bool,
+}
+
+/// Murni dari keadaan config: effective yang boleh
+/// didaftarkan, display label apa adanya untuk combo
+/// reserved/tersimpan, invalid untuk status failed UI.
+/// Unreadable/rusak tidak runtuh diam-diam jadi off
+/// sukses: effective off, invalid true.
+fn saved_quick_shortcut_from(state: &ConfigRead) -> SavedQuickShortcut {
+    let off_invalid = |display: &str| SavedQuickShortcut {
+        effective: "off".to_string(),
+        display: display.to_string(),
+        invalid: true,
+    };
+    let text = match state {
+        ConfigRead::Missing => return SavedQuickShortcut {
+            effective: "Alt+Space".to_string(),
+            display: "Alt+Space".to_string(),
+            invalid: false,
+        },
+        ConfigRead::Unreadable => return off_invalid("off"),
+        ConfigRead::Text(text) => text,
+    };
+    let Ok(value) = parse_config_object(text) else { return off_invalid("off") };
+    let Some(data) = value.get("data") else {
+        return SavedQuickShortcut { effective: "Alt+Space".to_string(), display: "Alt+Space".to_string(), invalid: false };
+    };
+    let Some(data) = data.as_object() else { return off_invalid("off") };
+    match data.get("sodium.quickShortcut") {
+        None => SavedQuickShortcut { effective: "Alt+Space".to_string(), display: "Alt+Space".to_string(), invalid: false },
+        Some(v) => match v.as_str() {
+            Some("off") => SavedQuickShortcut { effective: "off".to_string(), display: "off".to_string(), invalid: false },
+            Some(combo) if parse_quick_shortcut(combo).is_some() => SavedQuickShortcut {
+                effective: combo.to_string(), display: combo.to_string(), invalid: false,
+            },
+            // Reserved/tidak sah: label apa adanya (dipotong,
+            // tanpa karakter kontrol) + failed, effective off
+            // supaya Alt+Space bawaan tidak dicuri.
+            Some(combo) => {
+                let display: String = combo.trim().chars()
+                    .filter(|c| !c.is_control()).take(40).collect();
+                off_invalid(if display.is_empty() { "off" } else { &display })
+            }
+            None => off_invalid("off"),
+        },
+    }
+}
+
 fn saved_quick_shortcut(app: &tauri::AppHandle) -> String {
     let Ok(dir) = app.path().app_data_dir() else {
         return "off".to_string();
     };
-    let text = match read_config_state(&dir) {
-        ConfigRead::Missing => return "Alt+Space".to_string(),
-        ConfigRead::Unreadable => return "off".to_string(),
-        ConfigRead::Text(text) => text,
-    };
-    let Ok(value) = parse_config_object(&text) else {
-        return "off".to_string();
-    };
-    let Some(data) = value.get("data") else {
-        return "Alt+Space".to_string();
-    };
-    let Some(data) = data.as_object() else {
-        return "off".to_string();
-    };
-    match data.get("sodium.quickShortcut") {
-        None => "Alt+Space".to_string(),
-        Some(v) => match v.as_str() {
-            Some("off") => "off".to_string(),
-            Some(combo) if parse_quick_shortcut(combo).is_some() => combo.to_string(),
-            _ => "off".to_string(),
-        },
-    }
+    saved_quick_shortcut_from(&read_config_state(&dir)).effective
 }
 
 fn focus_shortcuts(
@@ -7636,11 +7686,21 @@ fn schedule_focus_shortcuts_if_gen(
             // atau combo hasil swap tidak membuat set
             // gagal total, dan unregister tidak berhenti
             // di combo yang belum terdaftar.
+            startup_log(if focused {
+                "focus_shortcut_worker_register_enter"
+            } else {
+                "focus_shortcut_worker_unregister_enter"
+            });
             applied_ok = if focused {
                 register_shortcut_set(&handle, &set)
             } else {
                 unregister_shortcut_set(&handle, &set)
             };
+            startup_log(if focused {
+                "focus_shortcut_worker_register_done"
+            } else {
+                "focus_shortcut_worker_unregister_done"
+            });
             if applied_ok {
                 break;
             }
@@ -8756,21 +8816,57 @@ struct QuickShortcutOutcome {
 /// dibaca dari is_registered plugin, bukan dari Ok
 /// panggilan yang dapat berhenti di tengah set.
 #[derive(serde::Serialize)]
-struct QuickShortcutState { combo: String, status: &'static str }
+struct QuickShortcutState {
+    combo: String,
+    display: String,
+    invalid: bool,
+    status: &'static str,
+}
 
 /// Combo yang benar-benar dipegang Rust dari config
 /// startup: UI menyinkronkan variabel/label/lokal dari
 /// sini, bukan mendorong combo lokal basi menimpanya.
 #[tauri::command]
-fn quick_shortcut_state(state: State<'_, AppState>) -> QuickShortcutState {
+async fn quick_shortcut_state(app: tauri::AppHandle) -> QuickShortcutState {
+    // Baca config disk di spawn_blocking: command sinkron
+    // membaca berkas di thread utama adalah kelas hang
+    // startup yang sama. Combo effective Rust tetap
+    // sumber pendaftaran; display/invalid dari config
+    // supaya label reserved dan status failed jujur.
+    let handle = app.clone();
+    let saved = tauri::async_runtime::spawn_blocking(move || {
+        match handle.path().app_data_dir() {
+            Ok(dir) => saved_quick_shortcut_from(&read_config_state(&dir)),
+            Err(_) => SavedQuickShortcut {
+                effective: "off".to_string(),
+                display: "off".to_string(),
+                invalid: true,
+            },
+        }
+    })
+    .await
+    .unwrap_or(SavedQuickShortcut {
+        effective: "off".to_string(),
+        display: "off".to_string(),
+        invalid: true,
+    });
+    let state = app.state::<AppState>();
     let combo = lock_recover(&state.quick_shortcut).clone();
     let desired = *lock_recover(&state.focus_shortcut_desired);
     let applied = *lock_recover(&state.focus_shortcut_applied);
-    let status = if combo == "off" { "stored" }
+    // Pengguna sudah mengganti combo sesudah startup:
+    // combo Rust menang atas display config lama.
+    let (display, invalid) = if combo != saved.effective {
+        (combo.clone(), false)
+    } else {
+        (saved.display, saved.invalid)
+    };
+    let status = if invalid { "failed" }
+        else if combo == "off" { "stored" }
         else if applied == Some(true) && desired { "registered" }
         else if applied == Some(false) && !desired { "stored" }
         else { "pending" };
-    QuickShortcutState { combo, status }
+    QuickShortcutState { combo, display, invalid, status }
 }
 
 #[tauri::command]
@@ -8782,6 +8878,7 @@ async fn set_quick_shortcut(
 ) -> Result<QuickShortcutOutcome, String> {
     startup_log("quick_shortcut_set_enter");
     if combo != "off" && parse_quick_shortcut(&combo).is_none() {
+        startup_log("quick_shortcut_set_failed");
         return Err("quick-shortcut-invalid".to_string());
     }
     let handle = app.clone();
@@ -8802,7 +8899,12 @@ async fn set_quick_shortcut(
             ) {
                 return Ok(("stale", None));
             }
+            // Log sebelum/sesudah ops: enter tanpa
+            // ops_acquired = antre worker/plugin hang,
+            // ops_acquired tanpa done = plugin hang di swap.
+            startup_log("quick_shortcut_set_waiting_ops");
             let _ops_guard = lock_recover(&state.focus_shortcut_ops);
+            startup_log("quick_shortcut_set_ops_acquired");
             if seq < *lock_recover(&state.quick_shortcut_seq) {
                 return Ok(("stale", None));
             }
@@ -10763,9 +10865,16 @@ fn preserve_quick_shortcut(existing: Option<&str>, data: String) -> String {
 }
 
 /// Carry the top-level "sodium.lock" entry of the on-disk
-/// config over into an incoming UI snapshot that lacks it.
-/// Any parse failure along the way leaves the incoming data
-/// untouched (the pre-v0.15.0 behaviour).
+/// config over into an incoming UI snapshot. Foreign lock
+/// in the snapshot (top-level or inside data, mis. hasil
+/// impor) never trusted: always stripped and the stripped
+/// snapshot serialized, also when disk has no lock or is
+/// unreadable text. Only the disk lock is carried.
+/// Foreign keys on disk (top-level selain sampul/lock dan
+/// data non-sodium.*) dipertahankan: save mirror UI tidak
+/// menghapus data asing yang tidak dikelolanya. Kunci CFG
+/// sodium.* yang absen tetap absen (penghapusan sah tidak
+/// dibangkitkan lagi).
 fn preserve_lock_key(existing: Option<&str>, data: String) -> String {
     let Ok(mut incoming) = serde_json::from_str::<serde_json::Value>(&data) else {
         return data;
@@ -10773,22 +10882,37 @@ fn preserve_lock_key(existing: Option<&str>, data: String) -> String {
     let Some(obj) = incoming.as_object_mut() else {
         return data;
     };
-    // Kunci lock asing di snapshot masuk tidak pernah
-    // dipercaya: buang, hanya lock disk yang dibawa.
     obj.remove("sodium.lock");
-    let Some(text) = existing else {
-        return data;
-    };
-    let Ok(existing) = serde_json::from_str::<serde_json::Value>(text) else {
-        return data;
-    };
-    if let Some(lock) = existing.get("sodium.lock") {
-        obj.insert("sodium.lock".to_string(), lock.clone());
-        if let Ok(out) = serde_json::to_string(&incoming) {
-            return out;
+    if let Some(data_obj) = obj.get_mut("data").and_then(|d| d.as_object_mut()) {
+        data_obj.remove("sodium.lock");
+    }
+    if let Some(text) = existing {
+        if let Ok(existing) = serde_json::from_str::<serde_json::Value>(text) {
+            if let Some(existing_obj) = existing.as_object() {
+                for (k, v) in existing_obj {
+                    if !matches!(k.as_str(), "schemaVersion" | "rev" | "data" | "sodium.lock")
+                        && !obj.contains_key(k)
+                    {
+                        obj.insert(k.clone(), v.clone());
+                    }
+                }
+                if let (Some(existing_data), Some(data_obj)) = (
+                    existing_obj.get("data").and_then(|d| d.as_object()),
+                    obj.get_mut("data").and_then(|d| d.as_object_mut()),
+                ) {
+                    for (k, v) in existing_data {
+                        if !k.starts_with("sodium.") && !data_obj.contains_key(k) {
+                            data_obj.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                if let Some(lock) = existing_obj.get("sodium.lock") {
+                    obj.insert("sodium.lock".to_string(), lock.clone());
+                }
+            }
         }
     }
-    data
+    serde_json::to_string(&incoming).unwrap_or(data)
 }
 
 // ------------------------------------------------------------------
@@ -12273,7 +12397,7 @@ mod tests {
         claim_boot_gen, focus_shortcut_skip, create_new_no_follow,
         open_append_no_follow, open_truncate_no_follow,
         quick_shortcut_plan, QuickShortcutPlan, backup_config_capped,
-        claim_quick_shortcut_seq, preserve_lock_key, preserve_quick_shortcut, read_config_text, read_config_state, ConfigRead, parse_config_object,
+        claim_quick_shortcut_seq, preserve_lock_key, saved_quick_shortcut_from, preserve_quick_shortcut, read_config_text, read_config_state, ConfigRead, parse_config_object,
     };
     use std::cell::Cell;
     use std::collections::{HashMap, HashSet, VecDeque};
@@ -13908,7 +14032,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn config_read_distinguishes_missing_unreadable_and_object() {
         let dir = temp_test_dir("config-state");
         assert!(matches!(read_config_state(&dir), ConfigRead::Missing));
@@ -14018,6 +14141,36 @@ mod tests {
         assert!(out.contains(r#""v":1"#) && !out.contains("99"));
         let out = preserve_lock_key(None, r#"{"data":{},"sodium.lock":{"v":99}}"#.to_string());
         assert!(!out.contains("sodium.lock"));
+        // Disk tanpa lock / teks rusak: lock asing tetap dibuang.
+        let out = preserve_lock_key(Some(r#"{"data":{}}"#), r#"{"data":{},"sodium.lock":{"v":99}}"#.to_string());
+        assert!(!out.contains("sodium.lock"));
+        let out = preserve_lock_key(Some("rusak"), r#"{"data":{"sodium.lock":{"v":99}}}"#.to_string());
+        assert!(!out.contains("sodium.lock"));
+        // Key asing disk dipertahankan, CFG absen tidak bangkit.
+        let existing2 = r#"{"data":{"asing":1,"sodium.theme":"glass"},"asingTop":true,"sodium.lock":{"v":1}}"#;
+        let out = preserve_lock_key(Some(existing2), r#"{"data":{}}"#.to_string());
+        assert!(out.contains(r#""asing":1"#) && out.contains(r#""asingTop":true"#));
+        assert!(!out.contains("sodium.theme"));
+        assert!(out.contains(r#""v":1"#));
+    }
+
+    #[test]
+    fn saved_quick_shortcut_reserved_unreadable_display() {
+        let reserved = saved_quick_shortcut_from(&ConfigRead::Text(
+            r#"{"data":{"sodium.quickShortcut":"Alt+Shift+L"}}"#.to_string()));
+        assert_eq!(reserved.effective, "off");
+        assert_eq!(reserved.display, "Alt+Shift+L");
+        assert!(reserved.invalid);
+        let unreadable = saved_quick_shortcut_from(&ConfigRead::Unreadable);
+        assert_eq!(unreadable.effective, "off");
+        assert!(unreadable.invalid);
+        let missing = saved_quick_shortcut_from(&ConfigRead::Missing);
+        assert_eq!(missing.effective, "Alt+Space");
+        assert!(!missing.invalid);
+        let non_string = saved_quick_shortcut_from(&ConfigRead::Text(
+            r#"{"data":{"sodium.quickShortcut":7}}"#.to_string()));
+        assert_eq!(non_string.effective, "off");
+        assert!(non_string.invalid);
     }
 
     #[test]
