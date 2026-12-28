@@ -267,6 +267,13 @@ fn startup_log_push_pending(line: String) {
 }
 
 fn startup_log_requeue_front(lines: Vec<String>) {
+    // Baris ready batch yang gagal sebelum ready tertulis
+    // tidak ikut requeue: transisi berikutnya mengumumkan
+    // ready sekali lagi, bukan ready dobel di berkas.
+    let lines: Vec<String> = lines
+        .into_iter()
+        .filter(|line| !line.ends_with("stage=startup_log_file_ready"))
+        .collect();
     if lines.is_empty() {
         return;
     }
@@ -300,7 +307,12 @@ fn schedule_startup_log_flush() {
     }
     if std::thread::Builder::new()
         .name("sodium-startup-log-writer".to_string())
-        .spawn(move || loop {
+        .spawn(move || {
+            // Panic penulis (IO/format) tidak boleh
+            // meninggalkan scheduled=true selamanya:
+            // pending akan didrain penulis berikutnya
+            // sesudah throttle, pemanggil tetap nol IO.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
             let retry = !startup_log_flush_once();
             if lock_recover(&STARTUP_LOG_PENDING).is_empty() {
                 STARTUP_LOG_DRAIN_SCHEDULED
@@ -325,11 +337,30 @@ fn schedule_startup_log_flush() {
                     std::thread::sleep(std::time::Duration::from_millis(250));
                 }
             }
+            }));
+            if result.is_err() {
+                STARTUP_LOG_DRAIN_SCHEDULED
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                STARTUP_LOG_RETRY_MS.store(
+                    startup_log_monotonic_ms(),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                if !lock_recover(&STARTUP_LOG_PENDING).is_empty() {
+                    schedule_startup_log_flush();
+                }
+            }
         })
         .is_err()
     {
+        // Spawn gagal: scheduled lepas dan throttle
+        // tercatat; watchdog heartbeat menjadwalkan lagi
+        // sesudah throttle walau tidak ada baris baru.
         STARTUP_LOG_DRAIN_SCHEDULED.store(false, std::sync::atomic::Ordering::SeqCst);
-        STARTUP_LOG_RETRY_MS.store(u64::MAX, std::sync::atomic::Ordering::SeqCst);
+        STARTUP_LOG_RETRY_MS.store(
+            startup_log_monotonic_ms(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
     }
 }
 
@@ -344,11 +375,18 @@ fn startup_log_flush_once() -> bool {
     let Some(dir) = lock_recover(&STARTUP_LOG_DIR).clone() else {
         return true;
     };
-    STARTUP_LOG_RETRY_MS.store(
-        startup_log_monotonic_ms(),
-        std::sync::atomic::Ordering::SeqCst,
-    );
     let mut slot = lock_recover(&STARTUP_LOG);
+    // Throttle open lintas penulis: writer yang keluar
+    // saat pending kosong tidak membuat baris berikutnya
+    // membuka ulang junction/izin gagal seketika.
+    if slot.is_none()
+        && !startup_log_retry_due(
+            STARTUP_LOG_RETRY_MS.load(std::sync::atomic::Ordering::SeqCst),
+            startup_log_monotonic_ms(),
+        )
+    {
+        return false;
+    }
     let mut announce_ready = false;
     if slot.is_none() {
         match open_startup_log_file(&dir) {
@@ -359,6 +397,10 @@ fn startup_log_flush_once() -> bool {
             }
             None => {
                 STARTUP_LOG_READY.store(false, std::sync::atomic::Ordering::SeqCst);
+                STARTUP_LOG_RETRY_MS.store(
+                    startup_log_monotonic_ms(),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
                 eprintln!("sodium startup stage=startup_log_file_failed");
                 return false;
             }
@@ -384,6 +426,10 @@ fn startup_log_flush_once() -> bool {
             }
             if slot.is_none() {
                 STARTUP_LOG_READY.store(false, std::sync::atomic::Ordering::SeqCst);
+                STARTUP_LOG_RETRY_MS.store(
+                    startup_log_monotonic_ms(),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
                 drop(slot);
                 startup_log_requeue_front(lines[idx..].to_vec());
                 return false;
@@ -394,6 +440,13 @@ fn startup_log_flush_once() -> bool {
             if let Some(log) = slot.as_mut() {
                 if writeln!(log.file, "{line}").is_ok() {
                     log.bytes += line.len() as u64 + 1;
+                    // Cermin konsol di thread penulis
+                    // sesudah baris tertulis: pemanggil
+                    // (thread utama/ops/setup) nol IO
+                    // eprintln sinkron yang bisa hang di
+                    // pipe/konsol lambat, dan retry tidak
+                    // mencetak baris yang sama dua kali.
+                    eprintln!("{line}");
                     written = true;
                     break;
                 }
@@ -409,6 +462,10 @@ fn startup_log_flush_once() -> bool {
         if !written {
             *slot = None;
             STARTUP_LOG_READY.store(false, std::sync::atomic::Ordering::SeqCst);
+            STARTUP_LOG_RETRY_MS.store(
+                startup_log_monotonic_ms(),
+                std::sync::atomic::Ordering::SeqCst,
+            );
             drop(slot);
             startup_log_requeue_front(lines[idx..].to_vec());
             return false;
@@ -421,11 +478,11 @@ fn startup_log_flush_once() -> bool {
         let _ = log.file.sync_data();
     }
     STARTUP_LOG_READY.store(true, std::sync::atomic::Ordering::SeqCst);
+    STARTUP_LOG_RETRY_MS.store(u64::MAX, std::sync::atomic::Ordering::SeqCst);
     true
 }
 
 fn startup_log_write(line: String) {
-    eprintln!("{line}");
     startup_log_push_pending(line);
     schedule_startup_log_flush();
 }
@@ -498,6 +555,12 @@ fn spawn_main_heartbeat_watchdog() {
     MAIN_HEARTBEAT_MS.store(epoch_ms(), std::sync::atomic::Ordering::SeqCst);
     std::thread::spawn(|| loop {
         std::thread::sleep(Duration::from_secs(1));
+        // Spawn penulis gagal/panic: pending tetap
+        // dijadwalkan lagi dari watchdog, tidak menunggu
+        // baris log berikutnya yang mungkin tidak datang.
+        if !lock_recover(&STARTUP_LOG_PENDING).is_empty() {
+            schedule_startup_log_flush();
+        }
         let last = MAIN_HEARTBEAT_MS.load(std::sync::atomic::Ordering::SeqCst);
         let stale_ms = epoch_ms().saturating_sub(last);
         if stale_ms > 5000 {
@@ -2575,6 +2638,23 @@ fn lock_recover<'a, T>(mutex: &'a Mutex<T>) -> std::sync::MutexGuard<'a, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Try-lock yang memulihkan poison seperti lock_recover:
+/// penunggu ops shortcut dapat memeriksa apakah ia sudah
+/// digantikan seq/generasi lebih baru selagi plugin hang
+/// memegang ops, lalu pergi sebagai stale tanpa menumpuk
+/// thread blocking untuk permintaan yang sudah kalah.
+fn try_lock_recover<'a, T>(
+    mutex: &'a Mutex<T>,
+) -> Option<std::sync::MutexGuard<'a, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+            Some(poisoned.into_inner())
+        }
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
 /// Gerbang visibilitas layanan pada satu saat: kunci atau
 /// popup menyembunyikan semua, modal memarkir pane.
 /// Dibaca ulang tepat sebelum tiap show atau hide di pass
@@ -3179,7 +3259,7 @@ fn request_layout(
         let applied = match result {
             Ok(applied) => applied,
             Err(_) => {
-                eprintln!("sodium layout pass panicked; trailing layout continues");
+                startup_log("layout_pass_panicked");
                 false
             }
         };
@@ -3212,10 +3292,7 @@ fn wait_layout_applied_timeout(state: &AppState, gen: u64, timeout: Duration) ->
     }
     while owner.settled_gen < gen {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            eprintln!(
-                "sodium layout wait timeout gen={} settled_gen={} applied_gen={}",
-                gen, owner.settled_gen, owner.applied_gen
-            );
+startup_log("layout_wait_timeout");
             return false;
         };
         let (next, timed_out) = state
@@ -3224,10 +3301,7 @@ fn wait_layout_applied_timeout(state: &AppState, gen: u64, timeout: Duration) ->
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         owner = next;
         if timed_out.timed_out() && owner.settled_gen < gen {
-            eprintln!(
-                "sodium layout wait timeout gen={} settled_gen={} applied_gen={}",
-                gen, owner.settled_gen, owner.applied_gen
-            );
+startup_log("layout_wait_timeout");
             return false;
         }
     }
@@ -6144,7 +6218,7 @@ fn register_download(
         // and let the watch thread poll the operation
         // instead, so progress and the terminal settle
         // still reach the drawer.
-        eprintln!("[sodium] download progress subscription failed for {id}");
+        startup_log("download_progress_subscription_failed");
         spawn_download_watch(app, &id);
     }
 
@@ -6159,7 +6233,7 @@ fn register_download(
             // Never leave silently (v0.19.8): the watch
             // thread re-reads the state on its own clock
             // and settles or reports whatever it finds.
-            eprintln!("[sodium] download state read failed for {state_id}");
+            startup_log("download_state_read_failed");
             spawn_download_watch(&state_app, &state_id);
             return Ok(());
         }
@@ -6235,7 +6309,7 @@ fn register_download(
         // catch a stuck completion on its own, but an
         // unknown-total download has no byte proof, so
         // the watch thread is its only terminal signal.
-        eprintln!("[sodium] download state subscription failed for {id}");
+        startup_log("download_state_subscription_failed");
         spawn_download_watch(app, &id);
     }
 }
@@ -7526,9 +7600,9 @@ async fn start_service_hidden(
 
 /// Error operasi window dicatat, tidak ditelan diam-diam:
 /// kegagalan show dari tray harus terlihat di log.
-fn log_window_op(op: &str, result: tauri::Result<()>) {
-    if let Err(e) = result {
-        eprintln!("sodium window {op} failed: {e}");
+fn log_window_op(_op: &str, result: tauri::Result<()>) {
+    if result.is_err() {
+        startup_log("window_op_failed");
     }
 }
 
@@ -7552,7 +7626,7 @@ fn repair_window_geometry(app: &tauri::AppHandle, window: &tauri::Window) {
         return;
     }
     let (Ok(size), Ok(pos)) = (window.inner_size(), window.outer_position()) else {
-        eprintln!("sodium window geometry read failed before show");
+        startup_log("window_geometry_read_failed");
         return;
     };
     let scale = window.scale_factor().unwrap_or(1.0);
@@ -7565,9 +7639,7 @@ fn repair_window_geometry(app: &tauri::AppHandle, window: &tauri::Window) {
     );
     let (areas, primary) = monitor_work_areas(app);
     if let Some(geo) = repair_show_geometry(rect, &areas, primary) {
-        eprintln!(
-            "sodium window geometry repaired before show: {rect:?} -> {geo:?}"
-        );
+        startup_log("window_geometry_repaired");
         apply_window_geometry(window, geo);
     }
 }
@@ -7580,7 +7652,7 @@ fn repair_window_geometry(app: &tauri::AppHandle, window: &tauri::Window) {
 fn show_main_window(app: &tauri::AppHandle) {
     let started = std::time::Instant::now();
     let Some(window) = app.get_window("main") else {
-        eprintln!("sodium show_main_window: main window missing");
+        startup_log("show_main_window_missing");
         return;
     };
     let minimized = window.is_minimized().unwrap_or(false);
@@ -7602,9 +7674,7 @@ fn show_main_window(app: &tauri::AppHandle) {
     let visible = window.is_visible().unwrap_or(false);
     let still_minimized = window.is_minimized().unwrap_or(false);
     if !visible || still_minimized {
-        eprintln!(
-            "sodium show_main_window retry: visible={visible} minimized={still_minimized}"
-        );
+        startup_log("show_main_window_retry");
         log_window_op("unmaximize", window.unmaximize());
         let (areas, primary) = monitor_work_areas(app);
         if let Some(area) = areas.get(primary).or_else(|| areas.first()) {
@@ -7613,17 +7683,9 @@ fn show_main_window(app: &tauri::AppHandle) {
         log_window_op("retry_unminimize", window.unminimize());
         log_window_op("retry_show", window.show());
         log_window_op("retry_set_focus", window.set_focus());
-        eprintln!(
-            "sodium show_main_window after retry: visible={} minimized={}",
-            window.is_visible().unwrap_or(false),
-            window.is_minimized().unwrap_or(false)
-        );
+        startup_log("show_main_window_after_retry");
     }
-    eprintln!(
-        "sodium show_main_window ms={} visible={}",
-        started.elapsed().as_millis(),
-        window.is_visible().unwrap_or(false)
-    );
+    startup_stage("show_main_window_done", started);
 }
 
 /// Register/unregister shortcut fokus di luar handler
@@ -7748,7 +7810,17 @@ fn schedule_focus_shortcuts_if_gen(
         return;
     }
     let handle = app.clone();
-    std::thread::spawn(move || loop {
+    let spawn_result = std::thread::Builder::new()
+        .name("sodium-focus-shortcut-worker".to_string())
+        .spawn(move || {
+            // Panic plugin/worker tidak meninggalkan flag
+            // worker=true dan applied basi selamanya:
+            // applied dikosongkan, lalu desired dijadwalkan
+            // lagi sesudah jeda supaya panic berulang tidak
+            // memutar thread tanpa henti.
+            let panic_handle = handle.clone();
+            let result = std::panic::catch_unwind(
+                std::panic::AssertUnwindSafe(move || loop {
         let state = handle.state::<AppState>();
         let seen = state
             .focus_shortcut_gen
@@ -7777,7 +7849,28 @@ fn schedule_focus_shortcuts_if_gen(
             // Ops lock per percobaan saja, tidak selama
             // tidur backoff: command set_quick_shortcut
             // menunggu percobaan ini selesai, bukan retry.
-            let _ops_guard = lock_recover(&state.focus_shortcut_ops);
+            // Menunggu ops dengan try-lock: plugin hang
+            // memegang ops, generasi fokus yang bergerak
+            // membatalkan percobaan basi ini tanpa
+            // menumpuk worker untuk keadaan yang kalah.
+            let _ops_guard = loop {
+                if state
+                    .focus_shortcut_gen
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    != seen
+                {
+                    break None;
+                }
+                match try_lock_recover(&state.focus_shortcut_ops) {
+                    Some(guard) => break Some(guard),
+                    None => std::thread::sleep(
+                        std::time::Duration::from_millis(25),
+                    ),
+                }
+            };
+            if _ops_guard.is_none() {
+                break;
+            }
             // Combo + seq yang benar-benar dicoba worker:
             // event hasil basi (combo sudah diganti UI
             // sesudah percobaan ini) dikenali dan dibuang
@@ -7863,7 +7956,27 @@ fn schedule_focus_shortcuts_if_gen(
         {
             return;
         }
-    });
+                }),
+            );
+            if result.is_err() {
+                let state = panic_handle.state::<AppState>();
+                state
+                    .focus_shortcut_worker
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                *lock_recover(&state.focus_shortcut_applied) = None;
+                startup_log("focus_shortcut_worker_panicked");
+                let desired = *lock_recover(&state.focus_shortcut_desired);
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                schedule_focus_shortcuts(&panic_handle, desired);
+            }
+        });
+    if spawn_result.is_err() {
+        state
+            .focus_shortcut_worker
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        *lock_recover(&state.focus_shortcut_applied) = None;
+        startup_log("focus_shortcut_worker_spawn_failed");
+    }
 }
 
 /// Layout sesudah fokus kembali ditunda ke worker tunggal:
@@ -9011,7 +9124,22 @@ async fn set_quick_shortcut(
             // ops_acquired = antre worker/plugin hang,
             // ops_acquired tanpa done = plugin hang di swap.
             startup_log("quick_shortcut_set_waiting_ops");
-            let _ops_guard = lock_recover(&state.focus_shortcut_ops);
+            // Plugin hang memegang ops tidak bisa
+            // dibatalkan, tetapi permintaan yang sudah
+            // digantikan seq lebih baru pergi sebagai
+            // stale: hanya apply terbaru yang menunggu
+            // ops, thread blocking lama tidak menumpuk.
+            let _ops_guard = loop {
+                if seq < *lock_recover(&state.quick_shortcut_seq) {
+                    return Ok(("stale", None));
+                }
+                match try_lock_recover(&state.focus_shortcut_ops) {
+                    Some(guard) => break guard,
+                    None => std::thread::sleep(
+                        std::time::Duration::from_millis(25),
+                    ),
+                }
+            };
             startup_log("quick_shortcut_set_ops_acquired");
             if seq < *lock_recover(&state.quick_shortcut_seq) {
                 return Ok(("stale", None));
@@ -9164,7 +9292,13 @@ async fn set_quick_shortcut(
         },
     )
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| {
+        // Panic spawn_blocking/plugin: log failed tetap
+        // tercatat, ops poison dipulihkan try_lock_recover
+        // pada apply berikut.
+        startup_log("quick_shortcut_set_failed");
+        e.to_string()
+    })?;
     match outcome {
         Ok((status, schedule)) => {
             startup_log("quick_shortcut_set_done");
@@ -12538,7 +12672,8 @@ mod tests {
         claim_boot_gen, focus_shortcut_skip, create_new_no_follow,
         open_append_no_follow, open_truncate_no_follow,
         quick_shortcut_plan, QuickShortcutPlan, backup_config_capped,
-        claim_quick_shortcut_seq, preserve_lock_key, saved_quick_shortcut_from, preserve_quick_shortcut, read_config_text, read_config_state, ConfigRead, parse_config_object, canonical_quick_shortcut, parse_quick_shortcut, startup_log_retry_due,
+        claim_quick_shortcut_seq, preserve_lock_key, saved_quick_shortcut_from, preserve_quick_shortcut, read_config_text, read_config_state, ConfigRead, parse_config_object, canonical_quick_shortcut, parse_quick_shortcut, startup_log_retry_due, startup_log_requeue_front,
+        lock_recover, STARTUP_LOG_PENDING,
     };
     use std::cell::Cell;
     use std::collections::{HashMap, HashSet, VecDeque};
@@ -14348,6 +14483,24 @@ mod tests {
         assert!(startup_log_retry_due(100, 5100));
         // Jam monotonik mundur tidak ada; saturating aman.
         assert!(!startup_log_retry_due(5100, 100));
+    }
+
+    #[test]
+    fn startup_log_requeue_strips_ready_line() {
+        // Ready batch gagal tidak requeue: ready hanya
+        // sekali, baris lain kembali urut di depan.
+        let _guard = lock_recover(&STARTUP_LOG_PENDING);
+        drop(_guard);
+        lock_recover(&STARTUP_LOG_PENDING).clear();
+        startup_log_requeue_front(vec![
+            "sodium startup t_ms=1 mono_ms=1 stage=setup_done".to_string(),
+            "sodium startup t_ms=1 mono_ms=1 stage=startup_log_file_ready"
+                .to_string(),
+        ]);
+        let pending = lock_recover(&STARTUP_LOG_PENDING).clone();
+        lock_recover(&STARTUP_LOG_PENDING).clear();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].ends_with("stage=setup_done"));
     }
 
     #[test]
