@@ -240,8 +240,14 @@ fn open_startup_log_file(dir: &Path) -> Option<StartupLogFile> {
         // Rotasi gagal (mis. .old terkunci) tidak boleh
         // membuat log tumbuh tanpa batas: potong berkas
         // log sendiri, tahap baru tetap tercatat.
-        if rotate_startup_log_file(dir).is_err() {
-            let _ = open_truncate_no_follow(&path);
+        if rotate_startup_log_file(dir).is_err()
+            && open_truncate_no_follow(&path).is_err()
+        {
+            // Rotasi dan potong sama-sama gagal (terkunci/
+            // junction): jangan append tanpa batas ke berkas
+            // raksasa. Penulis retry ter-throttle, pending
+            // tetap antre urut.
+            return None;
         }
     }
     if !startup_log_path_safe(&path) {
@@ -266,14 +272,18 @@ fn startup_log_push_pending(line: String) {
     pending.push(line);
 }
 
+fn startup_log_strip_ready(lines: Vec<String>) -> Vec<String> {
+    lines
+        .into_iter()
+        .filter(|line| !line.ends_with("stage=startup_log_file_ready"))
+        .collect()
+}
+
 fn startup_log_requeue_front(lines: Vec<String>) {
     // Baris ready batch yang gagal sebelum ready tertulis
     // tidak ikut requeue: transisi berikutnya mengumumkan
     // ready sekali lagi, bukan ready dobel di berkas.
-    let lines: Vec<String> = lines
-        .into_iter()
-        .filter(|line| !line.ends_with("stage=startup_log_file_ready"))
-        .collect();
+    let lines = startup_log_strip_ready(lines);
     if lines.is_empty() {
         return;
     }
@@ -302,6 +312,16 @@ fn schedule_startup_log_flush() {
     if lock_recover(&STARTUP_LOG_DIR).is_none() {
         return;
     }
+    // Spawn gagal/panic/open gagal mencatat throttle:
+    // watchdog dan baris baru tidak mencoba spawn/open
+    // lagi sebelum 5 detik. Watchdog menjadwalkan sesudah
+    // throttle lewat walau tidak ada baris baru.
+    if !startup_log_retry_due(
+        STARTUP_LOG_RETRY_MS.load(std::sync::atomic::Ordering::SeqCst),
+        startup_log_monotonic_ms(),
+    ) {
+        return;
+    }
     if STARTUP_LOG_DRAIN_SCHEDULED.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
@@ -313,42 +333,40 @@ fn schedule_startup_log_flush() {
             // pending akan didrain penulis berikutnya
             // sesudah throttle, pemanggil tetap nol IO.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
-            let retry = !startup_log_flush_once();
-            if lock_recover(&STARTUP_LOG_PENDING).is_empty() {
-                STARTUP_LOG_DRAIN_SCHEDULED
-                    .store(false, std::sync::atomic::Ordering::SeqCst);
-                // Baris masuk tepat sesudah cek kosong:
-                // klaim lagi dan lanjut, atau penjadwal
-                // baru sudah mengklaim dan thread ini berhenti.
-                if lock_recover(&STARTUP_LOG_PENDING).is_empty()
-                    || STARTUP_LOG_DRAIN_SCHEDULED
-                        .swap(true, std::sync::atomic::Ordering::SeqCst)
-                {
-                    return;
+                let retry = !startup_log_flush_once();
+                if lock_recover(&STARTUP_LOG_PENDING).is_empty() {
+                    STARTUP_LOG_DRAIN_SCHEDULED.store(false, std::sync::atomic::Ordering::SeqCst);
+                    // Baris masuk tepat sesudah cek kosong:
+                    // klaim lagi dan lanjut, atau penjadwal
+                    // baru sudah mengklaim dan thread ini berhenti.
+                    if lock_recover(&STARTUP_LOG_PENDING).is_empty()
+                        || STARTUP_LOG_DRAIN_SCHEDULED
+                            .swap(true, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        return;
+                    }
+                    continue;
                 }
-                continue;
-            }
-            if retry {
-                // Throttle monotonik antar percobaan gagal.
-                while !startup_log_retry_due(
-                    STARTUP_LOG_RETRY_MS.load(std::sync::atomic::Ordering::SeqCst),
-                    startup_log_monotonic_ms(),
-                ) {
-                    std::thread::sleep(std::time::Duration::from_millis(250));
+                if retry {
+                    // Throttle monotonik antar percobaan gagal.
+                    while !startup_log_retry_due(
+                        STARTUP_LOG_RETRY_MS.load(std::sync::atomic::Ordering::SeqCst),
+                        startup_log_monotonic_ms(),
+                    ) {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                    }
                 }
-            }
             }));
             if result.is_err() {
-                STARTUP_LOG_DRAIN_SCHEDULED
-                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                STARTUP_LOG_DRAIN_SCHEDULED.store(false, std::sync::atomic::Ordering::SeqCst);
                 STARTUP_LOG_RETRY_MS.store(
                     startup_log_monotonic_ms(),
                     std::sync::atomic::Ordering::SeqCst,
                 );
-                std::thread::sleep(std::time::Duration::from_secs(5));
-                if !lock_recover(&STARTUP_LOG_PENDING).is_empty() {
-                    schedule_startup_log_flush();
-                }
+                // Tanpa tidur di thread panic: throttle di
+                // schedule menahan spawn baru, watchdog
+                // menjadwalkan lagi sesudah 5 detik.
+                schedule_startup_log_flush();
             }
         })
         .is_err()
@@ -401,7 +419,6 @@ fn startup_log_flush_once() -> bool {
                     startup_log_monotonic_ms(),
                     std::sync::atomic::Ordering::SeqCst,
                 );
-                eprintln!("sodium startup stage=startup_log_file_failed");
                 return false;
             }
         }
@@ -438,15 +455,13 @@ fn startup_log_flush_once() -> bool {
         let mut written = false;
         for attempt in 0..2 {
             if let Some(log) = slot.as_mut() {
-                if writeln!(log.file, "{line}").is_ok() {
+                // Satu write_all buffer utuh, tanpa cermin
+                // eprintln: konsol/pipe lambat yang memblokir
+                // penulis akan menahan seluruh antre log dan
+                // watchdog tidak bisa menggantikannya karena
+                // scheduled tetap true. Berkas adalah log.
+                if log.file.write_all(format!("{line}\n").as_bytes()).is_ok() {
                     log.bytes += line.len() as u64 + 1;
-                    // Cermin konsol di thread penulis
-                    // sesudah baris tertulis: pemanggil
-                    // (thread utama/ops/setup) nol IO
-                    // eprintln sinkron yang bisa hang di
-                    // pipe/konsol lambat, dan retry tidak
-                    // mencetak baris yang sama dua kali.
-                    eprintln!("{line}");
                     written = true;
                     break;
                 }
@@ -471,11 +486,27 @@ fn startup_log_flush_once() -> bool {
             return false;
         }
     }
-    if let Some(log) = slot.as_mut() {
-        let _ = log.file.flush();
-        // fsync di thread penulis saja: disk lambat tidak
-        // menahan pemanggil log atau pemegang ops guard.
-        let _ = log.file.sync_data();
+    let synced = match slot.as_mut() {
+        Some(log) => {
+            // fsync di thread penulis saja: disk lambat
+            // tidak menahan pemanggil log/ops guard.
+            log.file.flush().is_ok() && log.file.sync_data().is_ok()
+        }
+        None => false,
+    };
+    if !synced {
+        // Baris sudah write_all tetapi belum tentu awet:
+        // jangan klaim ready/retry bersih. Baris penanda
+        // masuk pending supaya penulis retry flush/fsync
+        // ter-throttle walau tidak ada baris baru.
+        STARTUP_LOG_READY.store(false, std::sync::atomic::Ordering::SeqCst);
+        STARTUP_LOG_RETRY_MS.store(
+            startup_log_monotonic_ms(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        drop(slot);
+        startup_log_push_pending(startup_log_line("startup_log_sync_failed"));
+        return false;
     }
     STARTUP_LOG_READY.store(true, std::sync::atomic::Ordering::SeqCst);
     STARTUP_LOG_RETRY_MS.store(u64::MAX, std::sync::atomic::Ordering::SeqCst);
@@ -7819,145 +7850,160 @@ fn schedule_focus_shortcuts_if_gen(
             // lagi sesudah jeda supaya panic berulang tidak
             // memutar thread tanpa henti.
             let panic_handle = handle.clone();
-            let result = std::panic::catch_unwind(
-                std::panic::AssertUnwindSafe(move || loop {
-        let state = handle.state::<AppState>();
-        let seen = state
-            .focus_shortcut_gen
-            .load(std::sync::atomic::Ordering::SeqCst);
-        let focused = *lock_recover(&state.focus_shortcut_desired);
-        // Retry terbatas: register dapat gagal sesaat
-        // (konflik shortcut aplikasi lain, plugin belum
-        // siap) dan hasil gagal tidak boleh ditelan.
-        // Register ulang membersihkan pendaftaran sebagian
-        // dulu. Generasi bergerak di tengah retry berarti
-        // keadaan fokus baru menang, retry lama berhenti.
-        let mut applied_ok = false;
-        let mut worker_combo = String::new();
-        let mut worker_seq = 0u64;
-        for attempt in 0..3 {
-            if attempt > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(150 * attempt));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || loop {
+                let state = handle.state::<AppState>();
+                // Desired + generasi dibaca atomik di bawah lock
+                // yang sama dengan penjadwal menaikkan generasi:
+                // pasangan basi (gen lama, desired baru) tidak
+                // membuat worker menerapkan keadaan yang salah.
+                let (focused, seen) = {
+                    let desired = lock_recover(&state.focus_shortcut_desired);
+                    (
+                        *desired,
+                        state
+                            .focus_shortcut_gen
+                            .load(std::sync::atomic::Ordering::SeqCst),
+                    )
+                };
+                // Retry terbatas: register dapat gagal sesaat
+                // (konflik shortcut aplikasi lain, plugin belum
+                // siap) dan hasil gagal tidak boleh ditelan.
+                // Register ulang membersihkan pendaftaran sebagian
+                // dulu. Generasi bergerak di tengah retry berarti
+                // keadaan fokus baru menang, retry lama berhenti.
+                let mut applied_ok = false;
+                let mut worker_combo = String::new();
+                let mut worker_seq = 0u64;
+                for attempt in 0..3 {
+                    if attempt > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(150 * attempt));
+                        if state
+                            .focus_shortcut_gen
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                            != seen
+                        {
+                            break;
+                        }
+                    }
+                    // Ops lock per percobaan saja, tidak selama
+                    // tidur backoff: command set_quick_shortcut
+                    // menunggu percobaan ini selesai, bukan retry.
+                    // Menunggu ops dengan try-lock: plugin hang
+                    // memegang ops, generasi fokus yang bergerak
+                    // membatalkan percobaan basi ini tanpa
+                    // menumpuk worker untuk keadaan yang kalah.
+                    let _ops_guard = loop {
+                        if state
+                            .focus_shortcut_gen
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                            != seen
+                        {
+                            break None;
+                        }
+                        match try_lock_recover(&state.focus_shortcut_ops) {
+                            Some(guard) => break Some(guard),
+                            None => std::thread::sleep(std::time::Duration::from_millis(25)),
+                        }
+                    };
+                    if _ops_guard.is_none() {
+                        break;
+                    }
+                    // Blur/fokus bisa masuk tepat sesudah ops
+                    // didapat: jangan daftar set fokus ke aplikasi
+                    // lain untuk generasi yang sudah kalah.
+                    if state
+                        .focus_shortcut_gen
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        != seen
+                    {
+                        break;
+                    }
+                    // Combo + seq yang benar-benar dicoba worker:
+                    // event hasil basi (combo sudah diganti UI
+                    // sesudah percobaan ini) dikenali dan dibuang
+                    // UI, tidak menimpa status/toast yang baru.
+                    worker_combo = lock_recover(&state.quick_shortcut).clone();
+                    worker_seq = *lock_recover(&state.quick_shortcut_seq);
+                    let quick = parse_quick_shortcut(&worker_combo);
+                    let set = focus_shortcuts(quick);
+                    // Satu per satu dan idempoten: pendaftaran
+                    // sebagian dari percobaan gagal sebelumnya
+                    // atau combo hasil swap tidak membuat set
+                    // gagal total, dan unregister tidak berhenti
+                    // di combo yang belum terdaftar.
+                    startup_log(if focused {
+                        "focus_shortcut_worker_register_enter"
+                    } else {
+                        "focus_shortcut_worker_unregister_enter"
+                    });
+                    applied_ok = if focused {
+                        register_shortcut_set(&handle, &set)
+                    } else {
+                        unregister_shortcut_set(&handle, &set)
+                    };
+                    startup_log(if focused {
+                        "focus_shortcut_worker_register_done"
+                    } else {
+                        "focus_shortcut_worker_unregister_done"
+                    });
+                    if applied_ok {
+                        break;
+                    }
+                }
+                if state
+                    .focus_shortcut_gen
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    == seen
+                {
+                    *lock_recover(&state.focus_shortcut_applied) =
+                        if applied_ok { Some(focused) } else { None };
+                    if !applied_ok {
+                        startup_log(if focused {
+                            "focus_shortcut_register_failed"
+                        } else {
+                            "focus_shortcut_unregister_failed"
+                        });
+                    }
+                    // UI wajib tahu hasil akhir worker: combo yang
+                    // disimpan saat blur atau retry yang gagal
+                    // tidak boleh tampil sebagai sukses di
+                    // Pengaturan. Tanpa combo di payload/log.
+                    let _ = handle.emit_to(
+                        UI_LABEL,
+                        "quick-shortcut-worker",
+                        serde_json::json!({
+                            "focused": focused,
+                            "ok": applied_ok,
+                            "combo": worker_combo,
+                            "seq": worker_seq,
+                        }),
+                    );
+                }
                 if state
                     .focus_shortcut_gen
                     .load(std::sync::atomic::Ordering::SeqCst)
                     != seen
                 {
-                    break;
+                    continue;
                 }
-            }
-            // Ops lock per percobaan saja, tidak selama
-            // tidur backoff: command set_quick_shortcut
-            // menunggu percobaan ini selesai, bukan retry.
-            // Menunggu ops dengan try-lock: plugin hang
-            // memegang ops, generasi fokus yang bergerak
-            // membatalkan percobaan basi ini tanpa
-            // menumpuk worker untuk keadaan yang kalah.
-            let _ops_guard = loop {
+                state
+                    .focus_shortcut_worker
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                // Permintaan yang masuk tepat sesudah cek terakhir:
+                // generasi bergerak dan klaim bebas berarti worker
+                // ini lanjut; penjadwal baru yang sudah mengklaim
+                // berarti worker ini berhenti.
                 if state
                     .focus_shortcut_gen
                     .load(std::sync::atomic::Ordering::SeqCst)
-                    != seen
+                    == seen
+                    || state
+                        .focus_shortcut_worker
+                        .swap(true, std::sync::atomic::Ordering::SeqCst)
                 {
-                    break None;
+                    return;
                 }
-                match try_lock_recover(&state.focus_shortcut_ops) {
-                    Some(guard) => break Some(guard),
-                    None => std::thread::sleep(
-                        std::time::Duration::from_millis(25),
-                    ),
-                }
-            };
-            if _ops_guard.is_none() {
-                break;
-            }
-            // Combo + seq yang benar-benar dicoba worker:
-            // event hasil basi (combo sudah diganti UI
-            // sesudah percobaan ini) dikenali dan dibuang
-            // UI, tidak menimpa status/toast yang baru.
-            worker_combo = lock_recover(&state.quick_shortcut).clone();
-            worker_seq = *lock_recover(&state.quick_shortcut_seq);
-            let quick = parse_quick_shortcut(&worker_combo);
-            let set = focus_shortcuts(quick);
-            // Satu per satu dan idempoten: pendaftaran
-            // sebagian dari percobaan gagal sebelumnya
-            // atau combo hasil swap tidak membuat set
-            // gagal total, dan unregister tidak berhenti
-            // di combo yang belum terdaftar.
-            startup_log(if focused {
-                "focus_shortcut_worker_register_enter"
-            } else {
-                "focus_shortcut_worker_unregister_enter"
-            });
-            applied_ok = if focused {
-                register_shortcut_set(&handle, &set)
-            } else {
-                unregister_shortcut_set(&handle, &set)
-            };
-            startup_log(if focused {
-                "focus_shortcut_worker_register_done"
-            } else {
-                "focus_shortcut_worker_unregister_done"
-            });
-            if applied_ok {
-                break;
-            }
-        }
-        if state
-            .focus_shortcut_gen
-            .load(std::sync::atomic::Ordering::SeqCst)
-            == seen
-        {
-            *lock_recover(&state.focus_shortcut_applied) =
-                if applied_ok { Some(focused) } else { None };
-            if !applied_ok {
-                startup_log(if focused {
-                    "focus_shortcut_register_failed"
-                } else {
-                    "focus_shortcut_unregister_failed"
-                });
-            }
-            // UI wajib tahu hasil akhir worker: combo yang
-            // disimpan saat blur atau retry yang gagal
-            // tidak boleh tampil sebagai sukses di
-            // Pengaturan. Tanpa combo di payload/log.
-            let _ = handle.emit_to(
-                UI_LABEL,
-                "quick-shortcut-worker",
-                serde_json::json!({
-                    "focused": focused,
-                    "ok": applied_ok,
-                    "combo": worker_combo,
-                    "seq": worker_seq,
-                }),
-            );
-        }
-        if state
-            .focus_shortcut_gen
-            .load(std::sync::atomic::Ordering::SeqCst)
-            != seen
-        {
-            continue;
-        }
-        state
-            .focus_shortcut_worker
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        // Permintaan yang masuk tepat sesudah cek terakhir:
-        // generasi bergerak dan klaim bebas berarti worker
-        // ini lanjut; penjadwal baru yang sudah mengklaim
-        // berarti worker ini berhenti.
-        if state
-            .focus_shortcut_gen
-            .load(std::sync::atomic::Ordering::SeqCst)
-            == seen
-            || state
-                .focus_shortcut_worker
-                .swap(true, std::sync::atomic::Ordering::SeqCst)
-        {
-            return;
-        }
-                }),
-            );
+            }));
             if result.is_err() {
                 let state = panic_handle.state::<AppState>();
                 state
@@ -7965,9 +8011,22 @@ fn schedule_focus_shortcuts_if_gen(
                     .store(false, std::sync::atomic::Ordering::SeqCst);
                 *lock_recover(&state.focus_shortcut_applied) = None;
                 startup_log("focus_shortcut_worker_panicked");
-                let desired = *lock_recover(&state.focus_shortcut_desired);
                 std::thread::sleep(std::time::Duration::from_secs(5));
-                schedule_focus_shortcuts(&panic_handle, desired);
+                // Desired dibaca sesudah jeda, bukan sebelum:
+                // blur/fokus selama jeda tidak ditimpa jadwal
+                // basi (combo terdaftar lagi di aplikasi lain
+                // sesudah blur, atau mati sesudah fokus).
+                let (desired, gen) = {
+                    let state = panic_handle.state::<AppState>();
+                    let desired = lock_recover(&state.focus_shortcut_desired);
+                    (
+                        *desired,
+                        state
+                            .focus_shortcut_gen
+                            .load(std::sync::atomic::Ordering::SeqCst),
+                    )
+                };
+                schedule_focus_shortcuts_if_gen(&panic_handle, desired, Some(gen));
             }
         });
     if spawn_result.is_err() {
@@ -7976,6 +8035,27 @@ fn schedule_focus_shortcuts_if_gen(
             .store(false, std::sync::atomic::Ordering::SeqCst);
         *lock_recover(&state.focus_shortcut_applied) = None;
         startup_log("focus_shortcut_worker_spawn_failed");
+        // Spawn gagal tidak menunggu blur/fokus berikutnya:
+        // retry tertunda membaca desired segar. Bila thread
+        // retry pun gagal spawn, applied None membuat event
+        // fokus/blur berikutnya mencoba lagi (tidak skip).
+        let retry_handle = app.clone();
+        let _ = std::thread::Builder::new()
+            .name("sodium-focus-shortcut-retry".to_string())
+            .spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                let (desired, gen) = {
+                    let state = retry_handle.state::<AppState>();
+                    let desired = lock_recover(&state.focus_shortcut_desired);
+                    (
+                        *desired,
+                        state
+                            .focus_shortcut_gen
+                            .load(std::sync::atomic::Ordering::SeqCst),
+                    )
+                };
+                schedule_focus_shortcuts_if_gen(&retry_handle, desired, Some(gen));
+            });
     }
 }
 
@@ -9189,14 +9269,24 @@ async fn set_quick_shortcut(
                     }
                     *lock_recover(&state.quick_shortcut) = combo;
                     startup_log("quick_shortcut_stored_unfocused");
-                    // Sisa set fokus bisa masih terdaftar
-                    // (applied bukan Some(false)): worker
-                    // blur melepasnya satu per satu dan
-                    // melaporkan hasil akhir ke UI.
-                    if applied == Some(false) {
+                    // Fokus bisa kembali selama unregister
+                    // lama: jadwal/status mengikuti desired
+                    // segar, bukan desired basi awal swap.
+                    let (now_desired, now_gen) = {
+                        let desired = lock_recover(&state.focus_shortcut_desired);
+                        (
+                            *desired,
+                            state
+                                .focus_shortcut_gen
+                                .load(std::sync::atomic::Ordering::SeqCst),
+                        )
+                    };
+                    if now_desired {
+                        Ok(("pending", Some((true, now_gen))))
+                    } else if applied == Some(false) && now_gen == desired_gen {
                         Ok(("stored", None))
                     } else {
-                        Ok(("pending", Some((false, desired_gen))))
+                        Ok(("pending", Some((false, now_gen))))
                     }
                 }
                 QuickShortcutPlan::SwapRegistered => {
@@ -9223,6 +9313,25 @@ async fn set_quick_shortcut(
                             ));
                         }
                     }
+                    // Blur selama unregister lama: combo baru
+                    // disimpan saja, jangan didaftarkan ke
+                    // aplikasi lain walau sesaat. Worker blur
+                    // melepas sisa set dan melapor ke UI.
+                    let (now_desired, now_gen) = {
+                        let desired = lock_recover(&state.focus_shortcut_desired);
+                        (
+                            *desired,
+                            state
+                                .focus_shortcut_gen
+                                .load(std::sync::atomic::Ordering::SeqCst),
+                        )
+                    };
+                    if !now_desired && new_shortcut.is_some() {
+                        *lock_recover(&state.quick_shortcut) = combo;
+                        *lock_recover(&state.focus_shortcut_applied) = None;
+                        startup_log("quick_shortcut_stored_blur_during_swap");
+                        return Ok(("pending", Some((false, now_gen))));
+                    }
                     if let Some(new_s) = new_shortcut {
                         if !gs.is_registered(new_s) {
                             let _ = gs.register(new_s);
@@ -9233,6 +9342,30 @@ async fn set_quick_shortcut(
                             // lama dan buktikan. Gagal pulih
                             // dilaporkan apa adanya ke UI,
                             // bukan janji combo lama berlaku.
+                            // Blur selama register baru gagal:
+                            // combo lama jangan dipulihkan ke
+                            // aplikasi lain. Ia tetap combo
+                            // tersimpan, worker blur/fokus
+                            // berikutnya yang menentukan.
+                            let (now_desired, now_gen) = {
+                                let desired =
+                                    lock_recover(&state.focus_shortcut_desired);
+                                (
+                                    *desired,
+                                    state
+                                        .focus_shortcut_gen
+                                        .load(std::sync::atomic::Ordering::SeqCst),
+                                )
+                            };
+                            if !now_desired {
+                                *lock_recover(&state.focus_shortcut_applied) = None;
+                                startup_log("quick_shortcut_swap_failed_blur");
+                                return Err((
+                                    "quick-shortcut-swap-failed-restored-pending"
+                                        .to_string(),
+                                    Some((false, now_gen)),
+                                ));
+                            }
                             let restored = match old_shortcut {
                                 Some(old) => {
                                     if !gs.is_registered(old) {
@@ -12672,7 +12805,7 @@ mod tests {
         claim_boot_gen, focus_shortcut_skip, create_new_no_follow,
         open_append_no_follow, open_truncate_no_follow,
         quick_shortcut_plan, QuickShortcutPlan, backup_config_capped,
-        claim_quick_shortcut_seq, preserve_lock_key, saved_quick_shortcut_from, preserve_quick_shortcut, read_config_text, read_config_state, ConfigRead, parse_config_object, canonical_quick_shortcut, parse_quick_shortcut, startup_log_retry_due, startup_log_requeue_front,
+        claim_quick_shortcut_seq, preserve_lock_key, saved_quick_shortcut_from, preserve_quick_shortcut, read_config_text, read_config_state, ConfigRead, parse_config_object, canonical_quick_shortcut, parse_quick_shortcut, startup_log_retry_due, startup_log_strip_ready,
         lock_recover, STARTUP_LOG_PENDING,
     };
     use std::cell::Cell;
@@ -14487,20 +14620,17 @@ mod tests {
 
     #[test]
     fn startup_log_requeue_strips_ready_line() {
-        // Ready batch gagal tidak requeue: ready hanya
-        // sekali, baris lain kembali urut di depan.
-        let _guard = lock_recover(&STARTUP_LOG_PENDING);
-        drop(_guard);
-        lock_recover(&STARTUP_LOG_PENDING).clear();
-        startup_log_requeue_front(vec![
+        // Fungsi murni: tes tidak menyentuh pending global
+        // yang dipakai tes/thread lain paralel (flaky).
+        let lines = startup_log_strip_ready(vec![
             "sodium startup t_ms=1 mono_ms=1 stage=setup_done".to_string(),
             "sodium startup t_ms=1 mono_ms=1 stage=startup_log_file_ready"
                 .to_string(),
+            "sodium startup t_ms=2 mono_ms=2 stage=ui_init_enter".to_string(),
         ]);
-        let pending = lock_recover(&STARTUP_LOG_PENDING).clone();
-        lock_recover(&STARTUP_LOG_PENDING).clear();
-        assert_eq!(pending.len(), 1);
-        assert!(pending[0].ends_with("stage=setup_done"));
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].ends_with("stage=setup_done"));
+        assert!(lines[1].ends_with("stage=ui_init_enter"));
     }
 
     #[test]
