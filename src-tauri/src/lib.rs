@@ -2487,13 +2487,56 @@ fn layout_is_degenerate(window: &tauri::Window) -> bool {
 /// on focus regain, so a restore that first reports a tiny size
 /// and only later the real one can no longer strand the
 /// webviews small.
+
+// Resize coalescing: a drag fires Resized far faster than the
+// main thread can lay out every webview. Running the full pass
+// synchronously per event queues stale bounds behind each
+// other, so panes trail the frame and ghost. Coalesce to one
+// pass per frame-ish tick, always with the latest size, plus a
+// trailing pass so the final size is never dropped.
+static LAYOUT_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static LAYOUT_DIRTY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+fn schedule_window_layout(app: &tauri::AppHandle) {
+    use std::sync::atomic::Ordering::SeqCst;
+    if LAYOUT_PENDING.swap(true, SeqCst) {
+        LAYOUT_DIRTY.store(true, SeqCst);
+        return;
+    }
+    let handle = app.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(16));
+        LAYOUT_DIRTY.store(false, SeqCst);
+        let h = handle.clone();
+        let _ = handle.run_on_main_thread(move || {
+            if let Some(window) = h.get_window("main") {
+                apply_window_layout(&h, &window);
+            }
+        });
+        if !LAYOUT_DIRTY.load(SeqCst) {
+            LAYOUT_PENDING.store(false, SeqCst);
+            // A resize that landed between the check and the
+            // release re-arms instead of being lost.
+            if LAYOUT_DIRTY.swap(false, SeqCst) {
+                schedule_window_layout(&handle);
+            }
+            return;
+        }
+    });
+}
 fn apply_window_layout(app: &tauri::AppHandle, window: &tauri::Window) {
     if layout_is_degenerate(window) {
         return;
     }
     let (ui_pos, ui_size) = full_bounds(window);
-    if let Some(wv) = app.get_webview(UI_LABEL) {
-        set_bounds_logical(&wv, ui_pos, ui_size);
+    static UI_RECT: Mutex<Option<PaneRect>> = Mutex::new(None);
+    let ui_rect = PaneRect { x: ui_pos.x, y: ui_pos.y, w: ui_size.width, h: ui_size.height };
+    if *UI_RECT.lock().unwrap() != Some(ui_rect) {
+        if let Some(wv) = app.get_webview(UI_LABEL) {
+            set_bounds_logical(&wv, ui_pos, ui_size);
+        }
+        *UI_RECT.lock().unwrap() = Some(ui_rect);
     }
     // Service webviews follow the one layout pass:
     // the active service (and a split companion) get
@@ -2568,9 +2611,16 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
     // drawer toggle reaches through set_drawer_open
     // (v0.18.2): bounds only, never hidden or shown, and
     // one set_bounds so it cannot flash at a half size.
-    if let Some(wv) = app.get_webview(POPUP_LABEL) {
+    {
         let (ppos, psize) = popup_bounds(window, drawer, sidebar_w(state), *state.drawer_w.lock().unwrap());
-        set_bounds_logical(&wv, ppos, psize);
+        static POPUP_RECT: Mutex<Option<PaneRect>> = Mutex::new(None);
+        let rect = PaneRect { x: ppos.x, y: ppos.y, w: psize.width, h: psize.height };
+        if *POPUP_RECT.lock().unwrap() != Some(rect) {
+            if let Some(wv) = app.get_webview(POPUP_LABEL) {
+                set_bounds_logical(&wv, ppos, psize);
+            }
+            *POPUP_RECT.lock().unwrap() = Some(rect);
+        }
     }
     // Final rects for the visible panes. A drawer pushes
     // the single-mode service (v0.11.1); in split mode both
@@ -2627,6 +2677,15 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
     };
     let mut applied: HashMap<String, PaneRect> = HashMap::new();
     let park = |label: &str, move_first: bool, applied: &mut HashMap<String, PaneRect>| {
+        // Unchanged parked webviews stay untouched during a
+        // resize drag: re-setting identical bounds on every
+        // background service is what made panes trail.
+        if !blocked && !move_first
+            && last_rects.get(label) == Some(&park_rect)
+            && !was_visible.contains(label) {
+            applied.insert(label.to_string(), park_rect);
+            return;
+        }
         if let Some(wv) = webviews.get(label) {
             if blocked {
                 // Hide before any bounds change: a pane must
@@ -2657,6 +2716,11 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
             // final size (v0.19.2); the move back on close
             // changes position only.
             let rect = pane_rect_for(*rect, park_blocked);
+            if !blocked && last_rects.get(label) == Some(&rect)
+                && was_visible.contains(label) {
+                applied.insert(label.clone(), rect);
+                continue;
+            }
             if blocked {
                 let _ = wv.hide();
             }
@@ -9629,7 +9693,7 @@ pub fn run() {
                 }
             }
             if let WindowEvent::Resized(_) = event {
-                apply_window_layout(&window.app_handle(), window);
+                schedule_window_layout(&window.app_handle());
             }
             // Moving between monitors can flip the split gate
             // either way; recheck it (debounced inside

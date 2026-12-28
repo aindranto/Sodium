@@ -970,3 +970,14 @@ body[data-custom-theme="1"] #rightRail{backdrop-filter:blur(var(--custom-blur,0p
 .swCustom{background:linear-gradient(135deg,var(--accent-dim),var(--raised))}
 @media (max-width:640px){.themeCards{grid-template-columns:1fr}}
 @media (prefers-reduced-transparency:reduce){:root[data-theme="glass"] #sidebar,:root[data-theme="glass"] #topbar{background-image:none}:root[data-theme="glass"]{--chrome:#171923;--panel:#1a1c24;--raised:#262a36;--hover:#313644}}
+
+/* Caption fix: controls fixed on body (moved out of topbar),
+   above every panel, full hit area, icons never eat clicks.
+   Obsidian sits in the topbar strip left of the right rail;
+   Graphite/Glass keep their floating pill. */
+#winControls{position:fixed;top:0;right:var(--right-rail-w);width:138px;height:44px;margin-left:0;z-index:80;pointer-events:auto}
+#winControls .winBtn{pointer-events:auto}
+#winControls .winBtn svg{pointer-events:none}
+#topbar{padding-right:152px}
+:root[data-theme="graphite"] #topbar,:root[data-theme="glass"] #topbar{padding-right:10px}
+:root[data-theme="graphite"] #winControls,:root[data-theme="glass"] #winControls{z-index:80}

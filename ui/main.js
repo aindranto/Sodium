@@ -7654,7 +7654,7 @@ let lockReturnFocus = null;
 // Tab and screen readers still reached the controls behind it.
 function setShellInert(locked) {
   for (const node of document.body.children) {
-    if (node.id === "lockScreen" || node.tagName === "SCRIPT") continue;
+    if (node.id === "lockScreen" || node.id === "winControls" || node.tagName === "SCRIPT") continue;
     if (locked) {
       node.inert = true;
       node.setAttribute("aria-hidden", "true");
@@ -8207,7 +8207,11 @@ window.__TAURI__.event.listen("split-gate", (e) => {
   }
   refreshSplitBtn();
 });
-window.addEventListener("resize", () => layoutSplitChrome());
+let splitChromeRaf = 0;
+window.addEventListener("resize", () => {
+  if (splitChromeRaf) return;
+  splitChromeRaf = requestAnimationFrame(() => { splitChromeRaf = 0; layoutSplitChrome(); });
+});
 // Resize jendela: blur/bayangan/transisi mati selama drag
 // (event resize beruntun), pulih sesudah berhenti.
 let windowResizingTimer = null;
@@ -10220,6 +10224,10 @@ async function applyConfigFromRust() {
 // drag area kosong topbar dan brand.
 el("infoBtn").addEventListener("click", () => openSettings("data"));
 (function wireWindowControls() {
+  // Caption lives on body, outside the topbar: the lock inert
+  // pass and the topbar drag region can never swallow its
+  // clicks, and minimize/close stay reachable while locked.
+  document.body.appendChild(el("winControls"));
   const maxBtn = el("winMax");
   function paintMaximized(maximized) {
     el("winMaxIcon").hidden = !!maximized;
@@ -10227,9 +10235,21 @@ el("infoBtn").addEventListener("click", () => openSettings("data"));
     const label = maximized ? "Pulihkan jendela" : "Perbesar jendela";
     maxBtn.title = label; maxBtn.setAttribute("aria-label", label);
   }
+  let controlBusyUntil = 0;
   async function control(action) {
+    const now = Date.now();
+    if (now < controlBusyUntil) return;
+    controlBusyUntil = now + 350;
     try { paintMaximized(await invoke("window_control", { action })); } catch { /* abaikan */ }
+    // is_maximized can still report the old state right after
+    // maximize/restore on Windows; recheck until it settles so
+    // the restore diagonal never lies.
+    for (const delay of [60, 200, 500]) {
+      setTimeout(() => invoke("window_is_maximized").then(paintMaximized).catch(() => {}), delay);
+    }
   }
+  el("winControls").addEventListener("mousedown", (e) => e.stopPropagation());
+  el("winControls").addEventListener("dblclick", (e) => e.stopPropagation());
   el("winMin").addEventListener("click", () => control("minimize"));
   maxBtn.addEventListener("click", () => control("toggle-maximize"));
   el("winClose").addEventListener("click", () => control("close"));
