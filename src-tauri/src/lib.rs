@@ -10,8 +10,36 @@ use tauri::webview::{
 };
 use tauri::{Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewUrl, WindowEvent};
 
-/// Width of the sidebar rendered by Sodium's own UI (ui/index.html).
+mod autostart;
+
+/// Width of the sidebar rendered by Sodium's own UI
+/// (ui/index.html): 76 normally, 60 with the extra-small
+/// icon size (tahap 6). The UI pushes the live value
+/// through set_sidebar_width; sidebar_w normalizes it.
 const SIDEBAR_W: f64 = 76.0;
+const SIDEBAR_W_SMALL: f64 = 60.0;
+fn sidebar_w(state: &AppState) -> f64 {
+    if (*state.sidebar_w.lock().unwrap() - SIDEBAR_W_SMALL).abs() < 0.5 {
+        SIDEBAR_W_SMALL
+    } else {
+        SIDEBAR_W
+    }
+}
+#[tauri::command]
+fn set_sidebar_width(app: tauri::AppHandle, state: State<'_, AppState>, width: f64) {
+    let next = if (width - SIDEBAR_W_SMALL).abs() < 0.5 { SIDEBAR_W_SMALL } else { SIDEBAR_W };
+    let changed = {
+        let mut slot = state.sidebar_w.lock().unwrap();
+        let changed = (*slot - next).abs() >= 0.5;
+        *slot = next;
+        changed
+    };
+    if changed {
+        if let Some(window) = state.main_window.lock().unwrap().clone() {
+            layout_services(&app, &state, &window);
+        }
+    }
+}
 
 /// Height of the top bar rendered by Sodium's own UI (ui/index.html):
 /// active service name, zoom controls and the "Hidup bareng" setting.
@@ -450,6 +478,9 @@ const KNOWN_CFG_KEYS: &[&str] = &[
     "sodium.lockAuto",
     "sodium.lockTrigger",
     "sodium.theme",
+    "sodium.quickShortcut",
+    "sodium.language",
+    "sodium.windowOpenMode",
 ];
 
 fn read_config_file(path: &Path) -> Result<Option<serde_json::Value>, String> {
@@ -945,6 +976,35 @@ struct AppState {
     /// persisted counter would not stop anyone who can
     /// already edit config.json as this Windows user.
     lock_attempts: Mutex<LockAttempts>,
+    /// Bahasa aktif hasil akhir UI ("id" | "en", tahap 5):
+    /// tray mengikuti ini. Kosong berarti Indonesia.
+    language: Mutex<String>,
+    /// Lebar rel kiri (tahap 6): 60 untuk ikon Sangat kecil,
+    /// selain itu 76. Helper sidebar_w menormalkan nilai liar.
+    sidebar_w: Mutex<f64>,
+    /// Bawaan ukuran buka yang diputuskan setup (tahap 6):
+    /// "remember" pengguna lama, "center" instalasi baru.
+    open_mode_default: Mutex<String>,
+    /// Combo ganti cepat efektif (tahap 7). Kosong berarti
+    /// Alt+Space. Tidak didaftarkan sebelum UI init memanggil
+    /// set_quick_shortcut; tidak ada boot gate.
+    quick_shortcut: Mutex<String>,
+    /// Seq tertinggi yang sudah diklaim UI untuk combo.
+    /// Invoke lebih tua ditolak sebagai stale.
+    quick_shortcut_seq: Mutex<u64>,
+    /// Combo yang terbukti terdaftar di plugin sekarang.
+    quick_shortcut_registered: Mutex<Option<String>>,
+    /// Jendela sedang fokus menurut event terakhir.
+    quick_shortcut_focused: Mutex<bool>,
+    /// UI sudah init dan meminta combo pertama.
+    quick_shortcut_ui_ready: Mutex<bool>,
+    /// Serialisasi register/unregister combo: worker fokus
+    /// dan command swap tidak balapan di plugin.
+    quick_shortcut_ops: Mutex<()>,
+    /// Permit reset PIN satu kali sesudah Hello Lupa PIN
+    /// berhasil (tahap 7). Hanya memori, TTL 10 menit,
+    /// habis pada percobaan reset pertama.
+    lock_reset_permit: Mutex<Option<Instant>>,
 }
 
 /// The YouTube adblock script bundled with the app: the fallback
@@ -2118,13 +2178,13 @@ fn full_bounds(window: &tauri::Window) -> (LogicalPosition<f64>, LogicalSize<f64
 
 /// Bounds for a service webview: right of the sidebar, below the top
 /// bar.
-fn service_bounds(window: &tauri::Window) -> (LogicalPosition<f64>, LogicalSize<f64>) {
+fn service_bounds(window: &tauri::Window, rail_w: f64) -> (LogicalPosition<f64>, LogicalSize<f64>) {
     let size = logical_inner_size(window);
-    let w = size.width.max(SIDEBAR_W + 100.0);
+    let w = size.width.max(rail_w + 100.0);
     let h = size.height.max(TOPBAR_H + 100.0);
     (
-        LogicalPosition::new(SIDEBAR_W, TOPBAR_H),
-        LogicalSize::new((w - SIDEBAR_W - RIGHT_RAIL_W).max(0.0), h - TOPBAR_H),
+        LogicalPosition::new(rail_w, TOPBAR_H),
+        LogicalSize::new((w - rail_w - RIGHT_RAIL_W).max(0.0), h - TOPBAR_H),
     )
 }
 
@@ -2280,10 +2340,10 @@ fn initial_service_size(
     window: &tauri::Window,
     role: InitialRole,
 ) -> LogicalSize<f64> {
-    let (cpos, csize) = service_bounds(window);
+    let (cpos, csize) = service_bounds(window, sidebar_w(state));
     let split = *state.split_mode.lock().unwrap() && *state.gate_ok.lock().unwrap();
     let drawer_w = if *state.drawer_open.lock().unwrap() {
-        drawer_width(window, *state.drawer_w.lock().unwrap())
+        drawer_width(window, sidebar_w(state), *state.drawer_w.lock().unwrap())
     } else {
         0.0
     };
@@ -2388,9 +2448,9 @@ fn drawer_drag_next_width(current: f64, window_w: f64, cursor_x: f64, grab: f64)
     let w = clamp_drawer_width(window_w - RIGHT_RAIL_W - cursor_x + grab).round();
     if (w - current).abs() > 0.5 { Some(w) } else { None }
 }
-fn drawer_width(window: &tauri::Window, pref_w: f64) -> f64 {
+fn drawer_width(window: &tauri::Window, rail_w: f64, pref_w: f64) -> f64 {
     clamp_drawer_width(pref_w)
-        .min(logical_inner_size(window).width - 160.0)
+        .min(logical_inner_size(window).width - rail_w - RIGHT_RAIL_W - 32.0)
         .max(0.0)
 }
 
@@ -2482,7 +2542,7 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
     if layout_is_degenerate(window) {
         return;
     }
-    let (cpos, csize) = service_bounds(window);
+    let (cpos, csize) = service_bounds(window, sidebar_w(state));
     let active = state.active.lock().unwrap().clone();
     let companion = state.companion.lock().unwrap().clone();
     let split = *state.split_mode.lock().unwrap() && *state.gate_ok.lock().unwrap();
@@ -2500,14 +2560,14 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
     // whatever slot they hold: the UI's recovery panel owns
     // their pane until a reload succeeds.
     let crashed = state.crashed.lock().unwrap().clone();
-    let drawer_w = if drawer { drawer_width(window, *state.drawer_w.lock().unwrap()) } else { 0.0 };
+    let drawer_w = if drawer { drawer_width(window, sidebar_w(state), *state.drawer_w.lock().unwrap()) } else { 0.0 };
     let ratio = *state.split_ratio.lock().unwrap();
     // The link popup is sized here, in the same pass the
     // drawer toggle reaches through set_drawer_open
     // (v0.18.2): bounds only, never hidden or shown, and
     // one set_bounds so it cannot flash at a half size.
     if let Some(wv) = app.get_webview(POPUP_LABEL) {
-        let (ppos, psize) = popup_bounds(window, drawer, *state.drawer_w.lock().unwrap());
+        let (ppos, psize) = popup_bounds(window, drawer, sidebar_w(state), *state.drawer_w.lock().unwrap());
         set_bounds_logical(&wv, ppos, psize);
     }
     // Final rects for the visible panes. A drawer pushes
@@ -2795,6 +2855,310 @@ fn make_download_handler(
     }
 }
 
+/// Combo ganti cepat custom (tahap 7): UI memilih, Rust
+/// mendaftarkan hanya sesudah UI init dan hanya selagi
+/// jendela fokus. Tidak ada boot gate dan tidak ada
+/// pendaftaran di setup. Swap diserialisasi quick_shortcut_ops
+/// dan dijaga seq: invoke lama yang mendarat belakangan
+/// ditolak stale dan tidak menimpa pilihan terbaru.
+fn parse_quick_shortcut(
+    combo: &str,
+) -> Option<tauri_plugin_global_shortcut::Shortcut> {
+    use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut};
+    if combo == "off" {
+        return None;
+    }
+    let parts: Vec<&str> = combo.split('+').collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let (key, mods) = parts.split_last()?;
+    let mut modifiers = Modifiers::empty();
+    for m in mods {
+        let flag = match *m {
+            "Ctrl" => Modifiers::CONTROL,
+            "Alt" => Modifiers::ALT,
+            "Shift" => Modifiers::SHIFT,
+            _ => return None,
+        };
+        // Modifier duplikat (Alt+Alt+Space) tidak sah:
+        // UI menolaknya, Rust tidak boleh mendaftarkannya
+        // lalu label UI tampil failed padahal aktif.
+        if modifiers.contains(flag) {
+            return None;
+        }
+        modifiers |= flag;
+    }
+    if modifiers.is_empty() {
+        return None;
+    }
+    let code = match *key {
+        "Space" => Code::Space,
+        "Comma" => Code::Comma,
+        "Period" => Code::Period,
+        "Slash" => Code::Slash,
+        "Semicolon" => Code::Semicolon,
+        "Quote" => Code::Quote,
+        "BracketLeft" => Code::BracketLeft,
+        "BracketRight" => Code::BracketRight,
+        "Minus" => Code::Minus,
+        "Equal" => Code::Equal,
+        "Backslash" => Code::Backslash,
+        "Backquote" => Code::Backquote,
+        "Tab" => Code::Tab,
+        "Enter" => Code::Enter,
+        "A" => Code::KeyA, "B" => Code::KeyB, "C" => Code::KeyC,
+        "D" => Code::KeyD, "E" => Code::KeyE, "F" => Code::KeyF,
+        "G" => Code::KeyG, "H" => Code::KeyH, "I" => Code::KeyI,
+        "J" => Code::KeyJ, "K" => Code::KeyK, "L" => Code::KeyL,
+        "M" => Code::KeyM, "N" => Code::KeyN, "O" => Code::KeyO,
+        "P" => Code::KeyP, "Q" => Code::KeyQ, "R" => Code::KeyR,
+        "S" => Code::KeyS, "T" => Code::KeyT, "U" => Code::KeyU,
+        "V" => Code::KeyV, "W" => Code::KeyW, "X" => Code::KeyX,
+        "Y" => Code::KeyY, "Z" => Code::KeyZ,
+        "0" => Code::Digit0, "1" => Code::Digit1, "2" => Code::Digit2,
+        "3" => Code::Digit3, "4" => Code::Digit4, "5" => Code::Digit5,
+        "6" => Code::Digit6, "7" => Code::Digit7, "8" => Code::Digit8,
+        "9" => Code::Digit9,
+        "F1" => Code::F1, "F2" => Code::F2, "F3" => Code::F3,
+        "F4" => Code::F4, "F5" => Code::F5, "F6" => Code::F6,
+        "F7" => Code::F7, "F8" => Code::F8, "F9" => Code::F9,
+        "F10" => Code::F10, "F11" => Code::F11, "F12" => Code::F12,
+        _ => return None,
+    };
+    let reserved = (modifiers == Modifiers::CONTROL
+        && matches!(code, Code::Digit1 | Code::Digit2 | Code::Digit3
+            | Code::Digit4 | Code::Digit5 | Code::Digit6 | Code::Digit7
+            | Code::Digit8 | Code::Digit9 | Code::Tab | Code::Comma))
+        || (modifiers == (Modifiers::CONTROL | Modifiers::SHIFT) && code == Code::Tab)
+        || (modifiers == (Modifiers::ALT | Modifiers::SHIFT) && code == Code::KeyL);
+    if reserved {
+        return None;
+    }
+    Some(Shortcut::new(Some(modifiers), code))
+}
+
+/// Bentuk kanonik combo (Ctrl, Alt, Shift, lalu tombol)
+/// sama seperti normalizeQuickShortcut UI. Combo config
+/// nonkanonik sah (Shift+Alt+K) menjadi Alt+Shift+K di
+/// semua tempat: effective Rust, label UI, perbandingan
+/// swap, dan simpanan berikutnya tidak berbeda string
+/// untuk shortcut yang sama. Duplikat/reserved None.
+fn canonical_quick_shortcut(combo: &str) -> Option<String> {
+    if combo == "off" {
+        return Some("off".to_string());
+    }
+    parse_quick_shortcut(combo)?;
+    let parts: Vec<&str> = combo.split('+').collect();
+    let (key, mods) = parts.split_last()?;
+    let mut out: Vec<&str> = ["Ctrl", "Alt", "Shift"]
+        .into_iter()
+        .filter(|m| mods.contains(m))
+        .collect();
+    out.push(key);
+    Some(out.join("+"))
+}
+
+
+fn current_quick_shortcut(state: &AppState) -> String {
+    let combo = state.quick_shortcut.lock().unwrap().clone();
+    if combo.is_empty() { "Alt+Space".to_string() } else { combo }
+}
+
+#[derive(serde::Serialize)]
+struct QuickShortcutOutcome {
+    status: String,
+}
+
+#[derive(serde::Serialize)]
+struct QuickShortcutState {
+    combo: String,
+    display: String,
+    invalid: bool,
+    status: String,
+}
+
+#[tauri::command]
+fn quick_shortcut_state(state: State<'_, AppState>) -> QuickShortcutState {
+    let combo = current_quick_shortcut(&state);
+    let registered = state.quick_shortcut_registered.lock().unwrap().clone();
+    let focused = *state.quick_shortcut_focused.lock().unwrap();
+    let ready = *state.quick_shortcut_ui_ready.lock().unwrap();
+    let status = if registered.as_deref() == Some(combo.as_str()) && focused {
+        "registered"
+    } else if ready {
+        "stored"
+    } else {
+        "pending"
+    };
+    QuickShortcutState {
+        display: combo.clone(),
+        combo,
+        invalid: false,
+        status: status.to_string(),
+    }
+}
+
+/// Lepas combo yang terbukti terdaftar. Pemanggil memegang
+/// quick_shortcut_ops. Gagal berarti slot registered tetap
+/// terisi: combo lama tidak diklaim sudah lepas.
+fn unregister_registered_quick(app: &tauri::AppHandle, state: &AppState) -> Result<(), ()> {
+    use tauri_plugin_global_shortcut::GlobalShortcutExt;
+    let registered = state.quick_shortcut_registered.lock().unwrap().clone();
+    let Some(combo) = registered else { return Ok(()) };
+    let Some(shortcut) = parse_quick_shortcut(&combo) else {
+        *state.quick_shortcut_registered.lock().unwrap() = None;
+        return Ok(());
+    };
+    match app.global_shortcut().unregister(shortcut) {
+        Ok(()) => {
+            *state.quick_shortcut_registered.lock().unwrap() = None;
+            Ok(())
+        }
+        Err(_) => Err(()),
+    }
+}
+
+fn register_quick(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    combo: &str,
+) -> Result<(), ()> {
+    use tauri_plugin_global_shortcut::GlobalShortcutExt;
+    let shortcut = parse_quick_shortcut(combo).ok_or(())?;
+    app.global_shortcut().register(shortcut).map_err(|_| ())?;
+    *state.quick_shortcut_registered.lock().unwrap() = Some(combo.to_string());
+    Ok(())
+}
+
+fn emit_quick_worker(app: &tauri::AppHandle, state: &AppState, focused: bool, ok: bool) {
+    let _ = app.emit_to(
+        UI_LABEL,
+        "quick-shortcut-worker",
+        serde_json::json!({
+            "combo": current_quick_shortcut(state),
+            "seq": *state.quick_shortcut_seq.lock().unwrap(),
+            "focused": focused,
+            "ok": ok,
+        }),
+    );
+}
+
+/// Worker fokus: register saat fokus, unregister saat blur,
+/// di thread sendiri supaya plugin yang hang tidak
+/// memblokir event jendela. Keadaan dibaca segar sesudah
+/// ops lock didapat.
+fn schedule_quick_shortcut_worker(app: &tauri::AppHandle) {
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        let state = handle.state::<AppState>();
+        let _ops = state.quick_shortcut_ops.lock().unwrap();
+        if !*state.quick_shortcut_ui_ready.lock().unwrap() {
+            return;
+        }
+        let focused = *state.quick_shortcut_focused.lock().unwrap();
+        let combo = current_quick_shortcut(&state);
+        if focused && combo != "off" {
+            let registered = state.quick_shortcut_registered.lock().unwrap().clone();
+            if registered.as_deref() == Some(combo.as_str()) {
+                emit_quick_worker(&handle, &state, true, true);
+                return;
+            }
+            if unregister_registered_quick(&handle, &state).is_err() {
+                emit_quick_worker(&handle, &state, true, false);
+                return;
+            }
+            // Blur bisa datang selagi unregister berjalan.
+            if !*state.quick_shortcut_focused.lock().unwrap() {
+                emit_quick_worker(&handle, &state, false, true);
+                return;
+            }
+            let ok = register_quick(&handle, &state, &combo).is_ok();
+            emit_quick_worker(&handle, &state, true, ok);
+        } else {
+            let ok = unregister_registered_quick(&handle, &state).is_ok();
+            emit_quick_worker(&handle, &state, false, ok);
+        }
+    });
+}
+
+#[tauri::command]
+async fn set_quick_shortcut(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    combo: String,
+    seq: u64,
+) -> Result<QuickShortcutOutcome, String> {
+    {
+        let mut slot = state.quick_shortcut_seq.lock().unwrap();
+        if seq < *slot {
+            return Ok(QuickShortcutOutcome { status: "stale".to_string() });
+        }
+        *slot = seq;
+    }
+    let clean = canonical_quick_shortcut(&combo)
+        .ok_or_else(|| "quick-shortcut-invalid".to_string())?;
+    *state.quick_shortcut_ui_ready.lock().unwrap() = true;
+    let _ops = state.quick_shortcut_ops.lock().unwrap();
+    if seq < *state.quick_shortcut_seq.lock().unwrap() {
+        return Ok(QuickShortcutOutcome { status: "stale".to_string() });
+    }
+    let prev = current_quick_shortcut(&state);
+    let focused = *state.quick_shortcut_focused.lock().unwrap();
+    if !focused {
+        *state.quick_shortcut.lock().unwrap() = clean;
+        return Ok(QuickShortcutOutcome {
+            status: if unregister_registered_quick(&app, &state).is_ok() {
+                "stored".to_string()
+            } else {
+                "pending".to_string()
+            },
+        });
+    }
+    if clean == "off" {
+        *state.quick_shortcut.lock().unwrap() = clean;
+        return match unregister_registered_quick(&app, &state) {
+            Ok(()) => Ok(QuickShortcutOutcome { status: "stored".to_string() }),
+            Err(()) => Err("quick-shortcut-old-still-registered".to_string()),
+        };
+    }
+    let registered = state.quick_shortcut_registered.lock().unwrap().clone();
+    if registered.as_deref() == Some(clean.as_str()) {
+        *state.quick_shortcut.lock().unwrap() = clean;
+        return Ok(QuickShortcutOutcome { status: "registered".to_string() });
+    }
+    if unregister_registered_quick(&app, &state).is_err() {
+        return Err("quick-shortcut-old-still-registered".to_string());
+    }
+    // Pilihan lebih baru atau blur selagi unregister: jangan
+    // daftarkan combo ini ke aplikasi lain.
+    if seq < *state.quick_shortcut_seq.lock().unwrap() {
+        return Ok(QuickShortcutOutcome { status: "stale".to_string() });
+    }
+    if !*state.quick_shortcut_focused.lock().unwrap() {
+        *state.quick_shortcut.lock().unwrap() = clean;
+        return Ok(QuickShortcutOutcome { status: "stored".to_string() });
+    }
+    match register_quick(&app, &state, &clean) {
+        Ok(()) => {
+            *state.quick_shortcut.lock().unwrap() = clean;
+            Ok(QuickShortcutOutcome { status: "registered".to_string() })
+        }
+        Err(()) => {
+            // Pulihkan combo lama bila masih ada dan jendela
+            // masih fokus; status jujur mengikuti buktinya.
+            if prev != "off" && *state.quick_shortcut_focused.lock().unwrap() {
+                if register_quick(&app, &state, &prev).is_ok() {
+                    *state.quick_shortcut.lock().unwrap() = prev;
+                    return Err("quick-shortcut-swap-failed-restored".to_string());
+                }
+            }
+            *state.quick_shortcut.lock().unwrap() = clean;
+            Err("quick-shortcut-swap-failed-unrestored".to_string())
+        }
+    }
+}
+
 /// Global shortcuts owned by Sodium: Ctrl+1..9 (switch service),
 /// Ctrl+Tab / Ctrl+Shift+Tab (step through services in sidebar
 /// order, v0.18.0), Alt+Space (quick switcher), Ctrl+, (settings
@@ -2820,7 +3184,6 @@ fn focus_shortcuts() -> Vec<tauri_plugin_global_shortcut::Shortcut> {
     .iter()
     .map(|c| Shortcut::new(Some(Modifiers::CONTROL), *c))
     .collect();
-    list.push(Shortcut::new(Some(Modifiers::ALT), Code::Space));
     list.push(Shortcut::new(Some(Modifiers::CONTROL), Code::Comma));
     // Ctrl+Tab steps forward, Ctrl+Shift+Tab steps back through
     // the services in sidebar order (v0.18.0 — the order set in
@@ -2876,6 +3239,261 @@ struct WindowStateFile {
     height: f64,
     x: Option<f64>,
     y: Option<f64>,
+    #[serde(default)]
+    maximized: bool,
+}
+
+/// One monitor work area in logical pixels (taskbar excluded).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WorkArea {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+/// Cara jendela dibuka. Pilihan di Pengaturan, Umum, Jendela.
+/// Mengganti pilihan berlaku pada buka berikut; geometri tetap
+/// disimpan seperti biasa pada semua mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowOpenMode {
+    Remember,
+    Center50,
+    Full,
+}
+
+impl WindowOpenMode {
+    fn parse(raw: Option<&str>) -> Option<Self> {
+        match raw {
+            Some("remember") => Some(Self::Remember),
+            Some("center") => Some(Self::Center50),
+            Some("full") => Some(Self::Full),
+            _ => None,
+        }
+    }
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Remember => "remember",
+            Self::Center50 => "center",
+            Self::Full => "full",
+        }
+    }
+}
+
+/// Bawaan tanpa pilihan eksplisit: pengguna lama tetap ingat
+/// terakhir, instalasi baru mulai tengah 50%.
+fn default_open_mode(has_existing_data: bool) -> WindowOpenMode {
+    if has_existing_data {
+        WindowOpenMode::Remember
+    } else {
+        WindowOpenMode::Center50
+    }
+}
+
+/// Tengah 50% area kerja: lebar dan tinggi separuh area,
+/// posisi tengah. Minimum aman 900x600 menang bila area
+/// mampu menampungnya, jadi layar kecil atau skala besar
+/// dapat menghasilkan jendela lebih besar dari 50%.
+/// Ukuran tidak pernah melewati area dikurangi margin 8px
+/// tiap sisi, jadi taskbar tidak tertutup.
+fn center50_geometry(area: WorkArea) -> (f64, f64, f64, f64) {
+    let max_w = (area.width - 16.0).max(320.0);
+    let max_h = (area.height - 16.0).max(240.0);
+    let w = (area.width * 0.5).max(900.0_f64.min(max_w)).min(max_w);
+    let h = (area.height * 0.5).max(600.0_f64.min(max_h)).min(max_h);
+    (
+        area.x + ((area.width - w) / 2.0).max(0.0),
+        area.y + ((area.height - h) / 2.0).max(0.0),
+        w,
+        h,
+    )
+}
+
+/// Geometri buka untuk satu mode: (x, y, lebar, tinggi,
+/// maximized). Full adalah maximized normal, bukan
+/// fullscreen; bounds normalnya tetap geometri tersimpan
+/// yang dijepit, atau tengah 50% bila belum ada, supaya
+/// restore mendarat di jendela yang masuk akal.
+fn open_geometry(
+    mode: WindowOpenMode,
+    saved: Option<&WindowStateFile>,
+    areas: &[WorkArea],
+    primary: usize,
+) -> (f64, f64, f64, f64, bool) {
+    let primary_area = areas
+        .get(primary)
+        .or_else(|| areas.first())
+        .copied()
+        .unwrap_or(WorkArea { x: 0.0, y: 0.0, width: 1920.0, height: 1040.0 });
+    match mode {
+        WindowOpenMode::Center50 => {
+            let (x, y, w, h) = center50_geometry(primary_area);
+            (x, y, w, h, false)
+        }
+        WindowOpenMode::Full => {
+            let (x, y, w, h) = match saved {
+                Some(_) => clamp_window_geometry(saved, areas, primary),
+                None => center50_geometry(primary_area),
+            };
+            (x, y, w, h, true)
+        }
+        WindowOpenMode::Remember => {
+            let (x, y, w, h) = clamp_window_geometry(saved, areas, primary);
+            (x, y, w, h, saved.map(|s| s.maximized).unwrap_or(false))
+        }
+    }
+}
+
+/// Perbaikan geometri sebelum window ditampilkan dari tray,
+/// menu Buka, taskbar, atau peluncuran kedua. None berarti
+/// geometri sehat dan tidak perlu disentuh. Di luar layar
+/// atau irisan terlihat terlalu kecil jatuh ke tengah 50%
+/// area utama. Irisan besar cukup dijepit masuk area dengan
+/// ukuran dipertahankan sebisa mungkin.
+fn repair_show_geometry(
+    rect: (f64, f64, f64, f64),
+    areas: &[WorkArea],
+    primary: usize,
+) -> Option<(f64, f64, f64, f64)> {
+    let primary_area = areas.get(primary).or_else(|| areas.first()).copied()?;
+    let (x, y, w, h) = rect;
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w < 200.0 || h < 200.0 {
+        return Some(center50_geometry(primary_area));
+    }
+    let mut best: Option<(WorkArea, f64, f64)> = None;
+    for area in areas {
+        let ox = (x + w).min(area.x + area.width) - x.max(area.x);
+        let oy = (y + h).min(area.y + area.height) - y.max(area.y);
+        if ox > 0.0 && oy > 0.0 {
+            let better = best
+                .map(|(_, bw, bh)| ox * oy > bw * bh)
+                .unwrap_or(true);
+            if better {
+                best = Some((*area, ox, oy));
+            }
+        }
+    }
+    let Some((area, ox, oy)) = best else {
+        return Some(center50_geometry(primary_area));
+    };
+    if ox < 160.0 || oy < 80.0 {
+        return Some(center50_geometry(primary_area));
+    }
+    let max_w = (area.width - 16.0).max(320.0);
+    let max_h = (area.height - 16.0).max(240.0);
+    let nw = w.min(max_w);
+    let nh = h.min(max_h);
+    let nx = x.clamp(area.x + 8.0, (area.x + area.width - nw - 8.0).max(area.x + 8.0));
+    let ny = y.clamp(area.y + 8.0, (area.y + area.height - nh - 8.0).max(area.y + 8.0));
+    if (nx - x).abs() <= 1.0 && (ny - y).abs() <= 1.0 && (nw - w).abs() <= 1.0 && (nh - h).abs() <= 1.0 {
+        None
+    } else {
+        Some((nx, ny, nw, nh))
+    }
+}
+
+/// Clamp saved geometry into a real work area. Pure, so the unit
+/// tests cover the off-screen cases without a window.
+///
+/// Rules: pick the work area the saved rectangle overlaps most
+/// (second monitor included). No overlap at all, or damaged numbers,
+/// fall back to centre 50% of the primary area. Size is capped
+/// to the area minus an 8px margin each side; the 900x600 minimum
+/// only applies when the area can hold it, a small screen never gets
+/// a window forced off its edges. Position is clamped so the whole
+/// title bar, close button included, stays inside the area.
+fn clamp_window_geometry(
+    saved: Option<&WindowStateFile>,
+    areas: &[WorkArea],
+    primary: usize,
+) -> (f64, f64, f64, f64) {
+    let fallback_area = areas.get(primary).or_else(|| areas.first()).copied();
+    let Some(primary_area) = fallback_area else {
+        return (0.0, 0.0, 1280.0, 800.0);
+    };
+    let centred = |area: WorkArea, w: f64, h: f64| {
+        let w = w.min((area.width - 16.0).max(320.0));
+        let h = h.min((area.height - 16.0).max(240.0));
+        (
+            area.x + ((area.width - w) / 2.0).max(0.0),
+            area.y + ((area.height - h) / 2.0).max(0.0),
+            w,
+            h,
+        )
+    };
+    let Some(saved) = saved else {
+        return center50_geometry(primary_area);
+    };
+    let (sx, sy) = (saved.x.unwrap_or(f64::NAN), saved.y.unwrap_or(f64::NAN));
+    if !saved.width.is_finite()
+        || !saved.height.is_finite()
+        || saved.width < 300.0
+        || saved.height < 200.0
+        || saved.width > 10000.0
+        || saved.height > 10000.0
+    {
+        return center50_geometry(primary_area);
+    }
+    if !sx.is_finite() || !sy.is_finite() {
+        // Size without a position: keep the size, centre it.
+        return centred(primary_area, saved.width, saved.height);
+    }
+    // The work area with the largest overlap wins; a saved rectangle
+    // that touches no current monitor is stale (monitor unplugged,
+    // resolution or scale changed) and falls back to centred.
+    let mut best: Option<(WorkArea, f64)> = None;
+    for area in areas {
+        let ox = (sx + saved.width).min(area.x + area.width) - sx.max(area.x);
+        let oy = (sy + saved.height).min(area.y + area.height) - sy.max(area.y);
+        if ox > 0.0 && oy > 0.0 {
+            let overlap = ox * oy;
+            if best.map(|(_, b)| overlap > b).unwrap_or(true) {
+                best = Some((*area, overlap));
+            }
+        }
+    }
+    let Some((area, _)) = best else {
+        return center50_geometry(primary_area);
+    };
+    let max_w = (area.width - 16.0).max(320.0);
+    let max_h = (area.height - 16.0).max(240.0);
+    let w = saved.width.clamp(900.0_f64.min(max_w), max_w);
+    let h = saved.height.clamp(600.0_f64.min(max_h), max_h);
+    let x = sx.clamp(area.x + 8.0, (area.x + area.width - w - 8.0).max(area.x + 8.0));
+    let y = sy.clamp(area.y + 8.0, (area.y + area.height - h - 8.0).max(area.y + 8.0));
+    (x, y, w, h)
+}
+
+/// Logical work areas of every monitor plus the primary index.
+/// Physical rects are divided by each monitor's own scale factor,
+/// so a 150% laptop panel next to a 100% external monitor clamps in
+/// the right units on both.
+fn monitor_work_areas(app: &tauri::AppHandle) -> (Vec<WorkArea>, usize) {
+    let monitors = app.available_monitors().unwrap_or_default();
+    let primary_pos = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| (m.position().x, m.position().y));
+    let mut primary = 0usize;
+    let areas: Vec<WorkArea> = monitors
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            if primary_pos == Some((m.position().x, m.position().y)) {
+                primary = i;
+            }
+            let scale = if m.scale_factor() > 0.0 { m.scale_factor() } else { 1.0 };
+            let wa = m.work_area();
+            WorkArea {
+                x: wa.position.x as f64 / scale,
+                y: wa.position.y as f64 / scale,
+                width: wa.size.width as f64 / scale,
+                height: wa.size.height as f64 / scale,
+            }
+        })
+        .collect();
+    (areas, primary)
 }
 
 fn load_window_state(app: &tauri::AppHandle) -> Option<WindowStateFile> {
@@ -2884,34 +3502,82 @@ fn load_window_state(app: &tauri::AppHandle) -> Option<WindowStateFile> {
         let bytes = read_capped_file(&dir.join(name), DATA_MAX_BYTES).ok()??;
         serde_json::from_slice(&bytes).ok()
     };
-    let saved = read("window-state.json").or_else(|| read("window-state.json.bak"))?;
-    if !saved.width.is_finite()
-        || !saved.height.is_finite()
-        || saved.width < 900.0
-        || saved.height < 600.0
-        || saved.width > 10000.0
-        || saved.height > 10000.0
-    {
-        return None;
+    // Angka rusak tidak ditolak di sini; clamp_window_geometry
+    // memutuskan fallback aman di satu tempat.
+    read("window-state.json").or_else(|| read("window-state.json.bak"))
+}
+
+fn read_config_value_opt(app: &tauri::AppHandle) -> Option<serde_json::Value> {
+    let dir = app.path().app_data_dir().ok()?;
+    read_config_file(&dir.join("config.json")).ok().flatten()
+}
+
+/// Mode buka tersimpan dari config.json, dibaca sebelum
+/// window dibuat. Kembalikan (mode efektif, bawaan).
+/// Pengguna lama dikenali dari window-state atau config
+/// yang sudah ada; instalasi baru mulai tengah 50%.
+fn saved_window_open_mode(
+    app: &tauri::AppHandle,
+    has_saved_state: bool,
+) -> (WindowOpenMode, WindowOpenMode) {
+    let config = read_config_value_opt(app);
+    let explicit = config.as_ref().and_then(|value| {
+        WindowOpenMode::parse(value.get("data")?.get("sodium.windowOpenMode")?.as_str())
+    });
+    let default = default_open_mode(has_saved_state || config.is_some());
+    (explicit.unwrap_or(default), default)
+}
+
+/// Mode buka efektif untuk Pengaturan: pilihan eksplisit di
+/// config menang, selain itu bawaan yang diputuskan setup.
+#[tauri::command]
+fn window_open_mode(app: tauri::AppHandle, state: State<'_, AppState>) -> String {
+    let explicit = read_config_value_opt(&app).and_then(|value| {
+        WindowOpenMode::parse(value.get("data")?.get("sodium.windowOpenMode")?.as_str())
+    });
+    if let Some(mode) = explicit {
+        return mode.as_str().to_string();
     }
-    if let (Some(x), Some(y)) = (saved.x, saved.y) {
-        if !x.is_finite() || !y.is_finite() || x < -10000.0 || x > 10000.0 || y < -10000.0 || y > 10000.0 {
-            return None;
-        }
+    let captured = state.open_mode_default.lock().unwrap().clone();
+    if !captured.is_empty() {
+        return captured;
     }
-    Some(saved)
+    let has_saved_state = load_window_state(&app).is_some();
+    saved_window_open_mode(&app, has_saved_state).0.as_str().to_string()
 }
 
 fn save_window_state(app: &tauri::AppHandle, window: &tauri::Window) {
-    let (Ok(size), Ok(pos)) = (window.inner_size(), window.outer_position()) else {
+    if window.is_minimized().unwrap_or(false) {
         return;
-    };
-    let scale = window.scale_factor().unwrap_or(1.0);
-    let saved = WindowStateFile {
-        width: size.width as f64 / scale,
-        height: size.height as f64 / scale,
-        x: Some(pos.x as f64 / scale),
-        y: Some(pos.y as f64 / scale),
+    }
+    let maximized = window.is_maximized().unwrap_or(false);
+    let saved = if maximized {
+        // Bounds normal sebelumnya dipertahankan; hanya flag
+        // yang berubah. Menyimpan persegi maximized sebagai
+        // bounds normal membuat buka berikut raksasa.
+        match load_window_state(app) {
+            Some(prev) => WindowStateFile { maximized: true, ..prev },
+            None => WindowStateFile {
+                width: 1280.0,
+                height: 800.0,
+                x: None,
+                y: None,
+                maximized: true,
+            },
+        }
+    } else {
+        let (Ok(size), Ok(pos)) = (window.inner_size(), window.outer_position()) else {
+            return;
+        };
+        let scale = window.scale_factor().unwrap_or(1.0);
+        let scale = if scale > 0.0 { scale } else { 1.0 };
+        WindowStateFile {
+            width: size.width as f64 / scale,
+            height: size.height as f64 / scale,
+            x: Some(pos.x as f64 / scale),
+            y: Some(pos.y as f64 / scale),
+            maximized: false,
+        }
     };
     if let Ok(dir) = app.path().app_data_dir() {
         if let Ok(text) = serde_json::to_string(&saved) {
@@ -2919,7 +3585,6 @@ fn save_window_state(app: &tauri::AppHandle, window: &tauri::Window) {
         }
     }
 }
-
 
 /// Caption buttons of the custom title bar. The UI owns the
 /// buttons; Rust owns the window. Returns the maximized state
@@ -2968,13 +3633,13 @@ fn window_drag_start(state: State<'_, AppState>) {
 /// the drawer's width, like the active service (v0.11.1): the popup
 /// is a native webview above the UI webview, so at full width it
 /// would cover the drawer. Position, height, and margins unchanged.
-fn popup_bounds(window: &tauri::Window, drawer_open: bool, drawer_pref_w: f64) -> (LogicalPosition<f64>, LogicalSize<f64>) {
+fn popup_bounds(window: &tauri::Window, drawer_open: bool, rail_w: f64, drawer_pref_w: f64) -> (LogicalPosition<f64>, LogicalSize<f64>) {
     let size = logical_inner_size(window);
-    let x = SIDEBAR_W + 24.0;
+    let x = rail_w + 24.0;
     let y = TOPBAR_H + LINKBAR_H + 16.0;
     let mut w = (size.width - x - 24.0 - RIGHT_RAIL_W).max(200.0);
     if drawer_open {
-        w = (w - drawer_width(window, drawer_pref_w)).max(200.0);
+        w = (w - drawer_width(window, rail_w, drawer_pref_w)).max(200.0);
     }
     let h = (size.height - y - 24.0).max(200.0);
     (LogicalPosition::new(x, y), LogicalSize::new(w, h))
@@ -5488,9 +6153,61 @@ async fn start_service_hidden(
 fn show_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_window("main") {
         let _ = window.unminimize();
+        // Perbaiki geometri di luar layar sebelum tampil
+        // (klik tray, menu Buka, peluncuran kedua): monitor
+        // dicabut tidak boleh membuat jendela hilang.
+        if !window.is_maximized().unwrap_or(false) {
+            if let (Ok(size), Ok(pos)) = (window.inner_size(), window.outer_position()) {
+                let scale = window.scale_factor().unwrap_or(1.0);
+                let scale = if scale > 0.0 { scale } else { 1.0 };
+                let rect = (
+                    pos.x as f64 / scale,
+                    pos.y as f64 / scale,
+                    size.width as f64 / scale,
+                    size.height as f64 / scale,
+                );
+                let (areas, primary) = monitor_work_areas(app);
+                if let Some((x, y, w, h)) = repair_show_geometry(rect, &areas, primary) {
+                    let _ = window.set_position(LogicalPosition::new(x, y));
+                    let _ = window.set_size(LogicalSize::new(w, h));
+                }
+            }
+        }
         let _ = window.show();
         let _ = window.set_focus();
+        let state = app.state::<AppState>();
+        layout_services(app, &state, &window);
     }
+}
+
+/// Bahasa aktif dari UI (hasil akhir "id" | "en"): tray
+/// mengikuti langsung tanpa restart.
+#[tauri::command]
+fn set_app_language(app: tauri::AppHandle, state: State<'_, AppState>, language: String) {
+    let next = if language == "en" { "en" } else { "id" }.to_string();
+    let changed = {
+        let mut slot = state.language.lock().unwrap();
+        let changed = *slot != next;
+        *slot = next;
+        changed
+    };
+    if changed {
+        refresh_tray_menu(&app, &state);
+    }
+}
+
+#[tauri::command]
+fn autostart_status(app: tauri::AppHandle) -> Result<autostart::Status, String> {
+    autostart::status(&app.config().identifier)
+}
+
+#[tauri::command]
+fn set_autostart(
+    app: tauri::AppHandle,
+    enabled: bool,
+    tray: bool,
+) -> Result<autostart::Status, String> {
+    autostart::set(&app.config().identifier, enabled, tray)
 }
 
 /// Graceful shutdown: close every service webview (and the link
@@ -5509,6 +6226,9 @@ fn begin_graceful_shutdown(app: &tauri::AppHandle) {
         .swap(true, std::sync::atomic::Ordering::SeqCst)
     {
         return;
+    }
+    if let Some(window) = app.get_window("main") {
+        save_window_state(app, &window);
     }
     for wv in app.webviews().values() {
         if wv.label().starts_with("service-") || wv.label() == POPUP_LABEL {
@@ -5538,13 +6258,20 @@ fn make_tray_menu(
     app: &tauri::AppHandle,
     muted: bool,
     lock_configured: bool,
+    english: bool,
 ) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
     use tauri::menu::{CheckMenuItem, MenuBuilder, MenuItem};
-    let open_item = MenuItem::with_id(app, "tray-open", "Buka Sodium Dev", true, None::<&str>)?;
+    let open_item = MenuItem::with_id(
+        app,
+        "tray-open",
+        if english { "Open Sodium Dev" } else { "Buka Sodium Dev" },
+        true,
+        None::<&str>,
+    )?;
     let mute_item = CheckMenuItem::with_id(
         app,
         "tray-mute",
-        "Mode Senyap",
+        if english { "Quiet mode" } else { "Mode Senyap" },
         true,
         muted,
         None::<&str>,
@@ -5556,15 +6283,15 @@ fn make_tray_menu(
     let lock_item = MenuItem::with_id(
         app,
         "tray-lock",
-        "Kunci Sodium Dev",
+        if english { "Lock Sodium Dev" } else { "Kunci Sodium Dev" },
         lock_configured,
         None::<&str>,
     )?;
     // "Bebaskan RAM" (v0.18.0): forwarded to the UI as an event,
     // exactly like tray-mute — the UI owns the action and its
     // toast (see the "free-ram" event).
-    let free_ram_item = MenuItem::with_id(app, "tray-free-ram", "Bebaskan RAM", true, None::<&str>)?;
-    let quit_item = MenuItem::with_id(app, "tray-quit", "Keluar", true, None::<&str>)?;
+    let free_ram_item = MenuItem::with_id(app, "tray-free-ram", if english { "Free up RAM" } else { "Bebaskan RAM" }, true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "tray-quit", if english { "Quit" } else { "Keluar" }, true, None::<&str>)?;
     MenuBuilder::new(app)
         .item(&open_item)
         .item(&mute_item)
@@ -5577,7 +6304,7 @@ fn make_tray_menu(
 
 fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-    let menu = make_tray_menu(app, false, false)?;
+    let menu = make_tray_menu(app, false, false, false)?;
     let mut builder = TrayIconBuilder::with_id("main-tray")
         .tooltip("Sodium Dev")
         .menu(&menu)
@@ -6109,7 +6836,7 @@ async fn open_link_popup(
         let incarnation = restart_load_state(&app, &state, POPUP_LABEL, &url);
         attach_popup_watchers(&app, &wv, incarnation);
         let _ = wv.navigate(parsed);
-        let (pos, size) = popup_bounds(&window, *state.drawer_open.lock().unwrap(), *state.drawer_w.lock().unwrap());
+        let (pos, size) = popup_bounds(&window, *state.drawer_open.lock().unwrap(), sidebar_w(&state), *state.drawer_w.lock().unwrap());
         set_bounds_logical(&wv, pos, size);
         let _ = wv.show();
     } else {
@@ -6200,7 +6927,7 @@ async fn open_link_popup(
                     _ => PermissionResponse::Default,
                 }
             });
-        let (pos, size) = popup_bounds(&window, *state.drawer_open.lock().unwrap(), *state.drawer_w.lock().unwrap());
+        let (pos, size) = popup_bounds(&window, *state.drawer_open.lock().unwrap(), sidebar_w(&state), *state.drawer_w.lock().unwrap());
         // Initial load state before add_child (v0.19.1),
         // like services: the first NavigationStarting may
         // fire before the watchers attach.
@@ -6810,7 +7537,8 @@ fn refresh_tray_menu(app: &tauri::AppHandle, state: &AppState) {
     if let Some(tray) = app.tray_by_id("main-tray") {
         let muted = *state.global_mute.lock().unwrap();
         let lock_on = *state.lock_configured.lock().unwrap();
-        if let Ok(menu) = make_tray_menu(app, muted, lock_on) {
+        let english = state.language.lock().unwrap().as_str() == "en";
+        if let Ok(menu) = make_tray_menu(app, muted, lock_on, english) {
             let _ = tray.set_menu(Some(menu));
         }
     }
@@ -7075,18 +7803,19 @@ fn split_drag_start(app: tauri::AppHandle, state: State<'_, AppState>) {
             // against the full width and the panes would jump
             // when the drawer closed.
             let drawer_w = if *state.drawer_open.lock().unwrap() {
-                drawer_width(&window, *state.drawer_w.lock().unwrap())
+                drawer_width(&window, sidebar_w(&state), *state.drawer_w.lock().unwrap())
             } else {
                 0.0
             };
-            let content_w = size.width - SIDEBAR_W - RIGHT_RAIL_W - drawer_w;
+            let rail_w = sidebar_w(&state);
+            let content_w = size.width - rail_w - RIGHT_RAIL_W - drawer_w;
             if content_w <= DIVIDER_W + 2.0 {
                 continue;
             }
             // cursor_position is relative to the window's client
             // area, in physical pixels: to logical content
             // coordinates, then to a (clamped) ratio.
-            let x = pos.x / scale - SIDEBAR_W;
+            let x = pos.x / scale - rail_w;
             let ratio = clamp_split_ratio(x / (content_w - DIVIDER_W), content_w);
             let changed = {
                 let mut r = state.split_ratio.lock().unwrap();
@@ -7899,6 +8628,7 @@ fn lock_setup(
         hello_on: false,
     };
     write_lock_store_locked(&app, Some(&store))?;
+    *state.lock_reset_permit.lock().unwrap() = None;
     *state.lock_configured.lock().unwrap() = true;
     refresh_tray_menu(&app, &state);
     Ok(())
@@ -7960,6 +8690,7 @@ fn lock_change(app: tauri::AppHandle, state: State<'_, AppState>, old_pin: Strin
     };
     store.pin = b64_encode(&dpapi_protect(&token, Some(new_pin.as_bytes()))?);
     write_lock_store_locked(&app, Some(&store))?;
+    *state.lock_reset_permit.lock().unwrap() = None;
     Ok(true)
 }
 
@@ -7983,6 +8714,7 @@ fn lock_disable(
         return Ok(false);
     }
     write_lock_store_locked(&app, None)?;
+    *state.lock_reset_permit.lock().unwrap() = None;
     *state.lock_configured.lock().unwrap() = false;
     *state.app_locked.lock().unwrap() = false;
     refresh_tray_menu(&app, &state);
@@ -8090,6 +8822,7 @@ fn lock_hello_setup(app: tauri::AppHandle, state: State<'_, AppState>, pin: Stri
     store.hello = Some(b64_encode(&dpapi_protect(&token, None)?));
     store.hello_on = true;
     write_lock_store_locked(&app, Some(&store))?;
+    *state.lock_reset_permit.lock().unwrap() = None;
     Ok(true)
 }
 
@@ -8115,6 +8848,7 @@ fn lock_hello_disable(
             store.hello = None;
             store.hello_on = false;
             write_lock_store_locked(&app, Some(&store))?;
+            *state.lock_reset_permit.lock().unwrap() = None;
             Ok(true)
         }
         LockState::Invalid => {
@@ -8209,7 +8943,70 @@ fn set_lock_idle(state: State<'_, AppState>, minutes: u32) {
 /// not re-fire the lock event at a locked UI.
 #[tauri::command]
 fn set_app_locked(state: State<'_, AppState>, locked: bool) {
+    if locked {
+        // Mengunci lagi membatalkan permit reset yang belum
+        // dipakai: jalan Lupa PIN harus ditempuh ulang.
+        *state.lock_reset_permit.lock().unwrap() = None;
+    }
     *state.app_locked.lock().unwrap() = locked;
+}
+
+/// Lupa PIN lewat Windows Hello (tahap 7): verifikasi yang
+/// sama seperti buka kunci Hello, dan keberhasilan memberi
+/// permit reset satu kali (10 menit, hanya memori).
+#[tauri::command]
+fn lock_forgot_hello_verify(app: tauri::AppHandle, state: State<'_, AppState>) -> bool {
+    let ok = lock_hello_verify(app.clone(), app.state::<AppState>());
+    let mut permit = state.lock_reset_permit.lock().unwrap();
+    *permit = if ok { Some(Instant::now()) } else { None };
+    ok
+}
+
+/// Atur PIN baru tanpa PIN lama, hanya sesudah permit
+/// Lupa PIN Hello. Permit habis pada percobaan pertama,
+/// berhasil atau gagal. Token yang sama dipertahankan,
+/// jadi blob Hello tetap sah.
+#[tauri::command]
+fn lock_reset_pin(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    new_pin: String,
+) -> Result<bool, String> {
+    let permit = state.lock_reset_permit.lock().unwrap().take();
+    let Some(granted) = permit else {
+        return Ok(false);
+    };
+    if granted.elapsed() > Duration::from_secs(600) {
+        return Ok(false);
+    }
+    if !valid_pin(&new_pin) {
+        return Err("PIN baru harus 4–6 digit angka.".to_string());
+    }
+    let _config_guard = state.config_lock.lock().unwrap();
+    let mut store = match read_lock_state(&app) {
+        LockState::Valid(s) => s,
+        LockState::Invalid => {
+            return Err("Data kunci rusak atau tidak terbaca. PIN tidak direset.".to_string());
+        }
+        LockState::Missing => return Ok(false),
+    };
+    if !store.hello_on {
+        return Ok(false);
+    }
+    let Some(blob_b64) = store.hello.clone() else {
+        return Ok(false);
+    };
+    let Some(blob) = b64_decode(&blob_b64) else {
+        return Err("Data kunci rusak atau tidak terbaca. PIN tidak direset.".to_string());
+    };
+    let token = dpapi_unprotect(&blob, None)
+        .ok()
+        .filter(|t| t.len() == 32)
+        .ok_or_else(|| "Data kunci rusak atau tidak terbaca. PIN tidak direset.".to_string())?;
+    store.pin = b64_encode(&dpapi_protect(&token, Some(new_pin.as_bytes()))?);
+    write_lock_store_locked(&app, Some(&store))?;
+    state.lock_attempts.lock().unwrap().reset();
+    Ok(true)
 }
 
 /// Seconds since the last keyboard/mouse input anywhere in
@@ -8357,19 +9154,24 @@ pub fn run() {
         // over the same WebView2 profile folders (they are locked per
         // process). Focus the existing window instead. This plugin has
         // to be registered first.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = app.get_window("main") {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            // Peluncuran kedua dengan --tray (autostart saat
+            // Sodium sudah jalan) tidak menampilkan jendela.
+            if autostart::start_in_tray(&args) {
+                return;
             }
+            show_main_window(app);
         }))
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
                     use tauri_plugin_global_shortcut::{Code, Modifiers, ShortcutState};
                     if event.state() == ShortcutState::Pressed {
-                        if shortcut.key == Code::Space && shortcut.mods == Modifiers::ALT {
+                        let quick = {
+                            let state = app.state::<AppState>();
+                            parse_quick_shortcut(&current_quick_shortcut(&state))
+                        };
+                        if quick.map(|q| q.key == shortcut.key && q.mods == shortcut.mods).unwrap_or(false) {
                             // Focus the UI webview first (v0.16.7): the
                             // event alone only reaches the page — while
                             // the user sits inside a service webview,
@@ -8445,22 +9247,56 @@ pub fn run() {
             // (tauri.conf.json declares no windows) because only `Window`
             // supports `add_child`; a config-created window is a
             // WebviewWindow, which cannot host service webviews.
-            let mut win_builder = tauri::window::WindowBuilder::new(app, "main")
-                .title("Sodium Dev")
-                .inner_size(1280.0, 800.0)
-                .min_inner_size(900.0, 600.0)
-                .decorations(!cfg!(target_os = "windows"));
-            if let Some(saved) = load_window_state(app.handle()) {
-                win_builder = win_builder.inner_size(saved.width, saved.height);
-                if let (Some(x), Some(y)) = (saved.x, saved.y) {
-                    win_builder = win_builder.position(x, y);
+            // Startup Windows (tahap 6): --tray mulai diam,
+            // jendela tidak ditampilkan sampai klik tray atau
+            // menu Buka. Path exe di registry diperbaiki
+            // tanpa mengubah pilihan pengguna.
+            let args: Vec<String> = std::env::args().collect();
+            let start_tray = autostart::start_in_tray(&args);
+            autostart::refresh_path(&app.config().identifier);
+            // Ukuran buka (tahap 6): Ingat terakhir, Tengah
+            // 50% area kerja utama, atau Full area kerja
+            // (maximized normal, bukan fullscreen).
+            let saved = load_window_state(app.handle());
+            let (open_mode, open_default) =
+                saved_window_open_mode(app.handle(), saved.is_some());
+            {
+                let state = app.state::<AppState>();
+                *state.open_mode_default.lock().unwrap() =
+                    open_default.as_str().to_string();
+                // Tray awal mengikuti bahasa eksplisit config;
+                // Ikut sistem diputuskan UI sesudah init.
+                if let Some(lang) = read_config_value_opt(app.handle()).and_then(|v| {
+                    v.get("data")?
+                        .get("sodium.language")?
+                        .as_str()
+                        .map(|s| s.to_string())
+                }) {
+                    if lang == "en" || lang == "id" {
+                        *state.language.lock().unwrap() = lang;
+                    }
                 }
             }
+            let (areas, primary) = monitor_work_areas(app.handle());
+            let (gx, gy, gw, gh, gmax) =
+                open_geometry(open_mode, saved.as_ref(), &areas, primary);
+            let win_builder = tauri::window::WindowBuilder::new(app, "main")
+                .title("Sodium Dev")
+                .inner_size(gw, gh)
+                .position(gx, gy)
+                .min_inner_size(900.0_f64.min(gw), 600.0_f64.min(gh))
+                .visible(!start_tray)
+                .maximized(gmax)
+                .decorations(!cfg!(target_os = "windows"));
             startup_log("window_create_start");
             let window = win_builder.build()?;
             startup_log("window_created");
             touch_main_heartbeat();
-            {
+            // Shortcut fokus hanya bila jendela tampil;
+            // mulai diam di tray tidak mencuri tombol
+            // aplikasi lain. Combo ganti cepat tidak pernah
+            // didaftarkan di setup: UI init yang meminta.
+            if !start_tray {
                 use tauri_plugin_global_shortcut::GlobalShortcutExt;
                 let _ = app
                     .handle()
@@ -8511,6 +9347,14 @@ pub fn run() {
                 startup_log("tray_done");
             } else {
                 startup_log("tray_failed");
+                // Tanpa tray, mulai diam berarti terjebak:
+                // tampilkan jendela supaya ada jalan masuk.
+                if start_tray {
+                    if let Some(window) = state.main_window.lock().unwrap().clone() {
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                    }
+                }
             }
             // App lock (v0.15.0): seed the in-memory configured
             // flag from the credential store (the tray menu's
@@ -8612,12 +9456,21 @@ pub fn run() {
             lock_hello_setup,
             lock_hello_disable,
             lock_hello_verify,
+            lock_forgot_hello_verify,
+            lock_reset_pin,
             set_lock_idle,
             set_app_locked,
             startup_log_stage,
             window_control,
             window_is_maximized,
-            window_drag_start
+            window_drag_start,
+            set_app_language,
+            set_sidebar_width,
+            autostart_status,
+            set_autostart,
+            window_open_mode,
+            set_quick_shortcut,
+            quick_shortcut_state
         ])
         .on_window_event(|window, event| {
             if window.label() != "main" {
@@ -8648,6 +9501,12 @@ pub fn run() {
                             .app_handle()
                             .global_shortcut()
                             .register_multiple(focus_shortcuts());
+                        {
+                            let handle = window.app_handle();
+                            let state = handle.state::<AppState>();
+                            *state.quick_shortcut_focused.lock().unwrap() = true;
+                        }
+                        schedule_quick_shortcut_worker(&window.app_handle());
                         // v0.18.0: re-run the layout pass on focus
                         // regain (alt-tab back, tray restore,
                         // restore from minimize). A restore first
@@ -8664,6 +9523,12 @@ pub fn run() {
                             .app_handle()
                             .global_shortcut()
                             .unregister_multiple(focus_shortcuts());
+                        {
+                            let handle = window.app_handle();
+                            let state = handle.state::<AppState>();
+                            *state.quick_shortcut_focused.lock().unwrap() = false;
+                        }
+                        schedule_quick_shortcut_worker(&window.app_handle());
                     }
                     WindowEvent::CloseRequested { api, .. } => {
                         save_window_state(&window.app_handle(), window);

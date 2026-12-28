@@ -838,3 +838,52 @@ body.splitResizing *,body.splitResizing *::before,body.splitResizing *::after{
   backdrop-filter:none!important;-webkit-backdrop-filter:none!important;
   box-shadow:none!important;transition:none!important;animation-play-state:paused!important}
 @media (forced-colors:active){.drawerResize:hover::after,.drawerResize:focus-visible::after{background:Highlight}.svc .companionMark{border-color:CanvasText}}
+
+/* Tahap 5-7: Pengaturan delapan seksi + pencarian, bahasa,
+   ikon Sangat kecil (rel 60px), status performa/RAM/simpan/
+   update/data. Token tema tahap 1 tidak diubah; tema custom
+   tahap berikut, jadi tidak ada kartu custom di sini. */
+.srOnly{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+#sidebar{width:var(--rail-w)}
+#welcome{margin-left:var(--rail-w)}
+#crashPanel,#linkBar,#scrim,#peekScrim{left:var(--rail-w)}
+#loadBarMain{left:var(--rail-w)}
+.picker{left:calc(var(--rail-w) + (100vw - var(--rail-w))/2)}
+.splitSwapPanel{left:calc(var(--rail-w) + 204px)}
+.drawer{width:min(var(--drawer-w,360px),calc(100vw - var(--rail-w) - 84px))}
+:root[data-theme="graphite"] .drawer,:root[data-theme="glass"] .drawer{width:calc(min(var(--drawer-w,360px),calc(100vw - var(--rail-w) - 84px)) - var(--float-gap) * 2)}
+body.drawerOccupied #linkBar{right:calc(var(--right-rail-w) + min(var(--drawer-w,360px),calc(100vw - var(--rail-w) - 84px)))}
+body.drawerOccupied #welcome{margin-right:calc(var(--right-rail-w) + min(var(--drawer-w,360px),calc(100vw - var(--rail-w) - 84px)))}
+.settingsSearch{display:flex;align-items:center;gap:8px;flex:1;min-width:0;margin:0 12px}
+#settingsSearch{flex:1;min-width:0;height:36px;padding:8px 10px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg);color:var(--text);font:inherit;font-size:13.5px}
+.settingsSearchCount{font-size:12px;color:var(--muted);white-space:nowrap}
+.settingsSearchResults{display:flex;flex-direction:column;gap:6px;margin-top:12px;max-height:220px;overflow-y:auto;overscroll-behavior:contain}
+.settingsSearchResults[hidden]{display:none}
+.settingsSearchHit{display:flex;justify-content:space-between;gap:12px;align-items:center;padding:10px 12px;border:1px solid var(--border-strong);border-radius:10px;background:var(--raised);color:var(--text);cursor:pointer;text-align:left;font:inherit}
+.settingsSearchHit:hover,.settingsSearchHit:focus-visible{background:var(--hover)}
+.settingsSearchHit span{font-size:12px;color:var(--muted)}
+.settingsSearchEmpty{display:flex;justify-content:space-between;gap:12px;align-items:center;padding:10px 12px;border:1px dashed var(--border-dash);border-radius:10px;color:var(--text-2);font-size:13.5px}
+.searchHit{outline:2px solid var(--focus-ring);outline-offset:3px;background:var(--accent-dim);border-radius:10px}
+.settingsSectionPick{display:none}
+.setDetails{margin:8px 0}
+.setDetails summary{cursor:pointer;font-size:13px;font-weight:600;color:var(--text);padding:6px 0}
+.setDetails summary:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
+.lockForgotSteps{text-align:left;margin:8px 0;padding-left:20px;line-height:1.55}
+.segRow{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
+.segRow button{min-height:36px;padding:7px 12px;border-radius:8px;border:1px solid var(--border-strong);background:var(--raised);color:var(--text);font:inherit;font-size:13px;cursor:pointer}
+.segRow button.sel{background:var(--accent-dim);color:var(--accent-text);border-color:var(--accent-text);font-weight:700}
+.btnDangerText{color:var(--danger-text)}
+.settingsFoot .savedNow{color:var(--accent-text);font-weight:600}
+#settingsPanel .setRow{flex-wrap:wrap}
+#settingsPanel select,#settingsPanel input[type="time"]{max-width:100%}
+@media (max-width:900px){.settingsSearch{margin:0 6px}.settingsSearchCount{display:none}}
+@media (max-width:640px){
+  .splitSwapPanel{left:calc(var(--rail-w) + (100vw - var(--rail-w))/2)}
+  #settingsPanel{width:calc(100vw - 16px);padding:14px}
+  .settingsNav{display:none}
+  .settingsSectionPick{display:block;padding:10px 0 0}
+  .settingsSectionPick select{width:100%;min-height:40px;padding:8px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg);color:var(--text);font:inherit}
+  .pickerHead{flex-wrap:wrap}
+  .settingsSearch{order:3;flex-basis:100%;margin:8px 0 0}
+}
+@media (forced-colors:active){.searchHit{outline:2px solid Highlight}}
