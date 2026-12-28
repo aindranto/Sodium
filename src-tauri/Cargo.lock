@@ -3237,8 +3237,9 @@ dependencies = [
 
 [[package]]
 name = "sodium"
-version = "0.23.1"
+version = "0.24.1"
 dependencies = [
+ "base64 0.23.1",
  "rfd",
  "serde",
  "serde_json",

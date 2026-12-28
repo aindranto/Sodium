@@ -8,12 +8,14 @@ use tauri::webview::{
 };
 use tauri::{Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewUrl, WindowEvent};
 
+mod autostart;
+
 /// Width of the sidebar rendered by Sodium's own UI (ui/index.html).
 const SIDEBAR_W: f64 = 76.0;
 
 /// Height of the top bar rendered by Sodium's own UI (ui/index.html):
 /// active service name, zoom controls and the "Hidup bareng" setting.
-const TOPBAR_H: f64 = 44.0;
+const TOPBAR_H: f64 = 42.0;
 const RIGHT_RAIL_W: f64 = 52.0;
 
 /// Height of the link bar the UI shows above the link popup.
@@ -25,6 +27,716 @@ const POPUP_LABEL: &str = "link-popup";
 
 /// Label of the webview that renders Sodium's own UI inside the main window.
 const UI_LABEL: &str = "ui";
+
+static MAIN_HEARTBEAT_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static MAIN_HEARTBEAT_STALE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Log tahap startup ke berkas startup.log di folder data
+/// aplikasi (%APPDATA%\id.sodium.dev di Windows), append dan
+/// flush tiap baris supaya tahap terakhir sebelum hang tetap
+/// terbaca. Rotasi kecil: di atas 256 KB berkas lama menjadi
+/// startup.log.old, juga saat proses berjalan lama. Isi hanya
+/// nama tahap dan durasi; tidak ada isi config, PIN, token,
+/// cookie, atau URL. Baris sebelum folder data dikenal
+/// ditampung lalu ditulis saat init. Init hanya sesudah
+/// data guard diklaim, jadi build lain yang ditolak tidak
+/// merotasi atau menulis log proses yang sedang jalan.
+/// Symlink/reparse point pada startup.log ditolak: proses
+/// same-user lain tidak dapat mengarahkan append log ke
+/// berkas lain lewat tautan yang ditanam di folder data.
+const STARTUP_LOG_MAX_BYTES: u64 = 256 * 1024;
+/// Cap keras baca config.json dari handle terbuka
+/// no-follow: config raksasa/rusak atau symlink yang
+/// ditanam same-user tidak dimuat tanpa batas dan
+/// tidak diikuti ke berkas lain, di jalur load, save,
+/// backup, bahasa, mode buka, dan kunci aplikasi.
+const CONFIG_MAX_BYTES: u64 = 16 * 1024 * 1024;
+struct StartupLogFile {
+    file: std::fs::File,
+    dir: PathBuf,
+    bytes: u64,
+}
+static STARTUP_LOG: Mutex<Option<StartupLogFile>> = Mutex::new(None);
+static STARTUP_LOG_PENDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static STARTUP_LOG_ONCE: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
+static STARTUP_LOG_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+static STARTUP_LOG_RETRY_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+static STARTUP_LOG_READY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static STARTUP_LOG_DRAIN_SCHEDULED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static STARTUP_LOG_MONO_BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// Milidetik monotonik sejak log pertama: throttle retry
+/// dan durasi hang tidak bergantung jam dinding Unix
+/// (jam mundur/maju atau t_ms=0 sebelum epoch tidak
+/// membuat retry langsung lolos atau tertahan selamanya).
+fn startup_log_monotonic_ms() -> u64 {
+    STARTUP_LOG_MONO_BASE
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+/// Retry init paling cepat 5 detik sesudah percobaan
+/// terakhir. u64::MAX berarti belum ada percobaan
+/// tercatat; kegagalan init mencatat waktunya sendiri
+/// sehingga baris ready yang gagal tidak memicu retry
+/// seketika di thread yang sama.
+fn startup_log_retry_due(last_ms: u64, now_ms: u64) -> bool {
+    last_ms == u64::MAX || now_ms.saturating_sub(last_ms) >= 5000
+}
+
+fn startup_log_line(stage: &str) -> String {
+    format!(
+        "sodium startup t_ms={} mono_ms={} stage={}",
+        epoch_ms(),
+        startup_log_monotonic_ms(),
+        stage
+    )
+}
+
+fn path_is_symlink_or_reparse(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT: junction dan reparse
+        // lain tidak selalu terbaca is_symlink.
+        if meta.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Buka berkas tanpa mengikuti symlink/reparse, menutup
+/// celah TOCTOU cek-lalu-buka: tautan yang ditanam
+/// same-user di antara symlink_metadata dan open tidak
+/// diikuti. Unix memakai O_NOFOLLOW, Windows membuka
+/// reparse point-nya sendiri lalu handle diverifikasi
+/// bukan reparse dan berkas biasa sebelum dipakai.
+fn open_no_follow(path: &Path, options: &mut std::fs::OpenOptions) -> std::io::Result<std::fs::File> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(0o400000); // O_NOFOLLOW
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(0x0100); // O_NOFOLLOW
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "reparse point refused",
+            ));
+        }
+    }
+    Ok(file)
+}
+
+fn open_append_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    open_no_follow(path, std::fs::OpenOptions::new().create(true).append(true))
+}
+
+fn open_truncate_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    // Jangan truncate(true) di open: di Windows open dengan
+    // FILE_FLAG_OPEN_REPARSE_POINT + truncate memotong
+    // sebelum handle sempat diverifikasi bukan reparse,
+    // jadi verifikasi sesudah open terlambat. Buka tulis
+    // dulu, verifikasi handle di open_no_follow, baru
+    // kosongkan berkas yang terbukti biasa itu.
+    let file = open_no_follow(path, std::fs::OpenOptions::new().write(true))?;
+    file.set_len(0)?;
+    Ok(file)
+}
+
+/// Buat berkas baru saja: nama yang sudah ada (berkas,
+/// symlink, junction) membuat open gagal, tidak pernah
+/// mengikuti tautan yang ditanam sesudah pembersihan.
+fn create_new_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    open_no_follow(path, std::fs::OpenOptions::new().create_new(true).write(true))
+}
+
+/// Berkas log aman dibuka append: belum ada, atau berkas
+/// biasa bukan symlink/reparse. Direktori dan jenis lain
+/// ditolak, metadata tautan tidak diikuti.
+fn startup_log_path_safe(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta.is_file() && !path_is_symlink_or_reparse(path),
+        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+/// Hapus startup.log.old sebelum rotasi. Di Windows rename
+/// gagal bila tujuan sudah ada, jadi .old lama wajib
+/// dibersihkan dulu. Symlink .old dihapus tautannya saja,
+/// targetnya tidak disentuh. Direktori biasa tidak dihapus.
+fn remove_startup_log_old(dir: &Path) -> std::io::Result<()> {
+    let old = dir.join("startup.log.old");
+    let meta = match std::fs::symlink_metadata(&old) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if meta.is_dir() && !path_is_symlink_or_reparse(&old) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "startup.log.old is a directory",
+        ));
+    }
+    std::fs::remove_file(&old).or_else(|_| std::fs::remove_dir(&old))
+}
+
+fn rotate_startup_log_file(dir: &Path) -> std::io::Result<()> {
+    let path = dir.join("startup.log");
+    if !startup_log_path_safe(&path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "startup.log is not a regular file",
+        ));
+    }
+    remove_startup_log_old(dir)?;
+    std::fs::rename(&path, dir.join("startup.log.old"))
+}
+
+fn open_startup_log_file(dir: &Path) -> Option<StartupLogFile> {
+    let path = dir.join("startup.log");
+    if !startup_log_path_safe(&path) {
+        return None;
+    }
+    // Ukuran dari symlink_metadata: tautan sudah ditolak di
+    // atas, jadi angka ini milik berkas log sendiri.
+    let existing = std::fs::symlink_metadata(&path)
+        .map(|meta| meta.len())
+        .unwrap_or(0);
+    if existing > STARTUP_LOG_MAX_BYTES {
+        // Rotasi gagal (mis. .old terkunci) tidak boleh
+        // membuat log tumbuh tanpa batas: potong berkas
+        // log sendiri, tahap baru tetap tercatat.
+        if rotate_startup_log_file(dir).is_err()
+            && open_truncate_no_follow(&path).is_err()
+        {
+            // Rotasi dan potong sama-sama gagal (terkunci/
+            // junction): jangan append tanpa batas ke berkas
+            // raksasa. Penulis retry ter-throttle, pending
+            // tetap antre urut.
+            return None;
+        }
+    }
+    if !startup_log_path_safe(&path) {
+        return None;
+    }
+    let file = open_append_no_follow(&path).ok()?;
+    // Metadata dari handle terbuka, bukan path: yang diukur
+    // berkas yang benar-benar akan ditulis.
+    let bytes = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    Some(StartupLogFile {
+        file,
+        dir: dir.to_path_buf(),
+        bytes,
+    })
+}
+
+fn startup_log_push_pending(line: String) {
+    let mut pending = lock_recover(&STARTUP_LOG_PENDING);
+    if pending.len() >= 200 {
+        pending.remove(0);
+    }
+    pending.push(line);
+}
+
+fn startup_log_strip_ready(lines: Vec<String>) -> Vec<String> {
+    lines
+        .into_iter()
+        .filter(|line| !line.ends_with("stage=startup_log_file_ready"))
+        .collect()
+}
+
+fn startup_log_requeue_front(lines: Vec<String>) {
+    // Baris ready batch yang gagal sebelum ready tertulis
+    // tidak ikut requeue: transisi berikutnya mengumumkan
+    // ready sekali lagi, bukan ready dobel di berkas.
+    let lines = startup_log_strip_ready(lines);
+    if lines.is_empty() {
+        return;
+    }
+    let mut pending = lock_recover(&STARTUP_LOG_PENDING);
+    for line in lines.into_iter().rev() {
+        pending.insert(0, line);
+    }
+    while pending.len() > 200 {
+        pending.remove(0);
+    }
+}
+
+/// Satu thread penulis log saja. Pemanggil startup_log
+/// (thread utama handler event, pemegang ops shortcut,
+/// setup Tauri, worker plugin yang mungkin hang sesudah
+/// log enter) hanya mengantre baris bertimestamp enqueue
+/// dan menjadwalkan penulis: tidak ada open/rotate/
+/// write/flush/fsync sinkron di pemanggil, tidak ada
+/// try-lock slot yang menyerah, urutan baris persis
+/// urutan antre, dan baris tidak tercampur penulis lain.
+/// Kegagalan open/write (junction, izin, disk) di-retry
+/// penulis yang sama ter-throttle monotonik 5 detik
+/// selama pending belum kosong; pending tidak hilang
+/// menunggu baris log berikutnya untuk memicu retry.
+fn schedule_startup_log_flush() {
+    if lock_recover(&STARTUP_LOG_DIR).is_none() {
+        return;
+    }
+    // Spawn gagal/panic/open gagal mencatat throttle:
+    // watchdog dan baris baru tidak mencoba spawn/open
+    // lagi sebelum 5 detik. Watchdog menjadwalkan sesudah
+    // throttle lewat walau tidak ada baris baru.
+    if !startup_log_retry_due(
+        STARTUP_LOG_RETRY_MS.load(std::sync::atomic::Ordering::SeqCst),
+        startup_log_monotonic_ms(),
+    ) {
+        return;
+    }
+    if STARTUP_LOG_DRAIN_SCHEDULED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    if std::thread::Builder::new()
+        .name("sodium-startup-log-writer".to_string())
+        .spawn(move || {
+            // Panic penulis (IO/format) tidak boleh
+            // meninggalkan scheduled=true selamanya:
+            // pending akan didrain penulis berikutnya
+            // sesudah throttle, pemanggil tetap nol IO.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
+                let retry = !startup_log_flush_once();
+                if lock_recover(&STARTUP_LOG_PENDING).is_empty() {
+                    STARTUP_LOG_DRAIN_SCHEDULED.store(false, std::sync::atomic::Ordering::SeqCst);
+                    // Baris masuk tepat sesudah cek kosong:
+                    // klaim lagi dan lanjut, atau penjadwal
+                    // baru sudah mengklaim dan thread ini berhenti.
+                    if lock_recover(&STARTUP_LOG_PENDING).is_empty()
+                        || STARTUP_LOG_DRAIN_SCHEDULED
+                            .swap(true, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        return;
+                    }
+                    continue;
+                }
+                if retry {
+                    // Throttle monotonik antar percobaan gagal.
+                    while !startup_log_retry_due(
+                        STARTUP_LOG_RETRY_MS.load(std::sync::atomic::Ordering::SeqCst),
+                        startup_log_monotonic_ms(),
+                    ) {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                    }
+                }
+            }));
+            if result.is_err() {
+                STARTUP_LOG_DRAIN_SCHEDULED.store(false, std::sync::atomic::Ordering::SeqCst);
+                STARTUP_LOG_RETRY_MS.store(
+                    startup_log_monotonic_ms(),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                // Tanpa tidur di thread panic: throttle di
+                // schedule menahan spawn baru, watchdog
+                // menjadwalkan lagi sesudah 5 detik.
+                schedule_startup_log_flush();
+            }
+        })
+        .is_err()
+    {
+        // Spawn gagal: scheduled lepas dan throttle
+        // tercatat; watchdog heartbeat menjadwalkan lagi
+        // sesudah throttle walau tidak ada baris baru.
+        STARTUP_LOG_DRAIN_SCHEDULED.store(false, std::sync::atomic::Ordering::SeqCst);
+        STARTUP_LOG_RETRY_MS.store(
+            startup_log_monotonic_ms(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
+}
+
+/// Tulis satu batch pending di thread penulis. True bila
+/// pending terdrain; false bila open/write gagal dan
+/// sisa baris kembali ke depan pending urut untuk retry
+/// ter-throttle. Baris ready hanya sekali pada transisi
+/// belum-ready ke ready, sesudah baris pra-init batch ini
+/// dan sebelum baris yang masuk selama batch ditulis.
+fn startup_log_flush_once() -> bool {
+    use std::io::Write;
+    let Some(dir) = lock_recover(&STARTUP_LOG_DIR).clone() else {
+        return true;
+    };
+    let mut slot = lock_recover(&STARTUP_LOG);
+    // Throttle open lintas penulis: writer yang keluar
+    // saat pending kosong tidak membuat baris berikutnya
+    // membuka ulang junction/izin gagal seketika.
+    if slot.is_none()
+        && !startup_log_retry_due(
+            STARTUP_LOG_RETRY_MS.load(std::sync::atomic::Ordering::SeqCst),
+            startup_log_monotonic_ms(),
+        )
+    {
+        return false;
+    }
+    let mut announce_ready = false;
+    if slot.is_none() {
+        match open_startup_log_file(&dir) {
+            Some(log) => {
+                *slot = Some(log);
+                announce_ready =
+                    !STARTUP_LOG_READY.load(std::sync::atomic::Ordering::SeqCst);
+            }
+            None => {
+                STARTUP_LOG_READY.store(false, std::sync::atomic::Ordering::SeqCst);
+                STARTUP_LOG_RETRY_MS.store(
+                    startup_log_monotonic_ms(),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                return false;
+            }
+        }
+    }
+    let mut lines: Vec<String> = lock_recover(&STARTUP_LOG_PENDING).drain(..).collect();
+    if announce_ready {
+        lines.push(startup_log_line("startup_log_file_ready"));
+    }
+    for (idx, line) in lines.iter().enumerate() {
+        // Rotasi saat berjalan di thread penulis: log
+        // proses panjang terikat 256 KB + satu baris.
+        let needs_rotate = slot
+            .as_ref()
+            .map(|log| log.bytes > 0 && log.bytes + line.len() as u64 + 1 > STARTUP_LOG_MAX_BYTES)
+            .unwrap_or(false);
+        if needs_rotate {
+            if let Some(log) = slot.take() {
+                let log_dir = log.dir.clone();
+                drop(log.file);
+                let _ = rotate_startup_log_file(&log_dir);
+                *slot = open_startup_log_file(&log_dir);
+            }
+            if slot.is_none() {
+                STARTUP_LOG_READY.store(false, std::sync::atomic::Ordering::SeqCst);
+                STARTUP_LOG_RETRY_MS.store(
+                    startup_log_monotonic_ms(),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                drop(slot);
+                startup_log_requeue_front(lines[idx..].to_vec());
+                return false;
+            }
+        }
+        let mut written = false;
+        for attempt in 0..2 {
+            if let Some(log) = slot.as_mut() {
+                // Satu write_all buffer utuh, tanpa cermin
+                // eprintln: konsol/pipe lambat yang memblokir
+                // penulis akan menahan seluruh antre log dan
+                // watchdog tidak bisa menggantikannya karena
+                // scheduled tetap true. Berkas adalah log.
+                if log.file.write_all(format!("{line}\n").as_bytes()).is_ok() {
+                    log.bytes += line.len() as u64 + 1;
+                    written = true;
+                    break;
+                }
+            }
+            if attempt == 0 {
+                // Tulis gagal: buka ulang sekali no-follow.
+                *slot = open_startup_log_file(&dir);
+                if slot.is_none() {
+                    break;
+                }
+            }
+        }
+        if !written {
+            *slot = None;
+            STARTUP_LOG_READY.store(false, std::sync::atomic::Ordering::SeqCst);
+            STARTUP_LOG_RETRY_MS.store(
+                startup_log_monotonic_ms(),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            drop(slot);
+            startup_log_requeue_front(lines[idx..].to_vec());
+            return false;
+        }
+    }
+    let synced = match slot.as_mut() {
+        Some(log) => {
+            // fsync di thread penulis saja: disk lambat
+            // tidak menahan pemanggil log/ops guard.
+            log.file.flush().is_ok() && log.file.sync_data().is_ok()
+        }
+        None => false,
+    };
+    if !synced {
+        // Baris sudah write_all tetapi belum tentu awet:
+        // jangan klaim ready/retry bersih. Baris penanda
+        // masuk pending supaya penulis retry flush/fsync
+        // ter-throttle walau tidak ada baris baru.
+        STARTUP_LOG_READY.store(false, std::sync::atomic::Ordering::SeqCst);
+        STARTUP_LOG_RETRY_MS.store(
+            startup_log_monotonic_ms(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        drop(slot);
+        startup_log_push_pending(startup_log_line("startup_log_sync_failed"));
+        return false;
+    }
+    STARTUP_LOG_READY.store(true, std::sync::atomic::Ordering::SeqCst);
+    STARTUP_LOG_RETRY_MS.store(u64::MAX, std::sync::atomic::Ordering::SeqCst);
+    true
+}
+
+fn startup_log_write(line: String) {
+    startup_log_push_pending(line);
+    schedule_startup_log_flush();
+}
+
+/// Init log dari setup Tauri: catat folder data lalu
+/// jadwalkan thread penulis. Buka berkas, rotasi, drain
+/// pending pra-init, dan fsync tidak menahan setup/
+/// jendela bila disk lambat.
+fn startup_log_init_async(dir: PathBuf) {
+    *lock_recover(&STARTUP_LOG_DIR) = Some(dir);
+    schedule_startup_log_flush();
+}
+
+/// Tahap sekali per proses untuk event yang berulang
+/// (config save, navigasi pertama): log tetap kecil dan
+/// tidak memuat URL atau isi config.
+fn startup_log_once(stage: &'static str) {
+    let fresh = {
+        let mut seen = lock_recover(&STARTUP_LOG_ONCE);
+        seen.get_or_insert_with(HashSet::new).insert(stage)
+    };
+    if fresh {
+        startup_log(stage);
+    }
+}
+
+fn startup_log(stage: &str) {
+    startup_log_write(startup_log_line(stage));
+}
+
+fn startup_stage(stage: &str, started: std::time::Instant) {
+    startup_log_write(format!(
+        "{} ms={}",
+        startup_log_line(stage),
+        started.elapsed().as_millis()
+    ));
+}
+
+#[tauri::command]
+fn startup_log_command(stage: String, ms: Option<u64>) {
+    // Hanya tahap yang dikenal UI; teks bebas tidak masuk log.
+    const STAGES: &[&str] = &[
+        "ui_init_enter", "render_first", "render_first_failed",
+        "render_after_config", "config_applied",
+        "split_gate_enter", "split_gate_done_or_timeout",
+        "split_gate_late_done", "yt_script_push_enter",
+        "yt_script_push_enabled_done", "yt_script_push_done",
+        "yt_script_push_done_or_timeout", "yt_script_push_late_done",
+        "restore_start", "restore_done",
+        "shell_lite_off", "shell_responsive", "config_apply_done",
+        "boot_lock_status_enter", "boot_lock_status_done",
+        "boot_lock_status_timeout", "boot_set_locked_enter",
+        "boot_set_locked_done", "boot_set_locked_timeout",
+        "boot_invoke_stale", "quick_shortcut_apply_timeout",
+        "quick_shortcut_worker_buffered", "quick_shortcut_state_stale",
+    ];
+    if STAGES.contains(&stage.as_str()) {
+        match ms {
+            Some(ms) if ms <= 600_000 => startup_log_write(format!(
+                "{} ms={}",
+                startup_log_line(&stage),
+                ms
+            )),
+            _ => startup_log(&stage),
+        }
+    }
+}
+
+fn spawn_main_heartbeat_watchdog() {
+    MAIN_HEARTBEAT_MS.store(epoch_ms(), std::sync::atomic::Ordering::SeqCst);
+    std::thread::spawn(|| loop {
+        std::thread::sleep(Duration::from_secs(1));
+        // Spawn penulis gagal/panic: pending tetap
+        // dijadwalkan lagi dari watchdog, tidak menunggu
+        // baris log berikutnya yang mungkin tidak datang.
+        if !lock_recover(&STARTUP_LOG_PENDING).is_empty() {
+            schedule_startup_log_flush();
+        }
+        let last = MAIN_HEARTBEAT_MS.load(std::sync::atomic::Ordering::SeqCst);
+        let stale_ms = epoch_ms().saturating_sub(last);
+        if stale_ms > 5000 {
+            if !MAIN_HEARTBEAT_STALE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                startup_log_write(format!(
+                    "{} stale_ms={}",
+                    startup_log_line("main_heartbeat_stale"),
+                    stale_ms
+                ));
+            }
+        } else if MAIN_HEARTBEAT_STALE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            startup_log("main_heartbeat_recovered");
+        }
+    });
+}
+
+
+/// Tulis berkas data atomik lewat .tmp di folder yang sama.
+/// .tmp lama dibersihkan lalu dibuat create-new no-follow,
+/// jadi tulisan tidak mengikuti tautan same-user ke berkas
+/// lain walau tautan ditanam di tengah (TOCTOU). Isi
+/// di-fsync sebelum rename mengganti tujuan.
+static DATA_FILE_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+fn write_data_file_atomic(dir: &Path, file_name: &str, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    // Satu penulis atomik dalam proses: config, backup,
+    // notifikasi, dan window-state memakai pola .tmp
+    // yang sama; dua penulis bersamaan (mis. persist
+    // notifikasi debounce dan perintah hapus) tidak
+    // boleh saling menghapus .tmp di tengah tulis.
+    let _write_guard = lock_recover(&DATA_FILE_WRITE_LOCK);
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!("{file_name}.tmp"));
+    // .tmp lama apa pun dibersihkan dulu (berkas biasa,
+    // symlink, junction: tautannya saja yang hilang), lalu
+    // dibuat create-new no-follow. Tautan yang ditanam
+    // same-user sesudah pembersihan membuat open gagal,
+    // bukan diikuti ke berkas lain (TOCTOU tertutup).
+    if std::fs::symlink_metadata(&tmp).is_ok() {
+        std::fs::remove_file(&tmp).or_else(|_| std::fs::remove_dir(&tmp))?;
+    }
+    {
+        let mut file = create_new_no_follow(&tmp)?;
+        file.write_all(text.as_bytes())?;
+        file.flush()?;
+        // fsync sebelum rename: crash sesudah rename tidak
+        // meninggalkan config kosong atau setengah tertulis.
+        file.sync_all()?;
+    }
+    std::fs::rename(&tmp, dir.join(file_name))?;
+    // fsync direktori supaya rename-nya sendiri tahan
+    // crash; Windows tidak membuka direktori begini,
+    // di sana rename + sync_all berkas yang berlaku.
+    #[cfg(unix)]
+    {
+        if let Ok(dir_file) = std::fs::File::open(dir) {
+            let _ = dir_file.sync_all();
+        }
+    }
+    Ok(())
+}
+
+/// Baca teks pilihan pengguna dengan batas keras dari
+/// handle terbuka: metadata path lalu read terpisah dapat
+/// ditukar symlink same-user di antaranya dan melewati cap.
+fn read_text_capped(path: &Path, max_bytes: u64) -> Result<String, String> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    read_text_capped_handle(file, max_bytes)
+}
+
+/// Sama, dari handle yang sudah dibuka no-follow: backup
+/// config tidak mengikuti symlink config.json ke berkas
+/// lain dan tidak membaca tanpa batas ke memori.
+fn read_text_capped_no_follow(path: &Path, max_bytes: u64) -> Result<String, String> {
+    let file = open_no_follow(path, std::fs::OpenOptions::new().read(true))
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                "file-not-found".to_string()
+            } else {
+                "file-unreadable".to_string()
+            }
+        })?;
+    read_text_capped_handle(file, max_bytes)
+}
+
+/// Keadaan config.json dibedakan tegas: belum ada bukan
+/// sama dengan ada tetapi tidak terbaca (terlalu besar,
+/// symlink/reparse, izin, JSON rusak, bukan objek).
+/// Yang kedua fail-closed di gerbang PIN dan save:
+/// PIN tidak boleh hilang dari pandangan lalu shell
+/// bebas, dan save tidak boleh menimpa config yang
+/// belum terbukti isinya.
+enum ConfigRead {
+    Missing,
+    Text(String),
+    Unreadable,
+}
+
+fn read_config_state(dir: &Path) -> ConfigRead {
+    match read_text_capped_no_follow(&dir.join("config.json"), CONFIG_MAX_BYTES) {
+        Ok(text) => {
+            match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(value) if value.is_object() => ConfigRead::Text(text),
+                _ => ConfigRead::Unreadable,
+            }
+        }
+        Err(err) if err == "file-not-found" => ConfigRead::Missing,
+        Err(_) => ConfigRead::Unreadable,
+    }
+}
+
+fn parse_config_object(text: &str) -> Result<serde_json::Value, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|_| "config-unreadable".to_string())?;
+    if value.is_object() {
+        Ok(value)
+    } else {
+        Err("config-unreadable".to_string())
+    }
+}
+
+/// Baca config.json di folder data dengan cap dan
+/// no-follow. None berarti tidak ada, terlalu besar,
+/// symlink/reparse, atau tidak terbaca: pemanggil
+/// memakai bawaan aman, bukan isi berkas lain.
+fn read_config_text(dir: &Path) -> Option<String> {
+    read_text_capped_no_follow(&dir.join("config.json"), CONFIG_MAX_BYTES).ok()
+}
+
+fn read_text_capped_handle(file: std::fs::File, max_bytes: u64) -> Result<String, String> {
+    use std::io::Read;
+    let size = file.metadata().map_err(|e| e.to_string())?.len();
+    if size > max_bytes {
+        return Err("file-too-large".to_string());
+    }
+    let mut text = String::new();
+    file.take(max_bytes + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| e.to_string())?;
+    if text.len() as u64 > max_bytes {
+        return Err("file-too-large".to_string());
+    }
+    Ok(text)
+}
 
 /// Bahasa aktif untuk teks Rust (v0.23.0). Frontend yang
 /// menyelesaikan auto/id/en; Rust hanya menerima id atau en.
@@ -144,6 +856,29 @@ struct AppState {
     /// idle watcher does not re-fire the lock event at a UI
     /// that is already showing the lock screen.
     app_locked: Mutex<bool>,
+    /// Gerbang boot selesai dilaporkan UI (initLockGate).
+    /// Mulai false: switch layanan dan popup ditolak Rust
+    /// selama status PIN belum selesai diperiksa, walau UI
+    /// entah bagaimana bisa diklik. set_app_locked dari
+    /// gerbang boot (terkunci atau tidak) yang menyalakannya.
+    boot_gate_done: Mutex<bool>,
+    /// Generasi invoke gerbang boot tertinggi yang sudah
+    /// diterapkan Rust. Invoke boot timeout di UI dapat
+    /// mendarat terlambat sesudah retry keputusan
+    /// berlawanan; generasi lebih tua ditolak atomik
+    /// dengan flip gerbang, jadi invoke basi tidak
+    /// membebaskan gerbang di bawah layar kunci dan
+    /// tidak mengunci Rust di bawah shell bebas.
+    boot_invoke_gen: Mutex<u64>,
+    /// P1 forgot-PIN permit. Memory only, one use, granted
+    /// only by lock_forgot_hello_verify from the lock screen.
+    /// Holds the grant instant: it expires after
+    /// LOCK_RESET_PERMIT_TTL, and lock_reset_pin takes it
+    /// atomically (Option::take) so concurrent resets cannot
+    /// both spend it. Cleared on lock, success, write
+    /// failure, and process exit. Cancelling the form in the
+    /// UI does not touch it.
+    lock_reset_permit: Mutex<Option<Instant>>,
     /// Page notifications recorded by the bridge script
     /// (v0.10.0), surfaced by the v0.11.0 notification panel.
     /// Mirrored to notifications.json in the app data dir
@@ -244,6 +979,26 @@ struct AppState {
     /// move/resize events arms one worker thread, not one thread
     /// per event. Same pattern as notif_save_worker.
     gate_check_worker: std::sync::atomic::AtomicBool,
+    /// Burst resize jendela dalam satu mutex protokol:
+    /// generasi, preview, final, active, dan worker berubah
+    /// atomik bersama. Atomik lepas punya race event terakhir
+    /// masuk di antara cek generasi worker dan worker mati,
+    /// sehingga layout final generasi baru hilang.
+    resize_state: Mutex<ResizeState>,
+    /// Pemilik tunggal semua pass layout. Mutex ini hanya
+    /// menjaga klaim, generasi, dan permintaan trailing;
+    /// mutex tidak pernah ditahan saat set_bounds, show,
+    /// hide, emit, atau panggilan WebView2 lain berjalan.
+    /// Handler yang datang saat pass berjalan menggabung
+    /// permintaannya ke trailing dan langsung kembali,
+    /// jadi thread utama tidak menunggu worker yang
+    /// mungkin menunggu thread utama.
+    layout_owner: Mutex<LayoutOwnerState>,
+    /// Sinyal generasi layout selesai untuk worker yang
+    /// memang harus menjaga urutan sesudah layout, misalnya
+    /// final resize dan akhir drag. Handler thread utama
+    /// tidak menunggu sinyal ini.
+    layout_done: std::sync::Condvar,
     /// True while service webviews are hidden because the app
     /// is locked (see set_services_visible). The layout pass
     /// reads it so a resize or split change while locked
@@ -262,6 +1017,46 @@ struct AppState {
     /// as park_webview intends. Hide (lock, popup) wins over
     /// park whenever both are set.
     services_parked: Mutex<bool>,
+    /// True while the notification reading preview owns
+    /// the window: panes park off-screen at final size,
+    /// like a modal, so a click outside the preview lands
+    /// on the UI scrim and never reaches a service page.
+    /// Separate from services_parked so closing the
+    /// preview cannot unpark panes under a modal, and a
+    /// modal closing cannot unpark them under the preview.
+    preview_parked: Mutex<bool>,
+    /// True from the moment the UI starts opening the
+    /// reading preview, before the park invoke lands.
+    /// The park runs through a UI queue, so a link popup
+    /// invoke could otherwise overtake it, open, and make
+    /// Rust refuse the park while the UI still showed the
+    /// preview under the native popup. Intent blocks the
+    /// popup gate from the first moment; the park itself
+    /// still has to land before the preview shows.
+    preview_intent: Mutex<bool>,
+    /// Generasi intent/parkir preview terakhir yang
+    /// diterima. UI menaikkan generasi tiap arm dan tiap
+    /// disarm/close, dan semua invoke preview berjalan
+    /// serial lewat satu antre UI. Token ini pertahanan
+    /// kedua: intent atau parkir generasi lama yang
+    /// entah bagaimana mendarat sesudah unpark generasi
+    /// baru ditolak, jadi pane tidak pernah terdampar
+    /// parkir sesudah switch, drawer tutup, modal,
+    /// kunci, atau Senyap melepas arm. Generasi tidak
+    /// pernah mundur, termasuk saat kunci membersihkan
+    /// intent dan parkir.
+    preview_gen: Mutex<u64>,
+    /// Mutex gerbang visibilitas dan fokus: keputusan
+    /// show/hide satu webview, cek gerbang + set_focus
+    /// layanan, dan flip flag kunci/modal/popup berjalan
+    /// atomik terhadap satu sama lain. Tanpa ini pass lama
+    /// dapat membaca gerbang terbuka lalu show sesudah
+    /// kunci naik, dan switch dapat mencuri fokus PIN ke
+    /// layanan tersembunyi. Mutex ditahan per webview
+    /// selama bounds/show/hide, atau selama cek, flip, dan
+    /// satu set_focus; tidak pernah selama seluruh pass,
+    /// hide massal, atau menunggu generasi layout.
+    focus_gate: Mutex<()>,
     /// Whether the right-side drawer strip is occupied
     /// (v0.11.1 as inbox_open; generalized in v0.14.0 when the
     /// downloads drawer joined the notification drawer; the
@@ -276,6 +1071,16 @@ struct AppState {
     /// drawer — a UI reload resets it. One flag for both
     /// drawers: the UI never shows two at once.
     drawer_open: Mutex<bool>,
+    /// Shared strip width for both drawers (panel geser):
+    /// last resize wins for notifications and downloads.
+    /// Clamped 280..=360, 360 is the pre-feature maximum.
+    drawer_w: Mutex<f64>,
+    drawer_dragging: std::sync::atomic::AtomicBool,
+    /// Lebar saat drag panel mulai, untuk Esc/pointercancel.
+    drawer_drag_start_w: Mutex<f64>,
+    /// Diisi drawer_drag_stop(cancel=true); thread polling
+    /// mengembalikan lebar awal sebelum layout penuh akhir.
+    drawer_drag_cancel: std::sync::atomic::AtomicBool,
     /// Sidebar rail width pushed by the UI (v0.19.10): 60 in the
     /// Sangat kecil icon mode, 76 otherwise. Zero (Default) reads
     /// as 76 through sidebar_w().
@@ -323,16 +1128,67 @@ struct AppState {
     /// True once the tray icon exists; only then may closing the
     /// window mean hiding it (otherwise the app would be stranded).
     tray_ok: std::sync::atomic::AtomicBool,
+    /// Bawaan mode buka jendela yang diputuskan saat setup,
+    /// sebelum UI sempat membuat config: pengguna lama
+    /// "remember", instalasi baru "center". Pilihan eksplisit
+    /// di config selalu menang atas bawaan ini.
+    open_mode_default: Mutex<String>,
+    /// Satu worker layout sesudah fokus kembali, supaya jalur
+    /// show dari tray/taskbar tidak menunggu layout webview.
+    focus_layout_worker: std::sync::atomic::AtomicBool,
+    /// Generasi permintaan layout fokus. Worker wajib
+    /// menyusul generasi yang masuk selama ia tidur atau
+    /// layout, jadi wakeup fokus tidak hilang.
+    focus_layout_gen: std::sync::atomic::AtomicU64,
+    /// Keadaan fokus terakhir yang diminta handler event
+    /// untuk shortcut fokus. Setup mendaftarkan shortcut
+    /// dan menandai true, jadi Focused(true) pertama
+    /// sesudah setup dilewati: register plugin memblokir
+    /// menunggu thread utama, dan handler event adalah
+    /// thread utama itu sendiri.
+    focus_shortcut_desired: Mutex<bool>,
+    /// Satu worker register/unregister shortcut fokus.
+    /// Panggilan plugin dari worker mengantre ke thread
+    /// utama dan menunggu di worker, bukan di handler.
+    focus_shortcut_worker: std::sync::atomic::AtomicBool,
+    /// Generasi permintaan shortcut fokus; worker wajib
+    /// menyusul keadaan terakhir yang masuk selama ia
+    /// menunggu thread utama.
+    focus_shortcut_gen: std::sync::atomic::AtomicU64,
+    /// Keadaan shortcut fokus yang benar-benar diterapkan
+    /// plugin. None berarti register/unregister terakhir
+    /// gagal sesudah retry: Focused berikutnya tidak
+    /// dilewati walau desired sama, ia mencoba lagi.
+    focus_shortcut_applied: Mutex<Option<bool>>,
+    /// Serialisasi panggilan plugin register/unregister
+    /// antara worker fokus dan command set_quick_shortcut:
+    /// keduanya tidak boleh menyela di tengah swap combo,
+    /// dan keadaan applied selalu cocok dengan combo yang
+    /// benar benar terdaftar.
+    focus_shortcut_ops: Mutex<()>,
+    /// Urutan permintaan set_quick_shortcut dari UI.
+    /// Invoke yang timeout di UI dapat mendarat terlambat
+    /// sesudah permintaan lebih baru: seq yang lebih tua
+    /// dari yang sudah diklaim ditolak sebelum menyentuh
+    /// plugin, jadi combo basi tidak menimpa combo baru.
+    quick_shortcut_seq: Mutex<u64>,
     /// True once a graceful shutdown has begun: further exit
     /// requests are no longer intercepted, so the exit scheduled by
     /// begin_graceful_shutdown can actually proceed.
     shutting_down: std::sync::atomic::AtomicBool,
+    /// True while a restart request waits for the graceful
+    /// shutdown flush. Claimed once by
+    /// restart_app, consumed once by the shutdown thread, which
+    /// then restarts into a new process instead of exiting.
+    /// Tray quit clears it, so quitting stays quitting.
+    restart_pending: std::sync::atomic::AtomicBool,
     /// The active YouTube adblock script: the newest copy the UI
     /// downloaded from the repo, or the bundled fallback. Injected
     /// into YouTube service webviews when they are created.
     adblock_script: Mutex<String>,
     /// Whether the YouTube adblock is switched on (UI setting,
     /// pushed to Rust at startup and whenever the switch flips).
+    /// This is the extra YouTube script only.
     adblock_enabled: Mutex<bool>,
     /// Service lifecycle serialization (v0.16.3): held for the
     /// whole body of the five lifecycle commands (switch_service,
@@ -1047,18 +1903,70 @@ struct DlOp {
     guard_armed: bool,
 }
 
-/// Whether a full-byte progress report should arm the
-/// stuck-download guard (v0.19.8): the operation claims
-/// every byte arrived, the total is known, and no watcher
-/// owns the entry yet. An unknown total (-1) never arms:
-/// without it there is no proof the bytes are complete.
+/// Whether a progress report should arm the stuck-download
+/// guard (v0.19.8): full bytes with a known total, or any
+/// bytes with an unknown total (no Content-Length). The
+/// unknown-total watcher never settles on silence alone; it
+/// needs the exclusive-file proof below.
 fn download_guard_should_arm(
     in_progress: bool,
     received: i64,
     total: i64,
     already_armed: bool,
 ) -> bool {
-    in_progress && total > 0 && received >= total && !already_armed
+    in_progress
+        && !already_armed
+        && ((total > 0 && received >= total) || (total <= 0 && received > 0))
+}
+
+/// One guard observation, carried between checks so the
+/// settle decision compares two readings, never one.
+#[derive(Clone, Copy)]
+struct DownloadGuardSnapshot {
+    received: i64,
+    total: i64,
+    file_size: Option<i64>,
+    mtime_ms: Option<i64>,
+    exclusive: bool,
+    temp_present: bool,
+}
+
+/// Unknown-total settle decision, pure for unit tests.
+/// Silence is not proof: a slow network, a paused server
+/// or an antivirus scan can all hold bytes still. Settle
+/// only when two checks agree on received bytes, file size
+/// equals received, mtime is unchanged, no temporary
+/// sibling file remains, and the file opened exclusively
+/// (share_mode 0) both times, which means the writer has
+/// closed its handle. Pause/cancel/interrupted read as
+/// not-in-progress and never settle here.
+#[allow(clippy::too_many_arguments)]
+fn download_unknown_total_decision(
+    in_progress: bool,
+    total: i64,
+    received: i64,
+    prev_received: i64,
+    file_size: Option<i64>,
+    prev_file_size: Option<i64>,
+    mtime_ms: Option<i64>,
+    prev_mtime_ms: Option<i64>,
+    exclusive: bool,
+    prev_exclusive: bool,
+    temp_present: bool,
+    already_settled: bool,
+) -> bool {
+    !already_settled
+        && in_progress
+        && total <= 0
+        && received > 0
+        && received == prev_received
+        && file_size == Some(received)
+        && prev_file_size == Some(received)
+        && mtime_ms.is_some()
+        && mtime_ms == prev_mtime_ms
+        && exclusive
+        && prev_exclusive
+        && !temp_present
 }
 
 /// The guard's settle decision (v0.19.8), pure so it can
@@ -1083,6 +1991,17 @@ fn download_guard_decision(
         && received >= total
         && received == armed_received
         && file_size == Some(total)
+}
+
+/// Final settle gate, pure for unit tests: the State
+/// re-read immediately before settling must still read
+/// IN_PROGRESS (guard proof) or COMPLETED (real signal).
+/// Paused, cancelled and interrupted all read as neither
+/// and abort the settle, so a pause/cancel landing while
+/// the guard checked the file can never settle a partial
+/// download as completed.
+fn download_settle_allows(in_progress: bool, completed: bool) -> bool {
+    in_progress || completed
 }
 
 /// One progress report for the downloads drawer (v0.14.0),
@@ -1639,7 +2558,7 @@ fn full_bounds(window: &tauri::Window) -> (LogicalPosition<f64>, LogicalSize<f64
 /// Current rail width: only the two widths the UI offers, so a
 /// stray value can never strand the service area off the rail.
 fn sidebar_w(state: &AppState) -> f64 {
-    let w = *state.sidebar_w.lock().unwrap();
+    let w = *lock_recover(&state.sidebar_w);
     if (w - 60.0).abs() < 0.5 {
         60.0
     } else if (w - 184.0).abs() < 0.5 {
@@ -1726,6 +2645,12 @@ impl PaneRect {
     fn size(&self) -> LogicalSize<f64> {
         LogicalSize::new(self.w, self.h)
     }
+    fn close_to(&self, other: &PaneRect) -> bool {
+        (self.x - other.x).abs() <= 0.5
+            && (self.y - other.y).abs() <= 0.5
+            && (self.w - other.w).abs() <= 0.5
+            && (self.h - other.h).abs() <= 0.5
+    }
 }
 
 /// Whether the modal park is the layout's governing state
@@ -1735,6 +2660,235 @@ impl PaneRect {
 /// opening over one, still hides everything.
 fn modal_park_active(services_hidden: bool, link_open: bool, services_parked: bool) -> bool {
     services_parked && !services_hidden && !link_open
+}
+
+/// Kunci yang pulih dari poison: panic satu pass tidak
+/// boleh membuat handler berikutnya ikut panic di thread
+/// utama hanya karena mutex pernah dipegang saat panic.
+fn lock_recover<'a, T>(mutex: &'a Mutex<T>) -> std::sync::MutexGuard<'a, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Try-lock yang memulihkan poison seperti lock_recover:
+/// penunggu ops shortcut dapat memeriksa apakah ia sudah
+/// digantikan seq/generasi lebih baru selagi plugin hang
+/// memegang ops, lalu pergi sebagai stale tanpa menumpuk
+/// thread blocking untuk permintaan yang sudah kalah.
+fn try_lock_recover<'a, T>(
+    mutex: &'a Mutex<T>,
+) -> Option<std::sync::MutexGuard<'a, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+            Some(poisoned.into_inner())
+        }
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+/// Gerbang visibilitas layanan pada satu saat: kunci atau
+/// popup menyembunyikan semua, modal memarkir pane.
+/// Dibaca ulang tepat sebelum tiap show atau hide di pass
+/// layout, karena flag dapat naik di tengah pass lama.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct VisibilityGate {
+    blocked: bool,
+    park_blocked: bool,
+    /// Kunci atau modal mentah: popup link tidak boleh
+    /// tampil selama salah satunya naik, walau blocked
+    /// sudah true karena popup sendiri. Tanpa field ini
+    /// perubahan kunci di bawah popup tidak terlihat
+    /// sebagai perubahan gerbang dan trailing tidak jalan.
+    popup_blocked: bool,
+    link_open: bool,
+}
+
+fn visibility_gate(state: &AppState) -> VisibilityGate {
+    // Kunci dan gerbang boot adalah gerbang itu sendiri,
+    // bukan hanya flag services_hidden: unlock yang timeout
+    // sesudah services_hidden terbalik false tidak boleh
+    // membuat trailing pass menampilkan pane di atas layar
+    // kunci, dan pane tidak tampil sebelum status PIN boot
+    // terbukti. UI mengunci lagi di catch unlock; gerbang
+    // ini menutup jeda sebelum catch itu mendarat.
+    let lock_blocked = *lock_recover(&state.app_locked)
+        || !*lock_recover(&state.boot_gate_done);
+    let services_hidden = *lock_recover(&state.services_hidden) || lock_blocked;
+    let link_open = *lock_recover(&state.link_open);
+    let services_parked = *lock_recover(&state.services_parked);
+    let preview_parked = *lock_recover(&state.preview_parked);
+    let preview_intent = *lock_recover(&state.preview_intent);
+    VisibilityGate {
+        blocked: services_hidden || link_open,
+        // Intent preview ikut memarkir: sejak intent
+        // mendarat, pass layout mana pun wajib menaruh pane
+        // di luar layar, bukan mengembalikannya ke layar
+        // selama parkir efektif masih antre di UI. Tanpa
+        // ini jeda intent-ke-parkir adalah celah klik
+        // native ke halaman layanan.
+        park_blocked: modal_park_active(
+            services_hidden,
+            link_open,
+            services_parked || preview_parked || preview_intent,
+        ),
+        popup_blocked: services_hidden || services_parked || preview_parked || preview_intent,
+        link_open,
+    }
+}
+
+/// Keputusan tampil satu webview layanan dari gerbang
+/// terbaru. Pane hanya tampil di layar bila tidak ada
+/// kunci, popup, atau modal. Layanan parkir tetap tampil
+/// di luar layar selama modal, tetapi tidak pernah tampil
+/// selama kunci atau popup.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ShowDecision {
+    OnScreen,
+    ParkedShown,
+    Hidden,
+}
+
+fn show_decision(gate: VisibilityGate, is_pane: bool) -> ShowDecision {
+    if gate.blocked {
+        ShowDecision::Hidden
+    } else if is_pane && gate.park_blocked {
+        ShowDecision::ParkedShown
+    } else if is_pane {
+        ShowDecision::OnScreen
+    } else {
+        ShowDecision::ParkedShown
+    }
+}
+
+/// Parkir preview efektif hanya bila diminta dan tidak
+/// ada kunci atau popup tautan. UI wajib menerima nilai
+/// ini: parkir yang ditolak tidak boleh tetap menampilkan
+/// preview, karena klik luar akan mendarat di halaman
+/// layanan atau popup native, bukan di scrim UI.
+fn preview_park_effective(parked: bool, services_hidden: bool, link_open: bool) -> bool {
+    parked && !services_hidden && !link_open
+}
+
+/// Operasi preview hanya boleh jalan bila generasinya
+/// tidak lebih tua dari generasi terakhir yang diterima:
+/// disarm/close menaikkan generasi, jadi intent terbang
+/// dari arm lama tidak dapat memarkir pane sesudah
+/// unpark-nya sendiri mendarat.
+fn preview_gen_fresh(gen: u64, stored: u64) -> bool {
+    gen >= stored
+}
+
+/// Popup link hanya tampil bila memang terbuka dan tidak
+/// ada kunci atau modal. Keputusan ini milik pass layout
+/// pemilik: perintah unlock, unpark, dan open popup tidak
+/// lagi show popup sendiri di luar pemilik, jadi show
+/// tidak dapat mendarat sesudah kunci atau modal naik.
+fn popup_showable(gate: VisibilityGate) -> bool {
+    gate.link_open && !gate.popup_blocked
+}
+
+/// Fokus layanan hanya bila pane benar-benar di layar.
+/// Switch atau focus_active saat kunci, popup, atau modal
+/// tidak boleh mencuri fokus PIN atau panel modal.
+fn service_focus_allowed(gate: VisibilityGate) -> bool {
+    !gate.blocked && !gate.park_blocked
+}
+
+/// Beri fokus OS ke layanan hanya bila gerbang terbaru
+/// mengizinkan tepat sebelum set_focus, atomik terhadap
+/// transisi kunci, modal, dan popup. Transisi yang naik
+/// sesudah grant ini wajib mengembalikan fokus ke UI
+/// (lihat transition_focus_gate), jadi fokus lama tidak
+/// pernah mendarat sesudah PIN atau panel fokus.
+fn grant_service_focus<F: FnOnce(), G: FnOnce()>(
+    state: &AppState,
+    set_focus: F,
+    refocus_ui: G,
+) -> bool {
+    // Keputusan di bawah kunci, set_focus WebView2 di luar
+    // kunci: operasi itu dapat menunggu thread utama, dan
+    // thread utama tidak boleh menunggu focus_gate yang
+    // dipegang worker (siklus deadlock Aurum). Gerbang
+    // dicek ulang sesudahnya; bila kunci/modal/popup naik
+    // di tengah, fokus dikembalikan ke UI sekarang juga.
+    let allowed = with_gate_lock(state, || service_focus_allowed(visibility_gate(state)));
+    if !allowed {
+        return false;
+    }
+    set_focus();
+    if !service_focus_allowed(visibility_gate(state)) {
+        refocus_ui();
+        return false;
+    }
+    true
+}
+
+/// Flip flag gerbang atomik terhadap grant fokus layanan.
+/// Closure flip flag dan, saat gerbang naik, mengembalikan
+/// fokus OS ke webview UI supaya DOM fokus PIN atau panel
+/// benar-benar menerima ketikan. Fokus layanan tertunda
+/// yang datang sesudah flip membaca gerbang tertutup dan
+/// batal; yang sedang berjalan selesai dulu, lalu flip
+/// dan fokus UI ini menang terakhir.
+fn transition_focus_gate<T, F: FnOnce() -> T>(state: &AppState, flip: F) -> T {
+    let _guard = lock_recover(&state.focus_gate);
+    flip()
+}
+
+/// Jalankan keputusan show/hide satu webview atomik
+/// terhadap flip gerbang: gerbang yang dibaca di dalam
+/// closure adalah gerbang yang berlaku saat show atau
+/// hide mendarat, tidak ada celah keputusan basi.
+fn with_gate_lock<T, F: FnOnce() -> T>(state: &AppState, apply: F) -> T {
+    let _guard = lock_recover(&state.focus_gate);
+    apply()
+}
+
+/// Switch/popup hanya sesudah gerbang boot selesai dan
+/// aplikasi tidak terkunci. Fail-closed di Rust, bukan
+/// hanya inert di UI.
+fn boot_gate_open(state: &AppState) -> bool {
+    *lock_recover(&state.boot_gate_done) && !*lock_recover(&state.app_locked)
+}
+
+/// Klaim generasi invoke boot: generasi lebih tua dari
+/// yang sudah diterapkan adalah invoke basi (timeout UI
+/// yang mendarat sesudah retry) dan ditolak. Generasi
+/// sama adalah invoke berikutnya percobaan yang sama
+/// (set_app_locked lalu bukti hide). None adalah invoke
+/// non-boot (lock/unlock sesudah gerbang) dan selalu
+/// diterima. Pemanggil yang membalik flag gerbang wajib
+/// mengklaim di dalam transition_focus_gate yang sama
+/// dengan flip-nya: klaim dan flip atomik, jadi urutan
+/// eksekusi thread pool tidak dapat membalik keputusan
+/// generasi tertinggi.
+fn claim_boot_gen(state: &AppState, boot_gen: Option<u64>) -> bool {
+    let Some(gen) = boot_gen else { return true };
+    let mut highest = lock_recover(&state.boot_invoke_gen);
+    if gen < *highest {
+        return false;
+    }
+    *highest = gen;
+    true
+}
+
+fn focus_ui_webview(app: &tauri::AppHandle) -> bool {
+    // Hasil fokus dilaporkan, bukan ditelan: jalur kunci
+    // mengklaim ketikan masuk PIN hanya sesudah fokus OS
+    // terbukti pindah ke webview UI.
+    match app.get_webview(UI_LABEL) {
+        Some(wv) => wv.set_focus().is_ok(),
+        None => false,
+    }
+}
+
+/// Rect pane yang disembunyikan gerbang: keluar layar
+/// pada ukuran akhir, bukan rect layar dengan visible
+/// false. Show liar apa pun sesudahnya tidak dapat
+/// menampilkan pane di atas kunci, popup, atau modal;
+/// restore adalah pindah posisi saja, tanpa reflow.
+fn hidden_pane_rect(rect: PaneRect) -> PaneRect {
+    PaneRect { x: PARK_POS, y: PARK_POS, w: rect.w, h: rect.h }
 }
 
 /// A pane's rect while a modal owns the screen (v0.19.2):
@@ -1814,7 +2968,7 @@ fn initial_service_size(
     let (cpos, csize) = service_bounds(window, sidebar_w(state));
     let split = *state.split_mode.lock().unwrap() && *state.gate_ok.lock().unwrap();
     let drawer_w = if *state.drawer_open.lock().unwrap() {
-        drawer_width(window, sidebar_w(state))
+        drawer_width(window, sidebar_w(state), *state.drawer_w.lock().unwrap())
     } else {
         0.0
     };
@@ -1904,8 +3058,22 @@ fn layout_order(
 /// the active service by exactly this much while a drawer
 /// is open, so the HTML drawer and the native service never
 /// overlap.
-fn drawer_width(window: &tauri::Window, rail_w: f64) -> f64 {
-    (360.0f64)
+const DRAWER_W_MIN: f64 = 280.0;
+const DRAWER_W_MAX: f64 = 360.0;
+fn clamp_drawer_width(w: f64) -> f64 {
+    if w.is_finite() { w.clamp(DRAWER_W_MIN, DRAWER_W_MAX) } else { DRAWER_W_MAX }
+}
+/// Lebar drag berikutnya dari posisi kursor. Dibulatkan ke
+/// piksel logis utuh dan None bila sama dengan lebar kini,
+/// jadi polling tidak memicu layout untuk gerakan subpiksel
+/// atau kursor diam. Polling membaca posisi terbaru saja:
+/// tidak ada antrean lebar lama yang harus dikejar.
+fn drawer_drag_next_width(current: f64, window_w: f64, cursor_x: f64, grab: f64) -> Option<f64> {
+    let w = clamp_drawer_width(window_w - RIGHT_RAIL_W - cursor_x + grab).round();
+    if (w - current).abs() > 0.5 { Some(w) } else { None }
+}
+fn drawer_width(window: &tauri::Window, rail_w: f64, pref_w: f64) -> f64 {
+    clamp_drawer_width(pref_w)
         .min(logical_inner_size(window).width - rail_w - RIGHT_RAIL_W - 32.0)
         .max(0.0)
 }
@@ -1933,30 +3101,501 @@ fn layout_is_degenerate(window: &tauri::Window) -> bool {
     size.width < MIN_HEALTHY_SIZE || size.height < MIN_HEALTHY_SIZE
 }
 
+/// Jenis permintaan layout. Semua jalur masuk ke pemilik
+/// yang sama: resize preview dan final, drawer, split,
+/// gate, fokus, modal, kunci, popup, dan switch layanan.
+/// Tidak ada handler yang menjalankan pass sendiri di luar
+/// antrean ini.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LayoutRequest {
+    WindowFull,
+    WindowPreview,
+    ServicesFull,
+    ServicesPreview,
+}
+
+impl LayoutRequest {
+    /// Gabung dua permintaan trailing. Pass yang lebih kuat
+    /// menang, jadi preview tidak pernah menelan final dan
+    /// permintaan layanan penuh tidak hilang di belakang
+    /// preview jendela. Hasil gabungan tetap membaca
+    /// keadaan terbaru saat trailing dijalankan.
+    fn merged(self, other: LayoutRequest) -> LayoutRequest {
+        use LayoutRequest::*;
+        match (self, other) {
+            (WindowFull, _) | (_, WindowFull) => WindowFull,
+            (WindowPreview, ServicesFull) | (ServicesFull, WindowPreview) => WindowFull,
+            (WindowPreview, _) | (_, WindowPreview) => WindowPreview,
+            (ServicesFull, _) | (_, ServicesFull) => ServicesFull,
+            _ => ServicesPreview,
+        }
+    }
+}
+
+/// Protokol pemilik layout dalam satu mutex pendek.
+/// `running` adalah klaim pemilik, bukan lock yang ditahan
+/// selama pass. Permintaan yang datang selama pass berjalan
+/// naikkan generasi dan gabung ke `pending`; pemilik wajib
+/// menjalankan trailing itu sebelum melepas klaim. Dengan
+/// begitu pass lama tidak dapat mendarat sesudah pass baru,
+/// dan perubahan modal, kunci, drawer, split, gate, atau
+/// fokus di tengah pass selalu disusul pass yang membaca
+/// keadaan terbaru.
+#[derive(Default)]
+struct LayoutOwnerState {
+    requested_gen: u64,
+    applied_gen: u64,
+    /// Generasi yang pass-nya sudah selesai diproses,
+    /// termasuk pass degenerate yang dilewati dan pass
+    /// yang panic. Waiter menunggu ini, bukan applied,
+    /// supaya ia tidak menggantung dan tidak mengira
+    /// layout degenerate benar-benar diterapkan.
+    settled_gen: u64,
+    running: bool,
+    owner_thread: Option<std::thread::ThreadId>,
+    pending: Option<(u64, LayoutRequest)>,
+}
+
+impl LayoutOwnerState {
+    /// Daftarkan permintaan. True berarti pemanggil menjadi
+    /// pemilik dan wajib menjalankan loop pass. False berarti
+    /// permintaan sudah digabung ke trailing pemilik lain,
+    /// termasuk permintaan reentrant dari callback selama
+    /// pemilik yang sama sedang di dalam WebView2.
+    fn request(
+        &mut self,
+        request: LayoutRequest,
+        thread: std::thread::ThreadId,
+    ) -> (u64, bool) {
+        self.requested_gen += 1;
+        let gen = self.requested_gen;
+        if self.running {
+            self.pending = Some(match self.pending {
+                Some((_, queued)) => (gen, queued.merged(request)),
+                None => (gen, request),
+            });
+            (gen, false)
+        } else {
+            self.running = true;
+            self.owner_thread = Some(thread);
+            (gen, true)
+        }
+    }
+
+    /// Satu pass selesai. Kembalikan trailing berikutnya
+    /// bila ada; klaim tetap milik thread yang sama. Tanpa
+    /// trailing, klaim dilepas atomik bersama generasi
+    /// selesai, jadi permintaan berikutnya menjadi pemilik
+    /// baru dan tidak ada generasi yang hilang di celah.
+    fn finish(&mut self, gen: u64, applied: bool) -> Option<(u64, LayoutRequest)> {
+        if applied {
+            self.applied_gen = self.applied_gen.max(gen);
+        }
+        self.settled_gen = self.settled_gen.max(gen);
+        match self.pending.take() {
+            Some(next) => Some(next),
+            None => {
+                self.running = false;
+                self.owner_thread = None;
+                None
+            }
+        }
+    }
+}
+
+/// Jalankan satu pass pemilik. Fungsi ini hanya dipanggil
+/// dari loop request_layout. Semua set_bounds, show, hide,
+/// dan schedule gate di sini berjalan tanpa mutex pemilik,
+/// tanpa mutex resize, dan tanpa mutex keadaan layout.
+fn run_layout_pass(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    window: &tauri::Window,
+    request: LayoutRequest,
+) -> bool {
+    if layout_is_degenerate(window) {
+        return false;
+    }
+    match request {
+        LayoutRequest::WindowFull | LayoutRequest::WindowPreview => {
+            let (ui_pos, ui_size) = full_bounds(window);
+            if let Some(wv) = app.get_webview(UI_LABEL) {
+                set_bounds_logical(&wv, ui_pos, ui_size);
+            }
+            layout_services_pass(
+                app,
+                state,
+                window,
+                request == LayoutRequest::WindowPreview,
+            );
+            if request == LayoutRequest::WindowFull {
+                schedule_gate_check(app);
+            }
+        }
+        LayoutRequest::ServicesFull => {
+            layout_services_pass(app, state, window, false);
+        }
+        LayoutRequest::ServicesPreview => {
+            layout_services_pass(app, state, window, true);
+        }
+    }
+    true
+}
+
+fn lock_layout_owner(
+    state: &AppState,
+) -> std::sync::MutexGuard<'_, LayoutOwnerState> {
+    state
+        .layout_owner
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Pintu tunggal layout berseri. Pemanggil pertama menjadi
+/// pemilik dan menjalankan pass-nya sendiri, lalu trailing
+/// apa pun yang masuk selama pass itu. Pemanggil lain tidak
+/// menunggu: permintaannya digabung, generasi trailing
+/// tetap, dan pemilik yang berjalan menyusulnya. Ini yang
+/// mencegah deadlock thread utama melawan worker resize,
+/// drawer, split, gate, atau fokus yang set_bounds-nya
+/// mungkin menunggu thread utama.
+fn request_layout(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    window: &tauri::Window,
+    request: LayoutRequest,
+) -> u64 {
+    let (mut gen, owner) =
+        lock_layout_owner(state).request(request, std::thread::current().id());
+    if !owner {
+        return gen;
+    }
+    let mut next = Some((gen, request));
+    while let Some((pass_gen, pass_request)) = next {
+        gen = pass_gen;
+        // Jendela dibaca ulang tiap pass: trailing memakai
+        // geometri dan keadaan terbaru, bukan salinan basi
+        // dari saat permintaan pertama masuk.
+        // Panic satu pass tidak boleh mengunci klaim selamanya
+        // atau menelan trailing modal dan kunci. Seluruh isi
+        // iterasi, termasuk klon jendela, di dalam catch:
+        // finish selalu jalan, klaim selalu lepas atau lanjut
+        // ke trailing, dan waiter selalu dibangunkan.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let pass_window = lock_recover(&state.main_window)
+                .clone()
+                .unwrap_or_else(|| window.clone());
+            run_layout_pass(app, state, &pass_window, pass_request)
+        }));
+        let applied = match result {
+            Ok(applied) => applied,
+            Err(_) => {
+                startup_log("layout_pass_panicked");
+                false
+            }
+        };
+        next = lock_layout_owner(state).finish(pass_gen, applied);
+        state.layout_done.notify_all();
+    }
+    gen
+}
+
+/// Tunggu generasi layout benar-benar selesai. Hanya untuk
+/// worker dan perintah async yang urutan sesudah layout
+/// memang harus dijaga. Jangan panggil dari handler thread
+/// utama: pemilik worker dapat menunggu thread utama di
+/// dalam WebView2. Pemilik yang meminta dari callback
+/// reentrant juga tidak menunggu, karena trailing-nya
+/// berjalan sesudah pass kini kembali.
+/// True hanya bila generasi benar-benar settled. Timeout
+/// BUKAN sukses: pemanggil gerbang (kunci, modal, preview,
+/// popup) wajib fail-closed, bukan menampilkan layar atau
+/// membuka parkir seolah layout sudah mendarat.
+fn wait_layout_applied(state: &AppState, gen: u64) -> bool {
+    wait_layout_applied_timeout(state, gen, Duration::from_secs(5))
+}
+
+fn wait_layout_applied_timeout(state: &AppState, gen: u64, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let mut owner = lock_layout_owner(state);
+    if owner.owner_thread == Some(std::thread::current().id()) {
+        return owner.settled_gen >= gen;
+    }
+    while owner.settled_gen < gen {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+startup_log("layout_wait_timeout");
+            return false;
+        };
+        let (next, timed_out) = state
+            .layout_done
+            .wait_timeout(owner, remaining)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        owner = next;
+        if timed_out.timed_out() && owner.settled_gen < gen {
+startup_log("layout_wait_timeout");
+            return false;
+        }
+    }
+    true
+}
+
 /// The one layout pass for the whole window (v0.18.0): the UI
 /// webview to the full window, and the service webviews — plus
-/// the link popup, which shares their drawer-aware bounds —
-/// through layout_services. Skipped whole while the size is
-/// degenerate (see layout_is_degenerate). Runs on Resized and
-/// on focus regain, so a restore that first reports a tiny size
-/// and only later the real one can no longer strand the
-/// webviews small.
-fn apply_window_layout(app: &tauri::AppHandle, window: &tauri::Window) {
+/// the link popup, which shares their drawer-aware bounds.
+/// Skipped whole while the size is degenerate (see
+/// layout_is_degenerate). Runs on Resized and on focus regain,
+/// so a restore that first reports a tiny size and only later
+/// the real one can no longer strand the webviews small.
+fn apply_window_layout(app: &tauri::AppHandle, window: &tauri::Window) -> u64 {
+    let state = app.state::<AppState>();
+    request_layout(app, &state, window, LayoutRequest::WindowFull)
+}
+
+const RESIZE_FRAME_MS: u64 = 14;
+const RESIZE_FINAL_QUIET_MS: u64 = 96;
+
+fn resize_preview_due(last_ms: u64, now_ms: u64) -> bool {
+    now_ms.saturating_sub(last_ms) >= RESIZE_FRAME_MS
+}
+fn resize_final_due(quiet_ms: u64) -> bool {
+    quiet_ms >= RESIZE_FINAL_QUIET_MS
+}
+fn epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Preview resize: UI dan pane terlihat saja. Webview parkir
+/// tidak disentuh; layout penuh akhir menyusul ukurannya.
+/// Keadaan modal, kunci, popup, atau pane berubah membuat
+/// pass preview menyerah ke layout penuh.
+fn apply_window_layout_preview(app: &tauri::AppHandle, window: &tauri::Window) -> u64 {
+    let state = app.state::<AppState>();
+    request_layout(app, &state, window, LayoutRequest::WindowPreview)
+}
+
+/// Keadaan burst resize. Semua transisi lewat mutex ini;
+/// layout dan emit selalu di luar lock, supaya event di
+/// thread utama tidak menunggu layout worker yang mungkin
+/// menunggu thread utama.
+#[derive(Default)]
+struct ResizeState {
+    gen: u64,
+    preview_applied_gen: u64,
+    final_applied_gen: u64,
+    active: bool,
+    worker: bool,
+    /// Maximize/snap menunggu layout final oleh worker.
+    /// Handler event thread utama tidak menjalankan pass
+    /// sendiri: set_bounds WebView2 sinkron di handler
+    /// dapat mengunci thread utama pada startup
+    /// maximized (bukti startup.log 28 Des: heartbeat
+    /// basi tepat sesudah setup_done).
+    final_pending: bool,
+    last_event_ms: u64,
+    last_preview_ms: u64,
+}
+
+enum ResizeAction {
+    Wait,
+    Preview(u64),
+    Final(u64),
+    Exit,
+}
+
+impl ResizeState {
+    /// Event resize biasa: generasi naik, class menyala,
+    /// worker dipastikan ada. Kembalikan (generasi, emit
+    /// class true, spawn worker). Event yang masuk saat
+    /// worker menerapkan layout final melihat worker masih
+    /// true, dan worker itu wajib menyusul generasi baru
+    /// karena finish_final menolak keluar.
+    fn on_event(&mut self, now_ms: u64) -> (u64, bool, bool) {
+        self.gen += 1;
+        self.last_event_ms = now_ms;
+        // Resize biasa sesudah maximize kembali ke jalur
+        // preview per frame lalu final sesudah diam.
+        self.final_pending = false;
+        let emit_true = !self.active;
+        self.active = true;
+        let spawn = !self.worker;
+        self.worker = true;
+        (self.gen, emit_true, spawn)
+    }
+
+    /// Maximize atau snap adalah keadaan final, tetapi
+    /// layout finalnya utang worker, bukan handler event:
+    /// handler thread utama hanya mencatat generasi dan
+    /// memastikan worker ada. Ukuran dibaca worker saat
+    /// pass jalan, jadi ukuran terakhir yang menang.
+    /// Bila worker masih jalan, final generasi ini tetap
+    /// utang worker yang sama, supaya layout worker yang
+    /// basi tidak mendarat sesudah layout maximize.
+    fn on_maximize(&mut self, now_ms: u64) -> (u64, bool, bool) {
+        self.gen += 1;
+        self.last_event_ms = now_ms;
+        self.preview_applied_gen = self.gen;
+        self.final_pending = true;
+        let emit_false = self.active;
+        self.active = false;
+        let spawn = !self.worker;
+        self.worker = true;
+        (self.gen, emit_false, spawn)
+    }
+
+    fn claim_preview(&mut self, now_ms: u64) -> bool {
+        if resize_preview_due(self.last_preview_ms, now_ms) {
+            self.last_preview_ms = now_ms;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn mark_preview(&mut self, gen: u64) {
+        self.preview_applied_gen = self.preview_applied_gen.max(gen);
+    }
+
+    /// Keputusan worker dalam lock yang sama dengan event:
+    /// keluar hanya bila final generasi terakhir selesai.
+    /// Event sesudah keputusan keluar melihat worker false
+    /// dan spawn worker baru; event sebelum keputusan itu
+    /// membuat generasi naik sehingga worker tidak keluar.
+    fn worker_action(&mut self, now_ms: u64) -> ResizeAction {
+        if self.final_applied_gen >= self.gen {
+            self.active = false;
+            self.worker = false;
+            return ResizeAction::Exit;
+        }
+        if self.final_pending
+            || resize_final_due(now_ms.saturating_sub(self.last_event_ms))
+        {
+            return ResizeAction::Final(self.gen);
+        }
+        if self.gen > self.preview_applied_gen && self.claim_preview(now_ms) {
+            return ResizeAction::Preview(self.gen);
+        }
+        ResizeAction::Wait
+    }
+
+    /// Selesai layout final satu generasi. True berarti
+    /// tidak ada event lebih baru: active dan worker mati
+    /// atomik di sini, class false boleh di-emit. False
+    /// berarti event baru masuk selama layout; worker tetap
+    /// hidup dan menyusul preview atau final generasi baru.
+    fn finish_final(&mut self, claimed_gen: u64) -> bool {
+        self.final_applied_gen = self.final_applied_gen.max(claimed_gen);
+        self.preview_applied_gen = self.preview_applied_gen.max(claimed_gen);
+        if self.gen == claimed_gen {
+            self.active = false;
+            self.worker = false;
+            self.final_pending = false;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Class resizing UI membawa generasi transisinya, jadi
+/// emit false lama yang tiba terlambat tidak mematikan
+/// class burst baru di UI.
+#[derive(Clone, serde::Serialize)]
+struct ResizeClassEvent {
+    on: bool,
+    gen: u64,
+}
+
+fn emit_resize_class(app: &tauri::AppHandle, on: bool, gen: u64) {
+    let _ = app.emit_to(UI_LABEL, "window-resizing", ResizeClassEvent { on, gen });
+}
+
+/// Satu worker resize: preview per frame dan layout
+/// final, termasuk final maximize/snap. Handler event
+/// thread utama tidak pernah menjalankan pass layout
+/// sendiri, karena set_bounds WebView2 sinkron di handler
+/// dapat menunggu antrean pesan yang sama dan mengunci
+/// thread utama (startup maximized, bukti startup.log
+/// 28 Des). Ukuran dibaca dari jendela saat worker
+/// menjalankan pass, jadi ukuran terakhir yang menang.
+fn spawn_resize_worker(app: &tauri::AppHandle) {
+    let handle = app.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(16));
+        let state = handle.state::<AppState>();
+        let action = state.resize_state.lock().unwrap().worker_action(epoch_ms());
+        match action {
+            ResizeAction::Exit => return,
+            ResizeAction::Wait => continue,
+            ResizeAction::Preview(gen) => {
+                if let Some(window) = lock_recover(&state.main_window).clone() {
+                    apply_window_layout_preview(&handle, &window);
+                }
+                state.resize_state.lock().unwrap().mark_preview(gen);
+            }
+            ResizeAction::Final(gen) => {
+                // Layout penuh sekali: parkir menyusul ukuran
+                // akhir, gate dicek, geometri final persis.
+                if let Some(window) = lock_recover(&state.main_window).clone() {
+                    let layout_gen = apply_window_layout(&handle, &window);
+                    // Final resize hanya selesai sesudah pass
+                    // pemilik atau trailing-nya benar-benar
+                    // mendarat. Worker ini bukan thread utama,
+                    // jadi menunggu tidak mengunci handler.
+                    wait_layout_applied(&state, layout_gen);
+                }
+                let done = state.resize_state.lock().unwrap().finish_final(gen);
+                if done {
+                    emit_resize_class(&handle, false, gen);
+                    return;
+                }
+                // Event baru masuk selama layout final:
+                // worker tetap hidup, trailing event itu
+                // disusul preview per frame dan final diam.
+            }
+        }
+    });
+}
+
+/// Event Resized digabung per frame, ukuran terakhir menang.
+/// Handler hanya mencatat generasi, emit class resizing,
+/// dan memastikan worker ada; preview dan final keduanya
+/// oleh worker. Maximize dan snap menandai final pending
+/// yang worker ambil pada putaran berikutnya tanpa
+/// menunggu diam 96 ms. Keadaan modal, kunci, dan popup
+/// membuat preview menyerah ke layout penuh di
+/// layout_services_drag_preview, dan layout final selalu
+/// penuh termasuk webview parkir.
+fn handle_window_resized(app: &tauri::AppHandle, window: &tauri::Window) {
     if layout_is_degenerate(window) {
         return;
     }
-    let (ui_pos, ui_size) = full_bounds(window);
-    if let Some(wv) = app.get_webview(UI_LABEL) {
-        set_bounds_logical(&wv, ui_pos, ui_size);
-    }
-    // Service webviews follow the one layout pass:
-    // the active service (and a split companion) get
-    // their new bounds, parked ones just track the
-    // new full size so they are already correct when
-    // activated.
     let state = app.state::<AppState>();
-    layout_services(app, &state, window);
-    schedule_gate_check(app);
+    if window.is_maximized().unwrap_or(false) {
+        startup_log_once("window_event_resized_maximized_enter");
+        let (gen, emit_false, spawn) = state
+            .resize_state
+            .lock()
+            .unwrap()
+            .on_maximize(epoch_ms());
+        if emit_false {
+            emit_resize_class(app, false, gen);
+        }
+        if spawn {
+            spawn_resize_worker(app);
+        }
+        startup_log_once("window_event_resized_maximized_done");
+        return;
+    }
+    let (gen, emit_true, spawn) = state.resize_state.lock().unwrap().on_event(epoch_ms());
+    if emit_true {
+        emit_resize_class(app, true, gen);
+    }
+    if spawn {
+        spawn_resize_worker(app);
+    }
 }
 
 /// The one layout pass for service webviews: who sits where.
@@ -1985,10 +3624,35 @@ fn apply_window_layout(app: &tauri::AppHandle, window: &tauri::Window) {
 /// move back with no black frame and no reflow. The link popup itself is sized here too (v0.18.2):
 /// it is a native webview above the UI webview, so while a
 /// drawer is open it shrinks by the drawer's width like the
-/// active service, or it would cover the drawer. Only its
-/// bounds are set here — never hidden or shown; link_open
-/// owns its visibility.
-fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Window) {
+/// active service, or it would cover the drawer. This pass
+/// owns its visibility too: bounds and show only while it
+/// is open without lock or modal, hide off-screen else.
+fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Window) -> u64 {
+    request_layout(app, state, window, LayoutRequest::ServicesFull)
+}
+
+/// Layout pratinjau selama drag lebar panel: hanya pane
+/// terlihat (layanan utama dan companion split) plus popup
+/// yang diubah bounds-nya. Webview parkir tidak di-resize
+/// dan tidak di-show berulang; ukuran parkirnya disusul
+/// layout penuh sekali saat drag lepas. Bila keadaan berubah
+/// di tengah drag (layanan berganti, kunci, modal, popup
+/// menyembunyikan layanan), pratinjau menyerah ke layout
+/// penuh supaya tidak ada pane basi yang tertinggal.
+fn layout_services_drag_preview(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    window: &tauri::Window,
+) -> u64 {
+    request_layout(app, state, window, LayoutRequest::ServicesPreview)
+}
+
+fn layout_services_pass(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    window: &tauri::Window,
+    drag_preview: bool,
+) {
     // v0.18.0: never lay out at a degenerate size — this
     // function is also reached from refresh_split_gate (the
     // gate flips when a window shrinks) and from switches,
@@ -1999,32 +3663,46 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
         return;
     }
     let (cpos, csize) = service_bounds(window, sidebar_w(state));
-    let active = state.active.lock().unwrap().clone();
-    let companion = state.companion.lock().unwrap().clone();
-    let split = *state.split_mode.lock().unwrap() && *state.gate_ok.lock().unwrap();
-    let picking = *state.companion_picking.lock().unwrap();
-    let drawer = *state.drawer_open.lock().unwrap();
-    let services_hidden = *state.services_hidden.lock().unwrap();
-    let link_open = *state.link_open.lock().unwrap();
-    let blocked = services_hidden || link_open;
-    let park_blocked = modal_park_active(
-        services_hidden,
-        link_open,
-        *state.services_parked.lock().unwrap(),
-    );
+    // Snapshot both pane slots while holding both locks
+    // (active before companion, the order split_swap
+    // flips them in): a swap can never be read half done.
+    let (active, companion) = {
+        let active = lock_recover(&state.active);
+        let companion = lock_recover(&state.companion);
+        (active.clone(), companion.clone())
+    };
+    let split = *lock_recover(&state.split_mode) && *lock_recover(&state.gate_ok);
+    let picking = *lock_recover(&state.companion_picking);
+    let drawer = *lock_recover(&state.drawer_open);
+    // Salinan awal hanya untuk geometri dan pratinjau.
+    // Keputusan show atau hide tiap webview membaca ulang
+    // gerbang tepat sebelum aksinya, jadi pass lama tidak
+    // menampilkan layanan sesudah kunci, popup, atau modal
+    // naik di tengah pass.
+    let gate0 = visibility_gate(state);
+    let blocked = gate0.blocked;
+    let park_blocked = gate0.park_blocked;
     // Crashed services (v0.18.3) park like inactive ones,
     // whatever slot they hold: the UI's recovery panel owns
     // their pane until a reload succeeds.
-    let crashed = state.crashed.lock().unwrap().clone();
-    let drawer_w = if drawer { drawer_width(window, sidebar_w(state)) } else { 0.0 };
-    let ratio = *state.split_ratio.lock().unwrap();
-    // The link popup is sized here, in the same pass the
-    // drawer toggle reaches through set_drawer_open
-    // (v0.18.2): bounds only, never hidden or shown, and
-    // one set_bounds so it cannot flash at a half size.
+    let crashed = lock_recover(&state.crashed).clone();
+    let drawer_w = if drawer { drawer_width(window, sidebar_w(state), *lock_recover(&state.drawer_w)) } else { 0.0 };
+    let ratio = *lock_recover(&state.split_ratio);
+    // Popup lama maupun baru tidak pernah dibiarkan di
+    // bounds layar saat gerbang menutupnya: hide dan
+    // pindah keluar layar di awal pass, sebelum pane
+    // mana pun diproses. Popup yang boleh tampil baru
+    // diberi bounds dan di-show di akhir pass, sesudah
+    // layanan sembunyi, dari gerbang paling baru.
     if let Some(wv) = app.get_webview(POPUP_LABEL) {
-        let (ppos, psize) = popup_bounds(window, drawer, sidebar_w(state));
-        set_bounds_logical(&wv, ppos, psize);
+        // Keputusan di bawah kunci, operasi WebView2 di luar
+        // kunci: worker layout tidak menahan focus_gate
+        // selama hide atau set_position menunggu thread utama.
+        let hide_popup = with_gate_lock(state, || !popup_showable(visibility_gate(state)));
+        if hide_popup {
+            let _ = wv.hide();
+            let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
+        }
     }
     // Final rects for the visible panes. A drawer pushes
     // the single-mode service (v0.11.1); in split mode both
@@ -2048,24 +3726,44 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
             }
         }
     }
+    let was_visible = lock_recover(&state.layout_visible).clone();
+    let last_rects = lock_recover(&state.layout_rects).clone();
+    // Pratinjau hanya aman bila pane terlihat tidak berubah
+    // dan tidak ada keadaan sembunyi/parkir modal. Selain
+    // itu layout penuh yang memutuskan.
+    let preview = drag_preview
+        && !blocked
+        && !park_blocked
+        && desired.iter().map(|(label, _)| label.clone()).collect::<HashSet<String>>()
+            == was_visible;
     // Every alive service webview, by label. The map is
     // only a lookup here; layout_order decides the
     // sequence, so HashMap order never reaches the screen.
-    let webviews: HashMap<String, tauri::Webview> = app
-        .webviews()
-        .into_iter()
-        .filter(|(label, _)| label.starts_with("service-"))
-        .collect();
+    // Pratinjau drag cukup mengambil pane terlihat; webview
+    // parkir tidak disentuh sama sekali.
+    let webviews: HashMap<String, tauri::Webview> = if preview {
+        desired
+            .iter()
+            .filter_map(|(label, _)| app.get_webview(label).map(|wv| (label.clone(), wv)))
+            .collect()
+    } else {
+        app.webviews()
+            .into_iter()
+            .filter(|(label, _)| label.starts_with("service-"))
+            .collect()
+    };
     desired.retain(|(label, _)| webviews.contains_key(label));
     let desired_labels: HashSet<String> =
         desired.iter().map(|(label, _)| label.clone()).collect();
-    let parked: Vec<String> = webviews
-        .keys()
-        .filter(|label| !desired_labels.contains(*label))
-        .cloned()
-        .collect();
-    let was_visible = state.layout_visible.lock().unwrap().clone();
-    let last_rects = state.layout_rects.lock().unwrap().clone();
+    let parked: Vec<String> = if preview {
+        Vec::new()
+    } else {
+        webviews
+            .keys()
+            .filter(|label| !desired_labels.contains(*label))
+            .cloned()
+            .collect()
+    };
     let (parked_first, panes, parked_last) =
         layout_order(&desired, &parked, &was_visible, &last_rects);
     // Parked size = main-pane size (v0.19.1), so the next
@@ -2079,52 +3777,207 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
         w: main_size.width,
         h: main_size.height,
     };
-    let mut applied: HashMap<String, PaneRect> = HashMap::new();
-    let park = |label: &str, move_first: bool, applied: &mut HashMap<String, PaneRect>| {
-        if let Some(wv) = webviews.get(label) {
-            if move_first {
-                // The outgoing service: leave the screen at
-                // its current size first, resize only once
-                // parked, so no frame shows it at the
-                // parked size on screen.
-                let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
-            }
-            set_bounds_logical(wv, park_rect.pos(), park_rect.size());
-            if blocked {
-                let _ = wv.hide();
-            } else {
-                let _ = wv.show();
-            }
-            applied.insert(label.to_string(), park_rect);
+    // Pratinjau mempertahankan rect parkir terakhir apa
+    // adanya; layout penuh saat lepas yang menyusul ukuran
+    // parkir ke lebar panel akhir.
+    let mut applied: HashMap<String, PaneRect> = if preview {
+        last_rects.clone()
+    } else {
+        HashMap::new()
+    };
+    // Gerbang berubah di tengah pass berarti keadaan akhir
+    // pass ini campuran: trailing penuh wajib menyusul dan
+    // membaca keadaan terbaru, siapa pun yang mengubah flag.
+    let mut gate_changed = false;
+    // Sembunyikan atau parkir dulu, tampilkan kemudian:
+    // parked_first dan parked_last yang terhalang gerbang
+    // terbaru di-hide sebelum pane mana pun di-show, dan
+    // pane yang terhalang tidak pernah di-show di layar.
+    let mut park = |label: &str,
+                    move_first: bool,
+                    applied: &mut HashMap<String, PaneRect>,
+                    gate_changed: &mut bool| {
+        let Some(wv) = webviews.get(label) else { return };
+        // Keputusan di bawah kunci, terapkan di luar kunci.
+        let (gate, decision) = with_gate_lock(state, || {
+            let gate = visibility_gate(state);
+            (gate, show_decision(gate, false))
+        });
+        if gate != gate0 {
+            *gate_changed = true;
         }
+        if decision == ShowDecision::ParkedShown
+            && !was_visible.contains(label)
+            && last_rects.get(label).map(|r| r.close_to(&park_rect)).unwrap_or(false)
+        {
+            applied.insert(label.to_string(), park_rect);
+            return;
+        }
+        if move_first {
+            let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
+        }
+        set_bounds_logical(wv, park_rect.pos(), park_rect.size());
+        // Cek ulang gerbang sesudah bounds, tetap di luar
+        // kunci saat show atau hide diterapkan.
+        let gate = with_gate_lock(state, || visibility_gate(state));
+        if gate != gate0 {
+            *gate_changed = true;
+        }
+        if show_decision(gate, false) == ShowDecision::Hidden {
+            let _ = wv.hide();
+        } else {
+            let _ = wv.show();
+            // Gerbang yang naik tepat sesudah show dikoreksi
+            // sekarang juga; trailing di akhir pass menyusul.
+            let gate = with_gate_lock(state, || visibility_gate(state));
+            if gate != gate0 {
+                *gate_changed = true;
+            }
+            if show_decision(gate, false) == ShowDecision::Hidden {
+                let _ = wv.hide();
+            }
+        }
+        applied.insert(label.to_string(), park_rect);
     };
     for label in &parked_first {
-        park(label, false, &mut applied);
+        park(label, false, &mut applied, &mut gate_changed);
     }
     for (label, rect) in &panes {
-        if let Some(wv) = webviews.get(label) {
-            // Under a modal the pane parks shown at its own
-            // final size (v0.19.2); the move back on close
-            // changes position only.
-            let rect = pane_rect_for(*rect, park_blocked);
-            set_bounds_logical(wv, rect.pos(), rect.size());
-            if blocked {
-                let _ = wv.hide();
-            } else {
-                let _ = wv.show();
-            }
+        let Some(wv) = webviews.get(label) else { continue };
+        let (gate, decision) = with_gate_lock(state, || {
+            let gate = visibility_gate(state);
+            (gate, show_decision(gate, true))
+        });
+        if gate != gate0 {
+            gate_changed = true;
+        }
+        let rect = match decision {
+            ShowDecision::OnScreen => *rect,
+            ShowDecision::ParkedShown => pane_rect_for(*rect, true),
+            ShowDecision::Hidden => hidden_pane_rect(*rect),
+        };
+        let unchanged = decision == ShowDecision::OnScreen
+            && was_visible.contains(label)
+            && last_rects.get(label).map(|r| r.close_to(&rect)).unwrap_or(false);
+        if unchanged {
             applied.insert(label.clone(), rect);
+            continue;
+        }
+        if decision != ShowDecision::OnScreen {
+            let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
+            if decision == ShowDecision::Hidden {
+                let _ = wv.hide();
+            }
+        }
+        set_bounds_logical(wv, rect.pos(), rect.size());
+        let gate = with_gate_lock(state, || visibility_gate(state));
+        if gate != gate0 {
+            gate_changed = true;
+        }
+        match show_decision(gate, true) {
+            ShowDecision::OnScreen => {
+                let _ = wv.show();
+                applied.insert(label.clone(), rect);
+                let gate = with_gate_lock(state, || visibility_gate(state));
+                if gate != gate0 {
+                    gate_changed = true;
+                }
+                match show_decision(gate, true) {
+                    ShowDecision::OnScreen => {}
+                    ShowDecision::ParkedShown => {
+                        let parked_rect = pane_rect_for(rect, true);
+                        let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
+                        set_bounds_logical(wv, parked_rect.pos(), parked_rect.size());
+                        applied.insert(label.clone(), parked_rect);
+                    }
+                    ShowDecision::Hidden => {
+                        let hidden_rect = hidden_pane_rect(rect);
+                        let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
+                        let _ = wv.hide();
+                        set_bounds_logical(wv, hidden_rect.pos(), hidden_rect.size());
+                        applied.insert(label.clone(), hidden_rect);
+                    }
+                }
+            }
+            ShowDecision::ParkedShown => {
+                let parked_rect = pane_rect_for(rect, true);
+                set_bounds_logical(wv, parked_rect.pos(), parked_rect.size());
+                let _ = wv.show();
+                applied.insert(label.clone(), parked_rect);
+                let gate = with_gate_lock(state, || visibility_gate(state));
+                if gate != gate0 {
+                    gate_changed = true;
+                }
+                if show_decision(gate, true) == ShowDecision::Hidden {
+                    let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
+                    let _ = wv.hide();
+                }
+            }
+            ShowDecision::Hidden => {
+                let hidden_rect = hidden_pane_rect(rect);
+                let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
+                let _ = wv.hide();
+                set_bounds_logical(wv, hidden_rect.pos(), hidden_rect.size());
+                applied.insert(label.clone(), hidden_rect);
+            }
         }
     }
     for label in &parked_last {
-        park(label, true, &mut applied);
+        park(label, true, &mut applied, &mut gate_changed);
     }
-    *state.layout_rects.lock().unwrap() = applied;
-    *state.layout_visible.lock().unwrap() = if blocked || park_blocked {
+    // Popup diputuskan terakhir oleh pemilik yang sama,
+    // dari gerbang paling baru: bounds layar dan show
+    // hanya bila terbuka tanpa kunci atau modal. Selain
+    // itu hide dan keluar layar, walau perintah unlock,
+    // unpark, atau open popup berjalan bersamaan.
+    if let Some(wv) = app.get_webview(POPUP_LABEL) {
+        let gate = with_gate_lock(state, || visibility_gate(state));
+        if gate != gate0 {
+            gate_changed = true;
+        }
+        if popup_showable(gate) {
+            let (ppos, psize) = popup_bounds(window, drawer, sidebar_w(state), *lock_recover(&state.drawer_w));
+            set_bounds_logical(&wv, ppos, psize);
+            let gate = with_gate_lock(state, || visibility_gate(state));
+            if gate != gate0 {
+                gate_changed = true;
+            }
+            if popup_showable(gate) {
+                let _ = wv.show();
+                let gate = with_gate_lock(state, || visibility_gate(state));
+                if gate != gate0 {
+                    gate_changed = true;
+                }
+                if !popup_showable(gate) {
+                    let _ = wv.hide();
+                    let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
+                }
+            } else {
+                let _ = wv.hide();
+                let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
+            }
+        } else {
+            let _ = wv.hide();
+            let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
+        }
+    }
+    *lock_recover(&state.layout_rects) = applied;
+    let gate_end = visibility_gate(state);
+    if gate_end != gate0 {
+        gate_changed = true;
+    }
+    *lock_recover(&state.layout_visible) = if gate_end.blocked || gate_end.park_blocked {
         HashSet::new()
     } else {
         desired_labels
     };
+    if gate_changed {
+        // Trailing wajib: permintaan ini masuk pending
+        // pemilik yang sama dan berjalan sesudah pass ini,
+        // membaca flag terbaru. Pengubah flag yang sudah
+        // mengantre layout hanya tergabung, tidak dobel.
+        layout_services(app, state, window);
+    }
 }
 
 /// The split view double gate: the monitor the window sits on
@@ -2170,7 +4023,8 @@ fn refresh_split_gate(app: &tauri::AppHandle) {
     if !ok && *state.split_mode.lock().unwrap() {
         *state.split_mode.lock().unwrap() = false;
         *state.companion_picking.lock().unwrap() = false;
-        layout_services(app, &state, &window);
+        let layout_gen = layout_services(app, &state, &window);
+        wait_layout_applied(&state, layout_gen);
     }
     let _ = app.emit_to(UI_LABEL, "split-gate", ok);
 }
@@ -2336,12 +4190,19 @@ fn parse_quick_shortcut(
     let (key, mods) = parts.split_last()?;
     let mut modifiers = Modifiers::empty();
     for m in mods {
-        match *m {
-            "Ctrl" => modifiers |= Modifiers::CONTROL,
-            "Alt" => modifiers |= Modifiers::ALT,
-            "Shift" => modifiers |= Modifiers::SHIFT,
+        let flag = match *m {
+            "Ctrl" => Modifiers::CONTROL,
+            "Alt" => Modifiers::ALT,
+            "Shift" => Modifiers::SHIFT,
             _ => return None,
+        };
+        // Modifier duplikat (Alt+Alt+Space) tidak sah:
+        // UI menolaknya, Rust tidak boleh mendaftarkannya
+        // lalu label UI tampil failed padahal aktif.
+        if modifiers.contains(flag) {
+            return None;
         }
+        modifiers |= flag;
     }
     if modifiers.is_empty() {
         return None;
@@ -2390,6 +4251,95 @@ fn parse_quick_shortcut(
         return None;
     }
     Some(Shortcut::new(Some(modifiers), code))
+}
+
+/// Bentuk kanonik combo (Ctrl, Alt, Shift, lalu tombol)
+/// sama seperti normalizeQuickShortcut UI. Combo config
+/// nonkanonik sah (Shift+Alt+K) menjadi Alt+Shift+K di
+/// semua tempat: effective Rust, label UI, perbandingan
+/// swap, dan simpanan berikutnya tidak berbeda string
+/// untuk shortcut yang sama. Duplikat/reserved None.
+fn canonical_quick_shortcut(combo: &str) -> Option<String> {
+    if combo == "off" {
+        return Some("off".to_string());
+    }
+    parse_quick_shortcut(combo)?;
+    let parts: Vec<&str> = combo.split('+').collect();
+    let (key, mods) = parts.split_last()?;
+    let mut out: Vec<&str> = ["Ctrl", "Alt", "Shift"]
+        .into_iter()
+        .filter(|m| mods.contains(m))
+        .collect();
+    out.push(key);
+    Some(out.join("+"))
+}
+
+/// Combo tersimpan config untuk setup: Rust tidak boleh
+/// mendaftarkan bawaan Alt+Space bila pengguna menyimpan
+/// combo lain atau off (mencuri Alt+Space aplikasi lain
+/// sampai UI mendorong combo, dan status startup salah
+/// bila swap kemudian gagal). Config tidak terbaca atau
+/// combo tidak sah/reserved: off sampai UI membuktikan
+/// combo sah lewat set_quick_shortcut.
+struct SavedQuickShortcut {
+    effective: String,
+    display: String,
+    invalid: bool,
+}
+
+/// Murni dari keadaan config: effective yang boleh
+/// didaftarkan, display label apa adanya untuk combo
+/// reserved/tersimpan, invalid untuk status failed UI.
+/// Unreadable/rusak tidak runtuh diam-diam jadi off
+/// sukses: effective off, invalid true.
+fn saved_quick_shortcut_from(state: &ConfigRead) -> SavedQuickShortcut {
+    let off_invalid = |display: &str| SavedQuickShortcut {
+        effective: "off".to_string(),
+        display: display.to_string(),
+        invalid: true,
+    };
+    let text = match state {
+        ConfigRead::Missing => return SavedQuickShortcut {
+            effective: "Alt+Space".to_string(),
+            display: "Alt+Space".to_string(),
+            invalid: false,
+        },
+        ConfigRead::Unreadable => return off_invalid("off"),
+        ConfigRead::Text(text) => text,
+    };
+    let Ok(value) = parse_config_object(text) else { return off_invalid("off") };
+    let Some(data) = value.get("data") else {
+        return SavedQuickShortcut { effective: "Alt+Space".to_string(), display: "Alt+Space".to_string(), invalid: false };
+    };
+    let Some(data) = data.as_object() else { return off_invalid("off") };
+    match data.get("sodium.quickShortcut") {
+        None => SavedQuickShortcut { effective: "Alt+Space".to_string(), display: "Alt+Space".to_string(), invalid: false },
+        Some(v) => match v.as_str() {
+            Some("off") => SavedQuickShortcut { effective: "off".to_string(), display: "off".to_string(), invalid: false },
+            Some(combo) if canonical_quick_shortcut(combo).is_some() => {
+                let canonical = canonical_quick_shortcut(combo).unwrap();
+                SavedQuickShortcut {
+                    effective: canonical.clone(), display: canonical, invalid: false,
+                }
+            }
+            // Reserved/tidak sah: label apa adanya (dipotong,
+            // tanpa karakter kontrol) + failed, effective off
+            // supaya Alt+Space bawaan tidak dicuri.
+            Some(combo) => {
+                let display: String = combo.trim().chars()
+                    .filter(|c| !c.is_control()).take(40).collect();
+                off_invalid(if display.is_empty() { "off" } else { &display })
+            }
+            None => off_invalid("off"),
+        },
+    }
+}
+
+fn saved_quick_shortcut(app: &tauri::AppHandle) -> String {
+    let Ok(dir) = app.path().app_data_dir() else {
+        return "off".to_string();
+    };
+    saved_quick_shortcut_from(&read_config_state(&dir)).effective
 }
 
 fn focus_shortcuts(
@@ -2461,47 +4411,418 @@ fn parse_unread(title: &str) -> usize {
 }
 
 /// Saved main-window geometry (logical pixels), restored on startup so
-/// Sodium reopens where and how big the user left it.
-#[derive(serde::Serialize, serde::Deserialize)]
+/// Sodium reopens where and how big the user left it. The maximized
+/// flag rides separately: the stored bounds are always the NORMAL
+/// bounds, never the maximized rectangle, so restore lands on a sane
+/// window. Old files without the flag read as not maximized.
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
 struct WindowStateFile {
     width: f64,
     height: f64,
     x: Option<f64>,
     y: Option<f64>,
+    #[serde(default)]
+    maximized: bool,
+}
+
+/// One monitor work area in logical pixels (taskbar excluded).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WorkArea {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+/// Cara jendela dibuka. Pilihan di Pengaturan, Umum, Jendela.
+/// Mengganti pilihan berlaku pada buka berikut; geometri tetap
+/// disimpan seperti biasa pada semua mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowOpenMode {
+    Remember,
+    Center50,
+    Full,
+}
+
+impl WindowOpenMode {
+    fn parse(raw: Option<&str>) -> Option<Self> {
+        match raw {
+            Some("remember") => Some(Self::Remember),
+            Some("center") => Some(Self::Center50),
+            Some("full") => Some(Self::Full),
+            _ => None,
+        }
+    }
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Remember => "remember",
+            Self::Center50 => "center",
+            Self::Full => "full",
+        }
+    }
+}
+
+/// Bawaan tanpa pilihan eksplisit: pengguna lama tetap ingat
+/// terakhir, instalasi baru mulai tengah 50%.
+fn default_open_mode(has_existing_data: bool) -> WindowOpenMode {
+    if has_existing_data {
+        WindowOpenMode::Remember
+    } else {
+        WindowOpenMode::Center50
+    }
+}
+
+/// Tengah 50% area kerja: lebar dan tinggi separuh area,
+/// posisi tengah. Minimum aman 900x600 menang bila area
+/// mampu menampungnya, jadi layar kecil atau skala besar
+/// dapat menghasilkan jendela lebih besar dari 50%.
+/// Ukuran tidak pernah melewati area dikurangi margin 8px
+/// tiap sisi, jadi taskbar tidak tertutup.
+fn center50_geometry(area: WorkArea) -> (f64, f64, f64, f64) {
+    let max_w = (area.width - 16.0).max(320.0);
+    let max_h = (area.height - 16.0).max(240.0);
+    let w = (area.width * 0.5).max(900.0_f64.min(max_w)).min(max_w);
+    let h = (area.height * 0.5).max(600.0_f64.min(max_h)).min(max_h);
+    (
+        area.x + ((area.width - w) / 2.0).max(0.0),
+        area.y + ((area.height - h) / 2.0).max(0.0),
+        w,
+        h,
+    )
+}
+
+/// Geometri buka untuk satu mode: (x, y, lebar, tinggi,
+/// maximized). Full adalah maximized normal, bukan
+/// fullscreen; bounds normalnya tetap geometri tersimpan
+/// yang dijepit, atau tengah 50% bila belum ada, supaya
+/// restore mendarat di jendela yang masuk akal.
+fn open_geometry(
+    mode: WindowOpenMode,
+    saved: Option<&WindowStateFile>,
+    areas: &[WorkArea],
+    primary: usize,
+) -> (f64, f64, f64, f64, bool) {
+    let primary_area = areas
+        .get(primary)
+        .or_else(|| areas.first())
+        .copied()
+        .unwrap_or(WorkArea { x: 0.0, y: 0.0, width: 1920.0, height: 1040.0 });
+    match mode {
+        WindowOpenMode::Center50 => {
+            let (x, y, w, h) = center50_geometry(primary_area);
+            (x, y, w, h, false)
+        }
+        WindowOpenMode::Full => {
+            let (x, y, w, h) = match saved {
+                Some(_) => clamp_window_geometry(saved, areas, primary),
+                None => center50_geometry(primary_area),
+            };
+            (x, y, w, h, true)
+        }
+        WindowOpenMode::Remember => {
+            let (x, y, w, h) = clamp_window_geometry(saved, areas, primary);
+            (x, y, w, h, saved.map(|s| s.maximized).unwrap_or(false))
+        }
+    }
+}
+
+/// Perbaikan geometri sebelum window ditampilkan dari tray,
+/// menu Buka, taskbar, atau peluncuran kedua. None berarti
+/// geometri sehat dan tidak perlu disentuh. Di luar layar
+/// atau irisan terlihat terlalu kecil jatuh ke tengah 50%
+/// area utama. Irisan besar cukup dijepit masuk area dengan
+/// ukuran dipertahankan sebisa mungkin.
+fn repair_show_geometry(
+    rect: (f64, f64, f64, f64),
+    areas: &[WorkArea],
+    primary: usize,
+) -> Option<(f64, f64, f64, f64)> {
+    let primary_area = areas.get(primary).or_else(|| areas.first()).copied()?;
+    let (x, y, w, h) = rect;
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w < 200.0 || h < 200.0 {
+        return Some(center50_geometry(primary_area));
+    }
+    let mut best: Option<(WorkArea, f64, f64)> = None;
+    for area in areas {
+        let ox = (x + w).min(area.x + area.width) - x.max(area.x);
+        let oy = (y + h).min(area.y + area.height) - y.max(area.y);
+        if ox > 0.0 && oy > 0.0 {
+            let better = best
+                .map(|(_, bw, bh)| ox * oy > bw * bh)
+                .unwrap_or(true);
+            if better {
+                best = Some((*area, ox, oy));
+            }
+        }
+    }
+    let Some((area, ox, oy)) = best else {
+        return Some(center50_geometry(primary_area));
+    };
+    if ox < 160.0 || oy < 80.0 {
+        return Some(center50_geometry(primary_area));
+    }
+    let max_w = (area.width - 16.0).max(320.0);
+    let max_h = (area.height - 16.0).max(240.0);
+    let nw = w.min(max_w);
+    let nh = h.min(max_h);
+    let nx = x.clamp(area.x + 8.0, (area.x + area.width - nw - 8.0).max(area.x + 8.0));
+    let ny = y.clamp(area.y + 8.0, (area.y + area.height - nh - 8.0).max(area.y + 8.0));
+    if (nx - x).abs() <= 1.0 && (ny - y).abs() <= 1.0 && (nw - w).abs() <= 1.0 && (nh - h).abs() <= 1.0 {
+        None
+    } else {
+        Some((nx, ny, nw, nh))
+    }
+}
+
+/// Clamp saved geometry into a real work area. Pure, so the unit
+/// tests cover the off-screen cases without a window.
+///
+/// Rules: pick the work area the saved rectangle overlaps most
+/// (second monitor included). No overlap at all, or damaged numbers,
+/// fall back to centre 50% of the primary area. Size is capped
+/// to the area minus an 8px margin each side; the 900x600 minimum
+/// only applies when the area can hold it, a small screen never gets
+/// a window forced off its edges. Position is clamped so the whole
+/// title bar, close button included, stays inside the area.
+fn clamp_window_geometry(
+    saved: Option<&WindowStateFile>,
+    areas: &[WorkArea],
+    primary: usize,
+) -> (f64, f64, f64, f64) {
+    let fallback_area = areas.get(primary).or_else(|| areas.first()).copied();
+    let Some(primary_area) = fallback_area else {
+        return (0.0, 0.0, 1280.0, 800.0);
+    };
+    let centred = |area: WorkArea, w: f64, h: f64| {
+        let w = w.min((area.width - 16.0).max(320.0));
+        let h = h.min((area.height - 16.0).max(240.0));
+        (
+            area.x + ((area.width - w) / 2.0).max(0.0),
+            area.y + ((area.height - h) / 2.0).max(0.0),
+            w,
+            h,
+        )
+    };
+    let Some(saved) = saved else {
+        return center50_geometry(primary_area);
+    };
+    let (sx, sy) = (saved.x.unwrap_or(f64::NAN), saved.y.unwrap_or(f64::NAN));
+    if !saved.width.is_finite()
+        || !saved.height.is_finite()
+        || saved.width < 300.0
+        || saved.height < 200.0
+        || saved.width > 10000.0
+        || saved.height > 10000.0
+    {
+        return center50_geometry(primary_area);
+    }
+    if !sx.is_finite() || !sy.is_finite() {
+        // Size without a position: keep the size, centre it.
+        return centred(primary_area, saved.width, saved.height);
+    }
+    // The work area with the largest overlap wins; a saved rectangle
+    // that touches no current monitor is stale (monitor unplugged,
+    // resolution or scale changed) and falls back to centred.
+    let mut best: Option<(WorkArea, f64)> = None;
+    for area in areas {
+        let ox = (sx + saved.width).min(area.x + area.width) - sx.max(area.x);
+        let oy = (sy + saved.height).min(area.y + area.height) - sy.max(area.y);
+        if ox > 0.0 && oy > 0.0 {
+            let overlap = ox * oy;
+            if best.map(|(_, b)| overlap > b).unwrap_or(true) {
+                best = Some((*area, overlap));
+            }
+        }
+    }
+    let Some((area, _)) = best else {
+        return center50_geometry(primary_area);
+    };
+    let max_w = (area.width - 16.0).max(320.0);
+    let max_h = (area.height - 16.0).max(240.0);
+    let w = saved.width.clamp(900.0_f64.min(max_w), max_w);
+    let h = saved.height.clamp(600.0_f64.min(max_h), max_h);
+    let x = sx.clamp(area.x + 8.0, (area.x + area.width - w - 8.0).max(area.x + 8.0));
+    let y = sy.clamp(area.y + 8.0, (area.y + area.height - h - 8.0).max(area.y + 8.0));
+    (x, y, w, h)
+}
+
+/// Logical work areas of every monitor plus the primary index.
+/// Physical rects are divided by each monitor's own scale factor,
+/// so a 150% laptop panel next to a 100% external monitor clamps in
+/// the right units on both.
+fn monitor_work_areas(app: &tauri::AppHandle) -> (Vec<WorkArea>, usize) {
+    let monitors = app.available_monitors().unwrap_or_default();
+    let primary_pos = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| (m.position().x, m.position().y));
+    let mut primary = 0usize;
+    let areas: Vec<WorkArea> = monitors
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            if primary_pos == Some((m.position().x, m.position().y)) {
+                primary = i;
+            }
+            let scale = if m.scale_factor() > 0.0 { m.scale_factor() } else { 1.0 };
+            let wa = m.work_area();
+            WorkArea {
+                x: wa.position.x as f64 / scale,
+                y: wa.position.y as f64 / scale,
+                width: wa.size.width as f64 / scale,
+                height: wa.size.height as f64 / scale,
+            }
+        })
+        .collect();
+    (areas, primary)
 }
 
 fn load_window_state(app: &tauri::AppHandle) -> Option<WindowStateFile> {
     let path = app.path().app_data_dir().ok()?.join("window-state.json");
-    let text = std::fs::read_to_string(path).ok()?;
-    let saved: WindowStateFile = serde_json::from_str(&text).ok()?;
-    if saved.width < 900.0 || saved.height < 600.0 || saved.width > 10000.0 || saved.height > 10000.0
-    {
-        return None;
+    let text = read_text_capped_no_follow(&path, 64 * 1024).ok()?;
+    // Damaged numbers are not rejected here; clamp_window_geometry
+    // decides the safe fallback in one place.
+    serde_json::from_str(&text).ok()
+}
+
+/// Mode buka tersimpan dari config.json, dibaca sebelum
+/// window dibuat. Kembalikan (mode efektif, bawaan).
+/// Pengguna lama dikenali dari window-state atau config
+/// yang sudah ada sebelum UI jalan; instalasi baru belum
+/// punya keduanya dan mulai tengah 50%.
+fn saved_window_open_mode(
+    app: &tauri::AppHandle,
+    has_saved_state: bool,
+) -> (WindowOpenMode, WindowOpenMode) {
+    let config_text = app
+        .path()
+        .app_data_dir()
+        .ok()
+        .and_then(|dir| read_config_text(&dir));
+    let explicit = config_text.as_deref().and_then(|text| {
+        let value: serde_json::Value = serde_json::from_str(text).ok()?;
+        WindowOpenMode::parse(value.get("data")?.get("sodium.windowOpenMode")?.as_str())
+    });
+    let default = default_open_mode(has_saved_state || config_text.is_some());
+    (explicit.unwrap_or(default), default)
+}
+
+/// Mode buka efektif untuk Pengaturan: pilihan eksplisit di
+/// config menang, selain itu bawaan yang diputuskan setup.
+#[tauri::command]
+fn window_open_mode(app: tauri::AppHandle, state: State<'_, AppState>) -> String {
+    let has_saved_state = load_window_state(&app).is_some();
+    let (mode, _) = saved_window_open_mode(&app, has_saved_state);
+    let explicit = app
+        .path()
+        .app_data_dir()
+        .ok()
+        .and_then(|dir| read_config_text(&dir))
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|value| {
+            WindowOpenMode::parse(value.get("data")?.get("sodium.windowOpenMode")?.as_str())
+        });
+    if explicit.is_some() {
+        return mode.as_str().to_string();
     }
-    if let (Some(x), Some(y)) = (saved.x, saved.y) {
-        if x < -10000.0 || x > 10000.0 || y < -10000.0 || y > 10000.0 {
-            return None;
-        }
+    let captured = state.open_mode_default.lock().unwrap().clone();
+    if captured.is_empty() {
+        mode.as_str().to_string()
+    } else {
+        captured
     }
-    Some(saved)
 }
 
 fn save_window_state(app: &tauri::AppHandle, window: &tauri::Window) {
-    let (Ok(size), Ok(pos)) = (window.inner_size(), window.outer_position()) else {
+    if window.is_minimized().unwrap_or(false) {
         return;
-    };
-    let scale = window.scale_factor().unwrap_or(1.0);
-    let saved = WindowStateFile {
-        width: size.width as f64 / scale,
-        height: size.height as f64 / scale,
-        x: Some(pos.x as f64 / scale),
-        y: Some(pos.y as f64 / scale),
+    }
+    let maximized = window.is_maximized().unwrap_or(false);
+    let saved = if maximized {
+        // Keep the previous NORMAL bounds; only the flag changes.
+        // Saving the maximized rectangle as normal bounds is what
+        // reopened Sodium huge and half off-screen.
+        match load_window_state(app) {
+            Some(prev) => WindowStateFile { maximized: true, ..prev },
+            None => WindowStateFile {
+                width: 1280.0,
+                height: 800.0,
+                x: None,
+                y: None,
+                maximized: true,
+            },
+        }
+    } else {
+        let (Ok(size), Ok(pos)) = (window.inner_size(), window.outer_position()) else {
+            return;
+        };
+        let scale = window.scale_factor().unwrap_or(1.0);
+        let scale = if scale > 0.0 { scale } else { 1.0 };
+        WindowStateFile {
+            width: size.width as f64 / scale,
+            height: size.height as f64 / scale,
+            x: Some(pos.x as f64 / scale),
+            y: Some(pos.y as f64 / scale),
+            maximized: false,
+        }
     };
     if let Ok(dir) = app.path().app_data_dir() {
         let _ = std::fs::create_dir_all(&dir);
         if let Ok(text) = serde_json::to_string(&saved) {
-            let _ = std::fs::write(dir.join("window-state.json"), text);
+            let _ = write_data_file_atomic(&dir, "window-state.json", &text);
         }
+    }
+}
+
+/// Caption buttons of the custom title bar (varian A). The UI owns
+/// the buttons; Rust owns the window. Returns the maximized state
+/// after the action so the icon can flip to restore. Close goes
+/// through the normal CloseRequested path (hide to tray).
+#[tauri::command]
+fn window_control(state: State<'_, AppState>, action: String) -> bool {
+    let Some(window) = state.main_window.lock().unwrap().clone() else {
+        return false;
+    };
+    match action.as_str() {
+        "minimize" => {
+            let _ = window.minimize();
+        }
+        "toggle-maximize" => {
+            if window.is_maximized().unwrap_or(false) {
+                let _ = window.unmaximize();
+            } else {
+                let _ = window.maximize();
+            }
+        }
+        "close" => {
+            let _ = window.close();
+        }
+        _ => {}
+    }
+    window.is_maximized().unwrap_or(false)
+}
+
+#[tauri::command]
+fn window_is_maximized(state: State<'_, AppState>) -> bool {
+    state
+        .main_window
+        .lock()
+        .unwrap()
+        .clone()
+        .map(|w| w.is_maximized().unwrap_or(false))
+        .unwrap_or(false)
+}
+
+/// Drag the window from an empty title-bar area. Native caption hit
+/// testing is not clean here: the UI webview covers the whole client
+/// area, so Windows never sees the HTML maximize button as a caption
+/// button and the Windows 11 snap flyout on hover does not appear.
+/// Win+arrow snapping and drag-to-edge snapping stay with the OS.
+#[tauri::command]
+fn window_drag_start(state: State<'_, AppState>) {
+    if let Some(window) = state.main_window.lock().unwrap().clone() {
+        let _ = window.start_dragging();
     }
 }
 
@@ -2511,16 +4832,32 @@ fn save_window_state(app: &tauri::AppHandle, window: &tauri::Window) {
 /// the drawer's width, like the active service (v0.11.1): the popup
 /// is a native webview above the UI webview, so at full width it
 /// would cover the drawer. Position, height, and margins unchanged.
-fn popup_bounds(window: &tauri::Window, drawer_open: bool, rail_w: f64) -> (LogicalPosition<f64>, LogicalSize<f64>) {
+fn popup_bounds(window: &tauri::Window, drawer_open: bool, rail_w: f64, drawer_pref_w: f64) -> (LogicalPosition<f64>, LogicalSize<f64>) {
     let size = logical_inner_size(window);
     let x = rail_w + 24.0;
     let y = TOPBAR_H + LINKBAR_H + 16.0;
     let mut w = (size.width - x - 24.0 - RIGHT_RAIL_W).max(200.0);
     if drawer_open {
-        w = (w - drawer_width(window, rail_w)).max(200.0);
+        w = (w - drawer_width(window, rail_w, drawer_pref_w)).max(200.0);
     }
     let h = (size.height - y - 24.0).max(200.0);
     (LogicalPosition::new(x, y), LogicalSize::new(w, h))
+}
+
+/// Apply the shared browser arguments to one builder.
+/// Every environment (UI, service, popup) must receive the
+/// same string; WebView2 rejects different arguments for one
+/// user-data folder. Default wry mematikan
+/// msSmartScreenProtection, jadi Sodium memasang argumen
+/// sendiri tanpa fitur itu: SmartScreen Protection tetap
+/// aktif. msWebOOUI dan msPdfOOUI tetap mati seperti
+/// default wry, autoplay tetap seperti default wry.
+/// Tidak ada argumen DNS: resolver mengikuti sistem.
+fn with_browser_args(builder: WebviewBuilder<tauri::Wry>) -> WebviewBuilder<tauri::Wry> {
+    builder.additional_browser_args(
+        "--disable-features=msWebOOUI,msPdfOOUI \
+         --autoplay-policy=no-user-gesture-required",
+    )
 }
 
 /// Create one service webview (not yet shown): its own profile
@@ -2652,6 +4989,7 @@ fn create_service_webview(
             }
             _ => PermissionResponse::Default,
         });
+    builder = with_browser_args(builder);
     // Bridge (v0.10.0): every service page gets the shared
     // bridge script as an initialization script (main frame).
     // It reports page notifications and a liveness hello back
@@ -2711,7 +5049,13 @@ fn create_service_webview(
     // start, crash recreate) in one place.
     let z = state.zoom.lock().unwrap().get(id).copied().unwrap_or(1.0);
     let _ = wv.set_zoom(z);
-    attach_bridge(app, &wv, id);
+    // Webview baru lahir visible di luar layar. Selama
+    // kunci atau popup ia wajib hidden sejak lahir, bukan
+    // menunggu pass layout berikutnya.
+    if visibility_gate(state).blocked {
+        let _ = wv.hide();
+    }
+    attach_bridge(app, &wv, id, incarnation);
     // Crash/nav watchers (v0.18.3): ProcessFailed recovery and
     // the history/source reports behind the topbar buttons.
     // The creation URL is remembered first, so a browser-
@@ -2775,7 +5119,7 @@ fn create_service_webview(
 /// makes registration exactly-once however the calls
 /// interleave.
 #[cfg(target_os = "windows")]
-fn attach_bridge(app: &tauri::AppHandle, wv: &tauri::Webview, id: &str) {
+fn attach_bridge(app: &tauri::AppHandle, wv: &tauri::Webview, id: &str, incarnation: u64) {
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
     use webview2_com::{take_pwstr, WebMessageReceivedEventHandler};
     use windows::core::PWSTR;
@@ -2797,18 +5141,30 @@ fn attach_bridge(app: &tauri::AppHandle, wv: &tauri::Webview, id: &str) {
         }
     }
     let _ = wv.with_webview(move |platform| {
+        // Closure antre dari webview lama yang sudah dihancur
+        // dan dibuat ulang tidak boleh mendaftar handler
+        // incarnation basi atau mencuri klaim yang baru.
+        {
+            let state = app.state::<AppState>();
+            if load_incarnation(&state, &id) != Some(incarnation) {
+                return;
+            }
+        }
         let controller = platform.controller();
         let core: ICoreWebView2 = match unsafe { controller.CoreWebView2() } {
             Ok(c) => c,
             Err(_) => {
                 // Release the claim so the show paths can
                 // retry instead of leaving the bridge dead.
+                // Hanya bila incarnation ini masih yang hidup.
                 let state = app.state::<AppState>();
-                state
-                    .bridge_attached
-                    .lock()
-                    .unwrap()
-                    .remove(&label_for(&id));
+                if load_incarnation(&state, &id) == Some(incarnation) {
+                    state
+                        .bridge_attached
+                        .lock()
+                        .unwrap()
+                        .remove(&label_for(&id));
+                }
                 return;
             }
         };
@@ -2816,6 +5172,13 @@ fn attach_bridge(app: &tauri::AppHandle, wv: &tauri::Webview, id: &str) {
         let handler_app = app.clone();
         let handler_id = id.clone();
         let handler = WebMessageReceivedEventHandler::create(Box::new(move |_sender, args| {
+            // Event webview lama sesudah recreate diabaikan.
+            {
+                let state = handler_app.state::<AppState>();
+                if load_incarnation(&state, &handler_id) != Some(incarnation) {
+                    return Ok(());
+                }
+            }
             // Liveness before everything (v0.10.1): count the
             // RAW callback — before the message is extracted,
             // let alone parsed. The count measures whether the
@@ -2848,9 +5211,12 @@ fn attach_bridge(app: &tauri::AppHandle, wv: &tauri::Webview, id: &str) {
         // notifications the page hook cannot reach. Field
         // proof showed native catches everything and the
         // hook only a subset, so the hook report no longer
-        // records. The event is never marked handled, so
-        // the toast and its click behave exactly as
-        // before.
+        // records. The event is marked handled only while
+        // Mode Senyap, the app lock, or a per-service deny
+        // must hold the toast back (a permission granted
+        // earlier cannot be revoked, so Deny on the next
+        // request alone never silenced WhatsApp); otherwise
+        // the toast and its click behave exactly as before.
         {
             use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_24;
             use webview2_com::NotificationReceivedEventHandler;
@@ -2860,9 +5226,36 @@ fn attach_bridge(app: &tauri::AppHandle, wv: &tauri::Webview, id: &str) {
                 let native_id = id.clone();
                 let native_handler =
                     NotificationReceivedEventHandler::create(Box::new(move |_sender, args| {
+                        {
+                            let state = native_app.state::<AppState>();
+                            if load_incarnation(&state, &native_id) != Some(incarnation) {
+                                return Ok(());
+                            }
+                        }
                         let Some(args) = args else {
                             return Ok(());
                         };
+                        let (quiet, denied) = {
+                            let state = native_app.state::<AppState>();
+                            let quiet = *state.global_mute.lock().unwrap()
+                                || *state.app_locked.lock().unwrap();
+                            let denied = state
+                                .notif_policy
+                                .lock()
+                                .unwrap()
+                                .get(&native_id)
+                                .map(String::as_str)
+                                == Some("deny");
+                            (quiet, denied)
+                        };
+                        if quiet || denied {
+                            let _ = unsafe { args.SetHandled(true) };
+                        }
+                        if denied {
+                            // A denied service keeps no history
+                            // either: nothing is recorded.
+                            return Ok(());
+                        }
                         let Ok(notif) = (unsafe { args.Notification() }) else {
                             return Ok(());
                         };
@@ -2918,7 +5311,9 @@ fn attach_bridge(app: &tauri::AppHandle, wv: &tauri::Webview, id: &str) {
             // next show (the retry insurance itself is
             // v0.10.1).
             let state = app.state::<AppState>();
-            state.bridge_attached.lock().unwrap().remove(&label);
+            if load_incarnation(&state, &id) == Some(incarnation) {
+                state.bridge_attached.lock().unwrap().remove(&label);
+            }
         }
     });
 }
@@ -2926,7 +5321,7 @@ fn attach_bridge(app: &tauri::AppHandle, wv: &tauri::Webview, id: &str) {
 /// Sodium ships for Windows only; anywhere else the bridge is
 /// simply absent and pages cannot report notifications.
 #[cfg(not(target_os = "windows"))]
-fn attach_bridge(_app: &tauri::AppHandle, _wv: &tauri::Webview, _id: &str) {}
+fn attach_bridge(_app: &tauri::AppHandle, _wv: &tauri::Webview, _id: &str, _incarnation: u64) {}
 
 /// Re-attach insurance (v0.10.1): paths that SHOW a service
 /// call this so a live webview whose handler registration
@@ -2940,8 +5335,10 @@ fn ensure_bridge_attached(app: &tauri::AppHandle, state: &AppState, id: &str) {
     if state.bridge_attached.lock().unwrap().contains(&label) {
         return;
     }
-    if let Some(wv) = app.get_webview(&label) {
-        attach_bridge(app, &wv, id);
+    if let (Some(wv), Some(incarnation)) =
+        (app.get_webview(&label), load_incarnation(state, id))
+    {
+        attach_bridge(app, &wv, id, incarnation);
     }
 }
 
@@ -3025,12 +5422,25 @@ fn attach_download_observer(
     let app = app.clone();
     let source = source.to_string();
     let _ = wv.with_webview(move |platform| {
+        // Closure antre incarnation lama tidak mendaftar
+        // observer basi dan tidak menghapus klaim baru.
+        if let Some(incarnation) = incarnation {
+            let state = app.state::<AppState>();
+            if load_incarnation(&state, &source) != Some(incarnation) {
+                return;
+            }
+        }
         let controller = platform.controller();
         let core: ICoreWebView2 = match unsafe { controller.CoreWebView2() } {
             Ok(c) => c,
             Err(_) => {
                 let state = app.state::<AppState>();
-                state.dl_observed.lock().unwrap().remove(&label);
+                if incarnation
+                    .map(|inc| load_incarnation(&state, &source) == Some(inc))
+                    .unwrap_or(true)
+                {
+                    state.dl_observed.lock().unwrap().remove(&label);
+                }
                 return;
             }
         };
@@ -3038,13 +5448,24 @@ fn attach_download_observer(
             Ok(c) => c,
             Err(_) => {
                 let state = app.state::<AppState>();
-                state.dl_observed.lock().unwrap().remove(&label);
+                if incarnation
+                    .map(|inc| load_incarnation(&state, &source) == Some(inc))
+                    .unwrap_or(true)
+                {
+                    state.dl_observed.lock().unwrap().remove(&label);
+                }
                 return;
             }
         };
         let handler_app = app.clone();
         let handler_source = source.clone();
         let handler = DownloadStartingEventHandler::create(Box::new(move |_sender, args| {
+            if let Some(incarnation) = incarnation {
+                let state = handler_app.state::<AppState>();
+                if load_incarnation(&state, &handler_source) != Some(incarnation) {
+                    return Ok(());
+                }
+            }
             let Some(args) = args else {
                 return Ok(());
             };
@@ -3078,7 +5499,12 @@ fn attach_download_observer(
             // (or the webview's re-creation) can retry instead
             // of leaving the observer silently dead.
             let state = app.state::<AppState>();
-            state.dl_observed.lock().unwrap().remove(&label);
+            if incarnation
+                .map(|inc| load_incarnation(&state, &source) == Some(inc))
+                .unwrap_or(true)
+            {
+                state.dl_observed.lock().unwrap().remove(&label);
+            }
         }
     });
 }
@@ -3232,6 +5658,7 @@ fn attach_load_watchers(
                 && unsafe { args.Uri(&mut raw) }.is_ok()
             {
                 let uri = take_pwstr(raw);
+                startup_log_once("webview2_navigation_first_start");
                 apply_load_event(
                     &handler_app,
                     &handler_id,
@@ -3321,6 +5748,11 @@ fn attach_load_watchers(
             if unsafe { args.NavigationId(&mut navigation_id) }.is_ok()
                 && unsafe { args.IsSuccess(&mut success) }.is_ok()
             {
+                startup_log_once(if success.as_bool() {
+                    "webview2_navigation_first_done"
+                } else {
+                    "webview2_navigation_first_failed"
+                });
                 apply_load_event(
                     &handler_app,
                     &handler_id,
@@ -3404,6 +5836,12 @@ fn attach_service_watchers(
             let handler_app = app.clone();
             let handler_id = id.clone();
             let handler = ProcessFailedEventHandler::create(Box::new(move |_sender, args| {
+                {
+                    let state = handler_app.state::<AppState>();
+                    if load_incarnation(&state, &handler_id) != Some(incarnation) {
+                        return Ok(());
+                    }
+                }
                 let Some(args) = args else {
                     return Ok(());
                 };
@@ -3423,6 +5861,12 @@ fn attach_service_watchers(
             let handler_app = app.clone();
             let handler_id = id.clone();
             let handler = HistoryChangedEventHandler::create(Box::new(move |sender, _args| {
+                {
+                    let state = handler_app.state::<AppState>();
+                    if load_incarnation(&state, &handler_id) != Some(incarnation) {
+                        return Ok(());
+                    }
+                }
                 if let Some(core) = sender {
                     emit_nav_state(&handler_app, &handler_id, &core);
                 }
@@ -3438,6 +5882,12 @@ fn attach_service_watchers(
             let handler_app = app.clone();
             let handler_id = id.clone();
             let handler = SourceChangedEventHandler::create(Box::new(move |sender, _args| {
+                {
+                    let state = handler_app.state::<AppState>();
+                    if load_incarnation(&state, &handler_id) != Some(incarnation) {
+                        return Ok(());
+                    }
+                }
                 if let Some(core) = sender {
                     emit_nav_state(&handler_app, &handler_id, &core);
                 }
@@ -3590,7 +6040,8 @@ fn recreate_service_webview(
         let at = mru_index.unwrap_or(0).min(mru.len());
         mru.insert(at, label.clone());
     }
-    layout_services(app, state, &window);
+    let layout_gen = layout_services(&app, &state, &window);
+    wait_layout_applied(state, layout_gen);
     result
 }
 
@@ -3798,7 +6249,7 @@ fn register_download(
         // and let the watch thread poll the operation
         // instead, so progress and the terminal settle
         // still reach the drawer.
-        eprintln!("[sodium] download progress subscription failed for {id}");
+        startup_log("download_progress_subscription_failed");
         spawn_download_watch(app, &id);
     }
 
@@ -3813,7 +6264,7 @@ fn register_download(
             // Never leave silently (v0.19.8): the watch
             // thread re-reads the state on its own clock
             // and settles or reports whatever it finds.
-            eprintln!("[sodium] download state read failed for {state_id}");
+            startup_log("download_state_read_failed");
             spawn_download_watch(&state_app, &state_id);
             return Ok(());
         }
@@ -3889,7 +6340,7 @@ fn register_download(
         // catch a stuck completion on its own, but an
         // unknown-total download has no byte proof, so
         // the watch thread is its only terminal signal.
-        eprintln!("[sodium] download state subscription failed for {id}");
+        startup_log("download_state_subscription_failed");
         spawn_download_watch(app, &id);
     }
 }
@@ -3932,10 +6383,30 @@ fn clear_download_guard(app: &tauri::AppHandle, id: &str) {
 /// wins. The caller has already claimed the watcher slot
 /// in emit_download_progress.
 #[cfg(target_os = "windows")]
-fn spawn_download_guard(app: &tauri::AppHandle, id: &str, armed: (i64, i64)) {
+fn spawn_download_guard(app: &tauri::AppHandle, id: &str, armed: DownloadGuardSnapshot) {
     let app = app.clone();
     let id = id.to_string();
     std::thread::spawn(move || {
+        if armed.total <= 0 {
+            // Unknown total: poll until the exclusive-file
+            // proof holds twice, the state moves on, or an
+            // hour passes. Giving up after two checks would
+            // strand exactly the finished-but-unreported
+            // download this guard exists for, because no
+            // further progress event may ever arrive.
+            let mut snapshot = Some(armed);
+            for _ in 0..720 {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                let (keep, next) =
+                    download_watch_check_on_main(&app, &id, snapshot, false, false);
+                if !keep {
+                    return;
+                }
+                snapshot = next;
+            }
+            clear_download_guard(&app, &id);
+            return;
+        }
         std::thread::sleep(std::time::Duration::from_secs(5));
         let (keep, _) = download_watch_check_on_main(&app, &id, Some(armed), false, false);
         if keep {
@@ -3960,7 +6431,7 @@ fn spawn_download_watch(app: &tauri::AppHandle, id: &str) {
     let app = app.clone();
     let id = id.to_string();
     std::thread::spawn(move || {
-        let mut armed: Option<(i64, i64)> = None;
+        let mut armed: Option<DownloadGuardSnapshot> = None;
         for _ in 0..720 {
             std::thread::sleep(std::time::Duration::from_secs(5));
             let (keep, full) = download_watch_check_on_main(&app, &id, armed, false, true);
@@ -3983,10 +6454,10 @@ fn spawn_download_watch(app: &tauri::AppHandle, id: &str) {
 fn download_watch_check_on_main(
     app: &tauri::AppHandle,
     id: &str,
-    armed: Option<(i64, i64)>,
+    armed: Option<DownloadGuardSnapshot>,
     final_check: bool,
     watch: bool,
-) -> (bool, Option<(i64, i64)>) {
+) -> (bool, Option<DownloadGuardSnapshot>) {
     let (tx, rx) = std::sync::mpsc::channel();
     let app2 = app.clone();
     let id2 = id.to_string();
@@ -3999,6 +6470,71 @@ fn download_watch_check_on_main(
         return (false, None);
     }
     rx.recv().unwrap_or((false, None))
+}
+
+/// Re-read the operation State immediately before a
+/// settle (race guard): Some(true) only for IN_PROGRESS
+/// or COMPLETED, Some(false) for paused/cancelled/
+/// interrupted, None when the State cannot be read.
+#[cfg(target_os = "windows")]
+fn download_state_allows_settle(
+    op: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2DownloadOperation,
+) -> Option<bool> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
+    };
+    let mut st = Default::default();
+    if unsafe { op.State(&mut st) }.is_err() {
+        return None;
+    }
+    Some(download_settle_allows(
+        st == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
+        st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
+    ))
+}
+
+/// Paused/cancelled/interrupted outcome for one guard/
+/// watch check: report the state, mirror the state
+/// handler's terminal bookkeeping, and say whether the
+/// watcher keeps polling. Shared by the first State read
+/// and the pre-settle re-read, so a pause/cancel landing
+/// mid-check takes exactly this path, never the settle.
+#[cfg(target_os = "windows")]
+fn download_interrupted_outcome(
+    app: &tauri::AppHandle,
+    id: &str,
+    source: &str,
+    path: &str,
+    reason: webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON,
+    can_resume: bool,
+    watch: bool,
+) -> (bool, Option<DownloadGuardSnapshot>) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED,
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED,
+    };
+    let terminal_partial = reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED
+        || (reason != COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED && !can_resume);
+    if terminal_partial {
+        note_download_terminal(app, source, path);
+    }
+    emit_download_progress(app, id, true);
+    if terminal_partial {
+        remove_dl_op(app, id);
+        settle_popup_close(app);
+        return (false, None);
+    }
+    // Paused or resumable: the entry and its eviction
+    // protection stay. The guard stops here (the state
+    // handler owns the rest, and a pause at 100 percent
+    // must never be settled); a watch poller keeps going
+    // because its subscriptions are dead and nothing else
+    // will report the resume.
+    if !watch {
+        clear_download_guard(app, id);
+        return (false, None);
+    }
+    (true, None)
 }
 
 /// One guard/watch check, main thread only (v0.19.8).
@@ -4015,14 +6551,12 @@ fn download_watch_check_on_main(
 fn download_watch_check(
     app: &tauri::AppHandle,
     id: &str,
-    armed: Option<(i64, i64)>,
+    armed: Option<DownloadGuardSnapshot>,
     final_check: bool,
     watch: bool,
-) -> (bool, Option<(i64, i64)>) {
+) -> (bool, Option<DownloadGuardSnapshot>) {
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
-        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED,
-        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED,
     };
     use webview2_com::take_pwstr;
     use windows::core::{BOOL, PWSTR};
@@ -4059,59 +6593,155 @@ fn download_watch_check(
     }
     let path = take_pwstr(raw_path);
     if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
-        settle_download_completed(app, id);
-        return (false, None);
+        // settle_download_completed re-reads State as its
+        // final gate; a refusal (state moved on, or the
+        // entry was already claimed) keeps the watcher
+        // alive for one more look instead of stranding
+        // the row.
+        if settle_download_completed(app, id) {
+            return (false, None);
+        }
+        return (true, armed);
     }
     if st != COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
-        // Paused, cancelled, or interrupted. Report it,
-        // then mirror the state handler's bookkeeping.
-        let terminal_partial = reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED
-            || (reason != COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED
-                && !can.as_bool());
-        if terminal_partial {
-            note_download_terminal(app, &source, &path);
-        }
-        emit_download_progress(app, id, true);
-        if terminal_partial {
-            remove_dl_op(app, id);
-            settle_popup_close(app);
-            return (false, None);
-        }
-        // Paused or resumable: the entry and its eviction
-        // protection stay. The guard stops here (the state
-        // handler owns the rest, and a pause at 100
-        // percent must never be settled); a watch poller
-        // keeps going because its subscriptions are dead
-        // and nothing else will report the resume.
-        if !watch {
-            clear_download_guard(app, id);
-            return (false, None);
-        }
-        return (true, None);
+        return download_interrupted_outcome(
+            app,
+            id,
+            &source,
+            &path,
+            reason,
+            can.as_bool(),
+            watch,
+        );
     }
     // Still IN_PROGRESS. The watch poller doubles as the
     // progress source when its subscriptions failed; the
     // emit is throttled and cannot re-arm (slot claimed).
     emit_download_progress(app, id, false);
-    let file_size = std::fs::metadata(&path)
-        .ok()
+    let metadata = std::fs::metadata(&path).ok();
+    let file_size = metadata
+        .as_ref()
         .and_then(|m| i64::try_from(m.len()).ok());
-    if let Some((armed_received, _armed_total)) = armed {
-        if download_guard_decision(true, received, total, armed_received, file_size, false) {
-            settle_download_completed(app, id);
-            return (false, None);
+    let mtime_ms = metadata
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|d| i64::try_from(d.as_millis()).ok());
+    let temp_present = !path.is_empty()
+        && std::path::Path::new(&format!("{path}.crdownload")).exists();
+    // Exclusive-open proof, unknown total only, and only
+    // once the file already matches the received count:
+    // share_mode(0) succeeds only when no other handle
+    // (the WebView2 writer, an antivirus scanner) holds
+    // the file. The handle closes at once.
+    let exclusive = total <= 0
+        && received > 0
+        && file_size == Some(received)
+        && !temp_present
+        && download_file_exclusive(&path);
+    if let Some(prev) = armed {
+        let known = download_guard_decision(
+            true,
+            received,
+            total,
+            prev.received,
+            file_size,
+            false,
+        );
+        let unknown = download_unknown_total_decision(
+            true,
+            total,
+            received,
+            prev.received,
+            file_size,
+            prev.file_size,
+            mtime_ms,
+            prev.mtime_ms,
+            exclusive,
+            prev.exclusive,
+            temp_present,
+            false,
+        );
+        if known || unknown {
+            // Race guard: State was read once at the top
+            // of this check, before the emit, metadata and
+            // exclusive-open proof. A pause/cancel landing
+            // in that window must abort the settle, never
+            // complete a partial file. Re-read State (and
+            // the interrupt details) right before settling.
+            match download_state_allows_settle(&op) {
+                Some(true) => {
+                    if settle_download_completed(app, id) {
+                        return (false, None);
+                    }
+                    // Final gate inside settle refused or
+                    // the entry was claimed: look again on
+                    // the next poll rather than stranding.
+                    return (true, Some(prev));
+                }
+                Some(false) => {
+                    let mut reason2 = Default::default();
+                    let mut can2 = BOOL::default();
+                    unsafe {
+                        let _ = op.InterruptReason(&mut reason2);
+                        let _ = op.CanResume(&mut can2);
+                    }
+                    return download_interrupted_outcome(
+                        app,
+                        id,
+                        &source,
+                        &path,
+                        reason2,
+                        can2.as_bool(),
+                        watch,
+                    );
+                }
+                None => {
+                    // State unreadable at the gate: do not
+                    // settle on stale proof. Keep watching
+                    // unless this was the guard's last look.
+                    if final_check {
+                        clear_download_guard(app, id);
+                        return (false, None);
+                    }
+                    return (true, Some(prev));
+                }
+            }
         }
     }
     if final_check {
         clear_download_guard(app, id);
         return (false, None);
     }
-    let full = if total > 0 && received >= total {
-        Some((received, total))
+    let full = if (total > 0 && received >= total) || (total <= 0 && received > 0) {
+        Some(DownloadGuardSnapshot {
+            received,
+            total,
+            file_size,
+            mtime_ms,
+            exclusive,
+            temp_present,
+        })
     } else {
         None
     };
     (true, full)
+}
+
+/// True when the file opens with share_mode(0) on
+/// Windows: no writer or scanner handle remains. Read
+/// access only, closed immediately, never truncates.
+#[cfg(target_os = "windows")]
+fn download_file_exclusive(path: &str) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    if path.is_empty() {
+        return false;
+    }
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(path)
+        .is_ok()
 }
 
 /// Settle one download as completed exactly once
@@ -4133,6 +6763,24 @@ fn settle_download_completed(app: &tauri::AppHandle, id: &str) -> bool {
     use windows::core::PWSTR;
 
     let state = app.state::<AppState>();
+    // Final race gate, immediately before claiming the
+    // entry: re-read State on the live operation. Only
+    // IN_PROGRESS (guard proof) or COMPLETED (real
+    // signal) may settle; paused/cancelled/interrupted
+    // abort with the entry untouched, so the state
+    // handler or watcher still owns the row. An
+    // unreadable State also refuses: never settle a
+    // possibly partial file on stale proof.
+    let op_gate = {
+        let map = state.dl_ops.lock().unwrap();
+        match map.get(id) {
+            Some(e) => e.op.0.clone(),
+            None => return false,
+        }
+    };
+    if download_state_allows_settle(&op_gate) != Some(true) {
+        return false;
+    }
     let entry = state.dl_ops.lock().unwrap().remove(id);
     let Some(entry) = entry else {
         return false;
@@ -4319,7 +6967,7 @@ fn emit_download_progress(app: &tauri::AppHandle, id: &str, force: bool) {
         "interrupted"
     };
     let now = unix_ms();
-    let mut guard_snapshot: Option<(i64, i64)> = None;
+    let mut guard_snapshot: Option<DownloadGuardSnapshot> = None;
     {
         let mut map = state.dl_ops.lock().unwrap();
         let Some(entry) = map.get_mut(id) else {
@@ -4341,7 +6989,14 @@ fn emit_download_progress(app: &tauri::AppHandle, id: &str, force: bool) {
             entry.guard_armed,
         ) {
             entry.guard_armed = true;
-            guard_snapshot = Some((received, total));
+            guard_snapshot = Some(DownloadGuardSnapshot {
+                received,
+                total,
+                file_size: None,
+                mtime_ms: None,
+                exclusive: false,
+                temp_present: false,
+            });
         }
     }
     let name = std::path::Path::new(&path)
@@ -4600,7 +7255,7 @@ fn data_guard_refused_message(en: bool) {
         "Sodium lain sedang berjalan dan memakai folder data yang sama. Tutup dulu aplikasi itu, lalu buka lagi.",
         "Another Sodium is running and using the same data folder. Close that app first, then open again.",
     ));
-    let title = HSTRING::from("Sodium");
+    let title = HSTRING::from("Sodium Dev");
     unsafe {
         MessageBoxW(None, &text, &title, MB_OK | MB_ICONINFORMATION);
     }
@@ -4617,7 +7272,7 @@ fn saved_language_en(app: &tauri::AppHandle) -> bool {
     let Ok(dir) = app.path().app_data_dir() else {
         return false;
     };
-    let Ok(text) = std::fs::read_to_string(dir.join("config.json")) else {
+    let Some(text) = read_config_text(&dir) else {
         return false;
     };
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
@@ -4736,7 +7391,7 @@ fn load_notifications(app: &tauri::AppHandle) -> Vec<PageNotification> {
     let Some(path) = notifications_path(app) else {
         return Vec::new();
     };
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(text) = read_text_capped_no_follow(&path, 4 * 1024 * 1024) else {
         return Vec::new();
     };
     let Ok(raw) = serde_json::from_str::<Vec<PageNotification>>(&text) else {
@@ -4772,11 +7427,7 @@ fn persist_notifications(app: &tauri::AppHandle) {
         let list = state.page_notifications.lock().unwrap();
         serde_json::to_string(&*list).unwrap_or_else(|_| "[]".to_string())
     };
-    let _ = std::fs::create_dir_all(dir);
-    let tmp = dir.join("notifications.json.tmp");
-    if std::fs::write(&tmp, text).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
-    }
+    let _ = write_data_file_atomic(dir, "notifications.json", &text);
 }
 
 /// Debounced persist (v0.11.0): notifications can arrive in
@@ -4848,6 +7499,58 @@ fn notifications_clear(app: tauri::AppHandle, state: State<'_, AppState>) {
     persist_notifications(&app);
 }
 
+/// Delete one stored notification (intip notifikasi). Exact
+/// identity match; persists immediately like clear.
+#[tauri::command]
+fn notifications_delete(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    service_id: String,
+    at_ms: u64,
+    tag: String,
+    title: String,
+    body: String,
+) -> bool {
+    let removed = {
+        let mut list = state.page_notifications.lock().unwrap();
+        let pos = list.iter().rposition(|n| {
+            n.service_id == service_id && n.at_ms == at_ms && n.tag == tag
+                && n.title == title && n.body == body
+        });
+        match pos {
+            Some(i) => { list.remove(i); true }
+            None => false,
+        }
+    };
+    if removed {
+        state.notif_save_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        persist_notifications(&app);
+    }
+    removed
+}
+
+/// Delete every stored notification of one service (service
+/// deleted in the UI). Persists immediately like clear, so a
+/// restart cannot resurrect the history.
+#[tauri::command]
+fn notifications_delete_service(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    service_id: String,
+) -> usize {
+    let removed = {
+        let mut list = state.page_notifications.lock().unwrap();
+        let before = list.len();
+        list.retain(|n| n.service_id != service_id);
+        before - list.len()
+    };
+    if removed > 0 {
+        state.notif_save_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        persist_notifications(&app);
+    }
+    removed
+}
+
 /// Forget a service's per-webview bridge state (its webview
 /// is gone): the registration mark and the contact record go
 /// with it, so liveness never describes a dead webview as
@@ -4871,6 +7574,9 @@ async fn start_service_hidden(
 ) -> Result<(), String> {
     // Lifecycle serialization (v0.16.3): see AppState.lifecycle.
     let _lifecycle = state.lifecycle.lock().unwrap();
+    if !boot_gate_open(&state) {
+        return Err("gate-blocked".to_string());
+    }
     if !valid_id(&id) {
         return Err("invalid service id".into());
     }
@@ -4887,7 +7593,14 @@ async fn start_service_hidden(
         .ok_or("main window missing")?;
     create_service_webview(&app, &state, &window, &id, &url, InitialRole::Parked)?;
     if let Some(wv) = app.get_webview(&label) {
-        park_webview(&wv);
+        // Layanan baru tidak pernah di-show selama kunci
+        // atau popup, walau posisinya di luar layar.
+        if visibility_gate(&state).blocked {
+            let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
+            let _ = wv.hide();
+        } else {
+            park_webview(&wv);
+        }
     }
     // Same MRU discipline as switch_service (v0.16.3): newest
     // at the front. The old push() put a just-started service
@@ -4909,16 +7622,496 @@ async fn start_service_hidden(
     // Keep the layout authoritative: if split view is on and this
     // service is one of the panes, it belongs in its pane, not in
     // the park.
-    layout_services(&app, &state, &window);
+    let layout_gen = layout_services(&app, &state, &window);
+    if !wait_layout_applied(&state, layout_gen) {
+        return Err("layout-timeout".to_string());
+    }
     Ok(())
 }
 
-fn show_main_window(app: &tauri::AppHandle) {
-    if let Some(window) = app.get_window("main") {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
+/// Error operasi window dicatat, tidak ditelan diam-diam:
+/// kegagalan show dari tray harus terlihat di log.
+fn log_window_op(_op: &str, result: tauri::Result<()>) {
+    if result.is_err() {
+        startup_log("window_op_failed");
     }
+}
+
+fn apply_window_geometry(window: &tauri::Window, geo: (f64, f64, f64, f64)) {
+    let (x, y, w, h) = geo;
+    log_window_op("set_size", window.set_size(LogicalSize::new(w, h)));
+    log_window_op(
+        "set_position",
+        window.set_position(LogicalPosition::new(x, y)),
+    );
+}
+
+/// Jepit geometri window yang ada ke area kerja sebelum
+/// ditampilkan. Maximized tidak disentuh. Hanya operasi
+/// window dan query monitor: jalur show tidak mengambil
+/// lock lifecycle atau antre layanan,
+/// jadi tray dan taskbar tetap responsif walau layanan
+/// atau layanan sedang sibuk.
+fn repair_window_geometry(app: &tauri::AppHandle, window: &tauri::Window) {
+    if window.is_maximized().unwrap_or(false) {
+        return;
+    }
+    let (Ok(size), Ok(pos)) = (window.inner_size(), window.outer_position()) else {
+        startup_log("window_geometry_read_failed");
+        return;
+    };
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    let rect = (
+        pos.x as f64 / scale,
+        pos.y as f64 / scale,
+        size.width as f64 / scale,
+        size.height as f64 / scale,
+    );
+    let (areas, primary) = monitor_work_areas(app);
+    if let Some(geo) = repair_show_geometry(rect, &areas, primary) {
+        startup_log("window_geometry_repaired");
+        apply_window_geometry(window, geo);
+    }
+}
+
+/// Satu jalur tampil tepercaya untuk klik kiri tray, menu
+/// Buka, peluncuran kedua tanpa --tray, dan pemulihan
+/// startup tanpa tray. Window terkunci tetap tampil layar
+/// PIN: fungsi ini hanya menampilkan window, tidak
+/// menyentuh keadaan kunci atau layanan tersembunyi.
+fn show_main_window(app: &tauri::AppHandle) {
+    let started = std::time::Instant::now();
+    let Some(window) = app.get_window("main") else {
+        startup_log("show_main_window_missing");
+        return;
+    };
+    let minimized = window.is_minimized().unwrap_or(false);
+    if minimized {
+        // Koordinat minimized tidak nyata, jadi unminimize
+        // dulu; geometri diperbaiki sesudah show di bawah.
+        log_window_op("unminimize", window.unminimize());
+    } else {
+        repair_window_geometry(app, &window);
+    }
+    log_window_op("show", window.show());
+    if minimized {
+        repair_window_geometry(app, &window);
+    }
+    // Bawa ke depan: always-on-top sesaat lalu lepas lagi.
+    log_window_op("always_on_top_on", window.set_always_on_top(true));
+    log_window_op("set_focus", window.set_focus());
+    log_window_op("always_on_top_off", window.set_always_on_top(false));
+    let visible = window.is_visible().unwrap_or(false);
+    let still_minimized = window.is_minimized().unwrap_or(false);
+    if !visible || still_minimized {
+        startup_log("show_main_window_retry");
+        log_window_op("unmaximize", window.unmaximize());
+        let (areas, primary) = monitor_work_areas(app);
+        if let Some(area) = areas.get(primary).or_else(|| areas.first()) {
+            apply_window_geometry(&window, center50_geometry(*area));
+        }
+        log_window_op("retry_unminimize", window.unminimize());
+        log_window_op("retry_show", window.show());
+        log_window_op("retry_set_focus", window.set_focus());
+        startup_log("show_main_window_after_retry");
+    }
+    startup_stage("show_main_window_done", started);
+}
+
+/// Register/unregister shortcut fokus di luar handler
+/// event. Panggilan plugin global-shortcut mengantre ke
+/// thread utama dan memblokir pemanggil sampai selesai;
+/// dari handler Focused (thread utama) itu menunggu
+/// dirinya sendiri pada startup. Keadaan fokus yang
+/// belum berubah dilewati seluruhnya: setup sudah
+/// mendaftarkan shortcut, jadi Focused(true) pertama
+/// tidak memanggil plugin sama sekali. Worker tunggal
+/// menyusul keadaan terakhir yang masuk selama ia
+/// menunggu, jadi blur/fokus cepat berakhir di keadaan
+/// fokus yang benar.
+/// Focused dilewati hanya bila keadaan yang diminta sama
+/// dan benar-benar sudah diterapkan plugin. Register yang
+/// gagal sesudah retry meninggalkan applied None, jadi
+/// alt-tab kembali mencoba lagi, bukan shortcut mati
+/// sampai blur/fokus berikutnya mengubah desired.
+/// Klaim seq set_quick_shortcut: hanya seq yang tidak
+/// lebih tua dari klaim terakhir yang boleh jalan.
+/// Seq sama (retry percobaan yang sama) diterima.
+fn claim_quick_shortcut_seq(claimed: &mut u64, seq: u64) -> bool {
+    if seq < *claimed {
+        return false;
+    }
+    *claimed = seq;
+    true
+}
+
+/// Daftarkan set shortcut satu per satu, idempoten.
+/// register_multiple plugin berhenti di kegagalan pertama
+/// dan meninggalkan pendaftaran sebagian tanpa tanda:
+/// combo yang sudah terdaftar (swap baru saja
+/// mendaftarkannya) membuat seluruh set gagal, sisanya
+/// tidak pernah dicoba. Di sini yang sudah terdaftar
+/// dilewati, kegagalan satu tidak menghentikan yang
+/// lain, dan hasil akhir dibaca dari is_registered
+/// plugin (peta handler plugin hanya berisi yang
+/// benar-benar diterima OS).
+fn register_shortcut_set(
+    app: &tauri::AppHandle,
+    shortcuts: &[tauri_plugin_global_shortcut::Shortcut],
+) -> bool {
+    use tauri_plugin_global_shortcut::GlobalShortcutExt;
+    let gs = app.global_shortcut();
+    for shortcut in shortcuts {
+        if !gs.is_registered(*shortcut) {
+            let _ = gs.register(*shortcut);
+        }
+    }
+    shortcuts.iter().all(|shortcut| gs.is_registered(*shortcut))
+}
+
+/// Lepas set shortcut satu per satu, idempoten.
+/// unregister_multiple Windows berhenti di error pertama:
+/// satu combo yang memang belum terdaftar (combo baru
+/// hasil StoreOnly) membuat sisa set bocor tetap hidup
+/// di aplikasi lain dan peta handler plugin tidak
+/// dibersihkan. Di sini yang belum terdaftar dilewati,
+/// kegagalan satu tidak menghentikan yang lain.
+fn unregister_shortcut_set(
+    app: &tauri::AppHandle,
+    shortcuts: &[tauri_plugin_global_shortcut::Shortcut],
+) -> bool {
+    use tauri_plugin_global_shortcut::GlobalShortcutExt;
+    let gs = app.global_shortcut();
+    for shortcut in shortcuts {
+        if gs.is_registered(*shortcut) {
+            let _ = gs.unregister(*shortcut);
+        }
+    }
+    shortcuts
+        .iter()
+        .all(|shortcut| !gs.is_registered(*shortcut))
+}
+
+fn focus_shortcut_skip(desired: bool, applied: Option<bool>, focused: bool) -> bool {
+    desired == focused && applied == Some(focused)
+}
+
+fn schedule_focus_shortcuts(app: &tauri::AppHandle, focused: bool) {
+    schedule_focus_shortcuts_if_gen(app, focused, None);
+}
+
+/// Jadwalkan worker hanya bila generasi desired belum
+/// bergerak sejak keputusan dibuat di bawah ops lock:
+/// blur/fokus yang masuk selama swap tidak boleh
+/// ditimpa jadwal basi dari command yang selesai
+/// belakangan (combo terdaftar lagi di aplikasi lain).
+/// Generasi naik di bawah desired lock yang sama,
+/// jadi cek dan jadwal atomik terhadap event fokus.
+fn schedule_focus_shortcuts_if_gen(
+    app: &tauri::AppHandle,
+    focused: bool,
+    expected_gen: Option<u64>,
+) {
+    let state = app.state::<AppState>();
+    {
+        let mut desired = lock_recover(&state.focus_shortcut_desired);
+        if let Some(gen) = expected_gen {
+            if state
+                .focus_shortcut_gen
+                .load(std::sync::atomic::Ordering::SeqCst)
+                != gen
+            {
+                return;
+            }
+        }
+        let applied = *lock_recover(&state.focus_shortcut_applied);
+        if focus_shortcut_skip(*desired, applied, focused) {
+            return;
+        }
+        *desired = focused;
+        state
+            .focus_shortcut_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    if state
+        .focus_shortcut_worker
+        .swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        return;
+    }
+    let handle = app.clone();
+    let spawn_result = std::thread::Builder::new()
+        .name("sodium-focus-shortcut-worker".to_string())
+        .spawn(move || {
+            // Panic plugin/worker tidak meninggalkan flag
+            // worker=true dan applied basi selamanya:
+            // applied dikosongkan, lalu desired dijadwalkan
+            // lagi sesudah jeda supaya panic berulang tidak
+            // memutar thread tanpa henti.
+            let panic_handle = handle.clone();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || loop {
+                let state = handle.state::<AppState>();
+                // Desired + generasi dibaca atomik di bawah lock
+                // yang sama dengan penjadwal menaikkan generasi:
+                // pasangan basi (gen lama, desired baru) tidak
+                // membuat worker menerapkan keadaan yang salah.
+                let (focused, seen) = {
+                    let desired = lock_recover(&state.focus_shortcut_desired);
+                    (
+                        *desired,
+                        state
+                            .focus_shortcut_gen
+                            .load(std::sync::atomic::Ordering::SeqCst),
+                    )
+                };
+                // Retry terbatas: register dapat gagal sesaat
+                // (konflik shortcut aplikasi lain, plugin belum
+                // siap) dan hasil gagal tidak boleh ditelan.
+                // Register ulang membersihkan pendaftaran sebagian
+                // dulu. Generasi bergerak di tengah retry berarti
+                // keadaan fokus baru menang, retry lama berhenti.
+                let mut applied_ok = false;
+                let mut worker_combo = String::new();
+                let mut worker_seq = 0u64;
+                for attempt in 0..3 {
+                    if attempt > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(150 * attempt));
+                        if state
+                            .focus_shortcut_gen
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                            != seen
+                        {
+                            break;
+                        }
+                    }
+                    // Ops lock per percobaan saja, tidak selama
+                    // tidur backoff: command set_quick_shortcut
+                    // menunggu percobaan ini selesai, bukan retry.
+                    // Menunggu ops dengan try-lock: plugin hang
+                    // memegang ops, generasi fokus yang bergerak
+                    // membatalkan percobaan basi ini tanpa
+                    // menumpuk worker untuk keadaan yang kalah.
+                    let _ops_guard = loop {
+                        if state
+                            .focus_shortcut_gen
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                            != seen
+                        {
+                            break None;
+                        }
+                        match try_lock_recover(&state.focus_shortcut_ops) {
+                            Some(guard) => break Some(guard),
+                            None => std::thread::sleep(std::time::Duration::from_millis(25)),
+                        }
+                    };
+                    if _ops_guard.is_none() {
+                        break;
+                    }
+                    // Blur/fokus bisa masuk tepat sesudah ops
+                    // didapat: jangan daftar set fokus ke aplikasi
+                    // lain untuk generasi yang sudah kalah.
+                    if state
+                        .focus_shortcut_gen
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        != seen
+                    {
+                        break;
+                    }
+                    // Combo + seq yang benar-benar dicoba worker:
+                    // event hasil basi (combo sudah diganti UI
+                    // sesudah percobaan ini) dikenali dan dibuang
+                    // UI, tidak menimpa status/toast yang baru.
+                    worker_combo = lock_recover(&state.quick_shortcut).clone();
+                    worker_seq = *lock_recover(&state.quick_shortcut_seq);
+                    let quick = parse_quick_shortcut(&worker_combo);
+                    let set = focus_shortcuts(quick);
+                    // Satu per satu dan idempoten: pendaftaran
+                    // sebagian dari percobaan gagal sebelumnya
+                    // atau combo hasil swap tidak membuat set
+                    // gagal total, dan unregister tidak berhenti
+                    // di combo yang belum terdaftar.
+                    startup_log(if focused {
+                        "focus_shortcut_worker_register_enter"
+                    } else {
+                        "focus_shortcut_worker_unregister_enter"
+                    });
+                    applied_ok = if focused {
+                        register_shortcut_set(&handle, &set)
+                    } else {
+                        unregister_shortcut_set(&handle, &set)
+                    };
+                    startup_log(if focused {
+                        "focus_shortcut_worker_register_done"
+                    } else {
+                        "focus_shortcut_worker_unregister_done"
+                    });
+                    if applied_ok {
+                        break;
+                    }
+                }
+                if state
+                    .focus_shortcut_gen
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    == seen
+                {
+                    *lock_recover(&state.focus_shortcut_applied) =
+                        if applied_ok { Some(focused) } else { None };
+                    if !applied_ok {
+                        startup_log(if focused {
+                            "focus_shortcut_register_failed"
+                        } else {
+                            "focus_shortcut_unregister_failed"
+                        });
+                    }
+                    // UI wajib tahu hasil akhir worker: combo yang
+                    // disimpan saat blur atau retry yang gagal
+                    // tidak boleh tampil sebagai sukses di
+                    // Pengaturan. Tanpa combo di payload/log.
+                    let _ = handle.emit_to(
+                        UI_LABEL,
+                        "quick-shortcut-worker",
+                        serde_json::json!({
+                            "focused": focused,
+                            "ok": applied_ok,
+                            "combo": worker_combo,
+                            "seq": worker_seq,
+                        }),
+                    );
+                }
+                if state
+                    .focus_shortcut_gen
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    != seen
+                {
+                    continue;
+                }
+                state
+                    .focus_shortcut_worker
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                // Permintaan yang masuk tepat sesudah cek terakhir:
+                // generasi bergerak dan klaim bebas berarti worker
+                // ini lanjut; penjadwal baru yang sudah mengklaim
+                // berarti worker ini berhenti.
+                if state
+                    .focus_shortcut_gen
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    == seen
+                    || state
+                        .focus_shortcut_worker
+                        .swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    return;
+                }
+            }));
+            if result.is_err() {
+                let state = panic_handle.state::<AppState>();
+                state
+                    .focus_shortcut_worker
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                *lock_recover(&state.focus_shortcut_applied) = None;
+                startup_log("focus_shortcut_worker_panicked");
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                // Desired dibaca sesudah jeda, bukan sebelum:
+                // blur/fokus selama jeda tidak ditimpa jadwal
+                // basi (combo terdaftar lagi di aplikasi lain
+                // sesudah blur, atau mati sesudah fokus).
+                let (desired, gen) = {
+                    let state = panic_handle.state::<AppState>();
+                    let desired = lock_recover(&state.focus_shortcut_desired);
+                    (
+                        *desired,
+                        state
+                            .focus_shortcut_gen
+                            .load(std::sync::atomic::Ordering::SeqCst),
+                    )
+                };
+                schedule_focus_shortcuts_if_gen(&panic_handle, desired, Some(gen));
+            }
+        });
+    if spawn_result.is_err() {
+        state
+            .focus_shortcut_worker
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        *lock_recover(&state.focus_shortcut_applied) = None;
+        startup_log("focus_shortcut_worker_spawn_failed");
+        // Spawn gagal tidak menunggu blur/fokus berikutnya:
+        // retry tertunda membaca desired segar. Bila thread
+        // retry pun gagal spawn, applied None membuat event
+        // fokus/blur berikutnya mencoba lagi (tidak skip).
+        let retry_handle = app.clone();
+        let _ = std::thread::Builder::new()
+            .name("sodium-focus-shortcut-retry".to_string())
+            .spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                let (desired, gen) = {
+                    let state = retry_handle.state::<AppState>();
+                    let desired = lock_recover(&state.focus_shortcut_desired);
+                    (
+                        *desired,
+                        state
+                            .focus_shortcut_gen
+                            .load(std::sync::atomic::Ordering::SeqCst),
+                    )
+                };
+                schedule_focus_shortcuts_if_gen(&retry_handle, desired, Some(gen));
+            });
+    }
+}
+
+/// Layout sesudah fokus kembali ditunda ke worker tunggal:
+/// restore dari taskbar atau tray tidak boleh menunggu
+/// set_bounds semua webview di jalur event fokus. Ukuran
+/// dibaca saat worker jalan, jadi ukuran final yang menang.
+fn schedule_focus_layout(app: &tauri::AppHandle) {
+    let state = app.state::<AppState>();
+    // Generasi dulu, klaim kemudian: permintaan yang masuk
+    // selama worker tidur atau layout terlihat worker dan
+    // disusul, tidak hilang di celah store false.
+    state
+        .focus_layout_gen
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if state
+        .focus_layout_worker
+        .swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        return;
+    }
+    let handle = app.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let state = handle.state::<AppState>();
+        let seen = state
+            .focus_layout_gen
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if let Some(window) = lock_recover(&state.main_window).clone() {
+            apply_window_layout(&handle, &window);
+        }
+        if state
+            .focus_layout_gen
+            .load(std::sync::atomic::Ordering::SeqCst)
+            != seen
+        {
+            continue;
+        }
+        state
+            .focus_layout_worker
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        // Permintaan yang masuk tepat sesudah cek terakhir:
+        // bila generasi bergerak dan klaim masih bebas,
+        // worker ini lanjut; bila penjadwal baru sudah
+        // mengklaim, worker ini berhenti.
+        if state
+            .focus_layout_gen
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == seen
+            || state
+                .focus_layout_worker
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+    });
 }
 
 /// Graceful shutdown: close every service webview (and the link
@@ -4930,6 +8123,44 @@ fn show_main_window(app: &tauri::AppHandle) {
 /// across several stores, so the mixed old/new state a hard kill
 /// leaves behind makes it reject the session on the next run and
 /// demand a fresh QR scan.
+/// Claim the one restart slot. False when a restart is already
+/// pending or a shutdown is already under way, so a double
+/// Restart now click and a restart after tray quit both do
+/// nothing extra.
+fn claim_restart_pending(
+    pending: &std::sync::atomic::AtomicBool,
+    shutting_down: &std::sync::atomic::AtomicBool,
+) -> bool {
+    if shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+        return false;
+    }
+    !pending.swap(true, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Consume the restart slot exactly once. The shutdown thread
+/// calls this after the flush: true means restart into a new
+/// process, false means exit for real. A consumed or cancelled
+/// slot can never relaunch a later ordinary quit.
+fn consume_restart_pending(pending: &std::sync::atomic::AtomicBool) -> bool {
+    pending.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// A system exit (Windows shutdown or logoff, or an ordinary
+/// app.exit) that lands while a Restart now flush is pending
+/// must not relaunch: cancel the restart slot so the shutdown
+/// thread exits instead. Tauri marks its own restart request
+/// with RESTART_EXIT_CODE; that one keeps the slot. Returns
+/// true when a pending restart was cancelled.
+fn cancel_restart_for_system_exit(
+    pending: &std::sync::atomic::AtomicBool,
+    code: Option<i32>,
+) -> bool {
+    if code == Some(tauri::RESTART_EXIT_CODE) {
+        return false;
+    }
+    consume_restart_pending(pending)
+}
+
 fn begin_graceful_shutdown(app: &tauri::AppHandle) {
     let state = app.state::<AppState>();
     if state
@@ -4938,18 +8169,49 @@ fn begin_graceful_shutdown(app: &tauri::AppHandle) {
     {
         return;
     }
+    // Close every webview, UI included: the UI webview holds
+    // the WebView2 environment alive, and a restart that only
+    // closed services could relaunch onto the old browser
+    // process.
     for wv in app.webviews().values() {
-        if wv.label().starts_with("service-") || wv.label() == POPUP_LABEL {
-            let _ = wv.close();
-        }
+        let _ = wv.close();
     }
     // Give WebView2 a window to flush the profiles it just closed
     // before the process goes away; ~1.2 s still fits inside the
     // grace Windows grants apps while the machine shuts down.
+    // A pending restart is consumed here, after the flush, so
+    // Restart now also closes service webviews gracefully and
+    // only then starts the new process. Tauri's restart request
+    // cannot be prevented, so calling app.restart() first would
+    // skip this flush entirely.
     let handle = app.clone();
     std::thread::spawn(move || {
+        // Wait for the old WebView2 browser process to die
+        // before relaunching, so the new process creates a
+        // fresh environment instead of attaching to the old
+        // one. Poll the webview registry
+        // until empty, bounded so shutdown never hangs.
+        for _ in 0..50 {
+            if handle.webviews().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
         std::thread::sleep(std::time::Duration::from_millis(1200));
-        handle.exit(0);
+        let state = handle.state::<AppState>();
+        if consume_restart_pending(&state.restart_pending) {
+            // Restart never lands in the tray: Tauri restart would
+            // replay --tray, so spawn a waiter that starts normal
+            // once this process is gone (single-instance safe).
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe)
+                    .arg(format!("--restart-after={}", std::process::id()))
+                    .spawn();
+            }
+            handle.exit(0);
+        } else {
+            handle.exit(0);
+        }
     });
 }
 
@@ -4969,7 +8231,7 @@ fn make_tray_menu(
     en: bool,
 ) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
     use tauri::menu::{CheckMenuItem, MenuBuilder, MenuItem};
-    let open_item = MenuItem::with_id(app, "tray-open", pick(en, "Buka Sodium", "Open Sodium"), true, None::<&str>)?;
+    let open_item = MenuItem::with_id(app, "tray-open", pick(en, "Buka Sodium Dev", "Open Sodium Dev"), true, None::<&str>)?;
     let mute_item = CheckMenuItem::with_id(
         app,
         "tray-mute",
@@ -4985,7 +8247,7 @@ fn make_tray_menu(
     let lock_item = MenuItem::with_id(
         app,
         "tray-lock",
-        pick(en, "Kunci Sodium", "Lock Sodium"),
+        pick(en, "Kunci Sodium Dev", "Lock Sodium Dev"),
         lock_configured,
         None::<&str>,
     )?;
@@ -5008,7 +8270,7 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
     let menu = make_tray_menu(app, false, false, false)?;
     let mut builder = TrayIconBuilder::with_id("main-tray")
-        .tooltip("Sodium")
+        .tooltip("Sodium Dev")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
@@ -5033,7 +8295,14 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
             "tray-free-ram" => {
                 let _ = app.emit_to(UI_LABEL, "free-ram", ());
             }
-            "tray-quit" => begin_graceful_shutdown(app),
+            // Tray quit is an ordinary exit, never a relaunch:
+            // clear any restart still waiting for its flush.
+            "tray-quit" => {
+                app.state::<AppState>()
+                    .restart_pending
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                begin_graceful_shutdown(app);
+            }
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -5067,6 +8336,13 @@ async fn switch_service(
 ) -> Result<(), String> {
     // Lifecycle serialization (v0.16.3): see AppState.lifecycle.
     let _lifecycle = state.lifecycle.lock().unwrap();
+    // Gerbang boot/PIN fail-closed di Rust: switch sebelum
+    // initLockGate selesai atau saat terkunci ditolak utuh,
+    // webview tidak dibuat dan slot aktif tidak berubah.
+    // Inert di UI saja tidak cukup untuk invoke langsung.
+    if !boot_gate_open(&state) {
+        return Err("gate-blocked".to_string());
+    }
     if !valid_id(&id) {
         return Err("invalid service id".into());
     }
@@ -5110,10 +8386,24 @@ async fn switch_service(
     // (not hidden — see park_webview) so their pages keep running
     // unthrottled.
     *state.active.lock().unwrap() = Some(label.clone());
-    layout_services(&app, &state, &window);
-    if let Some(wv) = app.get_webview(&label) {
-        let _ = wv.set_focus();
+    let layout_gen = layout_services(&app, &state, &window);
+    if !wait_layout_applied(&state, layout_gen) {
+        // Layout belum terbukti mendarat: jangan beri fokus,
+        // jangan klaim switch sukses ke UI.
+        return Err("layout-timeout".to_string());
     }
+    // Ganti layanan saat kunci, popup, atau modal hanya
+    // mengganti slot aktif; fokus tidak dicuri dari PIN
+    // atau panel, dan pane tidak di-show oleh fokus.
+    grant_service_focus(
+        &state,
+        || {
+            if let Some(wv) = app.get_webview(&label) {
+                let _ = wv.set_focus();
+            }
+        },
+        || { focus_ui_webview(&app); },
+    );
 
     {
         let mut mru = state.alive_mru.lock().unwrap();
@@ -5132,13 +8422,20 @@ async fn switch_service(
 /// focus alone cannot hand it across native webview controls.
 /// No active service (welcome screen) is a successful no-op.
 #[tauri::command]
-fn focus_active_service(app: tauri::AppHandle, state: State<'_, AppState>) {
+async fn focus_active_service(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let label = state.active.lock().unwrap().clone();
     if let Some(label) = label {
-        if let Some(wv) = app.get_webview(&label) {
-            let _ = wv.set_focus();
-        }
+        grant_service_focus(
+            &state,
+            || {
+                if let Some(wv) = app.get_webview(&label) {
+                    let _ = wv.set_focus();
+                }
+            },
+            || { focus_ui_webview(&app); },
+        );
     }
+    Ok(())
 }
 
 /// Destroy least-recently-used non-pinned webviews while more of
@@ -5263,33 +8560,127 @@ fn evict_down_to(app: &tauri::AppHandle, state: &AppState, target: usize) {
 /// v0.19.2); locking from under a modal clears that park, so
 /// unlock restores the panes directly. While the link popup
 /// is open, the services stay hidden behind it.
+/// Async dan menunggu layout mendarat: await di UI
+/// berarti flag sudah diterapkan pass pemilik, bukan
+/// sekadar terdaftar. Pemilik yang berjalan di thread
+/// utama tetap bebas menyelesaikan pass-nya, karena
+/// perintah ini menunggu di thread pool.
 #[tauri::command]
-fn set_services_visible(app: tauri::AppHandle, state: State<'_, AppState>, visible: bool) {
-    *state.services_hidden.lock().unwrap() = !visible;
-    if !visible {
-        *state.services_parked.lock().unwrap() = false;
+async fn set_services_visible(app: tauri::AppHandle, state: State<'_, AppState>, visible: bool, boot_gen: Option<u64>) -> Result<(), String> {
+    // Show ditolak selama terkunci atau gerbang boot belum
+    // selesai: satu-satunya jalan show adalah unlock yang
+    // membuka gerbang Rust lebih dulu. Hide selalu boleh.
+    if visible && !boot_gate_open(&state) {
+        return Err("gate-blocked".to_string());
     }
-    let link_open = *state.link_open.lock().unwrap();
+    // Flip flag di bawah kunci, fokus WebView2 di luar
+    // kunci (anti siklus deadlock thread utama). Klaim
+    // generasi boot di dalam kunci yang sama: hide basi
+    // percobaan lama tidak menyembunyikan layanan sesudah
+    // retry/unlock menampilkan lagi.
+    let gen_ok = transition_focus_gate(&state, || {
+        if !claim_boot_gen(&state, boot_gen) {
+            return false;
+        }
+        *lock_recover(&state.services_hidden) = !visible;
+        if !visible {
+            *lock_recover(&state.services_parked) = false;
+            *lock_recover(&state.preview_parked) = false;
+            *lock_recover(&state.preview_intent) = false;
+        }
+        true
+    });
+    if !gen_ok {
+        startup_log("boot_invoke_stale_rejected");
+        return Err("boot-invoke-stale".to_string());
+    }
+    let mut focus_ok = true;
+    if !visible {
+        focus_ok = focus_ui_webview(&app);
+    }
+    let link_open = *lock_recover(&state.link_open);
     if !visible || link_open {
+        let mut hide_ok = true;
         for wv in app.webviews().values() {
             if wv.label().starts_with("service-") {
-                let _ = wv.hide();
+                hide_ok &= wv.hide().is_ok();
             } else if wv.label() == POPUP_LABEL {
-                if visible && link_open {
-                    let _ = wv.show();
-                } else {
+                // Popup tidak di-show di sini. Pass pemilik
+                // di bawah yang memutuskan dari gerbang
+                // terbaru, jadi unlock bersamaan modal atau
+                // kunci baru tidak menampilkan popup di atasnya.
+                hide_ok &= wv.hide().is_ok();
+                let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
+            }
+        }
+        if !hide_ok {
+            return Err("hide-failed".to_string());
+        }
+        if !focus_ok {
+            return Err("focus-failed".to_string());
+        }
+        // Hide langsung di atas hanya lapisan pertama. Pass
+        // pemilik yang sedang berjalan membaca ulang gerbang
+        // sebelum tiap show, dan trailing layout di sini
+        // wajib menyusul dengan keadaan terbaru. Tunggu
+        // trailing itu sebelum menjawab UI.
+        // Tanpa window utama tidak ada layout yang bisa
+        // dibuktikan mendarat: Err fail-closed, bukan Ok
+        // kosong yang diklaim UI sebagai hide terbukti.
+        let Some(window) = lock_recover(&state.main_window).clone() else {
+            return Err("layout-unavailable".to_string());
+        };
+        let layout_gen = layout_services(&app, &state, &window);
+        if !wait_layout_applied(&state, layout_gen) {
+            return Err("layout-timeout".to_string());
+        }
+        // Fokus dibuktikan terakhir, sesudah layout hide
+        // mendarat: set_focus sebelum pass tidak membuktikan
+        // fokus OS masih di UI sesudah pass selesai.
+        if !focus_ui_webview(&app) {
+            return Err("focus-failed".to_string());
+        }
+        return Ok(());
+    }
+    let Some(window) = lock_recover(&state.main_window).clone() else {
+        // Show tanpa window tidak terbukti: sembunyikan
+        // lagi dan Err, UI tetap terkunci.
+        transition_focus_gate(&state, || {
+            *lock_recover(&state.services_hidden) = true;
+        });
+        for wv in app.webviews().values() {
+            if wv.label().starts_with("service-") || wv.label() == POPUP_LABEL {
+                let _ = wv.hide();
+            }
+        }
+        return Err("layout-unavailable".to_string());
+    };
+    {
+        let layout_gen = layout_services(&app, &state, &window);
+        if !wait_layout_applied(&state, layout_gen) {
+            // Show belum terbukti = belum unlock. Sembunyikan
+            // lagi di Rust sekarang juga: UI tetap terkunci
+            // dan mengunci ulang, trailing pass berikutnya
+            // membaca gerbang tertutup, bukan menampilkan
+            // pane di atas layar kunci.
+            transition_focus_gate(&state, || {
+                *lock_recover(&state.services_hidden) = true;
+            });
+            for wv in app.webviews().values() {
+                if wv.label().starts_with("service-") || wv.label() == POPUP_LABEL {
                     let _ = wv.hide();
                 }
             }
+            layout_services(&app, &state, &window);
+            return Err("layout-timeout".to_string());
         }
-        return;
     }
-    if let Some(window) = state.main_window.lock().unwrap().clone() {
-        layout_services(&app, &state, &window);
-    }
-    if let Some(wv) = app.get_webview(POPUP_LABEL) {
-        let _ = wv.hide();
-    }
+    // Unlock tidak hide popup sendiri: pass pemilik di
+    // atas sudah memutuskan dari gerbang terbaru. Hide
+    // tanpa syarat di sini dapat mendarat sesudah popup
+    // yang baru dibuka tampil, meninggalkan popup terbuka
+    // tetapi tersembunyi tanpa layout penyusul.
+    Ok(())
 }
 
 /// Park or restore the service panes while a modal panel
@@ -5305,26 +8696,192 @@ fn set_services_visible(app: tauri::AppHandle, state: State<'_, AppState>, visib
 /// hiding like before: it is hidden while a modal is up and
 /// restored only if it is still open when the modal closes.
 /// The lock screen never parks; it hides (set_services_visible).
+/// Async dan menunggu layout mendarat, seperti
+/// set_services_visible: panel modal di UI baru tampil
+/// sesudah await ini, jadi pane wajib sudah parkir.
 #[tauri::command]
-fn set_services_parked(app: tauri::AppHandle, state: State<'_, AppState>, parked: bool) {
-    *state.services_parked.lock().unwrap() = parked;
+async fn set_services_parked(app: tauri::AppHandle, state: State<'_, AppState>, parked: bool) -> Result<(), String> {
+    // Kunci menang atas modal: park yang mendarat sesudah
+    // kunci naik (openPanel yang sedang await) ditolak,
+    // supaya unlock tidak mewarisi park tanpa modal.
+    let parked = transition_focus_gate(&state, || {
+        let effective = parked && !*lock_recover(&state.services_hidden);
+        *lock_recover(&state.services_parked) = effective;
+        effective
+    });
+    if parked {
+        focus_ui_webview(&app);
+    }
     if parked {
         if let Some(wv) = app.get_webview(POPUP_LABEL) {
             let _ = wv.hide();
         }
-    }
-    if let Some(window) = state.main_window.lock().unwrap().clone() {
-        layout_services(&app, &state, &window);
-    }
-    if !parked {
-        if let Some(wv) = app.get_webview(POPUP_LABEL) {
-            if *state.link_open.lock().unwrap() {
-                let _ = wv.show();
-            } else {
-                let _ = wv.hide();
+        // Pindahkan pane keluar layar sekarang juga, tetap
+        // tampil pada ukuran akhirnya. Pass lama yang sudah
+        // memproses pane tidak dapat menampilkannya lagi di
+        // atas modal, dan pass yang belum memproses membaca
+        // gerbang modal sebelum show. Layout trailing lalu
+        // menetapkan rect parkir yang persis.
+        for label in [
+            lock_recover(&state.active).clone(),
+            lock_recover(&state.companion).clone(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(wv) = app.get_webview(&label) {
+                let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
             }
         }
     }
+    if let Some(window) = lock_recover(&state.main_window).clone() {
+        let layout_gen = layout_services(&app, &state, &window);
+        if !wait_layout_applied(&state, layout_gen) {
+            return Err("layout-timeout".to_string());
+        }
+    }
+    // Unpark tidak show popup sendiri: pass pemilik di
+    // atas sudah mengembalikan popup hanya bila masih
+    // terbuka tanpa kunci atau modal.
+    Ok(())
+}
+
+/// Park or restore the panes while the notification
+/// reading preview is open. The preview is modal over
+/// the whole window: panes park off-screen at final
+/// size so the UI scrim, not a service page, receives
+/// the outside click that closes the preview. Its own
+/// flag, separate from the modal park, so neither
+/// owner can unpark the panes under the other. Lock
+/// and link popup win: a park landing after either
+/// rose is refused, and locking clears the flag, so
+/// unlock never inherits a preview park. Async and
+/// waits for the layout, like set_services_parked:
+/// the preview only shows after the panes are parked.
+#[tauri::command]
+async fn set_preview_parked(app: tauri::AppHandle, state: State<'_, AppState>, parked: bool, gen: u64) -> Result<bool, String> {
+    let parked = transition_focus_gate(&state, || {
+        // Generasi lama: operasi ini sudah dibatalkan
+        // disarm/close yang lebih baru. Jangan sentuh
+        // flag generasi baru, jangan parkir, jangan
+        // unpark di bawah pemilik yang lebih baru.
+        if !preview_gen_fresh(gen, *lock_recover(&state.preview_gen)) {
+            return false;
+        }
+        *lock_recover(&state.preview_gen) = gen;
+        let effective = preview_park_effective(
+            parked,
+            *lock_recover(&state.services_hidden),
+            *lock_recover(&state.link_open),
+        );
+        *lock_recover(&state.preview_parked) = effective;
+        // Intent mengikuti hasil akhir: parkir ditolak atau
+        // preview tutup melepas blokir popup, parkir yang
+        // mendarat mempertahankannya selama preview hidup.
+        *lock_recover(&state.preview_intent) = effective;
+        effective
+    });
+    if parked {
+        focus_ui_webview(&app);
+    }
+    if parked {
+        // Move the panes off-screen now, still shown at
+        // final size; the owner pass below settles the
+        // exact parked rects, and a pass already running
+        // re-reads the gate before any show.
+        let (active, companion) = {
+            let active = lock_recover(&state.active);
+            let companion = lock_recover(&state.companion);
+            (active.clone(), companion.clone())
+        };
+        for label in [active, companion].into_iter().flatten() {
+            if let Some(wv) = app.get_webview(&label) {
+                let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
+            }
+        }
+    }
+    if let Some(window) = lock_recover(&state.main_window).clone() {
+        let layout_gen = layout_services(&app, &state, &window);
+        if !wait_layout_applied(&state, layout_gen) {
+            // Parkir atau unpark belum terbukti: Err, bukan
+            // Ok(false) yang ambigu dengan unpark sukses.
+            // Preview tidak tampil, switch tidak lanjut ke
+            // pane yang mungkin masih parkir. Lepas flag
+            // supaya pane tidak terdampar dan trailing
+            // layout mengembalikan keadaan.
+            transition_focus_gate(&state, || {
+                *lock_recover(&state.preview_parked) = false;
+                *lock_recover(&state.preview_intent) = false;
+            });
+            layout_services(&app, &state, &window);
+            return Err("layout-timeout".to_string());
+        }
+    }
+    // Nilai efektif untuk UI: false berarti parkir ditolak
+    // (kunci atau popup tautan menang) dan preview tidak
+    // boleh tampil sama sekali.
+    Ok(parked)
+}
+
+/// Tandai niat membuka preview sebelum parkir antre di
+/// UI. Intent yang mendarat memblokir popup tautan lewat
+/// gerbang, jadi invoke popup tidak dapat menyalip antre
+/// parkir lalu membatalkan parkir efektif. Intent juga
+/// memarkir pane di gerbang layout dan memindahkannya
+/// keluar layar di dalam mutex gerbang yang sama, jadi
+/// tidak ada jeda intent-ke-parkir tempat klik native
+/// masih mendarat di halaman layanan, dan pass layout
+/// lama tidak dapat menampilkan pane lagi sesudah flip.
+/// Intent ditolak bila kunci atau popup sudah menang;
+/// UI membatalkan pembukaan dan membersihkan isi.
+/// Menutup intent selalu boleh dan layout pemilik
+/// mengembalikan pane bila tidak ada pemilik parkir lain.
+#[tauri::command]
+async fn set_preview_intent(app: tauri::AppHandle, state: State<'_, AppState>, open: bool, gen: u64) -> Result<bool, String> {
+    let ok = transition_focus_gate(&state, || {
+        // Intent generasi lama yang mendarat sesudah
+        // unpark generasi baru ditolak utuh: tanpa ini
+        // intent memarkir pane sesudah UI off dan scrim
+        // hilang, konten kosong tanpa jalan pulih.
+        if !preview_gen_fresh(gen, *lock_recover(&state.preview_gen)) {
+            return false;
+        }
+        *lock_recover(&state.preview_gen) = gen;
+        if !open {
+            *lock_recover(&state.preview_intent) = false;
+            return true;
+        }
+        let ok = preview_park_effective(
+            true,
+            *lock_recover(&state.services_hidden),
+            *lock_recover(&state.link_open),
+        );
+        if ok {
+            *lock_recover(&state.preview_intent) = true;
+        }
+        ok
+    });
+    if ok && open {
+        // Flip sudah mendarat; operasi WebView2 di luar
+        // focus_gate. Pass layout lama membaca intent dan
+        // tidak menampilkan pane lagi; trailing di bawah
+        // menetapkan rect parkir persis.
+        focus_ui_webview(&app);
+        let (active, companion) = {
+            let active = lock_recover(&state.active);
+            let companion = lock_recover(&state.companion);
+            (active.clone(), companion.clone())
+        };
+        for label in [active, companion].into_iter().flatten() {
+            if let Some(wv) = app.get_webview(&label) {
+                let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
+            }
+        }
+    }
+    if let Some(window) = lock_recover(&state.main_window).clone() {
+        layout_services(&app, &state, &window);
+    }
+    Ok(ok)
 }
 
 /// Take or free the right-side drawer strip (v0.11.1 as
@@ -5339,13 +8896,136 @@ fn set_services_parked(app: tauri::AppHandle, state: State<'_, AppState>, parked
 /// taken or freed, and once with `false` at startup, so the
 /// flag can never outlive a drawer.
 #[tauri::command]
-fn set_drawer_open(app: tauri::AppHandle, state: State<'_, AppState>, open: bool) {
+async fn set_drawer_open(app: tauri::AppHandle, state: State<'_, AppState>, open: bool) -> Result<(), String> {
     *state.drawer_open.lock().unwrap() = open;
     if let Some(window) = state.main_window.lock().unwrap().clone() {
-        layout_services(&app, &state, &window);
+        let layout_gen = layout_services(&app, &state, &window);
+        // Strip belum terbukti mendarat: UI tidak membuka
+        // panel/fokus di geometri lama dan mengulang sync.
+        if !wait_layout_applied(&state, layout_gen) {
+            return Err("layout-timeout".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Set the shared drawer strip width (panel geser). The UI
+/// persists the preference; Rust only clamps and relayouts so
+/// the active service widens as the panel narrows.
+#[tauri::command]
+fn set_drawer_width(app: tauri::AppHandle, state: State<'_, AppState>, width: f64) {
+    // Selama drag, thread polling Rust pemilik lebar.
+    // Perintah lain tidak ikut antre layout native.
+    if state.drawer_dragging.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let w = clamp_drawer_width(width).round();
+    let changed = {
+        let mut cur = state.drawer_w.lock().unwrap();
+        let changed = (*cur - w).abs() > 0.5;
+        *cur = w;
+        changed
+    };
+    if changed {
+        if let Some(window) = state.main_window.lock().unwrap().clone() {
+            layout_services(&app, &state, &window);
+        }
     }
 }
 
+/// Begin a drawer resize drag. Rust is the single drag
+/// owner: the UI pointermove path no longer invokes layout,
+/// because two drivers queued full layouts faster than
+/// WebView2 could apply them and the app went not
+/// responding. This thread polls the cursor about once per
+/// frame, reads only the latest position (no queue of stale
+/// widths), ignores unchanged widths, and runs the preview
+/// layout that touches visible panes and the popup only.
+/// The full layout runs once when the drag ends, so parked
+/// webviews catch up to the final parked size exactly once.
+/// Width is measured from the strip's right edge (window
+/// inner right minus the right rail) to the cursor, plus
+/// the grab offset inside the handle so the edge does not
+/// jump. Esc/pointercancel arrive through
+/// drawer_drag_stop(cancel=true) and restore the start width.
+#[tauri::command]
+fn drawer_drag_start(app: tauri::AppHandle, state: State<'_, AppState>, grab_offset: f64) {
+    if state.drawer_dragging.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    state
+        .drawer_drag_cancel
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    *state.drawer_drag_start_w.lock().unwrap() = *state.drawer_w.lock().unwrap();
+    let grab = if grab_offset.is_finite() { grab_offset.clamp(0.0, 24.0) } else { 0.0 };
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        // Denyut sesi untuk watchdog UI: event lebar hanya
+        // dikirim saat lebar berubah, jadi drag sah yang
+        // ditahan diam tanpa denyut akan dibunuh watchdog
+        // 15 detik di UI. Denyut hanya jalan selama tombol
+        // masih ditahan dan panel masih terbuka, karena
+        // keadaan stop di bawah mengakhiri thread lebih dulu.
+        let mut last_alive = std::time::Instant::now();
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(16));
+            let state = app.state::<AppState>();
+            let stop = !state.drawer_dragging.load(std::sync::atomic::Ordering::SeqCst)
+                || !left_button_down()
+                || !*state.drawer_open.lock().unwrap()
+                || std::time::Instant::now() > deadline;
+            if stop {
+                state.drawer_dragging.store(false, std::sync::atomic::Ordering::SeqCst);
+                if state
+                    .drawer_drag_cancel
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    *state.drawer_w.lock().unwrap() =
+                        clamp_drawer_width(*state.drawer_drag_start_w.lock().unwrap());
+                }
+                let w = *state.drawer_w.lock().unwrap();
+                // Layout penuh sekali di akhir: webview parkir
+                // menyusul ukuran akhir, pane terlihat final.
+                if let Some(window) = state.main_window.lock().unwrap().clone() {
+                    let layout_gen = layout_services(&app, &state, &window);
+                    wait_layout_applied(&state, layout_gen);
+                }
+                let _ = app.emit_to(UI_LABEL, "drawer-drag-end", w);
+                return;
+            }
+            let window = match state.main_window.lock().unwrap().clone() {
+                Some(w) => w,
+                None => continue,
+            };
+            let Ok(pos) = window.cursor_position() else { continue };
+            let scale = window.scale_factor().unwrap_or(1.0);
+            if scale <= 0.0 { continue; }
+            let size = logical_inner_size(&window);
+            let x = pos.x / scale;
+            let current = *state.drawer_w.lock().unwrap();
+            if let Some(w) = drawer_drag_next_width(current, size.width, x, grab) {
+                *state.drawer_w.lock().unwrap() = w;
+                let layout_gen = layout_services_drag_preview(&app, &state, &window);
+                wait_layout_applied(&state, layout_gen);
+                let _ = app.emit_to(UI_LABEL, "drawer-width", w);
+                last_alive = std::time::Instant::now();
+            } else if last_alive.elapsed() >= std::time::Duration::from_secs(5) {
+                let _ = app.emit_to(UI_LABEL, "drawer-drag-alive", current);
+                last_alive = std::time::Instant::now();
+            }
+        }
+    });
+}
+
+#[tauri::command]
+fn drawer_drag_stop(state: State<'_, AppState>, cancel: bool) {
+    if cancel {
+        state
+            .drawer_drag_cancel
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    state.drawer_dragging.store(false, std::sync::atomic::Ordering::SeqCst);
+}
 /// Rail width from the UI sidebar mode (v0.20.0): 60 for
 /// Ringkas Sangat kecil, 76 for Ringkas, 184 for Lengkap.
 /// Anything else is ignored so native bounds match the rail.
@@ -5371,39 +9051,403 @@ fn set_sidebar_width(app: tauri::AppHandle, state: State<'_, AppState>, width: f
     }
 }
 
+/// Rencana swap combo quick shortcut terhadap keadaan
+/// fokus worker. Combo sama yang sudah diterapkan tidak
+/// disentuh sama sekali: UI mendorong combo tersimpan
+/// tiap startup, unregister+register ulang di jalur boot
+/// hanya membuka celah hang/flash tanpa guna. Combo baru
+/// saat jendela tidak fokus hanya disimpan: mendaftarkan
+/// combo baru sementara shortcut lain dilepas karena blur
+/// membuat combo itu hidup di aplikasi lain. Worker
+/// mendaftarkannya pada Focused(true) berikutnya.
+#[derive(Debug, PartialEq, Eq)]
+enum QuickShortcutPlan {
+    Noop,
+    StoreOnly,
+    SwapRegistered,
+    RetryWorker,
+}
+
+fn quick_shortcut_plan(
+    same_combo: bool,
+    desired_focused: bool,
+    applied: Option<bool>,
+) -> QuickShortcutPlan {
+    if same_combo {
+        if applied == Some(desired_focused) {
+            QuickShortcutPlan::Noop
+        } else {
+            QuickShortcutPlan::RetryWorker
+        }
+    } else if desired_focused {
+        QuickShortcutPlan::SwapRegistered
+    } else {
+        QuickShortcutPlan::StoreOnly
+    }
+}
+
+/// Hasil set_quick_shortcut yang jujur ke UI: combo hanya
+/// "registered" bila plugin membuktikan terdaftar,
+/// "stored" bila disimpan saat jendela tidak fokus dan
+/// baru didaftarkan worker pada fokus berikutnya,
+/// "pending" bila worker retry yang menentukan hasil
+/// akhir (event quick-shortcut-worker), "stale" bila
+/// permintaan ini sudah digantikan yang lebih baru.
+#[derive(serde::Serialize)]
+struct QuickShortcutOutcome {
+    status: &'static str,
+}
+
 /// Set the quick-switcher shortcut (v0.19.10 gabungan). The
 /// new combo is registered for real: if another app already
 /// owns it, registration fails, the old combo is restored,
 /// and the error reaches the UI instead of failing silently.
 /// "off" unregisters and stores the off state.
-#[tauri::command]
-fn set_quick_shortcut(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
+/// Async + spawn_blocking: panggilan plugin mengantre ke
+/// thread utama dan memblokir pemanggil, command sinkron
+/// di thread utama menunggu dirinya sendiri. Swap
+/// diserialisasi dengan worker fokus lewat
+/// focus_shortcut_ops dan memperbarui applied, jadi
+/// keadaan worker tidak basi sesudah combo diganti.
+/// Seq dari UI menolak invoke basi yang mendarat
+/// terlambat sesudah timeout UI. Bukti terdaftar/lepas
+/// dibaca dari is_registered plugin, bukan dari Ok
+/// panggilan yang dapat berhenti di tengah set.
+#[derive(serde::Serialize)]
+struct QuickShortcutState {
     combo: String,
-) -> Result<(), String> {
-    use tauri_plugin_global_shortcut::GlobalShortcutExt;
-    let new_shortcut = if combo == "off" {
-        None
+    display: String,
+    invalid: bool,
+    status: &'static str,
+}
+
+/// Combo yang benar-benar dipegang Rust dari config
+/// startup: UI menyinkronkan variabel/label/lokal dari
+/// sini, bukan mendorong combo lokal basi menimpanya.
+#[tauri::command]
+async fn quick_shortcut_state(app: tauri::AppHandle) -> QuickShortcutState {
+    // Baca config disk di spawn_blocking: command sinkron
+    // membaca berkas di thread utama adalah kelas hang
+    // startup yang sama. Combo effective Rust tetap
+    // sumber pendaftaran; display/invalid dari config
+    // supaya label reserved dan status failed jujur.
+    let handle = app.clone();
+    let saved = tauri::async_runtime::spawn_blocking(move || {
+        match handle.path().app_data_dir() {
+            Ok(dir) => saved_quick_shortcut_from(&read_config_state(&dir)),
+            Err(_) => SavedQuickShortcut {
+                effective: "off".to_string(),
+                display: "off".to_string(),
+                invalid: true,
+            },
+        }
+    })
+    .await
+    .unwrap_or(SavedQuickShortcut {
+        effective: "off".to_string(),
+        display: "off".to_string(),
+        invalid: true,
+    });
+    let state = app.state::<AppState>();
+    let combo = lock_recover(&state.quick_shortcut).clone();
+    let desired = *lock_recover(&state.focus_shortcut_desired);
+    let applied = *lock_recover(&state.focus_shortcut_applied);
+    // Pengguna sudah mengganti combo sesudah startup:
+    // combo Rust menang atas display config lama.
+    let (display, invalid) = if combo != saved.effective {
+        (combo.clone(), false)
     } else {
-        Some(parse_quick_shortcut(&combo).ok_or(pick(lang_is_en(&state), "kombinasi tidak valid", "invalid combination"))?)
+        (saved.display, saved.invalid)
     };
-    let old_combo = state.quick_shortcut.lock().unwrap().clone();
-    let old_shortcut = parse_quick_shortcut(&old_combo);
-    let gs = app.global_shortcut();
-    if let Some(old) = old_shortcut {
-        let _ = gs.unregister(old);
-    }
-    if let Some(new_s) = new_shortcut {
-        if let Err(e) = gs.register(new_s) {
-            if let Some(old) = old_shortcut {
-                let _ = gs.register(old);
+    let status = if invalid { "failed" }
+        else if combo == "off" { "stored" }
+        else if applied == Some(true) && desired { "registered" }
+        else if applied == Some(false) && !desired { "stored" }
+        else { "pending" };
+    QuickShortcutState { combo, display, invalid, status }
+}
+
+#[tauri::command]
+async fn set_quick_shortcut(
+    app: tauri::AppHandle,
+    _state: State<'_, AppState>,
+    combo: String,
+    seq: u64,
+) -> Result<QuickShortcutOutcome, String> {
+    startup_log("quick_shortcut_set_enter");
+    // Kanonik sejak pintu masuk: invoke langsung
+    // nonkanonik tidak menyimpan string berbeda untuk
+    // shortcut sama, duplikat/reserved ditolak.
+    let Some(combo) = canonical_quick_shortcut(&combo) else {
+        startup_log("quick_shortcut_set_failed");
+        return Err("quick-shortcut-invalid".to_string());
+    };
+    let handle = app.clone();
+    // Ok((status, jadwalkan_worker_desired)) atau
+    // Err((kode_error, jadwalkan_worker_desired)).
+    let outcome = tauri::async_runtime::spawn_blocking(
+        move || -> Result<(&'static str, Option<(bool, u64)>), (String, Option<(bool, u64)>)> {
+            use tauri_plugin_global_shortcut::GlobalShortcutExt;
+            let state = handle.state::<AppState>();
+            // Klaim seq sebelum menunggu ops: permintaan
+            // lebih baru yang datang selama swap lama
+            // berjalan membuat swap lama basi, dan cek
+            // ulang di bawah ops menolaknya sebelum
+            // menyentuh plugin.
+            if !claim_quick_shortcut_seq(
+                &mut lock_recover(&state.quick_shortcut_seq),
+                seq,
+            ) {
+                return Ok(("stale", None));
             }
-            return Err(e.to_string());
+            // Log sebelum/sesudah ops: enter tanpa
+            // ops_acquired = antre worker/plugin hang,
+            // ops_acquired tanpa done = plugin hang di swap.
+            startup_log("quick_shortcut_set_waiting_ops");
+            // Plugin hang memegang ops tidak bisa
+            // dibatalkan, tetapi permintaan yang sudah
+            // digantikan seq lebih baru pergi sebagai
+            // stale: hanya apply terbaru yang menunggu
+            // ops, thread blocking lama tidak menumpuk.
+            let _ops_guard = loop {
+                if seq < *lock_recover(&state.quick_shortcut_seq) {
+                    return Ok(("stale", None));
+                }
+                match try_lock_recover(&state.focus_shortcut_ops) {
+                    Some(guard) => break guard,
+                    None => std::thread::sleep(
+                        std::time::Duration::from_millis(25),
+                    ),
+                }
+            };
+            startup_log("quick_shortcut_set_ops_acquired");
+            if seq < *lock_recover(&state.quick_shortcut_seq) {
+                return Ok(("stale", None));
+            }
+            let gs = handle.global_shortcut();
+            let old_combo = canonical_quick_shortcut(
+                &lock_recover(&state.quick_shortcut).clone(),
+            )
+            .unwrap_or_else(|| lock_recover(&state.quick_shortcut).clone());
+            let (desired, desired_gen) = {
+                let desired = lock_recover(&state.focus_shortcut_desired);
+                (
+                    *desired,
+                    state
+                        .focus_shortcut_gen
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                )
+            };
+            let applied = *lock_recover(&state.focus_shortcut_applied);
+            match quick_shortcut_plan(old_combo == combo, desired, applied) {
+                QuickShortcutPlan::Noop => Ok((
+                    if desired { "registered" } else { "stored" },
+                    None,
+                )),
+                QuickShortcutPlan::RetryWorker => Ok(("pending", Some((desired, desired_gen)))),
+                QuickShortcutPlan::StoreOnly => {
+                    // Combo lama bisa masih terdaftar bila
+                    // unregister blur belum jalan/gagal:
+                    // lepas dan buktikan lepas sebelum combo
+                    // baru disimpan. Masih terdaftar berarti
+                    // combo lama tetap yang berlaku di Rust
+                    // dan UI, worker blur menyusul melepas
+                    // set penuh; combo baru tidak disimpan
+                    // diam-diam di atas kebocoran itu.
+                    if let Some(old) = parse_quick_shortcut(&old_combo) {
+                        if gs.is_registered(old) {
+                            let _ = gs.unregister(old);
+                        }
+                        if gs.is_registered(old) {
+                            *lock_recover(&state.focus_shortcut_applied) = None;
+                            startup_log("quick_shortcut_store_old_still_registered");
+                            return Err((
+                                "quick-shortcut-old-still-registered".to_string(),
+                                Some((false, desired_gen)),
+                            ));
+                        }
+                    }
+                    *lock_recover(&state.quick_shortcut) = combo;
+                    startup_log("quick_shortcut_stored_unfocused");
+                    // Fokus bisa kembali selama unregister
+                    // lama: jadwal/status mengikuti desired
+                    // segar, bukan desired basi awal swap.
+                    let (now_desired, now_gen) = {
+                        let desired = lock_recover(&state.focus_shortcut_desired);
+                        (
+                            *desired,
+                            state
+                                .focus_shortcut_gen
+                                .load(std::sync::atomic::Ordering::SeqCst),
+                        )
+                    };
+                    if now_desired {
+                        Ok(("pending", Some((true, now_gen))))
+                    } else if applied == Some(false) && now_gen == desired_gen {
+                        Ok(("stored", None))
+                    } else {
+                        Ok(("pending", Some((false, now_gen))))
+                    }
+                }
+                QuickShortcutPlan::SwapRegistered => {
+                    let old_shortcut = parse_quick_shortcut(&old_combo);
+                    let new_shortcut = if combo == "off" {
+                        None
+                    } else {
+                        parse_quick_shortcut(&combo)
+                    };
+                    if let Some(old) = old_shortcut {
+                        if gs.is_registered(old) {
+                            let _ = gs.unregister(old);
+                        }
+                        if gs.is_registered(old) {
+                            // Combo lama tidak bisa dilepas:
+                            // jangan daftarkan combo baru di
+                            // atasnya (dua combo hidup) dan
+                            // jangan klaim combo baru berlaku.
+                            *lock_recover(&state.focus_shortcut_applied) = None;
+                            startup_log("quick_shortcut_swap_old_still_registered");
+                            return Err((
+                                "quick-shortcut-old-still-registered".to_string(),
+                                Some((true, desired_gen)),
+                            ));
+                        }
+                    }
+                    // Blur selama unregister lama: combo baru
+                    // disimpan saja, jangan didaftarkan ke
+                    // aplikasi lain walau sesaat. Worker blur
+                    // melepas sisa set dan melapor ke UI.
+                    let (now_desired, now_gen) = {
+                        let desired = lock_recover(&state.focus_shortcut_desired);
+                        (
+                            *desired,
+                            state
+                                .focus_shortcut_gen
+                                .load(std::sync::atomic::Ordering::SeqCst),
+                        )
+                    };
+                    if !now_desired && new_shortcut.is_some() {
+                        *lock_recover(&state.quick_shortcut) = combo;
+                        *lock_recover(&state.focus_shortcut_applied) = None;
+                        startup_log("quick_shortcut_stored_blur_during_swap");
+                        return Ok(("pending", Some((false, now_gen))));
+                    }
+                    if let Some(new_s) = new_shortcut {
+                        if !gs.is_registered(new_s) {
+                            let _ = gs.register(new_s);
+                        }
+                        if !gs.is_registered(new_s) {
+                            // Combo baru ditolak OS (dipakai
+                            // aplikasi lain): pulihkan combo
+                            // lama dan buktikan. Gagal pulih
+                            // dilaporkan apa adanya ke UI,
+                            // bukan janji combo lama berlaku.
+                            // Blur selama register baru gagal:
+                            // combo lama jangan dipulihkan ke
+                            // aplikasi lain. Ia tetap combo
+                            // tersimpan, worker blur/fokus
+                            // berikutnya yang menentukan.
+                            let (now_desired, now_gen) = {
+                                let desired =
+                                    lock_recover(&state.focus_shortcut_desired);
+                                (
+                                    *desired,
+                                    state
+                                        .focus_shortcut_gen
+                                        .load(std::sync::atomic::Ordering::SeqCst),
+                                )
+                            };
+                            if !now_desired {
+                                *lock_recover(&state.focus_shortcut_applied) = None;
+                                startup_log("quick_shortcut_swap_failed_blur");
+                                return Err((
+                                    "quick-shortcut-swap-failed-restored-pending"
+                                        .to_string(),
+                                    Some((false, now_gen)),
+                                ));
+                            }
+                            let restored = match old_shortcut {
+                                Some(old) => {
+                                    if !gs.is_registered(old) {
+                                        let _ = gs.register(old);
+                                    }
+                                    gs.is_registered(old)
+                                }
+                                None => true,
+                            };
+                            *lock_recover(&state.focus_shortcut_applied) =
+                                if restored && applied == Some(true) {
+                                    Some(true)
+                                } else {
+                                    None
+                                };
+                            startup_log("quick_shortcut_swap_failed");
+                            return if restored {
+                                Err((
+                                    if applied == Some(true) {
+                                        "quick-shortcut-swap-failed-restored"
+                                    } else {
+                                        "quick-shortcut-swap-failed-restored-pending"
+                                    }
+                                    .to_string(),
+                                    if applied == Some(true) {
+                                        None
+                                    } else {
+                                        Some((true, desired_gen))
+                                    },
+                                ))
+                            } else {
+                                Err((
+                                    "quick-shortcut-swap-failed-unrestored".to_string(),
+                                    Some((true, desired_gen)),
+                                ))
+                            };
+                        }
+                    }
+                    *lock_recover(&state.quick_shortcut) = combo;
+                    if applied == Some(true) {
+                        // Set fokus lain sudah terbukti
+                        // terdaftar dan combo baru terbukti
+                        // di atas: hasil akhir terbukti.
+                        *lock_recover(&state.focus_shortcut_applied) = Some(true);
+                        Ok(("registered", None))
+                    } else {
+                        // Set fokus lain belum terbukti
+                        // (applied None/false): worker
+                        // mendaftarkan set penuh satu per
+                        // satu, combo baru yang sudah
+                        // terdaftar dilewati, hasil akhir
+                        // dilaporkan event worker ke UI.
+                        Ok(("pending", Some((true, desired_gen))))
+                    }
+                }
+            }
+        },
+    )
+    .await
+    .map_err(|e| {
+        // Panic spawn_blocking/plugin: log failed tetap
+        // tercatat, ops poison dipulihkan try_lock_recover
+        // pada apply berikut.
+        startup_log("quick_shortcut_set_failed");
+        e.to_string()
+    })?;
+    match outcome {
+        Ok((status, schedule)) => {
+            startup_log("quick_shortcut_set_done");
+            if let Some((desired, gen)) = schedule {
+                schedule_focus_shortcuts_if_gen(&app, desired, Some(gen));
+            }
+            Ok(QuickShortcutOutcome { status })
+        }
+        Err((code, schedule)) => {
+            startup_log("quick_shortcut_set_failed");
+            if let Some((desired, gen)) = schedule {
+                schedule_focus_shortcuts_if_gen(&app, desired, Some(gen));
+            }
+            Err(code)
         }
     }
-    *state.quick_shortcut.lock().unwrap() = combo;
-    Ok(())
 }
 
 /// Open the link popup over the active service, or navigate it if it is
@@ -5428,7 +9472,21 @@ async fn open_link_popup(
         .clone()
         .ok_or("main window missing")?;
     let parsed = tauri::Url::parse(&url).map_err(|e| e.to_string())?;
-    *state.link_open.lock().unwrap() = true;
+    if !boot_gate_open(&state) {
+        return Err("gate-blocked".to_string());
+    }
+    let gate_ok = transition_focus_gate(&state, || {
+        let gate = visibility_gate(&state);
+        if gate.popup_blocked && !gate.link_open {
+            return false;
+        }
+        *lock_recover(&state.link_open) = true;
+        true
+    });
+    if !gate_ok {
+        return Err("gate-blocked".to_string());
+    }
+    focus_ui_webview(&app);
     // The popup is wanted again (v0.16.1): any deferred
     // close standing from a download still running in it
     // is cancelled — the webview stays in use.
@@ -5477,10 +9535,16 @@ async fn open_link_popup(
         // its bar covers this wait too.
         let incarnation = restart_load_state(&app, &state, POPUP_LABEL, &url);
         attach_popup_watchers(&app, &wv, incarnation);
+        // Popup lama disembunyikan dan dikeluarkan layar
+        // sebelum navigasi. Bounds layar dan show hanya
+        // dari pass pemilik di akhir perintah ini, sesudah
+        // layanan sembunyi dan gerbang dibaca ulang.
+        // Hide/park/navigate di luar focus_gate; gerbang
+        // dicek ulang sesudahnya dan trailing layout di
+        // akhir perintah memutuskan show dari gerbang baru.
+        let _ = wv.hide();
+        let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
         let _ = wv.navigate(parsed);
-        let (pos, size) = popup_bounds(&window, *state.drawer_open.lock().unwrap(), sidebar_w(&state));
-        set_bounds_logical(&wv, pos, size);
-        let _ = wv.show();
     } else {
         // The popup shares the profile of the service the link
         // came from (v0.18.2): its own empty profile asked for a
@@ -5508,7 +9572,7 @@ async fn open_link_popup(
         let app_for_links = app.clone();
         let mut popup_incarnation_slot =
             std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let builder = WebviewBuilder::new(POPUP_LABEL, WebviewUrl::External(parsed))
+        let mut builder = WebviewBuilder::new(POPUP_LABEL, WebviewUrl::External(parsed.clone()))
             .data_directory(data_dir)
             .disable_drag_drop_handler()
             // Same loading-bar safety net as services
@@ -5569,15 +9633,36 @@ async fn open_link_popup(
                     _ => PermissionResponse::Default,
                 }
             });
-        let (pos, size) = popup_bounds(&window, *state.drawer_open.lock().unwrap(), sidebar_w(&state));
+        builder = with_browser_args(builder);
+        let (_pos, size) = popup_bounds(&window, *lock_recover(&state.drawer_open), sidebar_w(&state), *lock_recover(&state.drawer_w));
         // Initial load state before add_child (v0.19.1),
         // like services: the first NavigationStarting may
         // fire before the watchers attach.
         let incarnation = begin_load_state(&app, &state, POPUP_LABEL, &url);
         popup_incarnation_slot
             .store(incarnation, std::sync::atomic::Ordering::SeqCst);
-        let wv = match window.add_child(builder, pos, size) {
-            Ok(wv) => wv,
+        // Popup pertama lahir di luar layar pada ukuran
+        // akhirnya, lalu langsung hidden. Ia tidak pernah
+        // tampil di bounds layar sebelum gerbang pemilik
+        // memutuskan di akhir perintah ini.
+        // add_child + hide atomik terhadap flip gerbang:
+        // pass layout tidak dapat show popup pertama sebelum
+        // hide ini, dan kunci yang naik menunggu lalu
+        // menyembunyikannya lewat jalur kunci.
+        // add_child di luar focus_gate: pembuatan WebView2
+        // dapat menunggu thread utama. Popup lahir di luar
+        // layar dan langsung hide; pass pemilik trailing
+        // yang memutuskan show dari gerbang terbaru.
+        let wv = match window.add_child(
+            builder,
+            LogicalPosition::new(PARK_POS, PARK_POS),
+            size,
+        ) {
+            Ok(wv) => {
+                let _ = wv.hide();
+                let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
+                wv
+            }
             Err(e) => {
                 clear_load_state(&app, &state, POPUP_LABEL, Some(incarnation));
                 return Err(e.to_string());
@@ -5587,6 +9672,30 @@ async fn open_link_popup(
         // Download observer (v0.14.0), same as the services.
         attach_download_observer(&app, &wv, "link-popup", Some(incarnation));
     }
+    // Popup terbuka mengubah layanan menjadi terhalang.
+    // Trailing layout wajib ada supaya pass lama yang sedang
+    // berjalan tidak show layanan di atas popup sesudah
+    // hide langsung di atas. Perintah ini async, jadi aman
+    // menunggu generasi itu selesai sebelum kembali.
+    let layout_gen = layout_services(&app, &state, &window);
+    if !wait_layout_applied(&state, layout_gen) {
+        // Layout popup belum terbukti: tutup gerbang popup
+        // dan sembunyikan, jangan klaim terbuka.
+        transition_focus_gate(&state, || {
+            *lock_recover(&state.link_open) = false;
+        });
+        if let Some(wv) = app.get_webview(POPUP_LABEL) {
+            let _ = wv.hide();
+            let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
+        }
+        layout_services(&app, &state, &window);
+        return Err("layout-timeout".to_string());
+    }
+    // Webview popup pertama dapat mengambil fokus OS saat
+    // dibuat walau langsung hidden. Kembalikan ke UI di
+    // akhir; bila kunci atau modal naik selama perintah
+    // ini, fokus UI juga yang benar untuk PIN atau panel.
+    focus_ui_webview(&app);
     Ok(())
 }
 
@@ -5604,8 +9713,10 @@ async fn open_link_popup(
 /// and the close is deferred; settle_popup_close destroys
 /// it once its last download leaves dl_ops.
 #[tauri::command]
-fn close_link_popup(app: tauri::AppHandle, state: State<'_, AppState>) {
-    *state.link_open.lock().unwrap() = false;
+async fn close_link_popup(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    transition_focus_gate(&state, || {
+        *lock_recover(&state.link_open) = false;
+    });
     let popup_busy = state
         .dl_ops
         .lock()
@@ -5619,10 +9730,13 @@ fn close_link_popup(app: tauri::AppHandle, state: State<'_, AppState>) {
         if let Some(wv) = app.get_webview(POPUP_LABEL) {
             let _ = wv.hide();
         }
-        if let Some(window) = state.main_window.lock().unwrap().clone() {
-            layout_services(&app, &state, &window);
+        if let Some(window) = lock_recover(&state.main_window).clone() {
+            let layout_gen = layout_services(&app, &state, &window);
+            if !wait_layout_applied(&state, layout_gen) {
+                return Err("layout-timeout".to_string());
+            }
         }
-        return;
+        return Ok(());
     }
     if let Some(wv) = app.get_webview(POPUP_LABEL) {
         let _ = wv.close();
@@ -5632,9 +9746,13 @@ fn close_link_popup(app: tauri::AppHandle, state: State<'_, AppState>) {
     // would never be observed again (v0.14.0).
     clear_download_state(&app, &state, POPUP_LABEL, "link-popup");
     clear_popup_load_state(&app, &state);
-    if let Some(window) = state.main_window.lock().unwrap().clone() {
-        layout_services(&app, &state, &window);
+    if let Some(window) = lock_recover(&state.main_window).clone() {
+        let layout_gen = layout_services(&app, &state, &window);
+        if !wait_layout_applied(&state, layout_gen) {
+            return Err("layout-timeout".to_string());
+        }
     }
+    Ok(())
 }
 
 /// Open a link in the user's default browser (the link bar's escape
@@ -6226,7 +10344,10 @@ async fn split_exit(app: tauri::AppHandle, state: State<'_, AppState>) -> Result
     *state.split_mode.lock().unwrap() = false;
     *state.companion_picking.lock().unwrap() = false;
     if let Some(window) = state.main_window.lock().unwrap().clone() {
-        layout_services(&app, &state, &window);
+        let layout_gen = layout_services(&app, &state, &window);
+        if !wait_layout_applied(&state, layout_gen) {
+            return Err("layout-timeout".to_string());
+        }
     }
     // S2 (v0.17.2): leaving split can leave two webviews alive
     // above the "Hidup bareng" limit — evict back down to it,
@@ -6259,6 +10380,11 @@ async fn split_set_companion(
         .clone()
         .ok_or("main window missing")?;
     if let (Some(id), Some(url)) = (id, url) {
+        // Pendamping baru sama seperti switch: gerbang
+        // boot/PIN menolak sebelum webview dibuat.
+        if !boot_gate_open(&state) {
+            return Err("gate-blocked".to_string());
+        }
         if !valid_id(&id) {
             return Err("invalid service id".into());
         }
@@ -6289,7 +10415,10 @@ async fn split_set_companion(
     // pick in progress: the new companion shows under its
     // header strip, not parked behind the picker.
     *state.companion_picking.lock().unwrap() = false;
-    layout_services(&app, &state, &window);
+    let layout_gen = layout_services(&app, &state, &window);
+    if !wait_layout_applied(&state, layout_gen) {
+        return Err("layout-timeout".to_string());
+    }
     Ok(())
 }
 
@@ -6308,21 +10437,73 @@ fn split_set_picking(app: tauri::AppHandle, state: State<'_, AppState>, picking:
     }
 }
 
+/// Whether a split role swap may run: split is on and
+/// the gate passes, both panes exist and differ, and
+/// no lock, modal, preview, or link popup owns the
+/// screen. Pure, so the unit test covers every refusal.
+fn split_swap_allowed(
+    split_mode: bool,
+    gate_ok: bool,
+    active: &Option<String>,
+    companion: &Option<String>,
+    gate: VisibilityGate,
+) -> bool {
+    split_mode
+        && gate_ok
+        && active.is_some()
+        && companion.is_some()
+        && active != companion
+        && !gate.blocked
+        && !gate.park_blocked
+        && !gate.popup_blocked
+}
+
 /// Swap the two split panes: the companion becomes the main
 /// service (Rust's active) and the main becomes the companion.
-/// Both webviews already exist, so this is a pure relayout.
+/// Both webviews already exist, so this is a pure relayout:
+/// no reload, sessions and scroll stay where they were.
+/// Only the explicit "Tukar peran" choice reaches this
+/// command; clicking the companion icon warns first in
+/// the UI. Validation here is the backstop for every
+/// other door (shortcut, palette, notification): a swap
+/// under lock, modal, preview, popup, a collapsed gate,
+/// or with a missing pane is refused whole, never half
+/// applied. The two slots flip while holding both locks
+/// in layout-snapshot order, so no layout pass can read
+/// a half-swapped pair.
 #[tauri::command]
-fn split_swap(app: tauri::AppHandle, state: State<'_, AppState>) {
-    let active = state.active.lock().unwrap().clone();
-    let companion = state.companion.lock().unwrap().clone();
-    if let (Some(a), Some(c)) = (active, companion) {
-        *state.active.lock().unwrap() = Some(c);
-        *state.companion.lock().unwrap() = Some(a);
+fn split_swap(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    // Validation and flip inside the focus gate: a lock,
+    // modal, preview, or popup transition cannot land
+    // between the check and the swap.
+    let swapped = transition_focus_gate(&state, || {
+        let gate = visibility_gate(&state);
+        let split_mode = *lock_recover(&state.split_mode);
+        let gate_ok = *lock_recover(&state.gate_ok);
+        let mut active = lock_recover(&state.active);
+        let mut companion = lock_recover(&state.companion);
+        if !split_swap_allowed(split_mode, gate_ok, &active, &companion, gate) {
+            return false;
+        }
+        let a = active.take().unwrap();
+        let c = companion.take().unwrap();
+        if app.get_webview(&a).is_none() || app.get_webview(&c).is_none() {
+            *active = Some(a);
+            *companion = Some(c);
+            return false;
+        }
+        *active = Some(c);
+        *companion = Some(a);
+        true
+    });
+    if !swapped {
+        return Err("split-swap-blocked".into());
     }
-    *state.companion_picking.lock().unwrap() = false;
-    if let Some(window) = state.main_window.lock().unwrap().clone() {
+    *lock_recover(&state.companion_picking) = false;
+    if let Some(window) = lock_recover(&state.main_window).clone() {
         layout_services(&app, &state, &window);
     }
+    Ok(())
 }
 
 /// Set the split ratio (divider keyboard control, double-click
@@ -6340,10 +10521,13 @@ fn split_set_ratio(app: tauri::AppHandle, state: State<'_, AppState>, ratio: f64
 /// fresh (the UI also receives "split-gate" events on changes).
 #[tauri::command]
 fn split_gate(state: State<'_, AppState>) -> bool {
-    match state.main_window.lock().unwrap().clone() {
+    startup_log("invoke_split_gate_enter");
+    let ok = match state.main_window.lock().unwrap().clone() {
         Some(w) => compute_split_gate(&w),
         None => false,
-    }
+    };
+    startup_log("invoke_split_gate_done");
+    ok
 }
 
 /// Whether the left mouse button is currently down, asked of
@@ -6421,7 +10605,7 @@ fn split_drag_start(app: tauri::AppHandle, state: State<'_, AppState>) {
             // against the full width and the panes would jump
             // when the drawer closed.
             let drawer_w = if *state.drawer_open.lock().unwrap() {
-                drawer_width(&window, sidebar_w(&state))
+                drawer_width(&window, sidebar_w(&state), *state.drawer_w.lock().unwrap())
             } else {
                 0.0
             };
@@ -6443,7 +10627,8 @@ fn split_drag_start(app: tauri::AppHandle, state: State<'_, AppState>) {
                 changed
             };
             if changed {
-                layout_services(&app, &state, &window);
+                let layout_gen = layout_services(&app, &state, &window);
+                wait_layout_applied(&state, layout_gen);
                 let _ = app.emit_to(UI_LABEL, "split-ratio", ratio);
             }
         }
@@ -6787,6 +10972,7 @@ fn open_file(state: State<'_, AppState>, path: String) -> Result<(), String> {
 /// after this call; alive ones keep the script they started with.
 #[tauri::command]
 fn set_adblock_script(state: State<'_, AppState>, script: String) -> Result<(), String> {
+    startup_log("invoke_adblock_script_enter");
     // S6 (v0.17.2): the script is code injected into YouTube
     // webviews — refuse anything above 128 KB, so a compromised
     // or corrupted download cannot smuggle a large payload in.
@@ -6796,23 +10982,186 @@ fn set_adblock_script(state: State<'_, AppState>, script: String) -> Result<(), 
         return Err("adblock script too large".into());
     }
     *state.adblock_script.lock().unwrap() = script;
+    startup_log("invoke_adblock_script_done");
     Ok(())
 }
 
-/// Switch the YouTube adblock on or off (applies at webview
-/// creation, like the script itself).
+/// Switch the extra YouTube adblock script on or off
+/// (applies at webview creation, like the script itself).
 #[tauri::command]
 fn set_adblock_enabled(state: State<'_, AppState>, enabled: bool) {
+    startup_log("invoke_adblock_enabled_enter");
     *state.adblock_enabled.lock().unwrap() = enabled;
+    startup_log("invoke_adblock_enabled_done");
+}
+
+#[tauri::command]
+fn autostart_status(app: tauri::AppHandle) -> Result<autostart::Status, String> {
+    autostart::status(&app.config().identifier)
+}
+
+#[tauri::command]
+fn set_autostart(app: tauri::AppHandle, enabled: bool, tray: bool) -> Result<autostart::Status, String> {
+    autostart::set(&app.config().identifier, enabled, tray)
+}
+
+#[tauri::command]
+fn restart_app(app: tauri::AppHandle, state: State<'_, AppState>) {
+    // Claim the restart slot, then run the same graceful
+    // shutdown as tray quit. The shutdown thread consumes the
+    // slot after closing service webviews and flushing, and
+    // only then restarts into a new process. Calling
+    // app.restart() here would exit at once: Tauri ignores
+    // prevent_exit for restart requests, so the ExitRequested
+    // handler could not hold it for the flush.
+    if claim_restart_pending(&state.restart_pending, &state.shutting_down) {
+        begin_graceful_shutdown(&app);
+    }
+}
+
+fn healthy_services_value(value: Option<&serde_json::Value>) -> Option<String> {
+    let raw = value?.as_str()?;
+    let list: Vec<serde_json::Value> = serde_json::from_str(raw).ok()?;
+    if list.is_empty() {
+        return None;
+    }
+    let healthy = list.iter().all(|item| {
+        item.as_object().map(|obj| {
+            obj.get("id").and_then(|v| v.as_str()).map(|id| {
+                !id.is_empty() && id.len() <= 64
+                    && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            }).unwrap_or(false)
+                && obj.get("name").and_then(|v| v.as_str()).map(|v| !v.is_empty()).unwrap_or(false)
+                && obj.get("url").and_then(|v| v.as_str()).map(|v| !v.is_empty()).unwrap_or(false)
+        }).unwrap_or(false)
+    });
+    healthy.then(|| raw.to_string())
+}
+
+/// Daftar layanan sehat di disk tidak ditimpa snapshot
+/// yang kehilangan kunci itu, rusak, atau [].
+fn preserve_healthy_services(existing_text: Option<&str>, data: String) -> String {
+    let Some(existing_text) = existing_text else { return data };
+    let Ok(existing) = serde_json::from_str::<serde_json::Value>(existing_text) else {
+        return data;
+    };
+    let Some(healthy) = healthy_services_value(
+        existing.get("data").and_then(|d| d.get("sodium.services")),
+    ) else {
+        return data;
+    };
+    let Ok(mut incoming) = serde_json::from_str::<serde_json::Value>(&data) else {
+        return data;
+    };
+    let Some(obj) = incoming.as_object_mut() else { return data };
+    let data_obj = obj
+        .entry("data".to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    let Some(data_obj) = data_obj.as_object_mut() else { return data };
+    if healthy_services_value(data_obj.get("sodium.services")).is_none() {
+        data_obj.insert(
+            "sodium.services".to_string(),
+            serde_json::Value::String(healthy),
+        );
+        if let Ok(out) = serde_json::to_string(&incoming) {
+            startup_log("config_services_preserved");
+            return out;
+        }
+    }
+    data
+}
+
+static CONFIG_BACKED_UP: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Salin config.json sekali per proses sebelum save
+/// pertama menimpanya. Isi config tidak masuk log.
+const CONFIG_BACKUP_MAX_BYTES: u64 = CONFIG_MAX_BYTES;
+
+fn backup_config_capped(dir: &Path, max_bytes: u64) -> Result<bool, String> {
+    let src = dir.join("config.json");
+    if std::fs::symlink_metadata(&src).is_err() {
+        return Ok(false);
+    }
+    // Baca no-follow dengan cap keras dari handle terbuka
+    // (config raksasa/rusak tidak dimuat tanpa batas ke
+    // memori, symlink config tidak diikuti), tulis lewat
+    // jalur atomik no-follow yang sama: tujuan .bak
+    // symlink tidak pernah ditembus, isi ter-fsync
+    // sebelum rename. Pemanggil memegang config_lock,
+    // jadi backup tidak balapan save config lain.
+    let text = read_text_capped_no_follow(&src, max_bytes)?;
+    // Config rusak/bukan objek tidak menimpa .bak lama
+    // yang mungkin masih sehat.
+    parse_config_object(&text)?;
+    write_data_file_atomic(dir, "config.json.bak", &text).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+fn backup_config_once(dir: &Path) -> Result<(), String> {
+    // Klaim hanya sesudah backup benar-benar terjadi:
+    // config belum ada, terlalu besar, atau gagal tulis
+    // tidak menghabiskan kesempatan proses ini, save
+    // berikut mencoba lagi. Pemanggil memegang
+    // config_lock, jadi tidak ada dua backup bersamaan.
+    if CONFIG_BACKED_UP.load(std::sync::atomic::Ordering::SeqCst) {
+        return Ok(());
+    }
+    match backup_config_capped(dir, CONFIG_BACKUP_MAX_BYTES) {
+        Ok(true) => {
+            CONFIG_BACKED_UP.store(true, std::sync::atomic::Ordering::SeqCst);
+            startup_log("config_backup_done");
+            Ok(())
+        }
+        Ok(false) => Ok(()),
+        Err(err) => {
+            // Backup gagal (terlalu besar, symlink, rusak,
+            // tulis gagal): save yang memanggil wajib
+            // berhenti, bukan menimpa config tanpa backup.
+            startup_log(if err == "file-too-large" {
+                "config_backup_skipped_too_large"
+            } else {
+                "config_backup_failed"
+            });
+            Err("config-backup-failed".to_string())
+        }
+    }
 }
 
 /// Read the durable settings file (config.json), if it exists.
 /// The UI keeps its working copy in localStorage, which dies with
 /// the webview profile data; this file survives that.
 #[tauri::command]
-fn load_config(app: tauri::AppHandle) -> Option<String> {
-    let path = app.path().app_data_dir().ok()?.join("config.json");
-    std::fs::read_to_string(path).ok()
+async fn load_config(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    // Async + spawn_blocking + cap no-follow: baca
+    // config sinkron tanpa batas di thread utama dapat
+    // menahan handler event (kelas hang startup yang
+    // sama) dan mengikuti symlink ke berkas lain.
+    startup_log_once("config_load_enter");
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|_| "config-unreadable".to_string())?;
+    let state = tauri::async_runtime::spawn_blocking(move || read_config_state(&dir))
+        .await
+        .map_err(|_| "config-unreadable".to_string())?;
+    match state {
+        ConfigRead::Missing => {
+            startup_log_once("config_load_missing");
+            Ok(None)
+        }
+        ConfigRead::Text(text) => {
+            startup_log_once("config_load_done");
+            Ok(Some(text))
+        }
+        ConfigRead::Unreadable => {
+            // Ada tetapi tidak terbaca bukan config kosong:
+            // UI tidak boleh men-seed snapshot lokal di
+            // atasnya dan PIN tidak boleh fail-open.
+            startup_log_once("config_load_unreadable");
+            Err("config-unreadable".to_string())
+        }
+    }
 }
 
 /// Write the settings file atomically (temp file + rename), so a
@@ -6826,49 +11175,149 @@ fn load_config(app: tauri::AppHandle) -> Option<String> {
 /// been disabled the key is absent from disk and nothing is
 /// resurrected.
 #[tauri::command]
-fn save_config(app: tauri::AppHandle, data: String) -> Result<(), String> {
-    // S27: serialize with write_lock_store — both write
-    // config.json through the same .tmp file.
-    // (E0716 fix: bind the state first so the guard's borrow
-    // outlives the temporary `app.state::<AppState>()`.)
-    let state = app.state::<AppState>();
-    let _config_guard = state.config_lock.lock().unwrap();
-    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let data = preserve_lock_key(&dir.join("config.json"), data);
-    let tmp = dir.join("config.json.tmp");
-    std::fs::write(&tmp, data).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, dir.join("config.json")).map_err(|e| e.to_string())?;
-    Ok(())
+async fn save_config(app: tauri::AppHandle, data: String) -> Result<(), String> {
+    // Async + spawn_blocking: backup, baca config lama,
+    // tulis atomik, dan fsync tidak boleh menahan thread
+    // utama. Config_lock tetap menyerialisasi dengan
+    // write_lock_store di dalam worker ini.
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = handle.state::<AppState>();
+        let _config_guard = lock_recover(&state.config_lock);
+        let dir = handle.path().app_data_dir().map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        // Snapshot masuk dibatasi cap yang sama dengan
+        // baca: snapshot raksasa tidak diparse/ditulis
+        // menjadi config yang berikutnya tidak terbaca.
+        if data.len() as u64 > CONFIG_MAX_BYTES {
+            return Err("config-too-large".to_string());
+        }
+        // Config ada tetapi tidak terbaca: berhenti
+        // sebelum backup/save menimpa apa pun. Snapshot
+        // masuk juga wajib objek JSON yang sah.
+        parse_config_object(&data)?;
+        let existing = match read_config_state(&dir) {
+            ConfigRead::Missing => None,
+            ConfigRead::Text(text) => Some(text),
+            ConfigRead::Unreadable => {
+                startup_log_once("config_save_refused_unreadable");
+                return Err("config-unreadable".to_string());
+            }
+        };
+        backup_config_once(&dir)?;
+        let data = preserve_healthy_services(existing.as_deref(), data);
+        let data = preserve_quick_shortcut(existing.as_deref(), data);
+        let data = preserve_lock_key(existing.as_deref(), data);
+        // Key asing/lock disk yang dipertahankan tidak
+        // boleh mendorong hasil melewati cap baca.
+        if data.len() as u64 > CONFIG_MAX_BYTES {
+            return Err("config-too-large".to_string());
+        }
+        startup_log_once("config_save_enter");
+        match write_data_file_atomic(&dir, "config.json", &data) {
+            Ok(()) => {
+                startup_log_once("config_save_done");
+                Ok(())
+            }
+            Err(err) => {
+                startup_log_once("config_save_failed");
+                Err(err.to_string())
+            }
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Combo config sehat tidak hilang jadi Alt+Space
+/// bawaan hanya karena snapshot masuk kehilangan kunci
+/// atau membawa nilai tidak sah/reserved.
+fn preserve_quick_shortcut(existing: Option<&str>, data: String) -> String {
+    let Some(text) = existing else { return data };
+    let Ok(existing) = serde_json::from_str::<serde_json::Value>(text) else { return data };
+    let Some(saved_raw) = existing.get("data").and_then(|d| d.get("sodium.quickShortcut")).and_then(|v| v.as_str()) else { return data };
+    let Some(saved) = canonical_quick_shortcut(saved_raw) else { return data };
+    let Ok(mut incoming) = serde_json::from_str::<serde_json::Value>(&data) else { return data };
+    let Some(obj) = incoming.as_object_mut() else { return data };
+    let data_obj = obj.entry("data".to_string()).or_insert_with(|| serde_json::json!({}));
+    let Some(data_obj) = data_obj.as_object_mut() else { return data };
+    let incoming_canonical = data_obj
+        .get("sodium.quickShortcut")
+        .and_then(|v| v.as_str())
+        .and_then(canonical_quick_shortcut);
+    match incoming_canonical {
+        Some(canonical) => {
+            // Nonkanonik sah ditulis ulang kanonik, bukan
+            // dipertahankan sebagai string berbeda.
+            data_obj.insert(
+                "sodium.quickShortcut".to_string(),
+                serde_json::Value::String(canonical),
+            );
+        }
+        None => {
+            data_obj.insert(
+                "sodium.quickShortcut".to_string(),
+                serde_json::Value::String(saved),
+            );
+        }
+    }
+    serde_json::to_string(&incoming).unwrap_or(data)
 }
 
 /// Carry the top-level "sodium.lock" entry of the on-disk
-/// config over into an incoming UI snapshot that lacks it.
-/// Any parse failure along the way leaves the incoming data
-/// untouched (the pre-v0.15.0 behaviour).
-fn preserve_lock_key(path: &std::path::Path, data: String) -> String {
+/// config over into an incoming UI snapshot. Foreign lock
+/// in the snapshot (top-level or inside data, mis. hasil
+/// impor) never trusted: always stripped and the stripped
+/// snapshot serialized, also when disk has no lock or is
+/// unreadable text. Only the disk lock is carried.
+/// Foreign keys on disk (top-level selain sampul/lock dan
+/// data non-sodium.*) dipertahankan: save mirror UI tidak
+/// menghapus data asing yang tidak dikelolanya. Kunci CFG
+/// sodium.* yang absen tetap absen (penghapusan sah tidak
+/// dibangkitkan lagi).
+fn preserve_lock_key(existing: Option<&str>, data: String) -> String {
     let Ok(mut incoming) = serde_json::from_str::<serde_json::Value>(&data) else {
         return data;
     };
     let Some(obj) = incoming.as_object_mut() else {
         return data;
     };
-    if obj.contains_key("sodium.lock") {
-        return data;
+    obj.remove("sodium.lock");
+    // Key asing snapshot masuk tidak dipercaya/ditanam:
+    // hanya sampul + data sodium.* dari UI, key asing
+    // yang dipertahankan hanya yang sudah ada di disk.
+    obj.retain(|k, _| matches!(k.as_str(), "schemaVersion" | "rev" | "data"));
+    if let Some(data_obj) = obj.get_mut("data").and_then(|d| d.as_object_mut()) {
+        data_obj.remove("sodium.lock");
+        data_obj.retain(|k, _| k.starts_with("sodium."));
     }
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return data;
-    };
-    let Ok(existing) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return data;
-    };
-    if let Some(lock) = existing.get("sodium.lock") {
-        obj.insert("sodium.lock".to_string(), lock.clone());
-        if let Ok(out) = serde_json::to_string(&incoming) {
-            return out;
+    if let Some(text) = existing {
+        if let Ok(existing) = serde_json::from_str::<serde_json::Value>(text) {
+            if let Some(existing_obj) = existing.as_object() {
+                for (k, v) in existing_obj {
+                    if !matches!(k.as_str(), "schemaVersion" | "rev" | "data" | "sodium.lock")
+                        && !obj.contains_key(k)
+                    {
+                        obj.insert(k.clone(), v.clone());
+                    }
+                }
+                if let (Some(existing_data), Some(data_obj)) = (
+                    existing_obj.get("data").and_then(|d| d.as_object()),
+                    obj.get_mut("data").and_then(|d| d.as_object_mut()),
+                ) {
+                    for (k, v) in existing_data {
+                        if !k.starts_with("sodium.") && !data_obj.contains_key(k) {
+                            data_obj.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                if let Some(lock) = existing_obj.get("sodium.lock") {
+                    obj.insert("sodium.lock".to_string(), lock.clone());
+                }
+            }
         }
     }
-    data
+    serde_json::to_string(&incoming).unwrap_or(data)
 }
 
 // ------------------------------------------------------------------
@@ -6915,29 +11364,55 @@ fn config_file_path(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
     app.path().app_data_dir().ok().map(|d| d.join("config.json"))
 }
 
-fn read_config_value(app: &tauri::AppHandle) -> serde_json::Value {
-    let Some(path) = config_file_path(app) else {
-        return serde_json::Value::Null;
-    };
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return serde_json::Value::Null;
-    };
-    serde_json::from_str(&text).unwrap_or(serde_json::Value::Null)
+fn read_config_value(
+    app: &tauri::AppHandle,
+) -> Result<Option<serde_json::Value>, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|_| "config-unreadable".to_string())?;
+    match read_config_state(&dir) {
+        ConfigRead::Missing => Ok(None),
+        ConfigRead::Text(text) => parse_config_object(&text).map(Some),
+        ConfigRead::Unreadable => Err("config-unreadable".to_string()),
+    }
 }
 
 fn write_config_value(app: &tauri::AppHandle, value: &serde_json::Value) -> Result<(), String> {
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let tmp = dir.join("config.json.tmp");
+    if !value.is_object() {
+        return Err("config-unreadable".to_string());
+    }
+    // Existing tidak terbaca tidak ditimpa; backup gagal
+    // juga menghentikan tulis.
+    match read_config_state(&dir) {
+        ConfigRead::Missing | ConfigRead::Text(_) => {}
+        ConfigRead::Unreadable => return Err("config-unreadable".to_string()),
+    }
+    backup_config_once(&dir)?;
     let text = serde_json::to_string(value).map_err(|e| e.to_string())?;
-    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, dir.join("config.json")).map_err(|e| e.to_string())?;
-    Ok(())
+    if text.len() as u64 > CONFIG_MAX_BYTES {
+        return Err("config-too-large".to_string());
+    }
+    write_data_file_atomic(&dir, "config.json", &text).map_err(|e| e.to_string())
 }
 
-fn read_lock_store(app: &tauri::AppHandle) -> Option<LockStore> {
-    let cfg = read_config_value(app);
-    serde_json::from_value(cfg.get("sodium.lock")?.clone()).ok()
+fn read_lock_store(app: &tauri::AppHandle) -> Result<Option<LockStore>, String> {
+    let Some(cfg) = read_config_value(app)? else {
+        return Ok(None);
+    };
+    let Some(lock) = cfg.get("sodium.lock") else {
+        return Ok(None);
+    };
+    // Kunci PIN ada tetapi rusak bukan berarti PIN
+    // tidak ada: fail-closed, gerbang boot coba lagi.
+    let store: LockStore =
+        serde_json::from_value(lock.clone()).map_err(|_| "config-lock-unreadable".to_string())?;
+    if store.v == 0 || b64_decode(&store.pin).is_none() {
+        return Err("config-lock-unreadable".to_string());
+    }
+    Ok(Some(store))
 }
 
 fn write_lock_store(app: &tauri::AppHandle, store: Option<&LockStore>) -> Result<(), String> {
@@ -6948,10 +11423,10 @@ fn write_lock_store(app: &tauri::AppHandle, store: Option<&LockStore>) -> Result
     // outlives the temporary `app.state::<AppState>()`.)
     let state = app.state::<AppState>();
     let _config_guard = state.config_lock.lock().unwrap();
-    let mut cfg = read_config_value(app);
-    if !cfg.is_object() {
-        cfg = serde_json::json!({});
-    }
+    // Config hilang mulai objek kosong; config ada
+    // tetapi tidak terbaca/bukan objek tidak diganti
+    // {} yang menghapus isi lain diam-diam.
+    let mut cfg = read_config_value(app)?.unwrap_or_else(|| serde_json::json!({}));
     let obj = cfg.as_object_mut().expect("config object");
     match store {
         Some(s) => {
@@ -7159,8 +11634,19 @@ struct LockStatus {
 /// Hello opener is armed. The UI asks at boot (the startup
 /// gate) and whenever Settings → Umum is painted.
 #[tauri::command]
-fn lock_status(app: tauri::AppHandle) -> LockStatus {
-    match read_lock_store(&app) {
+async fn lock_status(app: tauri::AppHandle, state: State<'_, AppState>, boot_gen: Option<u64>) -> Result<LockStatus, String> {
+    startup_log_once("boot_lock_status_enter");
+    // Klaim generasi percobaan ini: invoke set_app_locked
+    // percobaan lama yang masih terbang sesudah retry
+    // membaca status menjadi basi dan ditolak Rust,
+    // walau keputusan retry belum dikirim.
+    if !claim_boot_gen(&state, boot_gen) {
+        startup_log("boot_invoke_stale_rejected");
+        return Err("boot-invoke-stale".to_string());
+    }
+    // Config/PIN tidak terbaca = Err, shell boot tetap
+    // inert dengan coba lagi, bukan configured=false.
+    let status = match read_lock_store(&app)? {
         Some(s) => LockStatus {
             configured: true,
             hello_on: s.hello_on && s.hello.is_some(),
@@ -7169,7 +11655,9 @@ fn lock_status(app: tauri::AppHandle) -> LockStatus {
             configured: false,
             hello_on: false,
         },
-    }
+    };
+    startup_log_once("boot_lock_status_done");
+    Ok(status)
 }
 
 /// Create the credential: mint the token, encrypt it with the
@@ -7186,7 +11674,7 @@ fn lock_setup(
     }
     // R42: setup must not silently replace an existing PIN —
     // changing the PIN goes through lock_change (old PIN first).
-    if read_lock_store(&app).is_some() {
+    if read_lock_store(&app)?.is_some() {
         return Err(pick(lang_is_en(&state), "PIN sudah diatur — pakai Ganti PIN.", "PIN is already set. Use Change PIN.").to_string());
     }
     let en = lang_is_en(&state);
@@ -7200,6 +11688,7 @@ fn lock_setup(
         hello_on: false,
     };
     write_lock_store(&app, Some(&store))?;
+    *state.lock_reset_permit.lock().unwrap() = None;
     *state.lock_configured.lock().unwrap() = true;
     refresh_tray_menu(&app, &state);
     Ok(())
@@ -7218,21 +11707,21 @@ fn lock_setup(
 /// app, and counting them could lock the owner out of
 /// the lock screen over a typo in Settings.
 #[tauri::command]
-fn lock_verify(
+async fn lock_verify(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     pin: String,
-) -> LockVerifyResult {
-    let Some(store) = read_lock_store(&app) else {
-        return LockVerifyResult {
+) -> Result<LockVerifyResult, String> {
+    let Some(store) = read_lock_store(&app)? else {
+        return Ok(LockVerifyResult {
             ok: false,
             wait_secs: 0,
-        };
+        });
     };
     let mut attempts = state.lock_attempts.lock().unwrap();
-    lock_verify_decision(&mut attempts, Instant::now(), true, || {
+    Ok(lock_verify_decision(&mut attempts, Instant::now(), true, || {
         valid_pin(&pin) && unlock_token(&store, &pin).is_some()
-    })
+    }))
 }
 
 /// Change the PIN (the old one is always required first):
@@ -7244,7 +11733,7 @@ fn lock_change(app: tauri::AppHandle, state: State<'_, AppState>, old_pin: Strin
     if !valid_pin(&new_pin) {
         return Err(pick(lang_is_en(&state), "PIN baru harus 4–6 digit angka.", "New PIN must be 4–6 digits.").to_string());
     }
-    let Some(mut store) = read_lock_store(&app) else {
+    let Some(mut store) = read_lock_store(&app)? else {
         return Ok(false);
     };
     let Some(token) = unlock_token(&store, &old_pin) else {
@@ -7252,6 +11741,7 @@ fn lock_change(app: tauri::AppHandle, state: State<'_, AppState>, old_pin: Strin
     };
     store.pin = b64_encode(&dpapi_protect(&token, Some(new_pin.as_bytes())).map_err(|e| localize_rust_error(lang_is_en(&state), e))?);
     write_lock_store(&app, Some(&store))?;
+    *state.lock_reset_permit.lock().unwrap() = None;
     Ok(true)
 }
 
@@ -7263,13 +11753,14 @@ fn lock_disable(
     state: State<'_, AppState>,
     pin: String,
 ) -> Result<bool, String> {
-    let Some(store) = read_lock_store(&app) else {
+    let Some(store) = read_lock_store(&app)? else {
         return Ok(false);
     };
     if unlock_token(&store, &pin).is_none() {
         return Ok(false);
     }
     write_lock_store(&app, None)?;
+    *state.lock_reset_permit.lock().unwrap() = None;
     *state.lock_configured.lock().unwrap() = false;
     *state.app_locked.lock().unwrap() = false;
     refresh_tray_menu(&app, &state);
@@ -7363,7 +11854,7 @@ fn lock_hello_available() -> bool {
 /// only gate on that blob.
 #[tauri::command]
 fn lock_hello_setup(app: tauri::AppHandle, state: State<'_, AppState>, pin: String) -> Result<bool, String> {
-    let Some(mut store) = read_lock_store(&app) else {
+    let Some(mut store) = read_lock_store(&app)? else {
         return Ok(false);
     };
     let Some(token) = unlock_token(&store, &pin) else {
@@ -7372,6 +11863,7 @@ fn lock_hello_setup(app: tauri::AppHandle, state: State<'_, AppState>, pin: Stri
     store.hello = Some(b64_encode(&dpapi_protect(&token, None).map_err(|e| localize_rust_error(lang_is_en(&state), e))?));
     store.hello_on = true;
     write_lock_store(&app, Some(&store))?;
+    *state.lock_reset_permit.lock().unwrap() = None;
     Ok(true)
 }
 
@@ -7380,7 +11872,7 @@ fn lock_hello_setup(app: tauri::AppHandle, state: State<'_, AppState>, pin: Stri
 /// behind.
 #[tauri::command]
 fn lock_hello_disable(app: tauri::AppHandle) -> Result<(), String> {
-    if let Some(mut store) = read_lock_store(&app) {
+    if let Some(mut store) = read_lock_store(&app)? {
         store.hello = None;
         store.hello_on = false;
         write_lock_store(&app, Some(&store))?;
@@ -7391,9 +11883,9 @@ fn lock_hello_disable(app: tauri::AppHandle) -> Result<(), String> {
 /// Open via Windows Hello: the system verification must
 /// succeed AND the no-entropy blob must decrypt to the token —
 /// either one alone is not enough.
-#[tauri::command]
-fn lock_hello_verify(app: tauri::AppHandle, state: State<'_, AppState>) -> bool {
-    let Some(store) = read_lock_store(&app) else {
+fn lock_hello_verify_inner(app: &tauri::AppHandle, state: &AppState) -> bool {
+    // Tidak terbaca = Hello gagal tertutup.
+    let Ok(Some(store)) = read_lock_store(app) else {
         return false;
     };
     if !store.hello_on {
@@ -7416,7 +11908,7 @@ fn lock_hello_verify(app: tauri::AppHandle, state: State<'_, AppState>) -> bool 
         // value as a usize and rebuild the HWND inside the
         // closure (the standard pattern for HWND + threads).
         let hwnd_raw = hwnd.0 as usize;
-        let en = lang_is_en(&state);
+        let en = lang_is_en(state);
         let verified = run_on_com_thread(move || {
             hello_verify_blocking(
                 windows::Win32::Foundation::HWND(hwnd_raw as *mut std::ffi::c_void),
@@ -7450,6 +11942,90 @@ fn lock_hello_verify(app: tauri::AppHandle, state: State<'_, AppState>) -> bool 
     ok
 }
 
+/// Ordinary Hello unlock. It never grants the P1 permit.
+#[tauri::command]
+fn lock_hello_verify(app: tauri::AppHandle, state: State<'_, AppState>) -> bool {
+    let ok = lock_hello_verify_inner(&app, &state);
+    if ok {
+        *state.lock_reset_permit.lock().unwrap() = None;
+    }
+    ok
+}
+
+/// How long a forgot-PIN permit stays spendable. Long
+/// enough to type a new PIN calmly, short enough that a
+/// forgotten grant does not linger.
+const LOCK_RESET_PERMIT_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// P1 entry point: only from the locked screen, only through
+/// the deliberate Forgot PIN action. Success grants one
+/// in-memory permit to set a new PIN without the old PIN.
+#[tauri::command]
+fn lock_forgot_hello_verify(app: tauri::AppHandle, state: State<'_, AppState>) -> bool {
+    if !*state.app_locked.lock().unwrap() {
+        return false;
+    }
+    let ok = lock_hello_verify_inner(&app, &state);
+    *state.lock_reset_permit.lock().unwrap() = if ok { Some(Instant::now()) } else { None };
+    ok
+}
+
+/// Spend the P1 permit. A malformed new PIN is rejected
+/// before the permit is touched, like a confirmation typo in
+/// the UI. Any failure to protect or write the new PIN burns
+/// the permit; success burns it too. The Hello blob wraps the
+/// same token, so Hello stays armed after the reset.
+#[tauri::command]
+fn lock_reset_pin(app: tauri::AppHandle, state: State<'_, AppState>, new_pin: String) -> Result<bool, String> {
+    if !valid_pin(&new_pin) {
+        return Err(pick(lang_is_en(&state), "PIN baru harus 4–6 digit angka.", "New PIN must be 4–6 digits.").to_string());
+    }
+    // Atomic take: exactly one caller can spend the permit,
+    // and an expired grant spends nothing. From here every
+    // failure burns it, because it is already taken.
+    let granted = state.lock_reset_permit.lock().unwrap().take();
+    match granted {
+        Some(at) if at.elapsed() <= LOCK_RESET_PERMIT_TTL => {}
+        _ => return Ok(false),
+    }
+    let burn = |_state: &AppState| {};
+    let Some(mut store) = read_lock_store(&app)? else {
+        burn(&state);
+        return Ok(false);
+    };
+    let Some(blob_b64) = store.hello.clone() else {
+        burn(&state);
+        return Ok(false);
+    };
+    let Some(blob) = b64_decode(&blob_b64) else {
+        burn(&state);
+        return Ok(false);
+    };
+    let token = match dpapi_unprotect(&blob, None) {
+        Ok(token) if token.len() == 32 => token,
+        _ => {
+            burn(&state);
+            return Ok(false);
+        }
+    };
+    let protected = match dpapi_protect(&token, Some(new_pin.as_bytes())) {
+        Ok(protected) => protected,
+        Err(e) => {
+            burn(&state);
+            return Err(localize_rust_error(lang_is_en(&state), e));
+        }
+    };
+    store.pin = b64_encode(&protected);
+    if let Err(e) = write_lock_store(&app, Some(&store)) {
+        burn(&state);
+        return Err(e);
+    }
+    burn(&state);
+    *state.lock_configured.lock().unwrap() = true;
+    refresh_tray_menu(&app, &state);
+    Ok(true)
+}
+
 /// The UI pushes the auto-lock delay (minutes, 0 = off) at
 /// startup and on every change — the idle watcher thread
 /// reads it from here.
@@ -7461,8 +12037,87 @@ fn set_lock_idle(state: State<'_, AppState>, minutes: u32) {
 /// The UI pushes its locked state so the idle watcher does
 /// not re-fire the lock event at a locked UI.
 #[tauri::command]
-fn set_app_locked(state: State<'_, AppState>, locked: bool) {
-    *state.app_locked.lock().unwrap() = locked;
+async fn set_app_locked(app: tauri::AppHandle, state: State<'_, AppState>, locked: bool, boot_gen: Option<u64>) -> Result<(), String> {
+    startup_log_once(if locked {
+        "boot_set_locked_true_enter"
+    } else {
+        "boot_set_locked_false_enter"
+    });
+    let result = set_app_locked_inner(&app, &state, locked, boot_gen);
+    startup_log_once(match (locked, result.is_ok()) {
+        (true, true) => "boot_set_locked_true_done",
+        (true, false) => "boot_set_locked_true_failed",
+        (false, true) => "boot_set_locked_false_done",
+        (false, false) => "boot_set_locked_false_failed",
+    });
+    result
+}
+
+fn set_app_locked_inner(app: &tauri::AppHandle, state: &AppState, locked: bool, boot_gen: Option<u64>) -> Result<(), String> {
+    if locked {
+        *state.lock_reset_permit.lock().unwrap() = None;
+    }
+    // Flip kunci dan flag sembunyi atomik terhadap grant
+    // fokus dan keputusan show pass layout: sejak titik
+    // ini tidak ada show yang dapat mendarat di atas layar
+    // kunci, walau hide layout sesudahnya timeout.
+    let gen_ok = transition_focus_gate(state, || {
+        // Klaim generasi atomik dengan flip: invoke basi
+        // tidak membalik app_locked/boot_gate_done sama
+        // sekali, keputusan retry yang menang.
+        if !claim_boot_gen(state, boot_gen) {
+            return false;
+        }
+        *lock_recover(&state.app_locked) = locked;
+        if locked {
+            *lock_recover(&state.services_hidden) = true;
+            *lock_recover(&state.services_parked) = false;
+            *lock_recover(&state.preview_parked) = false;
+            *lock_recover(&state.preview_intent) = false;
+        }
+        // Laporan pertama dari gerbang boot UI (terkunci atau
+        // tidak) membuka gerbang Rust; sebelum itu switch dan
+        // popup ditolak fail-closed.
+        *lock_recover(&state.boot_gate_done) = true;
+        true
+    });
+    if !gen_ok {
+        startup_log("boot_invoke_stale_rejected");
+        return Err("boot-invoke-stale".to_string());
+    }
+    if locked {
+        // Bukti, bukan Ok kosong: hide langsung tiap pane,
+        // fokus OS ke UI, dan layout trailing mendarat.
+        // Timeout/gagal = Err, gerbang tetap tertutup,
+        // UI menonaktifkan PIN dan menawarkan coba lagi.
+        let focus_ok = focus_ui_webview(app);
+        let mut hide_ok = true;
+        for wv in app.webviews().values() {
+            if wv.label().starts_with("service-") || wv.label() == POPUP_LABEL {
+                hide_ok &= wv.hide().is_ok();
+            }
+        }
+        if !hide_ok {
+            return Err("hide-failed".to_string());
+        }
+        if !focus_ok {
+            return Err("focus-failed".to_string());
+        }
+        let Some(window) = lock_recover(&state.main_window).clone() else {
+            return Err("layout-unavailable".to_string());
+        };
+        let layout_gen = layout_services(app, state, &window);
+        if !wait_layout_applied(state, layout_gen) {
+            return Err("layout-timeout".to_string());
+        }
+        // Fokus OS ke UI dibuktikan sesudah layout
+        // trailing, bukan hanya sebelum hide. Ok berarti
+        // hide + layout + fokus terakhir terbukti.
+        if !focus_ui_webview(app) {
+            return Err("focus-failed".to_string());
+        }
+    }
+    Ok(())
 }
 
 /// Seconds since the last keyboard/mouse input anywhere in
@@ -7546,17 +12201,21 @@ fn import_config(state: State<'_, AppState>) -> Result<Option<String>, String> {
     else {
         return Ok(None);
     };
-    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    if size > 16 * 1024 * 1024 {
-        return Err(pick(en, "Berkas terlalu besar (maks 16 MB).", "File is too large (maximum 16 MB).").to_string());
+    match read_text_capped(&path, 16 * 1024 * 1024) {
+        Ok(text) => Ok(Some(text)),
+        Err(err) if err == "file-too-large" => Err(pick(
+            en,
+            "Berkas terlalu besar (maks 16 MB).",
+            "File is too large (maximum 16 MB).",
+        )
+        .to_string()),
+        Err(err) => Err(err),
     }
-    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    Ok(Some(text))
 }
 
 
 /// Import one custom theme file (v0.22.0). The UI validates
-/// the JSON token schema; Rust only caps the size at 64 KB
+/// the JSON token schema; Rust only caps the size at 128 KB
 /// and reads text, mirroring import_config.
 #[tauri::command]
 fn import_theme_file(state: State<'_, AppState>) -> Result<Option<String>, String> {
@@ -7568,12 +12227,16 @@ fn import_theme_file(state: State<'_, AppState>) -> Result<Option<String>, Strin
     else {
         return Ok(None);
     };
-    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    if size > 64 * 1024 {
-        return Err(pick(en, "File tema terlalu besar, maksimal 64 KB.", "Theme file is too large, maximum 64 KB.").to_string());
+    match read_text_capped(&path, 128 * 1024) {
+        Ok(text) => Ok(Some(text)),
+        Err(err) if err == "file-too-large" => Err(pick(
+            en,
+            "File tema terlalu besar, maksimal 128 KB.",
+            "Theme file is too large, maximum 128 KB.",
+        )
+        .to_string()),
+        Err(err) => Err(err),
     }
-    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    Ok(Some(text))
 }
 
 /// Export the active custom theme. The suggested file name is
@@ -7581,7 +12244,7 @@ fn import_theme_file(state: State<'_, AppState>) -> Result<Option<String>, Strin
 #[tauri::command]
 fn export_theme_file(state: State<'_, AppState>, data: String, file_name: String) -> Result<bool, String> {
     let en = lang_is_en(&state);
-    if data.len() > 64 * 1024 {
+    if data.len() > 128 * 1024 {
         return Err(pick(en, "Tema terlalu besar untuk diekspor.", "Theme is too large to export.").to_string());
     }
     let safe: String = file_name
@@ -7606,19 +12269,49 @@ fn export_theme_file(state: State<'_, AppState>, data: String, file_name: String
     Ok(true)
 }
 
+#[cfg(target_os = "windows")]
+fn wait_process_gone(pid: u32) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+    unsafe {
+        if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            let _ = WaitForSingleObject(handle, 30_000);
+            let _ = CloseHandle(handle);
+        }
+    }
+}
+#[cfg(not(target_os = "windows"))]
+fn wait_process_gone(_pid: u32) {
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    startup_log("process_start");
+    spawn_main_heartbeat_watchdog();
+    // Restart waiter: hold until the old process exits, then
+    // continue as a normal (window) start.
+    for arg in std::env::args() {
+        if let Some(pid) = arg
+            .strip_prefix("--restart-after=")
+            .and_then(|v| v.parse::<u32>().ok())
+        {
+            wait_process_gone(pid);
+        }
+    }
+    let start_tray = autostart::start_in_tray(&std::env::args().collect::<Vec<_>>());
     tauri::Builder::default()
         // Single instance: a second launch must not fight the first one
         // over the same WebView2 profile folders (they are locked per
         // process). Focus the existing window instead. This plugin has
         // to be registered first.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = app.get_window("main") {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if autostart::start_in_tray(&args) {
+                return;
             }
+            show_main_window(app);
         }))
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
@@ -7679,6 +12372,7 @@ pub fn run() {
             max_alive: Mutex::new(1),
             quick_shortcut: Mutex::new("Alt+Space".to_string()),
             split_ratio: Mutex::new(0.5),
+            drawer_w: Mutex::new(DRAWER_W_MAX),
             zoom: Mutex::new(HashMap::new()),
             adblock_script: Mutex::new(BUNDLED_YT_ADBLOCK.to_string()),
             adblock_enabled: Mutex::new(true),
@@ -7689,41 +12383,116 @@ pub fn run() {
             notif_save_worker: std::sync::atomic::AtomicBool::new(false),
             ..Default::default()
         })
-        .setup(|app| {
+        .setup(move |app| {
+            let setup_started = std::time::Instant::now();
             // Shared data guard (v0.19.5): refuse to start
             // while the other Sodium build runs on the same
             // data folder. Runs after single-instance, so a
             // second launch of this same build never lands
-            // here.
+            // here. Log berkas dibuka sesudah guard diklaim:
+            // build yang ditolak tidak merotasi atau menulis
+            // startup.log milik proses yang sedang jalan.
+            let stage_started = std::time::Instant::now();
             if !claim_data_guard() {
+                startup_log("data_guard_refused");
                 data_guard_refused_message(saved_language_en(app.handle()));
                 std::process::exit(0);
             }
+            let guard_ms = stage_started.elapsed();
+            if let Ok(dir) = app.path().app_data_dir() {
+                let _ = std::fs::create_dir_all(&dir);
+                startup_log_init_async(dir);
+            }
+            startup_log("setup_enter");
+            startup_log_write(format!(
+                "{} ms={}",
+                startup_log_line("data_guard_claimed"),
+                guard_ms.as_millis()
+            ));
+            let stage_started = std::time::Instant::now();
             // The main window is built here as a plain `tauri::Window`
             // (tauri.conf.json declares no windows) because only `Window`
             // supports `add_child`; a config-created window is a
             // WebviewWindow, which cannot host service webviews.
+            {
+                // Registry/file autostart tidak menahan shell.
+                let identifier = app.config().identifier.clone();
+                std::thread::spawn(move || autostart::refresh_path(&identifier));
+            }
+            // Title bar varian A (Windows): frameless, the Sodium
+            // toolbar is the title bar with 46px caption buttons.
+            // Other platforms keep their native decorations.
+            // Saved geometry is clamped into a real work area
+            // before it is applied, so a stale huge or off-screen
+            // rectangle can no longer reopen half outside.
+            let saved_state = load_window_state(app.handle());
+            let (areas, primary) = monitor_work_areas(app.handle());
+            // Mode buka: pilihan Pengaturan, Umum, Jendela.
+            // Pengguna lama ingat terakhir, instalasi baru
+            // tengah 50%, full maximized normal. Geometri
+            // tetap disimpan pada semua mode.
+            let (open_mode, open_default) =
+                saved_window_open_mode(app.handle(), saved_state.is_some());
+            *app.state::<AppState>().open_mode_default.lock().unwrap() =
+                open_default.as_str().to_string();
+            let (gx, gy, gw, gh, open_maximized) =
+                open_geometry(open_mode, saved_state.as_ref(), &areas, primary);
             let mut win_builder = tauri::window::WindowBuilder::new(app, "main")
-                .title("Sodium")
-                .inner_size(1280.0, 800.0)
-                .min_inner_size(900.0, 600.0);
-            if let Some(saved) = load_window_state(app.handle()) {
-                win_builder = win_builder.inner_size(saved.width, saved.height);
-                if let (Some(x), Some(y)) = (saved.x, saved.y) {
-                    win_builder = win_builder.position(x, y);
+                .title("Sodium Dev")
+                .visible(!start_tray)
+                .decorations(!cfg!(target_os = "windows"))
+                .shadow(true)
+                .inner_size(gw, gh)
+                .position(gx, gy)
+                .min_inner_size(900.0_f64.min(gw), 600.0_f64.min(gh));
+            if open_maximized {
+                win_builder = win_builder.maximized(true);
+            }
+            startup_stage("geometry_done", stage_started);
+            startup_log("window_create_start");
+            let stage_started = std::time::Instant::now();
+            let window = win_builder.build()?;
+            startup_stage("window_created", stage_started);
+            *lock_recover(&app.state::<AppState>().quick_shortcut) =
+                saved_quick_shortcut(app.handle());
+            startup_log("shortcuts_start");
+            let stage_started = std::time::Instant::now();
+            {
+                // Start di tray: jendela tersembunyi dan
+                // aplikasi lain yang fokus, jadi shortcut
+                // fokus tidak boleh terdaftar dan mencuri
+                // Ctrl+1..9/Alt+Space dari aplikasi itu.
+                // Desired false + applied Some(false):
+                // Focused(true) pertama saat jendela dibuka
+                // dari tray mendaftarkan set lewat worker.
+                // Jendela terlihat: daftar satu per satu
+                // (register_multiple berhenti di kegagalan
+                // pertama dan meninggalkan sebagian tanpa
+                // tanda), Focused(true) pertama dilewati
+                // bila terbukti penuh. Register setup
+                // gagal sebagian: applied None, Focused
+                // pertama mencoba lagi lewat worker retry.
+                if start_tray {
+                    *lock_recover(&app.state::<AppState>().focus_shortcut_desired) = false;
+                    *lock_recover(&app.state::<AppState>().focus_shortcut_applied) =
+                        Some(false);
+                    startup_log("focus_shortcut_setup_tray_unregistered");
+                } else {
+                    let quick = parse_quick_shortcut(
+                        &app.state::<AppState>().quick_shortcut.lock().unwrap(),
+                    );
+                    let registered = register_shortcut_set(
+                        app.handle(),
+                        &focus_shortcuts(quick),
+                    );
+                    *lock_recover(&app.state::<AppState>().focus_shortcut_desired) = true;
+                    *lock_recover(&app.state::<AppState>().focus_shortcut_applied) =
+                        if registered { Some(true) } else { None };
                 }
             }
-            let window = win_builder.build()?;
-            {
-                use tauri_plugin_global_shortcut::GlobalShortcutExt;
-                let quick = parse_quick_shortcut(
-                    &app.state::<AppState>().quick_shortcut.lock().unwrap(),
-                );
-                let _ = app
-                    .handle()
-                    .global_shortcut()
-                    .register_multiple(focus_shortcuts(quick));
-            }
+            startup_stage("shortcuts_done", stage_started);
+            startup_log("notifications_load_start");
+            let stage_started = std::time::Instant::now();
             let size = window.inner_size()?;
             let state = app.state::<AppState>();
             // The split gate's initial value, so the very first
@@ -7736,30 +12505,61 @@ pub fn run() {
             if !saved_notifs.is_empty() {
                 *state.page_notifications.lock().unwrap() = saved_notifs;
             }
+            startup_stage("notifications_load_done", stage_started);
+            let stage_started = std::time::Instant::now();
             // The UI webview gets the download handler too (source
             // "sodium-update") so update installers download inside
             // Sodium instead of opening the system browser.
-            let ui_builder = WebviewBuilder::new(UI_LABEL, WebviewUrl::App("index.html".into()))
+            let ui_builder = with_browser_args(WebviewBuilder::new(
+                UI_LABEL,
+                WebviewUrl::App("index.html".into()),
+            ))
+                .on_page_load(|_wv, payload| {
+                    startup_log_once(match payload.event() {
+                        PageLoadEvent::Started => "ui_navigation_start",
+                        PageLoadEvent::Finished => "ui_navigation_done",
+                    });
+                })
                 .on_download(make_download_handler(
                     app.handle().clone(),
                     state.download_dir.clone(),
                     "sodium-update".to_string(),
                 ));
+            startup_log("ui_webview_create_start");
             let ui_wv = window.add_child(ui_builder, LogicalPosition::new(0.0, 0.0), size)?;
+            startup_stage("ui_webview_created", stage_started);
+            let stage_started = std::time::Instant::now();
             // Download observer (v0.14.0) for the UI webview
             // too — but its downloads are the app's own
             // update installers (source "sodium-update"),
             // which keep their separate updater flow: the UI
             // never shows them in the downloads drawer.
-            attach_download_observer(app.handle(), &ui_wv, "sodium-update", None);
+            {
+                // Observer unduhan UI ditunda: registrasi COM
+                // tidak bersaing dengan paint shell pertama.
+                let observer_app = app.handle().clone();
+                let observer_wv = ui_wv.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(1200));
+                    let started = std::time::Instant::now();
+                    attach_download_observer(&observer_app, &observer_wv, "sodium-update", None);
+                    startup_stage("download_observer_attached", started);
+                });
+            }
             *state.main_window.lock().unwrap() = Some(window);
             if let Ok(dir) = app.path().download_dir() {
                 *state.download_dir.lock().unwrap() = dir;
             }
+            startup_log("tray_start");
             if build_tray(app.handle()).is_ok() {
+                startup_stage("tray_done", stage_started);
                 state
                     .tray_ok
                     .store(true, std::sync::atomic::Ordering::Relaxed);
+            } else if start_tray {
+                startup_log("tray_failed");
+                // No tray to hide in: never strand a hidden window.
+                show_main_window(app.handle());
             }
             // App lock (v0.15.0): seed the in-memory configured
             // flag from the credential store (the tray menu's
@@ -7767,11 +12567,28 @@ pub fn run() {
             // then start the auto-lock watcher. The tray menu
             // was built before this seeding, so rebuild it once
             // with the real lock state.
-            if read_lock_store(app.handle()).is_some() {
-                *state.lock_configured.lock().unwrap() = true;
-                refresh_tray_menu(app.handle(), &state);
+            {
+                // Seed lock dan refresh menu tray ditunda;
+                // gerbang PIN UI tetap membaca store sendiri
+                // lewat initLockGate sebelum restore layanan.
+                let lock_app = app.handle().clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(800));
+                    let started = std::time::Instant::now();
+                    if !matches!(read_lock_store(&lock_app), Ok(None)) {
+                        let state = lock_app.state::<AppState>();
+                        *state.lock_configured.lock().unwrap() = true;
+                        let refresh_app = lock_app.clone();
+                        let _ = lock_app.run_on_main_thread(move || {
+                            let state = refresh_app.state::<AppState>();
+                            refresh_tray_menu(&refresh_app, &state);
+                        });
+                    }
+                    startup_stage("lock_seed_done", started);
+                });
             }
             spawn_idle_watcher(app.handle().clone());
+            startup_stage("setup_done", setup_started);
             Ok(())
         })
         // Allow notification requests (unanswered, WebView2 denies
@@ -7787,9 +12604,15 @@ pub fn run() {
             start_service_hidden,
             set_services_visible,
             set_services_parked,
+            set_preview_parked,
+            set_preview_intent,
             set_drawer_open,
+            set_drawer_width,
+            drawer_drag_start,
+            drawer_drag_stop,
             set_sidebar_width,
             set_quick_shortcut,
+            quick_shortcut_state,
             close_service,
             close_webview,
             free_ram,
@@ -7832,14 +12655,20 @@ pub fn run() {
             files_exist,
             load_config,
             save_config,
+            startup_log_command,
             export_config,
             import_config,
             export_theme_file,
             import_theme_file,
             set_adblock_script,
             set_adblock_enabled,
+            restart_app,
+            autostart_status,
+            set_autostart,
             notifications_list,
             notifications_clear,
+            notifications_delete,
+            notifications_delete_service,
             lock_status,
             lock_setup,
             lock_verify,
@@ -7849,8 +12678,14 @@ pub fn run() {
             lock_hello_setup,
             lock_hello_disable,
             lock_hello_verify,
+            lock_forgot_hello_verify,
+            lock_reset_pin,
             set_lock_idle,
-            set_app_locked
+            set_app_locked,
+            window_control,
+            window_is_maximized,
+            window_open_mode,
+            window_drag_start
         ])
         .on_window_event(|window, event| {
             if window.label() != "main" {
@@ -7863,18 +12698,13 @@ pub fn run() {
                     // while its window is focused; release them when
                     // it blurs.
                     WindowEvent::Focused(true) => {
-                        let quick = parse_quick_shortcut(
-                            &window
-                                .app_handle()
-                                .state::<AppState>()
-                                .quick_shortcut
-                                .lock()
-                                .unwrap(),
-                        );
-                        let _ = window
-                            .app_handle()
-                            .global_shortcut()
-                            .register_multiple(focus_shortcuts(quick));
+                        startup_log_once("window_event_focused_true_enter");
+                        // Register shortcut oleh worker, bukan
+                        // handler: panggilan plugin memblokir
+                        // menunggu thread utama. Fokus yang
+                        // belum berubah dilewati di dalam
+                        // schedule_focus_shortcuts.
+                        schedule_focus_shortcuts(&window.app_handle(), true);
                         // v0.18.0: re-run the layout pass on focus
                         // regain (alt-tab back, tray restore,
                         // restore from minimize). A restore first
@@ -7884,21 +12714,15 @@ pub fn run() {
                         // pass restores the full bounds once the
                         // size is healthy again. Layout is
                         // idempotent, so the extra call is cheap.
-                        apply_window_layout(&window.app_handle(), window);
+                        // Ditunda ke worker: jalur show/restore
+                        // tidak menunggu layout webview.
+                        schedule_focus_layout(&window.app_handle());
+                        startup_log_once("window_event_focused_true_done");
                     }
                     WindowEvent::Focused(false) => {
-                        let quick = parse_quick_shortcut(
-                            &window
-                                .app_handle()
-                                .state::<AppState>()
-                                .quick_shortcut
-                                .lock()
-                                .unwrap(),
-                        );
-                        let _ = window
-                            .app_handle()
-                            .global_shortcut()
-                            .unregister_multiple(focus_shortcuts(quick));
+                        startup_log_once("window_event_focused_false_enter");
+                        schedule_focus_shortcuts(&window.app_handle(), false);
+                        startup_log_once("window_event_focused_false_done");
                     }
                     WindowEvent::CloseRequested { api, .. } => {
                         save_window_state(&window.app_handle(), window);
@@ -7917,7 +12741,7 @@ pub fn run() {
                 }
             }
             if let WindowEvent::Resized(_) = event {
-                apply_window_layout(&window.app_handle(), window);
+                handle_window_resized(&window.app_handle(), window);
             }
             // Moving between monitors can flip the split gate
             // either way; recheck it (debounced inside
@@ -7932,14 +12756,25 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Sodium")
         .run(|app, event| {
+            if matches!(event, tauri::RunEvent::MainEventsCleared) {
+                startup_log_once("main_events_cleared_first");
+                MAIN_HEARTBEAT_MS.store(epoch_ms(), std::sync::atomic::Ordering::SeqCst);
+            }
             // Intercept exit requests (Windows shutdown/logoff and
             // any app.exit land here): hold the exit until the
             // service webviews have been closed gracefully, so
             // their profiles are flushed — see
             // begin_graceful_shutdown. Once a graceful shutdown is
             // under way, let its scheduled exit proceed untouched.
-            if let tauri::RunEvent::ExitRequested { api, .. } = event {
+            // The restart request at the end of a Restart now
+            // shutdown also lands here with shutting_down already
+            // true, so it proceeds into the new process.
+            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
                 let state = app.state::<AppState>();
+                // A system exit during the
+                // Restart now flush cancels the relaunch; only
+                // Tauri's own restart request keeps it.
+                cancel_restart_for_system_exit(&state.restart_pending, code);
                 if !state
                     .shutting_down
                     .load(std::sync::atomic::Ordering::SeqCst)
@@ -7954,20 +12789,592 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        check_service_url, clamp_split_ratio, companion_rect, crash_action, installer_gate,
+        check_service_url, clamp_drawer_width, clamp_split_ratio, companion_rect, crash_action, drawer_drag_next_width, installer_gate,
         is_loopback_host, layout_order, load_tick, load_transition, lock_verify_decision,
-        main_pane_size, modal_park_active, pane_rect_for, parse_unread,
-        data_guard_allows, download_guard_decision, download_guard_should_arm, media_permission_response, record_notification, record_session_download, NotifRecord,
-        session_download_allowed, PageNotification, split_pane_widths,
+        main_pane_size, modal_park_active, pane_rect_for, parse_unread, resize_final_due, resize_preview_due, show_decision, visibility_gate, popup_showable, service_focus_allowed, grant_service_focus, boot_gate_open, transition_focus_gate, with_gate_lock, hidden_pane_rect, split_swap_allowed, preview_park_effective, preview_gen_fresh, ShowDecision, VisibilityGate,
+        ResizeAction, ResizeState, LayoutOwnerState, LayoutRequest, wait_layout_applied, wait_layout_applied_timeout, preserve_healthy_services, AppState,
+        cancel_restart_for_system_exit, claim_restart_pending, consume_restart_pending, data_guard_allows, download_guard_decision, download_guard_should_arm, download_settle_allows, download_unknown_total_decision, media_permission_response, record_notification, record_session_download, NotifRecord,
+        clamp_window_geometry, center50_geometry, default_open_mode, open_geometry,
+        repair_show_geometry, session_download_allowed, PageNotification, split_pane_widths,
+        WindowOpenMode, WindowStateFile, WorkArea,
         unresponsive_should_mark, valid_id, valid_url, validate_installer_registration,
         CrashAction, InstallerGate, LoadEvent, LoadPhase, LoadState, LockAttempts,
         LogicalPosition, LogicalSize, PaneRect, INSTALLER_MAX_BYTES, INSTALLER_MIN_BYTES,
-        PARK_POS,
+        PARK_POS, open_startup_log_file, read_text_capped, rotate_startup_log_file,
+        startup_log_path_safe, write_data_file_atomic, STARTUP_LOG_MAX_BYTES,
+        claim_boot_gen, focus_shortcut_skip, create_new_no_follow,
+        open_append_no_follow, open_truncate_no_follow,
+        quick_shortcut_plan, QuickShortcutPlan, backup_config_capped,
+        claim_quick_shortcut_seq, preserve_lock_key, saved_quick_shortcut_from, preserve_quick_shortcut, read_config_text, read_config_state, ConfigRead, parse_config_object, canonical_quick_shortcut, parse_quick_shortcut, startup_log_retry_due, startup_log_strip_ready,
+        lock_recover, STARTUP_LOG_PENDING,
     };
     use std::cell::Cell;
     use std::collections::{HashMap, HashSet, VecDeque};
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn resize_coalesce_frame_and_final() {
+        assert!(resize_preview_due(0, 14));
+        assert!(!resize_preview_due(100, 113));
+        assert!(resize_preview_due(100, 114));
+        assert!(!resize_final_due(95));
+        assert!(resize_final_due(96));
+    }
+
+    #[test]
+    fn resize_race_last_event_during_final_is_followed() {
+        let mut st = ResizeState::default();
+        // Burst pertama: spawn worker, class menyala.
+        let (gen1, emit_true, spawn) = st.on_event(1_000);
+        assert_eq!((gen1, emit_true, spawn), (1, true, true));
+        // Preview per frame: slot 14 ms.
+        assert!(st.claim_preview(1_000));
+        assert!(!st.claim_preview(1_010));
+        assert!(st.claim_preview(1_014));
+        st.mark_preview(gen1);
+        // Diam 96 ms: worker mengambil final generasi 1.
+        assert!(matches!(st.worker_action(1_096), ResizeAction::Final(1)));
+        // Event terakhir masuk selama layout final berjalan:
+        // tidak spawn baru, class sudah menyala, worker ini
+        // wajib menyusul dan tidak boleh keluar.
+        let (gen2, emit_true2, spawn2) = st.on_event(1_100);
+        assert_eq!((gen2, emit_true2, spawn2), (2, false, false));
+        assert!(!st.finish_final(gen1));
+        assert!(st.active && st.worker);
+        // Trailing event disusul preview lalu final diam.
+        assert!(matches!(st.worker_action(1_114), ResizeAction::Preview(2)));
+        st.mark_preview(gen2);
+        assert!(matches!(st.worker_action(1_196), ResizeAction::Final(2)));
+        assert!(st.finish_final(gen2));
+        assert!(!st.active && !st.worker);
+    }
+
+    #[test]
+    fn resize_race_event_after_worker_exit_spawns_new() {
+        let mut st = ResizeState::default();
+        let (gen1, _, _) = st.on_event(0);
+        assert!(matches!(st.worker_action(96), ResizeAction::Final(1)));
+        assert!(st.finish_final(gen1));
+        // Event sesudah worker mati atomik: spawn dan class
+        // true generasi baru, false lama kalah generasi.
+        let (gen2, emit_true, spawn) = st.on_event(120);
+        assert_eq!((gen2, emit_true, spawn), (2, true, true));
+    }
+
+    #[test]
+    fn resize_maximize_final_debt_and_idle() {
+        // Tanpa worker: maximize menandai final pending dan
+        // spawn worker; handler tidak menjalankan layout.
+        // Worker mengambil final segera, tanpa diam 96 ms.
+        let mut idle = ResizeState::default();
+        let (gen, emit_false, spawn) = idle.on_maximize(500);
+        assert_eq!((gen, emit_false, spawn), (1, false, true));
+        assert!(idle.final_pending && idle.final_applied_gen < gen);
+        assert!(matches!(idle.worker_action(500), ResizeAction::Final(1)));
+        assert!(idle.finish_final(gen));
+        assert!(!idle.worker && !idle.final_pending);
+        // Dengan worker: final tetap utang worker yang sama,
+        // supaya layout basi worker tidak menang atas
+        // maximize, dan tidak ada spawn kedua.
+        let mut st = ResizeState::default();
+        let _ = st.on_event(0);
+        let (gen2, emit_false2, spawn2) = st.on_maximize(50);
+        assert!(emit_false2 && !spawn2 && !st.active);
+        assert!(st.final_applied_gen < gen2);
+        assert!(matches!(st.worker_action(50), ResizeAction::Final(2)));
+        // Resize biasa sesudah maximize membatalkan final
+        // pending: kembali preview per frame, final diam.
+        let (gen3, _, _) = st.on_event(60);
+        assert!(!st.final_pending);
+        assert!(matches!(st.worker_action(74), ResizeAction::Preview(3)));
+        st.mark_preview(gen3);
+        assert!(matches!(st.worker_action(156), ResizeAction::Final(3)));
+        assert!(st.finish_final(gen3));
+        assert!(!st.worker);
+    }
+
+    #[test]
+    fn layout_owner_serializes_and_trailing_full_wins() {
+        let owner_thread = std::thread::current().id();
+        let other_thread = std::thread::spawn(|| std::thread::current().id())
+            .join()
+            .unwrap();
+        let mut st = LayoutOwnerState::default();
+        // Resize preview menjadi pemilik pertama.
+        assert_eq!(
+            st.request(LayoutRequest::WindowPreview, owner_thread),
+            (1, true)
+        );
+        // Modal, drawer, dan final masuk selama pass berjalan:
+        // tidak ada pemilik kedua, semua digabung trailing dan
+        // final jendela menang atas preview layanan.
+        assert_eq!(
+            st.request(LayoutRequest::ServicesFull, other_thread),
+            (2, false)
+        );
+        assert_eq!(
+            st.request(LayoutRequest::ServicesPreview, other_thread),
+            (3, false)
+        );
+        assert_eq!(
+            st.request(LayoutRequest::WindowFull, other_thread),
+            (4, false)
+        );
+        // Pemilik wajib menjalankan trailing generasi terakhir.
+        assert_eq!(st.finish(1, true), Some((4, LayoutRequest::WindowFull)));
+        assert!(st.running);
+        assert_eq!(st.applied_gen, 1);
+        assert_eq!(st.finish(4, true), None);
+        assert!(!st.running);
+        assert_eq!(st.applied_gen, 4);
+        // Permintaan sesudah klaim lepas menjadi pemilik baru.
+        assert_eq!(
+            st.request(LayoutRequest::ServicesFull, other_thread),
+            (5, true)
+        );
+    }
+
+    #[test]
+    fn layout_owner_merge_matrix_and_reentrant_request() {
+        use LayoutRequest::*;
+        assert_eq!(ServicesPreview.merged(WindowPreview), WindowPreview);
+        assert_eq!(WindowPreview.merged(ServicesFull), WindowFull);
+        assert_eq!(ServicesFull.merged(ServicesPreview), ServicesFull);
+        assert_eq!(ServicesPreview.merged(ServicesPreview), ServicesPreview);
+        assert_eq!(WindowFull.merged(ServicesPreview), WindowFull);
+
+        let thread = std::thread::current().id();
+        let mut st = LayoutOwnerState::default();
+        assert_eq!(st.request(ServicesFull, thread), (1, true));
+        // Callback WebView2 reentrant di thread pemilik tidak
+        // mengambil klaim kedua dan tidak deadlock: kunci
+        // masuk trailing dan dibaca pass berikutnya.
+        assert_eq!(st.request(ServicesFull, thread), (2, false));
+        assert_eq!(st.finish(1, true), Some((2, ServicesFull)));
+        assert_eq!(st.finish(2, true), None);
+    }
+
+    #[test]
+    fn layout_waiter_wakes_on_applied_generation() {
+        let state = std::sync::Arc::new(AppState::default());
+        let waiter_state = state.clone();
+        let waiter = std::thread::spawn(move || {
+            wait_layout_applied(&waiter_state, 7);
+        });
+        std::thread::sleep(Duration::from_millis(10));
+        {
+            let mut owner = state.layout_owner.lock().unwrap();
+            owner.settled_gen = 7;
+        }
+        state.layout_done.notify_all();
+        waiter.join().unwrap();
+    }
+
+    #[test]
+    fn layout_waiter_times_out_instead_of_hanging_forever() {
+        let state = AppState::default();
+        assert!(!wait_layout_applied_timeout(&state, 99, Duration::from_millis(10)));
+    }
+
+    #[test]
+    fn healthy_services_survive_partial_or_empty_snapshot() {
+        let healthy = r#"[{"id":"whatsapp","name":"WhatsApp","url":"https://web.whatsapp.com/"}]"#;
+        let existing = format!(
+            r#"{{"schemaVersion":1,"rev":2,"data":{{"sodium.services":{}}}}}"#,
+            serde_json::to_string(healthy).unwrap()
+        );
+        for incoming in [
+            r#"{"schemaVersion":1,"rev":3,"data":{}}"#,
+            r#"{"schemaVersion":1,"rev":3,"data":{"sodium.services":"[]"}}"#,
+            r#"{"schemaVersion":1,"rev":3,"data":{"sodium.services":"rusak"}}"#,
+        ] {
+            let out = preserve_healthy_services(Some(&existing), incoming.to_string());
+            let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(value["data"]["sodium.services"].as_str(), Some(healthy));
+        }
+        let replacement = r#"[{"id":"telegram","name":"Telegram","url":"https://web.telegram.org/k/"}]"#;
+        let incoming = format!(
+            r#"{{"schemaVersion":1,"rev":3,"data":{{"sodium.services":{}}}}}"#,
+            serde_json::to_string(replacement).unwrap()
+        );
+        let out = preserve_healthy_services(Some(&existing), incoming);
+        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(value["data"]["sodium.services"].as_str(), Some(replacement));
+    }
+
+    #[test]
+    fn visibility_gate_never_shows_pane_under_lock_popup_modal() {
+        let open = VisibilityGate { blocked: false, park_blocked: false, popup_blocked: false, link_open: false };
+        assert_eq!(show_decision(open, true), ShowDecision::OnScreen);
+        assert_eq!(show_decision(open, false), ShowDecision::ParkedShown);
+        // Modal: pane parkir tampil di luar layar, layanan
+        // parkir tetap tampil di luar layar.
+        let modal = VisibilityGate { blocked: false, park_blocked: true, popup_blocked: true, link_open: false };
+        assert_eq!(show_decision(modal, true), ShowDecision::ParkedShown);
+        assert_eq!(show_decision(modal, false), ShowDecision::ParkedShown);
+        // Kunci atau popup: tidak ada yang tampil, pane
+        // maupun parkir, modal atau bukan.
+        let blocked = VisibilityGate { blocked: true, park_blocked: false, popup_blocked: true, link_open: true };
+        assert_eq!(show_decision(blocked, true), ShowDecision::Hidden);
+        assert_eq!(show_decision(blocked, false), ShowDecision::Hidden);
+        // Gerbang dari flag nyata: kunci menang atas modal.
+        let state = AppState::default();
+        // Boot belum dilaporkan: pane hidden fail-closed
+        // walau belum ada flag lain yang naik.
+        assert_eq!(show_decision(visibility_gate(&state), true), ShowDecision::Hidden);
+        assert!(!service_focus_allowed(visibility_gate(&state)));
+        *state.boot_gate_done.lock().unwrap() = true;
+        // Terkunci saja menutup gerbang walau
+        // services_hidden terbalik false (unlock timeout).
+        *state.app_locked.lock().unwrap() = true;
+        assert_eq!(show_decision(visibility_gate(&state), true), ShowDecision::Hidden);
+        assert!(!popup_showable(visibility_gate(&state)));
+        *state.app_locked.lock().unwrap() = false;
+        *state.services_parked.lock().unwrap() = true;
+        assert_eq!(
+            visibility_gate(&state),
+            VisibilityGate { blocked: false, park_blocked: true, popup_blocked: true, link_open: false }
+        );
+        *state.services_hidden.lock().unwrap() = true;
+        assert_eq!(
+            visibility_gate(&state),
+            VisibilityGate { blocked: true, park_blocked: false, popup_blocked: true, link_open: false }
+        );
+        *state.services_hidden.lock().unwrap() = false;
+        *state.link_open.lock().unwrap() = true;
+        assert_eq!(
+            visibility_gate(&state),
+            VisibilityGate { blocked: true, park_blocked: false, popup_blocked: true, link_open: true }
+        );
+        // Popup terbuka tanpa kunci atau modal boleh tampil,
+        // tetapi fokus layanan tetap dilarang selama popup.
+        *state.services_parked.lock().unwrap() = false;
+        let gate = visibility_gate(&state);
+        assert!(popup_showable(gate));
+        assert!(!service_focus_allowed(gate));
+        // Modal saja menutup popup dan fokus layanan.
+        *state.services_parked.lock().unwrap() = true;
+        let gate = visibility_gate(&state);
+        assert!(!popup_showable(gate));
+        assert!(!service_focus_allowed(gate));
+        // Kunci di bawah popup mengubah gerbang walau
+        // blocked tetap true, jadi trailing wajib jalan.
+        *state.services_parked.lock().unwrap() = false;
+        let before = visibility_gate(&state);
+        *state.services_hidden.lock().unwrap() = true;
+        assert_ne!(before, visibility_gate(&state));
+        // Pane hidden selalu di luar layar pada ukuran akhir.
+        let rect = PaneRect { x: 100.0, y: 50.0, w: 800.0, h: 600.0 };
+        assert_eq!(
+            hidden_pane_rect(rect),
+            PaneRect { x: PARK_POS, y: PARK_POS, w: 800.0, h: 600.0 }
+        );
+        // Tanpa gerbang apa pun fokus layanan boleh.
+        let open = VisibilityGate { blocked: false, park_blocked: false, popup_blocked: false, link_open: false };
+        assert!(service_focus_allowed(open));
+        assert!(!popup_showable(open));
+    }
+
+    #[test]
+    fn preview_park_and_split_swap_gate() {
+        // Preview park dan tukar peran berbagi gerbang yang sama.
+        // Preview parkir seperti modal untuk pane, popup,
+        // dan fokus, tetapi flag-nya sendiri: modal mati
+        // tidak membuka preview, preview mati tidak
+        // membuka modal.
+        let state = AppState::default();
+        *state.boot_gate_done.lock().unwrap() = true;
+        *state.preview_parked.lock().unwrap() = true;
+        let gate = visibility_gate(&state);
+        assert_eq!(show_decision(gate, true), ShowDecision::ParkedShown);
+        assert!(!service_focus_allowed(gate));
+        assert!(!popup_showable(gate));
+        *state.services_parked.lock().unwrap() = true;
+        *state.preview_parked.lock().unwrap() = false;
+        assert!(visibility_gate(&state).park_blocked);
+        *state.services_parked.lock().unwrap() = false;
+        assert!(!visibility_gate(&state).park_blocked);
+
+        // Intent preview saja sudah memblokir popup dan
+        // memarkir pane di gerbang, walau parkir efektif
+        // belum mendarat: invoke popup tidak dapat
+        // menyalip antre parkir UI, pass layout tidak
+        // mengembalikan pane ke layar, dan fokus layanan
+        // batal selama jeda intent-ke-parkir.
+        *state.preview_intent.lock().unwrap() = true;
+        let gate = visibility_gate(&state);
+        assert!(gate.popup_blocked);
+        assert!(gate.park_blocked);
+        assert_eq!(show_decision(gate, true), ShowDecision::ParkedShown);
+        assert!(!service_focus_allowed(gate));
+        *state.preview_intent.lock().unwrap() = false;
+        assert!(!visibility_gate(&state).popup_blocked);
+        assert!(!visibility_gate(&state).park_blocked);
+
+        // Parkir efektif ditolak kunci dan popup tautan;
+        // UI menerima false dan tidak menampilkan preview.
+        assert!(preview_park_effective(true, false, false));
+        assert!(!preview_park_effective(true, true, false));
+        assert!(!preview_park_effective(true, false, true));
+        assert!(!preview_park_effective(false, false, false));
+
+        // Token generasi: intent/parkir arm lama yang
+        // mendarat sesudah unpark disarm ditolak, arm
+        // baru sesudahnya diterima. Urutan antre UI
+        // serial, token ini menutup sisa balapan invoke.
+        assert!(preview_gen_fresh(7, 7));
+        assert!(preview_gen_fresh(8, 7));
+        assert!(!preview_gen_fresh(6, 7));
+
+        // Tukar peran hanya saat split hidup, gerbang
+        // lolos, dua pane ada dan beda, layar bebas.
+        let open = VisibilityGate { blocked: false, park_blocked: false, popup_blocked: false, link_open: false };
+        let a = Some("service-a".to_string());
+        let c = Some("service-c".to_string());
+        assert!(split_swap_allowed(true, true, &a, &c, open));
+        assert!(!split_swap_allowed(false, true, &a, &c, open));
+        assert!(!split_swap_allowed(true, false, &a, &c, open));
+        assert!(!split_swap_allowed(true, true, &a, &a, open));
+        assert!(!split_swap_allowed(true, true, &a, &None, open));
+        assert!(!split_swap_allowed(true, true, &None, &c, open));
+        for gate in [
+            VisibilityGate { blocked: true, park_blocked: false, popup_blocked: true, link_open: true },
+            VisibilityGate { blocked: false, park_blocked: true, popup_blocked: true, link_open: false },
+            VisibilityGate { blocked: false, park_blocked: false, popup_blocked: true, link_open: false },
+        ] {
+            assert!(!split_swap_allowed(true, true, &a, &c, gate));
+        }
+    }
+
+    #[test]
+    fn focus_grant_is_atomic_against_lock_transition() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let state = std::sync::Arc::new(AppState::default());
+        *state.boot_gate_done.lock().unwrap() = true;
+        // Gerbang terbuka: grant jalan.
+        let granted = std::sync::Arc::new(AtomicBool::new(false));
+        let g = granted.clone();
+        assert!(grant_service_focus(
+            &state,
+            || {
+                g.store(true, Ordering::SeqCst);
+            },
+            || {}
+        ));
+        assert!(granted.load(Ordering::SeqCst));
+
+        // Grant yang sedang set_focus menahan transisi
+        // kunci: flip tidak dapat menyela di tengah, dan
+        // sesudah grant selesai flip + fokus UI menang.
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let grant_state = state.clone();
+        let grant_order = order.clone();
+        let grant_thread = std::thread::spawn(move || {
+            let refocus_order = grant_order.clone();
+            grant_service_focus(
+                &grant_state,
+                || {
+                    grant_order.lock().unwrap().push("service-focus");
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                },
+                || {
+                    refocus_order.lock().unwrap().push("ui-focus");
+                },
+            )
+        });
+        started_rx.recv().unwrap();
+        let lock_state = state.clone();
+        let lock_order = order.clone();
+        let lock_thread = std::thread::spawn(move || {
+            transition_focus_gate(&lock_state, || {
+                *lock_state.services_hidden.lock().unwrap() = true;
+                lock_order.lock().unwrap().push("ui-focus");
+            });
+        });
+        // set_focus berjalan di luar focus_gate: flip kunci
+        // tidak menunggu grant (anti deadlock thread utama).
+        lock_thread.join().unwrap();
+        assert!(*state.services_hidden.lock().unwrap());
+        release_tx.send(()).unwrap();
+        // Cek ulang sesudah set_focus melihat kunci naik:
+        // grant batal dan fokus UI menang terakhir.
+        assert!(!grant_thread.join().unwrap());
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["service-focus", "ui-focus", "ui-focus"]
+        );
+
+        // Sesudah kunci naik grant lama batal total:
+        // set_focus tidak dipanggil sama sekali.
+        let called = std::sync::Arc::new(AtomicBool::new(false));
+        let c = called.clone();
+        assert!(!grant_service_focus(
+            &state,
+            || {
+                c.store(true, Ordering::SeqCst);
+            },
+            || {}
+        ));
+        assert!(!called.load(Ordering::SeqCst));
+
+        // Modal dan popup juga membatalkan grant.
+        *state.services_hidden.lock().unwrap() = false;
+        *state.services_parked.lock().unwrap() = true;
+        assert!(!grant_service_focus(&state, || {}, || {}));
+        *state.services_parked.lock().unwrap() = false;
+        *state.link_open.lock().unwrap() = true;
+        assert!(!grant_service_focus(&state, || {}, || {}));
+        *state.link_open.lock().unwrap() = false;
+        assert!(grant_service_focus(&state, || {}, || {}));
+
+        // Gerbang boot fail-closed: sebelum UI melaporkan
+        // status PIN selesai, switch/popup ditolak Rust;
+        // sesudah laporan, kunci tetap menolak.
+        let boot = AppState::default();
+        assert!(!boot_gate_open(&boot));
+        *boot.boot_gate_done.lock().unwrap() = true;
+        assert!(boot_gate_open(&boot));
+        *boot.app_locked.lock().unwrap() = true;
+        assert!(!boot_gate_open(&boot));
+
+        // Keputusan show di dalam with_gate_lock membaca
+        // gerbang yang sama dengan saat show mendarat:
+        // flip kunci tidak menyela di tengah keputusan.
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let show_state = state.clone();
+        let show_thread = std::thread::spawn(move || {
+            with_gate_lock(&show_state, || {
+                let gate = visibility_gate(&show_state);
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                // Show hanya dari keputusan gerbang ini.
+                show_decision(gate, true)
+            })
+        });
+        started_rx.recv().unwrap();
+        let lock_state = state.clone();
+        let lock_thread = std::thread::spawn(move || {
+            transition_focus_gate(&lock_state, || {
+                *lock_state.services_hidden.lock().unwrap() = true;
+            });
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!*state.services_hidden.lock().unwrap());
+        release_tx.send(()).unwrap();
+        assert_eq!(show_thread.join().unwrap(), ShowDecision::OnScreen);
+        lock_thread.join().unwrap();
+        // Keputusan berikutnya sesudah flip: hidden.
+        assert_eq!(
+            with_gate_lock(&state, || show_decision(visibility_gate(&state), true)),
+            ShowDecision::Hidden
+        );
+    }
+
+
+    #[test]
+    fn boot_gen_stale_invoke_never_reverses_retry_decision() {
+        // Timeout false percobaan 1 mendarat sesudah retry
+        // true percobaan 2: basi ditolak, gerbang tetap
+        // tertutup di bawah layar kunci.
+        let state = AppState::default();
+        assert!(claim_boot_gen(&state, Some(2)));
+        assert!(!claim_boot_gen(&state, Some(1)));
+        // Bukti hide percobaan yang sama: generasi sama ok.
+        assert!(claim_boot_gen(&state, Some(2)));
+        // Arah sebaliknya: timeout true lama sesudah retry
+        // bebas baru juga basi, shell bebas tidak dikunci
+        // Rust diam-diam.
+        let state = AppState::default();
+        assert!(claim_boot_gen(&state, Some(1)));
+        assert!(claim_boot_gen(&state, Some(3)));
+        assert!(!claim_boot_gen(&state, Some(2)));
+        assert!(!claim_boot_gen(&state, Some(1)));
+        // Invoke non-boot (lock/unlock/intent sesudah
+        // gerbang) selalu diterima dan tidak menaikkan
+        // generasi boot.
+        assert!(claim_boot_gen(&state, None));
+        assert_eq!(*state.boot_invoke_gen.lock().unwrap(), 3);
+    }
+
+    #[test]
+    fn focus_shortcut_failed_register_retries_on_next_focus() {
+        // Alt-tab: blur terdaftar, fokus kembali terdaftar,
+        // keadaan sama yang sudah diterapkan dilewati.
+        assert!(focus_shortcut_skip(true, Some(true), true));
+        assert!(focus_shortcut_skip(false, Some(false), false));
+        // Register gagal sesudah retry (applied None):
+        // Focused(true) berikutnya mencoba lagi walau
+        // desired tidak berubah.
+        assert!(!focus_shortcut_skip(true, None, true));
+        assert!(!focus_shortcut_skip(false, None, false));
+        // Keadaan berubah selalu jalan.
+        assert!(!focus_shortcut_skip(true, Some(true), false));
+        assert!(!focus_shortcut_skip(false, Some(false), true));
+    }
+
+    #[test]
+    fn startup_gate_matrix_maximized_pin_timeout_intent() {
+        // Matriks gerbang startup: selama boot belum
+        // dilaporkan (maximized, resize, modal, popup, atau
+        // intent kunci apa pun), pane hidden, popup tidak
+        // tampil, fokus layanan dilarang. Ketikan tidak
+        // dapat masuk layanan sebelum PIN terbukti.
+        let state = AppState::default();
+        for (locked, hidden, parked, link) in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (false, true, false, false),
+            (false, false, true, false),
+            (false, false, false, true),
+            (true, true, true, true),
+        ] {
+            *state.app_locked.lock().unwrap() = locked;
+            *state.services_hidden.lock().unwrap() = hidden;
+            *state.services_parked.lock().unwrap() = parked;
+            *state.link_open.lock().unwrap() = link;
+            let gate = visibility_gate(&state);
+            assert_eq!(show_decision(gate, true), ShowDecision::Hidden);
+            assert!(!popup_showable(gate));
+            assert!(!service_focus_allowed(gate));
+            assert!(!boot_gate_open(&state));
+        }
+        // Laporan bebas retry membuka gerbang; intent kunci
+        // sesudahnya menutup lagi walau services_hidden
+        // belum terbalik (timeout unlock/intent).
+        *state.app_locked.lock().unwrap() = false;
+        *state.services_hidden.lock().unwrap() = false;
+        *state.services_parked.lock().unwrap() = false;
+        *state.link_open.lock().unwrap() = false;
+        *state.boot_gate_done.lock().unwrap() = true;
+        assert!(boot_gate_open(&state));
+        assert_eq!(show_decision(visibility_gate(&state), true), ShowDecision::OnScreen);
+        *state.app_locked.lock().unwrap() = true;
+        assert!(!boot_gate_open(&state));
+        assert_eq!(show_decision(visibility_gate(&state), true), ShowDecision::Hidden);
+    }
+
+    #[test]
+    fn layout_degenerate_or_panicked_pass_settles_without_applied() {
+        let thread = std::thread::current().id();
+        let mut st = LayoutOwnerState::default();
+        assert_eq!(st.request(LayoutRequest::ServicesFull, thread), (1, true));
+        // Pass degenerate dilewati: waiter bebas, tetapi
+        // applied tidak naik dan klaim lepas.
+        assert_eq!(st.finish(1, false), None);
+        assert_eq!(st.applied_gen, 0);
+        assert_eq!(st.settled_gen, 1);
+        assert!(!st.running);
+        // Pass berikutnya menjadi pemilik baru seperti biasa.
+        assert_eq!(st.request(LayoutRequest::ServicesFull, thread), (2, true));
+        assert_eq!(st.finish(2, true), None);
+        assert_eq!(st.applied_gen, 2);
+        assert_eq!(st.settled_gen, 2);
+    }
 
     #[test]
     fn unread_from_titles() {
@@ -8034,6 +13441,33 @@ mod tests {
         assert_eq!(split_pane_widths(606.0, 0.0, 0.9), (300.0, 300.0));
         assert_eq!(split_pane_widths(300.0, 380.0, 0.5), (0.0, 0.0));
         assert_eq!(clamp_split_ratio(0.5, 6.0), 0.5);
+    }
+
+    #[test]
+    fn drawer_drag_width_coalesces_to_latest_rounded_change() {
+        // Window 1600, rel kanan 52: kursor 1248 -> lebar 300.
+        assert_eq!(drawer_drag_next_width(360.0, 1600.0, 1248.0, 0.0), Some(300.0));
+        // Sama atau subpiksel: tidak ada layout baru.
+        assert_eq!(drawer_drag_next_width(300.0, 1600.0, 1248.0, 0.0), None);
+        assert_eq!(drawer_drag_next_width(300.0, 1600.0, 1248.4, 0.0), None);
+        // Grab offset ikut, hasil dibulatkan, clamp tetap.
+        assert_eq!(drawer_drag_next_width(300.0, 1600.0, 1240.0, 4.0), Some(312.0));
+        assert_eq!(drawer_drag_next_width(300.0, 1600.0, 100.0, 0.0), Some(360.0));
+        assert_eq!(drawer_drag_next_width(300.0, 1600.0, 1500.0, 0.0), Some(280.0));
+        // Rect sama tidak perlu bounds/show ulang.
+        let a = PaneRect { x: 76.0, y: 44.0, w: 900.0, h: 700.0 };
+        assert!(a.close_to(&PaneRect { w: 900.4, ..a }));
+        assert!(!a.close_to(&PaneRect { w: 901.0, ..a }));
+    }
+
+    #[test]
+    fn drawer_width_clamps_to_panel_range() {
+        assert_eq!(clamp_drawer_width(360.0), 360.0);
+        assert_eq!(clamp_drawer_width(999.0), 360.0);
+        assert_eq!(clamp_drawer_width(280.0), 280.0);
+        assert_eq!(clamp_drawer_width(100.0), 280.0);
+        assert_eq!(clamp_drawer_width(f64::NAN), 360.0);
+        assert_eq!(clamp_drawer_width(f64::INFINITY), 360.0);
     }
 
     #[test]
@@ -8626,13 +14060,114 @@ mod tests {
         assert!(!download_guard_decision(true, 101, 100, 100, Some(100), false));
         // Second settle for the same download: refused.
         assert!(!download_guard_decision(true, 100, 100, 100, Some(100), true));
+        // Pre-settle State re-read (race guard): only
+        // IN_PROGRESS or COMPLETED may settle. A pause,
+        // cancel or interrupt landing mid-check reads as
+        // neither and aborts, never completing a partial.
+        assert!(download_settle_allows(true, false));
+        assert!(download_settle_allows(false, true));
+        assert!(!download_settle_allows(false, false));
         // Arming needs full bytes, a known total, and a
         // free watcher slot.
         assert!(download_guard_should_arm(true, 100, 100, false));
         assert!(!download_guard_should_arm(true, 99, 100, false));
-        assert!(!download_guard_should_arm(true, 100, -1, false));
+        assert!(download_guard_should_arm(true, 100, -1, false));
+        assert!(!download_guard_should_arm(true, 0, -1, false));
         assert!(!download_guard_should_arm(false, 100, 100, false));
         assert!(!download_guard_should_arm(true, 100, 100, true));
+        // Unknown total: two exclusive, stable, whole-file
+        // readings settle; silence alone never does.
+        let ok = |exclusive, prev_exclusive| {
+            download_unknown_total_decision(
+                true,
+                -1,
+                100,
+                100,
+                Some(100),
+                Some(100),
+                Some(42),
+                Some(42),
+                exclusive,
+                prev_exclusive,
+                false,
+                false,
+            )
+        };
+        assert!(ok(true, true));
+        assert!(!ok(false, true));
+        assert!(!ok(true, false));
+        // Paused/cancelled/interrupted: never settle.
+        assert!(!download_unknown_total_decision(
+            false, -1, 100, 100, Some(100), Some(100), Some(42), Some(42), true, true, false,
+            false
+        ));
+        // Bytes moved, file short, mtime moved, temporary
+        // sibling present, zero bytes, already settled.
+        assert!(!download_unknown_total_decision(
+            true, -1, 101, 100, Some(101), Some(100), Some(42), Some(42), true, true, false,
+            false
+        ));
+        assert!(!download_unknown_total_decision(
+            true, -1, 100, 100, Some(99), Some(99), Some(42), Some(42), true, true, false,
+            false
+        ));
+        assert!(!download_unknown_total_decision(
+            true, -1, 100, 100, Some(100), Some(100), Some(43), Some(42), true, true, false,
+            false
+        ));
+        assert!(!download_unknown_total_decision(
+            true, -1, 100, 100, Some(100), Some(100), Some(42), Some(42), true, true, true,
+            false
+        ));
+        assert!(!download_unknown_total_decision(
+            true, -1, 0, 0, Some(0), Some(0), Some(42), Some(42), true, true, false, false
+        ));
+        assert!(!download_unknown_total_decision(
+            true, -1, 100, 100, Some(100), Some(100), Some(42), Some(42), true, true, false,
+            true
+        ));
+    }
+
+    #[test]
+    fn restart_pending_claimed_and_consumed_once() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let pending = AtomicBool::new(false);
+        let shutting = AtomicBool::new(false);
+        // First Restart now claims the slot, a double click
+        // does not claim it again.
+        assert!(claim_restart_pending(&pending, &shutting));
+        assert!(!claim_restart_pending(&pending, &shutting));
+        // The shutdown thread consumes it once: restart.
+        assert!(consume_restart_pending(&pending));
+        // Consumed means an ordinary quit afterwards exits,
+        // never relaunches.
+        assert!(!consume_restart_pending(&pending));
+        // Tray quit clears a waiting restart before the
+        // shutdown thread reads it.
+        assert!(claim_restart_pending(&pending, &shutting));
+        pending.store(false, Ordering::SeqCst);
+        assert!(!consume_restart_pending(&pending));
+        // No restart claim once a shutdown is under way.
+        shutting.store(true, Ordering::SeqCst);
+        assert!(!claim_restart_pending(&pending, &shutting));
+        assert!(!consume_restart_pending(&pending));
+    }
+
+    #[test]
+    fn system_exit_cancels_pending_restart() {
+        use std::sync::atomic::AtomicBool;
+        let pending = AtomicBool::new(true);
+        // Tauri's own restart request keeps the slot.
+        assert!(!cancel_restart_for_system_exit(
+            &pending,
+            Some(tauri::RESTART_EXIT_CODE)
+        ));
+        assert!(pending.load(std::sync::atomic::Ordering::SeqCst));
+        // A system exit cancels it: exit, never relaunch.
+        assert!(cancel_restart_for_system_exit(&pending, None));
+        assert!(!pending.load(std::sync::atomic::Ordering::SeqCst));
+        // Nothing pending, nothing to cancel.
+        assert!(!cancel_restart_for_system_exit(&pending, Some(0)));
     }
 
     #[test]
@@ -8641,5 +14176,560 @@ mod tests {
         let note: PageNotification = serde_json::from_str(raw).unwrap();
         assert_eq!(note.source, "hook");
         assert_eq!(note.tag, "");
+    }
+    fn wa(x: f64, y: f64, w: f64, h: f64) -> WorkArea {
+        WorkArea { x, y, width: w, height: h }
+    }
+    fn saved(w: f64, h: f64, x: f64, y: f64) -> WindowStateFile {
+        WindowStateFile { width: w, height: h, x: Some(x), y: Some(y), maximized: false }
+    }
+
+    #[test]
+    fn window_geometry_bigger_than_screen_clamps_inside() {
+        let areas = [wa(0.0, 0.0, 1920.0, 1040.0)];
+        let (x, y, w, h) = clamp_window_geometry(Some(&saved(3000.0, 2000.0, -400.0, -200.0)), &areas, 0);
+        assert_eq!((x, y, w, h), (8.0, 8.0, 1904.0, 1024.0));
+    }
+
+    #[test]
+    fn window_geometry_negative_and_bottom_right_clamp() {
+        let areas = [wa(0.0, 0.0, 1920.0, 1040.0)];
+        let (x, y, _, _) = clamp_window_geometry(Some(&saved(1280.0, 800.0, -900.0, -500.0)), &areas, 0);
+        assert_eq!((x, y), (8.0, 8.0));
+        let (x, y, w, h) = clamp_window_geometry(Some(&saved(1280.0, 800.0, 1700.0, 900.0)), &areas, 0);
+        assert_eq!((x, y, w, h), (632.0, 232.0, 1280.0, 800.0));
+    }
+
+    #[test]
+    fn window_geometry_second_monitor_and_dpi_area() {
+        // Primary 1920x1040 logical; second monitor at x=1920 with a
+        // 150% scale already divided out: 2560x1440 physical becomes
+        // about 1707x960 logical, taskbar excluded.
+        let areas = [wa(0.0, 0.0, 1920.0, 1040.0), wa(1920.0, 0.0, 1707.0, 920.0)];
+        let (x, y, w, h) = clamp_window_geometry(Some(&saved(1400.0, 900.0, 2100.0, 100.0)), &areas, 0);
+        assert_eq!((x, y, w, h), (2100.0, 12.0, 1400.0, 900.0));
+    }
+
+    #[test]
+    fn window_geometry_stale_or_damaged_falls_back_centred() {
+        let areas = [wa(0.0, 0.0, 1920.0, 1040.0)];
+        // Monitor unplugged: no overlap anywhere.
+        let (x, y, w, h) = clamp_window_geometry(Some(&saved(1280.0, 800.0, 5000.0, 3000.0)), &areas, 0);
+        assert_eq!((x, y, w, h), (480.0, 220.0, 960.0, 600.0));
+        // Damaged numbers.
+        let bad = WindowStateFile { width: f64::NAN, height: 800.0, x: Some(0.0), y: Some(0.0), maximized: false };
+        assert_eq!(clamp_window_geometry(Some(&bad), &areas, 0), (480.0, 220.0, 960.0, 600.0));
+        // No saved state at all.
+        assert_eq!(clamp_window_geometry(None, &areas, 0), (480.0, 220.0, 960.0, 600.0));
+    }
+
+    #[test]
+    fn window_geometry_small_screen_never_forced_out() {
+        let areas = [wa(0.0, 0.0, 1024.0, 560.0)];
+        let (x, y, w, h) = clamp_window_geometry(Some(&saved(1280.0, 800.0, 0.0, 0.0)), &areas, 0);
+        assert_eq!((x, y, w, h), (8.0, 8.0, 1008.0, 544.0));
+    }
+
+    #[test]
+    fn window_open_mode_defaults_and_parse() {
+        assert_eq!(default_open_mode(true), WindowOpenMode::Remember);
+        assert_eq!(default_open_mode(false), WindowOpenMode::Center50);
+        assert_eq!(WindowOpenMode::parse(Some("remember")), Some(WindowOpenMode::Remember));
+        assert_eq!(WindowOpenMode::parse(Some("center")), Some(WindowOpenMode::Center50));
+        assert_eq!(WindowOpenMode::parse(Some("full")), Some(WindowOpenMode::Full));
+        assert_eq!(WindowOpenMode::parse(Some("junk")), None);
+        assert_eq!(WindowOpenMode::parse(None), None);
+    }
+
+    #[test]
+    fn window_center50_min_safe_and_small_screen() {
+        // 1920x1040: separuh lebar 960, tinggi separuh 520
+        // kalah minimum aman 600, posisi tengah.
+        assert_eq!(
+            center50_geometry(wa(0.0, 0.0, 1920.0, 1040.0)),
+            (480.0, 220.0, 960.0, 600.0)
+        );
+        // Layar kecil: minimum aman dijepit area, tidak keluar.
+        assert_eq!(
+            center50_geometry(wa(0.0, 0.0, 1024.0, 560.0)),
+            (62.0, 8.0, 900.0, 544.0)
+        );
+        // Monitor utama bergeser: tengah mengikuti area itu.
+        assert_eq!(
+            center50_geometry(wa(1920.0, 0.0, 1920.0, 1040.0)),
+            (2400.0, 220.0, 960.0, 600.0)
+        );
+    }
+
+    #[test]
+    fn window_open_geometry_modes() {
+        let areas = [wa(0.0, 0.0, 1920.0, 1040.0)];
+        let mut state = saved(1280.0, 800.0, 100.0, 60.0);
+        // Ingat terakhir: geometri dan flag maximized tersimpan.
+        assert_eq!(
+            open_geometry(WindowOpenMode::Remember, Some(&state), &areas, 0),
+            (100.0, 60.0, 1280.0, 800.0, false)
+        );
+        state.maximized = true;
+        assert_eq!(
+            open_geometry(WindowOpenMode::Remember, Some(&state), &areas, 0).4,
+            true
+        );
+        // Tengah 50% mengabaikan geometri tersimpan.
+        assert_eq!(
+            open_geometry(WindowOpenMode::Center50, Some(&state), &areas, 0),
+            (480.0, 220.0, 960.0, 600.0, false)
+        );
+        // Full: maximized normal, bounds normal tersimpan.
+        assert_eq!(
+            open_geometry(WindowOpenMode::Full, Some(&state), &areas, 0),
+            (100.0, 60.0, 1280.0, 800.0, true)
+        );
+        // Full tanpa simpanan: restore mendarat tengah 50%.
+        assert_eq!(
+            open_geometry(WindowOpenMode::Full, None, &areas, 0),
+            (480.0, 220.0, 960.0, 600.0, true)
+        );
+    }
+
+    #[test]
+    fn window_repair_show_geometry() {
+        let areas = [wa(0.0, 0.0, 1920.0, 1040.0)];
+        // Sehat di dalam area: tidak disentuh.
+        assert_eq!(
+            repair_show_geometry((100.0, 60.0, 1280.0, 800.0), &areas, 0),
+            None
+        );
+        // Sebagian keluar kanan bawah, irisan besar: dijepit.
+        assert_eq!(
+            repair_show_geometry((1700.0, 900.0, 1280.0, 800.0), &areas, 0),
+            Some((632.0, 232.0, 1280.0, 800.0))
+        );
+        // Irisan terlihat kecil: tengah 50%.
+        assert_eq!(
+            repair_show_geometry((1900.0, 100.0, 1280.0, 800.0), &areas, 0),
+            Some((480.0, 220.0, 960.0, 600.0))
+        );
+        // Di luar layar penuh: tengah 50%.
+        assert_eq!(
+            repair_show_geometry((5000.0, 3000.0, 1280.0, 800.0), &areas, 0),
+            Some((480.0, 220.0, 960.0, 600.0))
+        );
+        // Ukuran rusak atau mengecil: tengah 50%.
+        assert_eq!(
+            repair_show_geometry((100.0, 100.0, 120.0, 90.0), &areas, 0),
+            Some((480.0, 220.0, 960.0, 600.0))
+        );
+    }
+
+    #[test]
+    fn window_state_old_file_without_maximized_still_reads() {
+        let old: WindowStateFile =
+            serde_json::from_str(r#"{"width":1280.0,"height":800.0,"x":10.0,"y":10.0}"#).unwrap();
+        assert!(!old.maximized);
+        let new: WindowStateFile = serde_json::from_str(
+            r#"{"width":1280.0,"height":800.0,"x":10.0,"y":10.0,"maximized":true}"#,
+        )
+        .unwrap();
+        assert!(new.maximized);
+    }
+
+    fn temp_test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sodium-p2-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn startup_log_rotation_replaces_existing_old() {
+        let dir = temp_test_dir("rotate");
+        std::fs::write(dir.join("startup.log"), "baru").unwrap();
+        std::fs::write(dir.join("startup.log.old"), "lama").unwrap();
+        rotate_startup_log_file(&dir).unwrap();
+        assert!(!dir.join("startup.log").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("startup.log.old")).unwrap(),
+            "baru"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_log_open_rotates_oversized_and_caps() {
+        let dir = temp_test_dir("oversized");
+        std::fs::write(
+            dir.join("startup.log"),
+            vec![b'x'; (STARTUP_LOG_MAX_BYTES + 1) as usize],
+        )
+        .unwrap();
+        std::fs::write(dir.join("startup.log.old"), "lama").unwrap();
+        let log = open_startup_log_file(&dir).unwrap();
+        assert_eq!(log.bytes, 0);
+        assert_eq!(
+            std::fs::metadata(dir.join("startup.log.old")).unwrap().len(),
+            STARTUP_LOG_MAX_BYTES + 1
+        );
+        drop(log);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_log_symlink_refused_and_old_link_cleaned() {
+        let dir = temp_test_dir("symlink");
+        let target = dir.join("target.txt");
+        std::fs::write(&target, "jangan").unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("startup.log")).unwrap();
+        assert!(!startup_log_path_safe(&dir.join("startup.log")));
+        assert!(open_startup_log_file(&dir).is_none());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "jangan");
+        // .old symlink dibersihkan tautannya, target utuh.
+        std::fs::remove_file(dir.join("startup.log")).unwrap();
+        std::fs::write(dir.join("startup.log"), "isi").unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("startup.log.old")).unwrap();
+        rotate_startup_log_file(&dir).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "jangan");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("startup.log.old")).unwrap(),
+            "isi"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn data_atomic_tmp_symlink_not_followed() {
+        let dir = temp_test_dir("atomic");
+        let target = dir.join("target.txt");
+        std::fs::write(&target, "jangan").unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("config.json.tmp")).unwrap();
+        write_data_file_atomic(&dir, "config.json", "{}").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "jangan");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("config.json")).unwrap(),
+            "{}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_follow_open_refuses_symlink_planted_after_check() {
+        // TOCTOU: cek path lolos saat berkas belum ada,
+        // lalu symlink ditanam sebelum open. Open no-follow
+        // dan create-new wajib menolak, target utuh.
+        let dir = temp_test_dir("toctou");
+        let target = dir.join("target.txt");
+        std::fs::write(&target, "jangan").unwrap();
+        let log = dir.join("startup.log");
+        assert!(startup_log_path_safe(&log));
+        std::os::unix::fs::symlink(&target, &log).unwrap();
+        assert!(open_append_no_follow(&log).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "jangan");
+        let tmp = dir.join("config.json.tmp");
+        std::os::unix::fs::symlink(&target, &tmp).unwrap();
+        assert!(create_new_no_follow(&tmp).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "jangan");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_read_distinguishes_missing_unreadable_and_object() {
+        let dir = temp_test_dir("config-state");
+        assert!(matches!(read_config_state(&dir), ConfigRead::Missing));
+        std::fs::write(dir.join("config.json"), "bukan json").unwrap();
+        assert!(matches!(read_config_state(&dir), ConfigRead::Unreadable));
+        std::fs::write(dir.join("config.json"), "[1,2]").unwrap();
+        assert!(matches!(read_config_state(&dir), ConfigRead::Unreadable));
+        std::fs::write(dir.join("config.json"), "{\"data\":{}}").unwrap();
+        assert!(matches!(read_config_state(&dir), ConfigRead::Text(_)));
+        assert!(parse_config_object("null").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_refuses_corrupt_config_without_touching_bak() {
+        let dir = temp_test_dir("backup-corrupt");
+        std::fs::write(dir.join("config.json"), "rusak").unwrap();
+        std::fs::write(dir.join("config.json.bak"), "{\"sehat\":true}").unwrap();
+        assert!(backup_config_capped(&dir, 1024).is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("config.json.bak")).unwrap(),
+            "{\"sehat\":true}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quick_shortcut_plan_matrix() {
+        use QuickShortcutPlan::*;
+        // Combo sama sudah diterapkan: boot push UI no-op,
+        // tidak unregister/register ulang di jalur startup.
+        assert_eq!(quick_shortcut_plan(true, true, Some(true)), Noop);
+        assert_eq!(quick_shortcut_plan(true, false, Some(false)), Noop);
+        // Combo sama belum terbukti: worker yang menyusul.
+        assert_eq!(quick_shortcut_plan(true, true, None), RetryWorker);
+        assert_eq!(quick_shortcut_plan(true, false, Some(true)), RetryWorker);
+        // Combo baru fokus: swap terdaftar + error kepemilikan.
+        assert_eq!(quick_shortcut_plan(false, true, Some(true)), SwapRegistered);
+        assert_eq!(quick_shortcut_plan(false, true, None), SwapRegistered);
+        // Combo baru blur: simpan saja, jangan hidupkan di
+        // aplikasi lain; Focused berikutnya mendaftarkan.
+        assert_eq!(quick_shortcut_plan(false, false, Some(false)), StoreOnly);
+        assert_eq!(quick_shortcut_plan(false, false, None), StoreOnly);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn truncate_no_follow_refuses_symlink_target_untouched() {
+        // Truncate wajib verifikasi handle dulu: symlink
+        // yang ditanam tidak boleh memotong targetnya.
+        let dir = temp_test_dir("truncate");
+        let target = dir.join("target.txt");
+        std::fs::write(&target, "jangan").unwrap();
+        let log = dir.join("startup.log");
+        std::os::unix::fs::symlink(&target, &log).unwrap();
+        assert!(open_truncate_no_follow(&log).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "jangan");
+        // Berkas biasa tetap dikosongkan.
+        std::fs::remove_file(&log).unwrap();
+        std::fs::write(&log, "old-content").unwrap();
+        drop(open_truncate_no_follow(&log).unwrap());
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_config_capped_refuses_oversized() {
+        let dir = temp_test_dir("backup-cap");
+        std::fs::write(dir.join("config.json"), "{\"a\":1}").unwrap();
+        // Di atas cap: tidak ada .bak, tidak dibaca penuh.
+        assert_eq!(backup_config_capped(&dir, 6).unwrap_err(), "file-too-large");
+        assert!(!dir.join("config.json.bak").exists());
+        // Di dalam cap: backup atomik seperti biasa.
+        assert!(backup_config_capped(&dir, 7).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("config.json.bak")).unwrap(),
+            "{\"a\":1}"
+        );
+        // Config belum ada: bukan galat.
+        let dir2 = temp_test_dir("backup-missing");
+        assert!(!backup_config_capped(&dir2, 6).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_config_symlink_not_followed() {
+        let dir = temp_test_dir("backup-symlink");
+        let target = dir.join("target.txt");
+        std::fs::write(&target, "rahasia").unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("config.json")).unwrap();
+        assert!(backup_config_capped(&dir, 1024).is_err());
+        assert!(!dir.join("config.json.bak").exists());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "rahasia");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preserve_combo_and_foreign_lock() {
+        let existing = r#"{"data":{"sodium.quickShortcut":"Ctrl+Shift+K"},"sodium.lock":{"v":1}}"#;
+        let out = preserve_quick_shortcut(Some(existing), r#"{"data":{}}"#.to_string());
+        assert!(out.contains("Ctrl+Shift+K"));
+        let out = preserve_quick_shortcut(Some(existing), r#"{"data":{"sodium.quickShortcut":"Alt+Shift+L"}}"#.to_string());
+        assert!(out.contains("Ctrl+Shift+K"));
+        let out = preserve_lock_key(Some(existing), r#"{"data":{},"sodium.lock":{"v":99}}"#.to_string());
+        assert!(out.contains(r#""v":1"#) && !out.contains("99"));
+        let out = preserve_lock_key(None, r#"{"data":{},"sodium.lock":{"v":99}}"#.to_string());
+        assert!(!out.contains("sodium.lock"));
+        // Disk tanpa lock / teks rusak: lock asing tetap dibuang.
+        let out = preserve_lock_key(Some(r#"{"data":{}}"#), r#"{"data":{},"sodium.lock":{"v":99}}"#.to_string());
+        assert!(!out.contains("sodium.lock"));
+        let out = preserve_lock_key(Some("rusak"), r#"{"data":{"sodium.lock":{"v":99}}}"#.to_string());
+        assert!(!out.contains("sodium.lock"));
+        // Key asing disk dipertahankan, CFG absen tidak bangkit.
+        let existing2 = r#"{"data":{"asing":1,"sodium.theme":"glass"},"asingTop":true,"sodium.lock":{"v":1}}"#;
+        let out = preserve_lock_key(Some(existing2), r#"{"data":{}}"#.to_string());
+        assert!(out.contains(r#""asing":1"#) && out.contains(r#""asingTop":true"#));
+        assert!(!out.contains("sodium.theme"));
+        assert!(out.contains(r#""v":1"#));
+    }
+
+    #[test]
+    fn saved_quick_shortcut_reserved_unreadable_display() {
+        let reserved = saved_quick_shortcut_from(&ConfigRead::Text(
+            r#"{"data":{"sodium.quickShortcut":"Alt+Shift+L"}}"#.to_string()));
+        assert_eq!(reserved.effective, "off");
+        assert_eq!(reserved.display, "Alt+Shift+L");
+        assert!(reserved.invalid);
+        let unreadable = saved_quick_shortcut_from(&ConfigRead::Unreadable);
+        assert_eq!(unreadable.effective, "off");
+        assert!(unreadable.invalid);
+        let missing = saved_quick_shortcut_from(&ConfigRead::Missing);
+        assert_eq!(missing.effective, "Alt+Space");
+        assert!(!missing.invalid);
+        let non_string = saved_quick_shortcut_from(&ConfigRead::Text(
+            r#"{"data":{"sodium.quickShortcut":7}}"#.to_string()));
+        assert_eq!(non_string.effective, "off");
+        assert!(non_string.invalid);
+    }
+
+    #[test]
+    fn quick_shortcut_canonical_duplicate_noncanonical() {
+        assert_eq!(canonical_quick_shortcut("Shift+Alt+K").as_deref(), Some("Alt+Shift+K"));
+        assert_eq!(canonical_quick_shortcut("Shift+Ctrl+Alt+K").as_deref(), Some("Ctrl+Alt+Shift+K"));
+        assert_eq!(canonical_quick_shortcut("off").as_deref(), Some("off"));
+        // Duplikat ditolak Rust dan UI sama-sama.
+        assert!(canonical_quick_shortcut("Alt+Alt+Space").is_none());
+        assert!(parse_quick_shortcut("Alt+Alt+Space").is_none());
+        // Reserved nonkanonik tetap reserved.
+        assert!(canonical_quick_shortcut("Shift+Alt+L").is_none());
+        assert!(canonical_quick_shortcut("Alt+Space ").is_none());
+        let saved = saved_quick_shortcut_from(&ConfigRead::Text(
+            r#"{"data":{"sodium.quickShortcut":"Shift+Alt+K"}}"#.to_string()));
+        assert_eq!(saved.effective, "Alt+Shift+K");
+        assert_eq!(saved.display, "Alt+Shift+K");
+        assert!(!saved.invalid);
+        let dup = saved_quick_shortcut_from(&ConfigRead::Text(
+            r#"{"data":{"sodium.quickShortcut":"Alt+Alt+Space"}}"#.to_string()));
+        assert_eq!(dup.effective, "off");
+        assert_eq!(dup.display, "Alt+Alt+Space");
+        assert!(dup.invalid);
+    }
+
+    #[test]
+    fn startup_log_retry_throttle_monotonic() {
+        // Belum ada percobaan: lolos. Percobaan baru saja
+        // gagal (termasuk baris ready): tahan 5 detik,
+        // tidak rekursi/retry seketika di thread sama.
+        assert!(startup_log_retry_due(u64::MAX, 0));
+        assert!(!startup_log_retry_due(100, 100));
+        assert!(!startup_log_retry_due(100, 5099));
+        assert!(startup_log_retry_due(100, 5100));
+        // Jam monotonik mundur tidak ada; saturating aman.
+        assert!(!startup_log_retry_due(5100, 100));
+    }
+
+    #[test]
+    fn startup_log_requeue_strips_ready_line() {
+        // Fungsi murni: tes tidak menyentuh pending global
+        // yang dipakai tes/thread lain paralel (flaky).
+        let lines = startup_log_strip_ready(vec![
+            "sodium startup t_ms=1 mono_ms=1 stage=setup_done".to_string(),
+            "sodium startup t_ms=1 mono_ms=1 stage=startup_log_file_ready"
+                .to_string(),
+            "sodium startup t_ms=2 mono_ms=2 stage=ui_init_enter".to_string(),
+        ]);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].ends_with("stage=setup_done"));
+        assert!(lines[1].ends_with("stage=ui_init_enter"));
+    }
+
+    #[test]
+    fn preserve_strips_incoming_foreign_keys() {
+        let existing = r#"{"data":{"asingDisk":1},"asingTopDisk":true,"sodium.lock":{"v":1}}"#;
+        let out = preserve_lock_key(
+            Some(existing),
+            r#"{"schemaVersion":1,"rev":2,"data":{"sodium.theme":"glass","asingMasuk":2},"asingTopMasuk":true}"#.to_string(),
+        );
+        assert!(out.contains("asingDisk") && out.contains("asingTopDisk"));
+        assert!(!out.contains("asingMasuk") && !out.contains("asingTopMasuk"));
+        assert!(out.contains("glass"));
+    }
+
+    #[test]
+    fn quick_shortcut_seq_rejects_stale_late_invoke() {
+        // Invoke timeout UI yang mendarat terlambat tidak
+        // boleh menimpa combo permintaan yang lebih baru.
+        let mut claimed = 0u64;
+        assert!(claim_quick_shortcut_seq(&mut claimed, 2));
+        assert!(!claim_quick_shortcut_seq(&mut claimed, 1));
+        assert_eq!(claimed, 2);
+        // Seq sama adalah retry percobaan yang sama.
+        assert!(claim_quick_shortcut_seq(&mut claimed, 2));
+        assert!(claim_quick_shortcut_seq(&mut claimed, 3));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_junction_reparse_refused_truncate_append_backup() {
+        // Junction tidak butuh hak admin dan adalah
+        // reparse point: truncate/append/backup wajib
+        // menolak tanpa menyentuh isi folder target.
+        let dir = temp_test_dir("junction");
+        let target_dir = dir.join("target-dir");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::write(target_dir.join("content.txt"), "jangan").unwrap();
+        let link = dir.join("startup.log");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target_dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(!startup_log_path_safe(&link));
+        assert!(open_append_no_follow(&link).is_err());
+        assert!(open_truncate_no_follow(&link).is_err());
+        assert_eq!(
+            std::fs::read_to_string(target_dir.join("content.txt")).unwrap(),
+            "jangan"
+        );
+        // config.json junction: baca config dan backup
+        // menolak, .bak tidak dibuat dari isi target.
+        let cfg_link = dir.join("config.json");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&cfg_link)
+            .arg(&target_dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(read_config_text(&dir).is_none());
+        assert!(backup_config_capped(&dir, 1024).is_err());
+        assert!(!dir.join("config.json.bak").exists());
+        // startup.log junction: open log menolak, isi
+        // folder target tidak disentuh.
+        assert!(open_startup_log_file(&dir).is_none());
+        // .tmp junction: tulis atomik membersihkan
+        // tautannya saja lalu menulis berkas biasa.
+        let tmp_link = dir.join("window-state.json.tmp");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&tmp_link)
+            .arg(&target_dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        write_data_file_atomic(&dir, "window-state.json", "{}").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("window-state.json")).unwrap(),
+            "{}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(target_dir.join("content.txt")).unwrap(),
+            "jangan"
+        );
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir(&cfg_link);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_text_capped_enforces_limit() {
+        let dir = temp_test_dir("capped");
+        let path = dir.join("import.json");
+        std::fs::write(&path, "12345").unwrap();
+        assert_eq!(read_text_capped(&path, 5).unwrap(), "12345");
+        assert_eq!(read_text_capped(&path, 4).unwrap_err(), "file-too-large");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

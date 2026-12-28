@@ -49,10 +49,38 @@ const DEFAULT_SERVICES = [
   { id: "whatsapp", name: "WhatsApp", url: "https://web.whatsapp.com/", icon: "Wa", color: "#1faa55", brand: "whatsapp", iconColor: "#ffffff" },
 ];
 
+function healthyServicesRaw(raw) {
+  if (typeof raw !== "string") return null;
+  try {
+    const list = JSON.parse(raw);
+    if (!Array.isArray(list)) return null;
+    if (!list.every(x => x && typeof x === "object" && !Array.isArray(x)
+      && typeof x.id === "string" && /^[a-z0-9-]{1,64}$/.test(x.id)
+      && typeof x.name === "string" && x.name.length > 0
+      && typeof x.url === "string" && x.url.length > 0)) return null;
+    return list;
+  } catch { return null; }
+}
+function startupLog(stage, ms) {
+  try { console.info("[sodium startup]", Date.now(), stage, ms == null ? "" : Math.round(ms)); } catch {}
+  try { invoke("startup_log_command", { stage, ms: ms == null ? null : Math.round(ms) }).catch(() => {}); } catch {}
+}
+function invokeWithTimeout(promise, ms, fallback, onLate) {
+  let timedOut = false;
+  const guarded = Promise.resolve(promise).then(
+    value => { if (timedOut && onLate) onLate(value); return value; },
+    () => fallback
+  );
+  return Promise.race([
+    guarded,
+    new Promise(resolve => setTimeout(() => { timedOut = true; resolve(fallback); }, ms)),
+  ]);
+}
 const store = {
   load() {
-    try { return JSON.parse(localStorage.getItem("sodium.services")) || structuredClone(DEFAULT_SERVICES); }
-    catch { return structuredClone(DEFAULT_SERVICES); }
+    const raw = localStorage.getItem("sodium.services");
+    const list = healthyServicesRaw(raw);
+    return list ? structuredClone(list) : structuredClone(DEFAULT_SERVICES);
   },
   save(list) { storageSet("sodium.services", JSON.stringify(list)); scheduleConfigSave(); },
   pinned() {
@@ -157,43 +185,131 @@ function healDuplicateIds(list) {
 // version metadata (sodium.ytAdblockInfo, no script content) stay
 // in CFG_KEYS as ordinary settings.
 const t = window.SodiumI18n.t;
-const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.inboxPinned", "sodium.mute", "sodium.lockAuto", "sodium.lockTrigger", "sodium.theme", "sodium.customTheme", "sodium.quickShortcut", "sodium.language"];
+// Waiter layout Rust gagal = Err "layout-timeout", bukan
+// sukses diam-diam. Semua jalur yang membuka layanan,
+// panel, popup, preview, atau fokus wajib berhenti di
+// sini (fail-closed) dan memberi jalan coba lagi yang
+// aman, bukan melanjutkan seolah layout sudah mendarat.
+function isLayoutTimeout(err) {
+  return String(err && err.message ? err.message : err || "").includes("layout-timeout");
+}
+function layoutTimeoutToast() { showToast(t("layout.timeout")); }
+const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.inboxPinned", "sodium.drawerWidth", "sodium.mute", "sodium.lockAuto", "sodium.lockTrigger", "sodium.theme", "sodium.customTheme", "sodium.newYearStickers", "sodium.quickShortcut", "sodium.language", "sodium.windowOpenMode"];
 let cfgRev = parseInt(localStorage.getItem("sodium.cfgRev") || "0", 10) || 0;
 let cfgTimer = null;
+// Pilihan Cloudflare dicabut 26 Des 2026 sesudah uji DoH
+// tidak terbukti di WebView2. Kunci lama dibersihkan supaya
+// config cloudflare lama jatuh ke DNS sistem aman dan tidak
+// ikut tersimpan lagi.
+try { localStorage.removeItem("sodium.dnsMode"); } catch {}
 let applyingConfig = false;
+// Gagal simpan (Pengaturan 2a): snapshot terakhir yang
+// berhasil ditulis ke config.json. Bila tulis gagal, nilai
+// CFG kembali ke snapshot ini, pesan menetap di kaki
+// Pengaturan, dan Coba lagi menerapkan ulang snapshot yang
+// gagal. Status tidak terbaca tidak pernah digambar mati/nol.
+function cfgDataNow() {
+  const data = {};
+  for (const k of CFG_KEYS) { const v = localStorage.getItem(k); if (v !== null) data[k] = v; }
+  return data;
+}
+let cfgLastGood = cfgDataNow();
+let cfgFailedData = null;
+function paintSaveFailure() {
+  const err = document.getElementById("settingsSaveErr");
+  const retry = document.getElementById("settingsSaveRetry");
+  if (!err || !retry) return;
+  err.hidden = !cfgFailedData;
+  retry.hidden = !cfgFailedData;
+  if (cfgFailedData) err.textContent = t("common.saveFailedReverted");
+}
+function restoreCfgData(data) {
+  applyingConfig = true;
+  try {
+    for (const k of CFG_KEYS) {
+      if (k in data) localStorage.setItem(k, data[k]); else localStorage.removeItem(k);
+    }
+  } catch {}
+  applyingConfig = false;
+}
+// Semua tulis config.json lewat satu antrean: data dibangun
+// saat giliran tulis tiba, jadi antrean yang menunggu selalu
+// menulis keadaan localStorage terbaru.
+let cfgSaveChain = Promise.resolve();
+function enqueueConfigSave(write) {
+  const run = cfgSaveChain.then(write, write);
+  cfgSaveChain = run.catch(() => {});
+  return run;
+}
+function buildConfigSnapshot() {
+  cfgRev += 1;
+  storageSet("sodium.cfgRev", String(cfgRev));
+  const data = {};
+  for (const k of CFG_KEYS) {
+    const v = localStorage.getItem(k);
+    if (v !== null) data[k] = v;
+  }
+  return JSON.stringify({ schemaVersion: 1, rev: cfgRev, data });
+}
 function scheduleConfigSave() {
   if (applyingConfig) return;
   clearTimeout(cfgTimer);
   cfgTimer = setTimeout(() => {
-    cfgRev += 1;
-    storageSet("sodium.cfgRev", String(cfgRev));
-    const data = {};
-    for (const k of CFG_KEYS) {
-      const v = localStorage.getItem(k);
-      if (v !== null) data[k] = v;
-    }
-    invoke("save_config", { data: JSON.stringify({ schemaVersion: 1, rev: cfgRev, data }) }).then(() => {
+    const attempted = cfgDataNow();
+    enqueueConfigSave(() =>
+      invoke("save_config", { data: buildConfigSnapshot() })
+    ).then(() => {
+      cfgLastGood = attempted;
+      cfgFailedData = null;
+      paintSaveFailure();
       const note = document.getElementById("settingsSavedNote");
       if (note) {
-        note.textContent = "Tersimpan";
+        note.textContent = t("common.saved");
         note.classList.add("savedNow");
         clearTimeout(note._savedTimer);
         note._savedTimer = setTimeout(() => {
-          note.textContent = "Semua perubahan tersimpan otomatis";
+          note.textContent = t("common.allChangesSaved");
           note.classList.remove("savedNow");
         }, 1600);
       }
     }).catch(() => {
-      // S4: a failed config.json mirror used to vanish silently.
-      const now = Date.now();
-      if (now - storageFullWarnedAt > 10000) {
-        storageFullWarnedAt = now;
-        showToast("Gagal menyimpan config.json — perubahan mungkin hilang.");
-      }
+      cfgFailedData = attempted;
+      restoreCfgData(cfgLastGood);
+      paintSaveFailure();
+      if (typeof paintSettings === "function" && !settingsPanel.hidden) paintSettings();
+      if (typeof render === "function") render();
+      showToast(t("common.saveFailedReverted"));
     });
   }, 250);
 }
 
+
+async function saveConfigNow() {
+  clearTimeout(cfgTimer);
+  // Lewat antrean yang sama dengan simpan terjadwal.
+  await enqueueConfigSave(() =>
+    invoke("save_config", { data: buildConfigSnapshot() })
+  );
+  cfgLastGood = cfgDataNow();
+  cfgFailedData = null;
+  paintSaveFailure();
+}
+document.addEventListener("click", async (e) => {
+  if (!e.target || e.target.id !== "settingsSaveRetry" || !cfgFailedData) return;
+  const data = cfgFailedData;
+  restoreCfgData(data);
+  try {
+    await saveConfigNow();
+    if (typeof reloadImportedState === "function") {
+      await reloadImportedState(new Map(services.map(x => [x.id, x.url])), new Set(pinned));
+    }
+    if (typeof paintSettings === "function" && !settingsPanel.hidden) paintSettings();
+  } catch {
+    cfgFailedData = data;
+    restoreCfgData(cfgLastGood);
+    paintSaveFailure();
+  }
+});
 
 // Pintasan ganti cepat custom (v0.19.10 gabungan): kombinasi
 // tersimpan sebagai teks "Alt+Space" / "Ctrl+Shift+K" / "off".
@@ -226,58 +342,638 @@ function normalizeQuickShortcut(raw) {
   return quickShortcutReserved(combo) ? null : combo;
 }
 function quickShortcutReserved(combo) {
-  if (/^Ctrl\+[1-9]$/.test(combo)) return "Ctrl+1 sampai 9 sudah dipakai berpindah layanan.";
-  if (combo === "Ctrl+Tab" || combo === "Ctrl+Shift+Tab") return combo + " sudah dipakai berpindah layanan.";
-  if (combo === "Ctrl+Comma") return "Ctrl+koma sudah dipakai membuka Pengaturan.";
-  if (combo === "Alt+Shift+L") return "Alt+Shift+L sudah dipakai mengunci Sodium.";
+  // Reserved dikenali juga dalam urutan nonkanonik
+  // (Shift+Alt+L) dan duplikat, sama seperti parser Rust.
+  if (typeof combo !== "string") return "";
+  const parts = combo.split("+").map(x => x.trim()).filter(Boolean);
+  if (parts.length < 2) return "";
+  const key = parts[parts.length - 1];
+  const mods = new Set(parts.slice(0, -1));
+  const only = (...want) => mods.size === want.length && want.every(m => mods.has(m));
+  if (only("Ctrl") && /^[1-9]$/.test(key)) return "hotkey.reservedCtrlNumber";
+  if ((only("Ctrl") || only("Ctrl", "Shift")) && key === "Tab") return "pattern.hotkeyReservedSwitch";
+  if (only("Ctrl") && key === "Comma") return "hotkey.reservedCtrlComma";
+  if (only("Alt", "Shift") && key === "L") return "hotkey.reservedLock";
   return "";
 }
+let quickShortcutConfigInvalid = false;
 function storedQuickShortcut() {
-  return normalizeQuickShortcut(localStorage.getItem("sodium.quickShortcut")) || QUICK_SHORTCUT_DEFAULT;
+  const raw = localStorage.getItem("sodium.quickShortcut");
+  if (raw === null) { quickShortcutConfigInvalid = false; return QUICK_SHORTCUT_DEFAULT; }
+  const clean = normalizeQuickShortcut(raw);
+  if (clean) { quickShortcutConfigInvalid = false; return clean; }
+  // Combo tersimpan reserved/tidak sah bukan alasan
+  // mendaftarkan Alt+Space bawaan dan mencurinya dari
+  // aplikasi lain: tampilkan apa adanya (reserved) atau
+  // nonaktif (rusak), status gagal, tanpa invoke startup.
+  quickShortcutConfigInvalid = true;
+  // Label apa adanya untuk reserved/duplikat/nonkanonik
+  // rusak yang masih berbentuk combo; teks bebas lain
+  // jatuh off supaya label tidak memuat sampah config.
+  const trimmed = String(raw).trim();
+  return /^[A-Za-z0-9+]{3,40}$/.test(trimmed) ? trimmed : "off";
 }
 let quickShortcut = storedQuickShortcut();
 let quickShortcutCapturing = false;
+// Status bukti dari Rust, bukan klaim UI: registered =
+// plugin membuktikan terdaftar, stored = disimpan saat
+// jendela tidak fokus dan didaftarkan pada fokus
+// berikutnya, pending = worker retry menentukan hasil
+// akhir lewat event quick-shortcut-worker, failed =
+// pendaftaran terakhir gagal. null = belum terbukti.
+let quickShortcutStatus = null;
+// Seq berbasis waktu: reload UI tidak mengulang seq
+// kecil yang sudah diklaim Rust dalam proses yang sama
+// (invoke sah sesudah reload ditolak stale selamanya).
+let quickShortcutSeq = Date.now();
+let quickShortcutPending = false;
+let quickShortcutPendingSeq = 0;
+// Combo yang sedang pending/in-flight: label dan status
+// pending menyebut combo tujuan, bukan combo lama.
+// In-flight bertahan sesudah timeout UI melepas tombol:
+// invoke lama bisa mendarat di Rust, jadi apply berikut
+// memakai combo itu sebagai prevCombo untuk restored.
+let quickShortcutPendingCombo = null;
+let quickShortcutInFlightCombo = null;
+let quickShortcutInFlightSeq = 0;
+function quickShortcutBusy() {
+  return quickShortcutPending || !!quickShortcutInFlightCombo;
+}
+function storeQuickShortcutLocal(combo) {
+  // localStorage penuh tidak boleh melempar di tengah
+  // finish/drain dan meninggalkan pending/antre macet.
+  try {
+    if (combo === null) localStorage.removeItem("sodium.quickShortcut");
+    else storageSet("sodium.quickShortcut", combo);
+  } catch { /* variabel/label tetap sumber tampil */ }
+}
+let quickShortcutWorkerBuffer = null;
+let quickShortcutQueuedApply = null;
+let quickShortcutFocusReturn = false;
+let quickShortcutUserTouched = 0;
+let quickShortcutErrorState = null;
+let quickShortcutFailureToastKey = "";
 function quickShortcutLabel(combo) {
-  return combo === "off" ? "Nonaktif" : combo.replace("Comma", ",").replace("Period", ".");
+  return combo === "off" ? t("hotkey.off") : combo.replace("Comma", ",").replace("Period", ".");
+}
+function quickShortcutStatusText() {
+  if (quickShortcutPending) {
+    const target = quickShortcutPendingCombo || quickShortcut;
+    return target === "off"
+      ? t("hotkey.statusPendingOff")
+      : t("hotkey.statusPending", { combo: quickShortcutLabel(target) });
+  }
+  if (quickShortcutConfigInvalid) return t("hotkey.statusFailed", { combo: quickShortcutLabel(quickShortcut) });
+  if (!quickShortcutStatus) return "";
+  if (quickShortcut === "off" && quickShortcutStatus !== "failed") return t("hotkey.statusOff");
+  const key = {
+    registered: "hotkey.statusActive",
+    stored: "hotkey.statusStored",
+    pending: "hotkey.statusPending",
+    failed: "hotkey.statusFailed",
+  }[quickShortcutStatus];
+  return key ? t(key, { combo: quickShortcutLabel(quickShortcut) }) : "";
 }
 function paintQuickShortcut() {
   const now = el("quickShortcutNow");
-  if (now) now.textContent = quickShortcutCapturing ? "Tekan kombinasi baru" : quickShortcutLabel(quickShortcut);
+  const shownCombo = quickShortcutPendingCombo || quickShortcut;
+  if (now) now.textContent = quickShortcutCapturing ? t("hotkey.pressNew") : quickShortcutLabel(shownCombo);
   const hint = el("welcomeShortcut");
-  if (hint) hint.textContent = quickShortcut === "off" ? "Ganti cepat tanpa pintasan" : quickShortcutLabel(quickShortcut) + " ganti cepat";
+  if (hint) hint.textContent = quickShortcut === "off" ? t("hotkey.noShortcut") : t("pattern.hotkeyCombo", { combo: quickShortcutLabel(quickShortcut) });
   const toggle = el("quickShortcutToggle");
-  if (toggle) toggle.textContent = quickShortcut === "off" ? "Aktifkan pintasan" : "Matikan pintasan";
+  if (toggle) {
+    toggle.textContent = shownCombo === "off" ? t("hotkey.turnOn") : t("hotkey.turnOff");
+    toggle.disabled = quickShortcutPending || quickShortcutCapturing;
+  }
   const change = el("quickShortcutChange");
-  if (change) change.textContent = quickShortcutCapturing ? "Batalkan" : "Ubah";
+  if (change) {
+    change.textContent = quickShortcutCapturing ? t("hotkey.cancelCapture") : t("common.change");
+    change.disabled = quickShortcutPending;
+    change.setAttribute("aria-expanded", quickShortcutCapturing ? "true" : "false");
+    change.setAttribute("aria-pressed", quickShortcutCapturing ? "true" : "false");
+    change.setAttribute("aria-label",
+      t("common.change") + ": " + t("hotkey.current") + " " + quickShortcutLabel(shownCombo)
+      + (quickShortcutStatusText() ? ". " + quickShortcutStatusText() : ""));
+    // Fokus pulih sesudah pending/timeout selesai:
+    // tombol yang dinonaktifkan di tengah capture tidak
+    // meninggalkan fokus di body selamanya.
+    if (quickShortcutFocusReturn && !quickShortcutPending && !quickShortcutCapturing) {
+      quickShortcutFocusReturn = false;
+      const panel = el("settingsPanel");
+      // Fokus hanya pulih bila memang hilang ke body atau
+      // tertahan tombol nonaktif: pengguna yang sudah
+      // pindah ke kontrol lain tidak dicuri fokusnya, dan
+      // panel tertutup tidak menyimpan niat fokus basi.
+      const active = document.activeElement;
+      if (panel && !panel.hidden
+          && (!active || active === document.body || active.disabled)) {
+        change.focus();
+      }
+    }
+  }
+  const reset = el("quickShortcutReset");
+  if (reset) reset.disabled = quickShortcutPending || quickShortcutCapturing;
+  const status = el("quickShortcutStatus");
+  if (status) {
+    const text = quickShortcutStatusText();
+    // Live region selalu ada di DOM (tidak hidden):
+    // membuka hidden dan mengisi teks pada frame sama
+    // sering tidak diumumkan pembaca layar. Teks hanya
+    // berubah bila benar-benar beda, termasuk bahasa.
+    if (status.textContent !== text) status.textContent = text;
+  }
+  const err = el("quickShortcutErr");
+  if (err) {
+    const text = quickShortcutErrorState
+      ? t(quickShortcutErrorState.key, quickShortcutErrorState.params)
+      : "";
+    if (err.textContent !== text) err.textContent = text;
+  }
 }
-function quickShortcutError(text) {
-  const e = el("quickShortcutErr");
-  if (!e) return;
-  e.textContent = text || "";
-  e.hidden = !text;
+function quickShortcutError(key, params) {
+  quickShortcutErrorState = key ? { key, params: params || {} } : null;
+  paintQuickShortcut();
+}
+function quickShortcutToastOnce(key, params) {
+  const toastKey = key + "|" + ((params && params.combo) || "");
+  if (quickShortcutFailureToastKey === toastKey) return;
+  quickShortcutFailureToastKey = toastKey;
+  showToast(t(key, params));
+}
+function queueQuickShortcutApply(combo, fromConfig, invalid, errorKey) {
+  if (!fromConfig || !quickShortcutQueuedApply || quickShortcutQueuedApply.fromConfig) {
+    quickShortcutQueuedApply = { combo, fromConfig, invalid: !!invalid, errorKey: errorKey || "" };
+  }
+}
+function drainQueuedQuickShortcutConfig() {
+  if (quickShortcutPending || !quickShortcutQueuedApply) return;
+  // Invalid antre tidak tampil selagi flight timeout
+  // belum selesai: hasil terlambat flight itu akan
+  // menimpa label/status invalid. Valid antre boleh
+  // jalan dan menggantikan flight lama dengan seq baru.
+  if (quickShortcutQueuedApply.invalid && quickShortcutInFlightCombo) return;
+  const queued = quickShortcutQueuedApply;
+  quickShortcutQueuedApply = null;
+  if (queued.invalid) {
+    // Combo impor/config reserved/rusak yang datang di
+    // tengah pending baru tampil sesudah pending lepas.
+    // Helper melepas combo lama di Rust (invoke off seq
+    // baru): label invalid tidak boleh tampil sementara
+    // combo lama masih hidup mencuri tombol di aplikasi
+    // lain.
+    applyInvalidQuickShortcut(queued.combo, queued.fromConfig,
+      queued.errorKey || "hotkey.fromConfigFailed");
+    return;
+  }
+  // Sama persis dan sudah terbukti aktif/tersimpan:
+  // lewati. Sama tetapi failed/pending/error adalah
+  // retry yang wajib jalan, bukan dibuang diam-diam.
+  const proven = !quickShortcutConfigInvalid && !quickShortcutErrorState
+    && ["registered", "stored"].includes(quickShortcutStatus);
+  if (queued.combo !== quickShortcut || quickShortcutConfigInvalid || !proven) {
+    applyQuickShortcut(queued.combo, { fromConfig: queued.fromConfig });
+  } else {
+    // Dilewati karena terbukti: lokal disinkronkan ke
+    // combo terbukti, combo impor yang kalah antre
+    // pengguna tidak bangkit pada save berikutnya.
+    storeQuickShortcutLocal(quickShortcut);
+    paintQuickShortcut();
+  }
+}
+
+// Combo invalid/reserved yang menjadi tampilan: variabel,
+// label, lokal invalid, dan Rust wajib off. Invoke off
+// dengan seq baru mengklaim urutan (flight lama yang
+// mendarat belakangan ditolak stale Rust) dan melepas
+// combo lama yang masih terdaftar. Gagal lepas dilaporkan
+// pending/old-still-registered, bukan failed diam-diam
+// sementara combo lama hidup.
+async function applyInvalidQuickShortcut(shown, fromConfig, errorKey) {
+  if (quickShortcutBusy()) {
+    queueQuickShortcutApply(shown, fromConfig, true, errorKey);
+    return false;
+  }
+  if (!fromConfig) quickShortcutUserTouched++;
+  quickShortcutQueuedApply = null;
+  const prevCombo = quickShortcut;
+  quickShortcut = shown;
+  quickShortcutConfigInvalid = true;
+  storeQuickShortcutLocal(shown === "off" ? null : shown);
+  const seq = ++quickShortcutSeq;
+  quickShortcutPending = true;
+  quickShortcutPendingSeq = seq;
+  quickShortcutPendingCombo = shown;
+  quickShortcutInFlightCombo = "off";
+  quickShortcutInFlightSeq = seq;
+  quickShortcutStatus = "pending";
+  quickShortcutErrorState = { key: errorKey, params: { combo: quickShortcutLabel(shown) } };
+  paintQuickShortcut();
+  const invokePromise = Promise.resolve()
+    .then(() => invoke("set_quick_shortcut", { combo: "off", seq }));
+  const outcome = await Promise.race([
+    invokePromise.then(value => ({ kind: "ok", value }), err => ({ kind: "err", err })),
+    new Promise(resolve => setTimeout(() => resolve({ kind: "timeout" }), 6000)),
+  ]);
+  let settled = false;
+  const finishInvalid = (result) => {
+    if (settled || seq !== quickShortcutSeq) return false;
+    if (result.kind === "timeout") {
+      quickShortcutStatus = "pending";
+      startupLog("quick_shortcut_apply_timeout");
+      if (quickShortcutPendingSeq === seq) {
+        quickShortcutPending = false;
+        quickShortcutPendingSeq = 0;
+        quickShortcutPendingCombo = null;
+      }
+      quickShortcutFocusReturn = true;
+      invokePromise.then(
+        value => finishInvalid({ kind: "ok", value }),
+        err => finishInvalid({ kind: "err", err })
+      ).catch(() => {
+        if (quickShortcutInFlightSeq === seq) {
+          quickShortcutInFlightCombo = null;
+          quickShortcutInFlightSeq = 0;
+        }
+        try { drainQueuedQuickShortcutConfig(); } catch {}
+        try { paintQuickShortcut(); } catch {}
+      });
+      try { drainQueuedQuickShortcutConfig(); } catch {}
+      paintQuickShortcut();
+      return false;
+    }
+    settled = true;
+    if (quickShortcutPendingSeq === seq) {
+      quickShortcutPending = false;
+      quickShortcutPendingSeq = 0;
+      quickShortcutPendingCombo = null;
+    }
+    if (quickShortcutInFlightSeq === seq) {
+      quickShortcutInFlightCombo = null;
+      quickShortcutInFlightSeq = 0;
+    }
+    const code = String(result.err && result.err.message ? result.err.message : result.err || "");
+    if (result.kind === "ok" && !(result.value && result.value.status === "stale")) {
+      // Rust off terbukti/pending worker: label invalid
+      // tetap failed, combo lama tidak hidup lagi.
+      quickShortcutStatus = "failed";
+      quickShortcutErrorState = { key: errorKey, params: { combo: quickShortcutLabel(shown) } };
+    } else if (code.includes("quick-shortcut-old-still-registered")) {
+      quickShortcutStatus = "pending";
+      quickShortcutErrorState = {
+        key: "hotkey.oldStillRegistered",
+        params: { combo: quickShortcutLabel(prevCombo) },
+      };
+      quickShortcutToastOnce("hotkey.oldStillRegistered", { combo: quickShortcutLabel(prevCombo) });
+    } else if (result.kind === "ok") {
+      quickShortcutStatus = "pending";
+    } else {
+      quickShortcutStatus = "pending";
+      quickShortcutErrorState = { key: errorKey, params: { combo: quickShortcutLabel(shown) } };
+    }
+    quickShortcutFocusReturn = true;
+    try { applyBufferedQuickShortcutWorker(); } catch {}
+    try { paintQuickShortcut(); } catch {}
+    try { drainQueuedQuickShortcutConfig(); } catch {}
+    return false;
+  };
+  try {
+    return finishInvalid(outcome);
+  } catch {
+    if (quickShortcutPendingSeq === seq) {
+      quickShortcutPending = false;
+      quickShortcutPendingSeq = 0;
+      quickShortcutPendingCombo = null;
+    }
+    if (quickShortcutInFlightSeq === seq) {
+      quickShortcutInFlightCombo = null;
+      quickShortcutInFlightSeq = 0;
+    }
+    quickShortcutStatus = "pending";
+    quickShortcutFocusReturn = true;
+    try { drainQueuedQuickShortcutConfig(); } catch {}
+    try { paintQuickShortcut(); } catch {}
+    return false;
+  }
 }
 async function applyQuickShortcut(combo, opts) {
-  const clean = normalizeQuickShortcut(combo);
+  const clean = opts && opts.invalid ? null : normalizeQuickShortcut(combo);
+  const fromConfig = !!(opts && opts.fromConfig);
   if (!clean) {
-    const why = quickShortcutReserved(combo) || "Kombinasi itu tidak bisa dipakai. Wajib ada Ctrl, Alt, atau Shift.";
-    quickShortcutError(why);
+    // Invalid/reserved di tengah pending diantre seperti
+    // jalur impor/config, tidak menimpa status/error
+    // combo pending dan tidak hilang. Tanpa pending,
+    // variabel/label/lokal/status failed selaras.
+    const shown = /^[A-Za-z0-9+]{3,40}$/.test(String(combo || "").trim())
+      ? String(combo).trim() : "off";
+    const key = quickShortcutReserved(combo)
+      || (fromConfig ? "hotkey.fromConfigFailed" : "hotkey.invalid");
+    if (!fromConfig) quickShortcutUserTouched++;
+    // Helper mengantre bila busy, melepas combo lama di
+    // Rust bila tidak, dan menjaga label/status/lokal
+    // selaras. Antre lama kalah dari pilihan terbaru ini.
+    if (quickShortcutBusy()) {
+      queueQuickShortcutApply(shown, fromConfig, true, key);
+      return false;
+    }
+    return applyInvalidQuickShortcut(shown, fromConfig, key);
+  }
+  if (!fromConfig) quickShortcutUserTouched++;
+  if (quickShortcutPending) {
+    // Apply di tengah pending tidak balapan seq dan
+    // tidak hilang: antre yang terakhir. Pengguna
+    // menang atas antre config; config tidak menimpa
+    // antre pengguna. Variabel/label tetap combo yang
+    // sedang pending sampai antre benar-benar jalan.
+    queueQuickShortcutApply(clean, fromConfig, false);
     return false;
   }
-  try {
-    await invoke("set_quick_shortcut", { combo: clean });
-  } catch (err) {
-    const msg = "Pintasan " + quickShortcutLabel(clean) + " tidak bisa didaftarkan, kemungkinan sudah dipakai aplikasi lain. Kombinasi lama tetap berlaku.";
-    quickShortcutError(msg);
-    if (!opts || !opts.quiet) showToast(msg);
-    paintQuickShortcut();
+  // Sesudah timeout invoke lama masih in-flight di Rust
+  // dan bisa mendarat: combo itu prevCombo apply ini,
+  // restored Rust mengembalikan combo tersebut, bukan
+  // variabel lama yang sudah tidak dipegang Rust.
+  // Apply segera terbaru menang atas antre lama: antre
+  // invalid/config yang menunggu flight tidak bangkit
+  // menimpa pilihan valid ini sesudah finish. Config
+  // tidak melompati antre pengguna yang lebih dulu ada.
+  if (fromConfig && quickShortcutQueuedApply && !quickShortcutQueuedApply.fromConfig) {
     return false;
   }
-  quickShortcut = clean;
-  localStorage.setItem("sodium.quickShortcut", clean);
-  scheduleConfigSave();
-  quickShortcutError("");
+  quickShortcutQueuedApply = null;
+  const prevCombo = quickShortcutInFlightCombo || quickShortcut;
+  const prevInvalid = quickShortcutInFlightCombo ? false : quickShortcutConfigInvalid;
+  const seq = ++quickShortcutSeq;
+  quickShortcutPending = true;
+  quickShortcutPendingSeq = seq;
+  quickShortcutPendingCombo = clean;
+  quickShortcutInFlightCombo = clean;
+  quickShortcutInFlightSeq = seq;
   paintQuickShortcut();
-  return true;
+  const invokePromise = Promise.resolve()
+    .then(() => invoke("set_quick_shortcut", { combo: clean, seq }));
+  const outcome = await Promise.race([
+    invokePromise.then(value => ({ kind: "ok", value }), err => ({ kind: "err", err })),
+    new Promise(resolve => setTimeout(() => resolve({ kind: "timeout" }), 6000)),
+  ]);
+  let settled = false;
+  const finish = async (result) => {
+    if (settled || seq !== quickShortcutSeq) return false;
+    if (result.kind === "timeout") {
+      // Plugin hang di ops guard tidak bisa dibatalkan,
+      // tetapi tombol/panel tidak terkunci selamanya:
+      // pending UI lepas, status tetap pending jujur,
+      // antre drain jalan dengan seq lebih baru (klaim
+      // Rust menolak hasil lama yang mendarat belakangan
+      // di UI, swap Rust tetap serial di ops). Tanpa
+      // apply baru, hasil terlambat seq ini menentukan.
+      quickShortcutStatus = "pending";
+      startupLog("quick_shortcut_apply_timeout");
+      quickShortcutErrorState = {
+        key: "hotkey.timeoutPending",
+        params: { combo: quickShortcutLabel(clean) },
+      };
+      if (quickShortcutPendingSeq === seq) {
+        quickShortcutPending = false;
+        quickShortcutPendingSeq = 0;
+        quickShortcutPendingCombo = null;
+      }
+      quickShortcutFocusReturn = true;
+      invokePromise.then(
+        value => finish({ kind: "ok", value }),
+        err => finish({ kind: "err", err })
+      ).catch(() => {
+        if (quickShortcutInFlightSeq === seq) {
+          quickShortcutInFlightCombo = null;
+          quickShortcutInFlightSeq = 0;
+        }
+        drainQueuedQuickShortcutConfig();
+        paintQuickShortcut();
+      });
+      drainQueuedQuickShortcutConfig();
+      paintQuickShortcut();
+      return false;
+    }
+    settled = true;
+    const releasePending = () => {
+      if (quickShortcutPendingSeq === seq) {
+        quickShortcutPending = false;
+        quickShortcutPendingSeq = 0;
+        quickShortcutPendingCombo = null;
+      }
+      if (quickShortcutInFlightSeq === seq) {
+        quickShortcutInFlightCombo = null;
+        quickShortcutInFlightSeq = 0;
+      }
+    };
+    if (result.kind === "ok") {
+      const status = result.value && result.value.status;
+      if (status === "stale") {
+        releasePending();
+        applyBufferedQuickShortcutWorker();
+        paintQuickShortcut();
+        drainQueuedQuickShortcutConfig();
+        return false;
+      }
+      quickShortcut = clean;
+      quickShortcutConfigInvalid = false;
+      storeQuickShortcutLocal(clean);
+      quickShortcutStatus = status === "registered" || status === "stored" || status === "pending"
+        ? status : "pending";
+      paintQuickShortcut();
+      if (clean !== prevCombo || prevInvalid) {
+        // Pending tetap selama save: tombol nonaktif dan
+        // apply berikut antre, tidak balapan seq/save
+        // dengan finish ini yang masih berjalan.
+        quickShortcutPending = true;
+        quickShortcutPendingSeq = seq;
+        quickShortcutPendingCombo = clean;
+        paintQuickShortcut();
+        try {
+          await saveConfigNow();
+        } catch {
+          // Save gagal: kembalikan lokal/variabel dulu,
+          // baru buktikan revert di Rust dengan timeout;
+          // status revert dari hasil Rust, bukan asumsi
+          // pending/registered.
+          quickShortcut = prevCombo;
+          quickShortcutConfigInvalid = prevInvalid;
+          storeQuickShortcutLocal(prevInvalid ? null : prevCombo);
+          const revertSeq = ++quickShortcutSeq;
+          quickShortcutPending = true;
+          quickShortcutPendingSeq = revertSeq;
+          const revertCombo = normalizeQuickShortcut(prevCombo) || "off";
+          quickShortcutPendingCombo = revertCombo;
+          quickShortcutInFlightCombo = revertCombo;
+          quickShortcutInFlightSeq = revertSeq;
+          quickShortcutStatus = "pending";
+          paintQuickShortcut();
+          const revertPromise = Promise.resolve()
+            .then(() => invoke("set_quick_shortcut", { combo: revertCombo, seq: revertSeq }));
+          const revertOutcome = await Promise.race([
+            revertPromise.then(value => ({ kind: "ok", value }), err => ({ kind: "err", err })),
+            new Promise(resolve => setTimeout(() => resolve({ kind: "timeout" }), 6000)),
+          ]);
+          if (revertOutcome.kind === "ok") {
+            const rs = revertOutcome.value && revertOutcome.value.status;
+            quickShortcutStatus = rs === "registered" || rs === "stored" || rs === "pending" ? rs : "pending";
+          } else if (revertOutcome.kind === "timeout") {
+            // Sama seperti timeout apply: tombol lepas,
+            // antre drain seq baru, hasil revert terlambat
+            // hanya menentukan bila belum ada apply baru.
+            quickShortcutStatus = "pending";
+            revertPromise.then(value => {
+              if (revertSeq !== quickShortcutSeq) return;
+              try {
+              const rs = value && value.status;
+              quickShortcutStatus = rs === "registered" || rs === "stored" ? rs : "pending";
+              if (quickShortcutInFlightSeq === revertSeq) {
+                quickShortcutInFlightCombo = null;
+                quickShortcutInFlightSeq = 0;
+              }
+              applyBufferedQuickShortcutWorker();
+              paintQuickShortcut();
+              } catch {}
+              try { drainQueuedQuickShortcutConfig(); } catch {}
+            }, () => {
+              if (revertSeq !== quickShortcutSeq) return;
+              try {
+              quickShortcutStatus = "failed";
+              if (quickShortcutInFlightSeq === revertSeq) {
+                quickShortcutInFlightCombo = null;
+                quickShortcutInFlightSeq = 0;
+              }
+              applyBufferedQuickShortcutWorker();
+              paintQuickShortcut();
+              } catch {}
+              try { drainQueuedQuickShortcutConfig(); } catch {}
+            });
+            if (quickShortcutPendingSeq === revertSeq) {
+              quickShortcutPending = false;
+              quickShortcutPendingSeq = 0;
+              quickShortcutPendingCombo = null;
+            }
+            quickShortcutFocusReturn = true;
+            quickShortcutErrorState = {
+              key: "hotkey.saveFailed",
+              params: { combo: quickShortcutLabel(clean) },
+            };
+            quickShortcutToastOnce("hotkey.saveFailed", { combo: quickShortcutLabel(clean) });
+            drainQueuedQuickShortcutConfig();
+            paintQuickShortcut();
+            return false;
+          } else {
+            quickShortcutStatus = "failed";
+          }
+          if (quickShortcutPendingSeq === revertSeq) {
+            quickShortcutPending = false;
+            quickShortcutPendingSeq = 0;
+            quickShortcutPendingCombo = null;
+          }
+          if (quickShortcutInFlightSeq === revertSeq) {
+            quickShortcutInFlightCombo = null;
+            quickShortcutInFlightSeq = 0;
+          }
+          quickShortcutError("hotkey.saveFailed", { combo: quickShortcutLabel(clean) });
+          quickShortcutToastOnce("hotkey.saveFailed", { combo: quickShortcutLabel(clean) });
+          applyBufferedQuickShortcutWorker();
+          paintQuickShortcut();
+          drainQueuedQuickShortcutConfig();
+          return false;
+        }
+      }
+      releasePending();
+      quickShortcutFailureToastKey = "";
+      quickShortcutError("");
+      applyBufferedQuickShortcutWorker();
+      paintQuickShortcut();
+      drainQueuedQuickShortcutConfig();
+      return quickShortcutStatus !== "pending";
+    }
+    const code = String(result.err && result.err.message ? result.err.message : result.err || "");
+    releasePending();
+    // Combo lama yang dipulihkan/masih terdaftar adalah
+    // yang berlaku: variabel, lokal, dan label kembali
+    // ke prevCombo (impor B di tengah pending tidak
+    // tampil aktif padahal Rust memegang A).
+    if (code.includes("quick-shortcut-swap-failed-restored")
+        || code.includes("quick-shortcut-old-still-registered")) {
+      quickShortcut = prevCombo;
+      quickShortcutConfigInvalid = prevInvalid;
+    }
+    // Lokal selalu selaras variabel yang tampil sesudah
+    // error: combo impor B yang gagal drain tidak
+    // bangkit dari lokal pada save/startup berikutnya
+    // padahal label menunjukkan combo lama.
+    storeQuickShortcutLocal(
+      quickShortcutConfigInvalid && quickShortcut === "off" ? null : quickShortcut);
+    if (code.includes("quick-shortcut-swap-failed-unrestored")) {
+      quickShortcutStatus = "pending";
+      quickShortcutError("hotkey.swapFailedUnrestored", { combo: quickShortcutLabel(clean) });
+      quickShortcutToastOnce("hotkey.swapFailedUnrestored", { combo: quickShortcutLabel(clean) });
+    } else if (code.includes("quick-shortcut-old-still-registered")) {
+      quickShortcutStatus = "pending";
+      quickShortcutError("hotkey.oldStillRegistered", { combo: quickShortcutLabel(quickShortcut) });
+      quickShortcutToastOnce("hotkey.oldStillRegistered", { combo: quickShortcutLabel(quickShortcut) });
+    } else if (code.includes("quick-shortcut-swap-failed-restored-pending")) {
+      quickShortcutStatus = "pending";
+      quickShortcutError("pattern.hotkeyRegisterFailed", { combo: quickShortcutLabel(clean) });
+      if (!opts || !opts.quiet) quickShortcutToastOnce("pattern.hotkeyRegisterFailed", { combo: quickShortcutLabel(clean) });
+    } else if (code.includes("quick-shortcut-swap-failed-restored")) {
+      quickShortcutStatus = "registered";
+      quickShortcutError("pattern.hotkeyRegisterFailed", { combo: quickShortcutLabel(clean) });
+      if (!opts || !opts.quiet) quickShortcutToastOnce("pattern.hotkeyRegisterFailed", { combo: quickShortcutLabel(clean) });
+    } else if (code.includes("quick-shortcut-invalid")) {
+      quickShortcutStatus = "failed";
+      quickShortcutError("hotkey.invalid");
+    } else {
+      quickShortcutStatus = "failed";
+      const key = opts && opts.fromConfig ? "hotkey.fromConfigFailed" : "pattern.hotkeyRegisterFailed";
+      quickShortcutError(key, { combo: quickShortcutLabel(clean) });
+      if (!opts || !opts.quiet) quickShortcutToastOnce(key, { combo: quickShortcutLabel(clean) });
+    }
+    applyBufferedQuickShortcutWorker();
+    paintQuickShortcut();
+    drainQueuedQuickShortcutConfig();
+    return false;
+  };
+  try {
+    return await finish(outcome);
+  } catch {
+    // Exception tak terduga di finish (DOM/storage/toast)
+    // tidak meninggalkan pending/in-flight/antre macet.
+    if (quickShortcutPendingSeq === seq) {
+      quickShortcutPending = false;
+      quickShortcutPendingSeq = 0;
+      quickShortcutPendingCombo = null;
+    }
+    if (quickShortcutInFlightSeq === seq) {
+      quickShortcutInFlightCombo = null;
+      quickShortcutInFlightSeq = 0;
+    }
+    quickShortcutStatus = "pending";
+    quickShortcutFocusReturn = true;
+    try { drainQueuedQuickShortcutConfig(); } catch {}
+    try { paintQuickShortcut(); } catch {}
+    return false;
+  }
+}
+function applyBufferedQuickShortcutWorker() {
+  const payload = quickShortcutWorkerBuffer;
+  if (!payload) return;
+  // Buffer basi dibuang, bukan ditahan selamanya lalu
+  // menimpa status saat combo kebetulan kembali sama.
+  quickShortcutWorkerBuffer = null;
+  if (quickShortcutConfigInvalid) return;
+  if (payload.combo !== quickShortcut || payload.seq < quickShortcutSeq) return;
+  if (payload.ok) {
+    quickShortcutStatus = payload.focused ? "registered" : "stored";
+    quickShortcutFailureToastKey = "";
+    if (quickShortcutErrorState && ["hotkey.workerFailed","hotkey.workerUnregisterFailed","hotkey.timeoutPending","hotkey.oldStillRegistered","hotkey.swapFailedUnrestored"].includes(quickShortcutErrorState.key)) quickShortcutErrorState = null;
+  } else {
+    quickShortcutStatus = "failed";
+    const key = payload.focused ? "hotkey.workerFailed" : "hotkey.workerUnregisterFailed";
+    quickShortcutErrorState = { key, params: { combo: quickShortcutLabel(quickShortcut) } };
+    quickShortcutToastOnce(key, { combo: quickShortcutLabel(quickShortcut) });
+  }
 }
 function comboFromKeyEvent(e) {
   if (!QUICK_SHORTCUT_KEYS.has(e.code)) return "";
@@ -292,18 +988,29 @@ window.addEventListener("keydown", async (e) => {
   if (!quickShortcutCapturing) return;
   e.preventDefault();
   e.stopPropagation();
-  if (e.key === "Escape") { quickShortcutCapturing = false; paintQuickShortcut(); return; }
+  if (e.key === "Escape") {
+    quickShortcutCapturing = false;
+    quickShortcutError("");
+    const change = el("quickShortcutChange");
+    if (change) change.focus();
+    return;
+  }
   if (["Control", "Alt", "Shift", "Meta"].includes(e.key)) return;
   const combo = comboFromKeyEvent(e);
   if (!combo) {
-    quickShortcutError("Kombinasi itu tidak bisa dipakai. Wajib ada Ctrl, Alt, atau Shift, lalu satu tombol lain.");
+    quickShortcutError("hotkey.invalidKey");
     return;
   }
   const reserved = quickShortcutReserved(combo);
-  if (reserved) { quickShortcutError(reserved); return; }
+  if (reserved) { quickShortcutError(reserved, { combo: quickShortcutLabel(combo) }); return; }
   quickShortcutCapturing = false;
   paintQuickShortcut();
   await applyQuickShortcut(combo);
+  const change = el("quickShortcutChange");
+  const active = document.activeElement;
+  if (change && !change.disabled
+      && (!active || active === document.body || active === change)) change.focus();
+  else if (change && change.disabled) quickShortcutFocusReturn = true;
 }, true);
 
 let services = store.load();
@@ -334,6 +1041,7 @@ const crashedServices = new Map();
 // tiles never flash dimmed before Rust has spoken.
 let aliveIds = new Set();
 let aliveKnown = false;
+let aliveReadFailed = false;
 function paintAliveMarkers() {
   if (!aliveKnown) return;
   for (const b of nav.querySelectorAll(".svc[data-svc]")) {
@@ -355,8 +1063,13 @@ async function refreshAliveMarkers() {
     const labels = await invoke("alive_services");
     aliveIds = new Set(labels.map(l => l.startsWith("service-") ? l.slice("service-".length) : l));
     aliveKnown = true;
+    aliveReadFailed = false;
     paintAliveMarkers();
-  } catch { /* keep last known markers */ }
+    if (typeof paintPerfStatus === "function") paintPerfStatus();
+  } catch {
+    aliveReadFailed = true;
+    if (typeof paintPerfStatus === "function") paintPerfStatus();
+  }
 }
 // Loading-bar state per service id (and "link-popup"), as
 // last reported by Rust's WebView2 navigation watchers
@@ -432,7 +1145,39 @@ applyIconSize();
 // Tema tiga tingkat (v0.20.0): Basic Obsidian Gelap/Terang,
 // Medium Graphite, High Glass Berlapis. Legacy glass migrates to
 // the layered Glass; legacy obsidian stays Obsidian Gelap.
-const THEMES = ["obsidian", "obsidian-light", "graphite", "glass"];
+const BASE_THEMES = ["obsidian", "obsidian-light", "graphite", "glass"];
+const THEMES = [...BASE_THEMES];
+// Stiker add-on tema: hanya dari paket custom yang aktif
+// atau sedang pratinjau. Saklar tersimpan, mati = bersih.
+let themeStickers = localStorage.getItem("sodium.newYearStickers") !== "0";
+function activeThemePackage() {
+  return previewCustomTheme || (theme === "custom" ? customTheme : null);
+}
+function themeStickersOn() {
+  const pkg = activeThemePackage();
+  return !!(pkg && pkg.stickers && themeStickers);
+}
+function paintThemeStickers() {
+  const on = themeStickersOn();
+  if (document.body) document.body.dataset.nyStickers = on ? "1" : "0";
+  const tgl = document.getElementById("newYearStickersToggle");
+  if (tgl) { tgl.checked = themeStickers; tgl.disabled = !on && !themeStickers ? true : !(activeThemePackage() && activeThemePackage().stickers); }
+  const pkg = activeThemePackage();
+  for (const [id, slot] of [["stickerSidebar","sidebar"],["stickerSettings","settings"]]) {
+    const host = document.getElementById(id);
+    if (host) host.innerHTML = on && pkg.stickers[slot] ? pkg.stickers[slot] : "";
+  }
+}
+function themeEmptySticker(slot) {
+  if (!themeStickersOn()) return null;
+  const svg = activeThemePackage().stickers[slot];
+  if (!svg) return null;
+  const d = document.createElement("div");
+  d.className = "nySticker nyEmpty";
+  d.setAttribute("aria-hidden", "true");
+  d.innerHTML = svg;
+  return d;
+}
 let theme = localStorage.getItem("sodium.theme") || "obsidian";
 if (!THEMES.includes(theme) && theme !== "custom") theme = "obsidian";
 // Custom theme (v0.22.0): satu tema aktif, file JSON token
@@ -440,7 +1185,7 @@ if (!THEMES.includes(theme) && theme !== "custom") theme = "obsidian";
 // daftar kunci diizinkan, nilai warna divalidasi, token
 // diterapkan setProperty satu per satu. Geometri rail,
 // topbar, float-gap, panel, ikon tidak dibuka.
-const CUSTOM_THEME_MAX_BYTES = 64 * 1024;
+const CUSTOM_THEME_MAX_BYTES = 128 * 1024;
 const CUSTOM_THEME_COLOR_TOKENS = {
   bg: "--bg", chrome: "--chrome", panel: "--panel", raised: "--raised",
   hover: "--hover", pressed: "--pressed", border: "--border",
@@ -495,21 +1240,110 @@ function contrastRatio(a, b) {
   const x = luminance(a), y = luminance(b);
   return (Math.max(x,y) + 0.05) / (Math.min(x,y) + 0.05);
 }
+
+const THEME_STICKER_SLOTS = ["sidebar","settings","notifications","downloads"];
+const THEME_SVG_TAGS = new Set(["svg","g","defs","linearGradient","radialGradient","stop","path","circle","ellipse","rect","line","polyline","polygon"]);
+// Atribut id sengaja TIDAK diizinkan: stiker dirender lewat
+// innerHTML di chrome aplikasi, jadi id paket (mis. lockScreen)
+// bisa menimpa elemen aplikasi dan menyembunyikan layar kunci
+// atau panel. class/style/href/event/tabindex juga tidak ada
+// di daftar ini. aria-hidden/focusable dipaksa di root saja.
+const THEME_SVG_ATTRS = new Set(["viewBox","width","height","d","cx","cy","r","rx","ry","x","y","x1","y1","x2","y2","points","fill","stroke","stroke-width","stroke-linecap","stroke-linejoin","stroke-dasharray","opacity","fill-opacity","stroke-opacity","transform","offset","stop-color","stop-opacity","gradientUnits","gradientTransform","spreadMethod"]);
+function sanitizeThemeSvg(svg, slot) {
+  const fail = (m) => { throw new Error(t("theme.packageInvalid", { slot })); };
+  if (typeof svg !== "string" || !svg.trim()) fail("invalid-svg");
+  if (new Blob([svg]).size > 16 * 1024) fail("invalid-svg");
+  if (/<!|<\?|&[a-z#][^;]*;|url\s*\(|@import|javascript:|data:|https?:/i.test(svg)) fail("invalid-svg");
+  let nodes = 0; const stack = []; let out = ""; let pos = 0; let rootSeen = false;
+  const esc = (v) => v.replace(/&/g,"&amp;").replace(/"/g,"&quot;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+  while (pos < svg.length) {
+    const lt = svg.indexOf("<", pos);
+    if (lt < 0) { if (svg.slice(pos).trim()) fail("invalid-svg"); break; }
+    if (svg.slice(pos, lt).trim()) fail("invalid-svg");
+    const gt = svg.indexOf(">", lt);
+    if (gt < 0) fail("invalid-svg");
+    let inside = svg.slice(lt + 1, gt).trim();
+    pos = gt + 1;
+    if (inside.startsWith("/")) {
+      const tag = inside.slice(1).trim();
+      if (!THEME_SVG_TAGS.has(tag) || stack.pop() !== tag) fail("invalid-svg");
+      out += "</" + tag + ">"; continue;
+    }
+    const selfClose = inside.endsWith("/");
+    if (selfClose) inside = inside.slice(0, -1).trim();
+    const m = inside.match(/^([A-Za-z][A-Za-z0-9]*)([\s\S]*)$/);
+    if (!m || !THEME_SVG_TAGS.has(m[1])) fail("invalid-svg");
+    const tag = m[1]; nodes++;
+    if (nodes > 80) fail("invalid-svg");
+    if (!rootSeen) { if (tag !== "svg") fail("invalid-svg"); rootSeen = true; }
+    else if (tag === "svg") fail("invalid-svg");
+    if (stack.length > 8) fail("invalid-svg");
+    let rest = m[2]; const attrs = []; const seenAttrs = new Set();
+    while (rest.trim()) {
+      const am = rest.match(/^\s+([A-Za-z][A-Za-z0-9-]*)\s*=\s*"([^"]*)"/);
+      if (!am) fail("invalid-svg");
+      const name = am[1], value = am[2]; rest = rest.slice(am[0].length);
+      if (!THEME_SVG_ATTRS.has(name) || /^on/i.test(name) || /^(id|class|style|href|tabindex|role)$/i.test(name) || /href/i.test(name)) fail("atribut " + name + " ditolak.");
+      if (seenAttrs.has(name)) fail("invalid-svg");
+      seenAttrs.add(name);
+      if (/[<>"'`\\]/.test(value)) fail("invalid-svg");
+      if (["fill","stroke","stop-color"].includes(name) && !/^(none|currentColor|#[0-9a-fA-F]{3,8}|rgba?\([\d\s.,%]+\))$/.test(value)) fail("invalid-svg");
+      if (["width","height","r","rx","ry","stroke-width"].includes(name) && !/^\d+(?:\.\d+)?%?$/.test(value)) fail("invalid-svg");
+      if (["cx","cy","x","y","x1","y1","x2","y2"].includes(name) && !/^-?\d+(?:\.\d+)?%?$/.test(value)) fail("invalid-svg");
+      if (["opacity","fill-opacity","stroke-opacity","stop-opacity","offset"].includes(name) && !/^(?:0|1|0?\.\d+|\d{1,3}%)$/.test(value)) fail("invalid-svg");
+      if (name === "stroke-linecap" && !/^(butt|round|square)$/.test(value)) fail("invalid-svg");
+      if (name === "stroke-linejoin" && !/^(miter|round|bevel)$/.test(value)) fail("invalid-svg");
+      if (name === "stroke-dasharray" && !/^(none|[0-9\s.,%+-]+)$/.test(value)) fail("invalid-svg");
+      if (name === "gradientUnits" && !/^(userSpaceOnUse|objectBoundingBox)$/.test(value)) fail("invalid-svg");
+      if (name === "spreadMethod" && !/^(pad|reflect|repeat)$/.test(value)) fail("invalid-svg");
+      if (name === "d" && (value.length > 4000 || !/^[MmLlHhVvCcSsQqTtAaZz0-9\s.,+-]+$/.test(value))) fail("invalid-svg");
+      if (name === "points" && (value.length > 2000 || !/^[0-9\s.,+-]+$/.test(value))) fail("invalid-svg");
+      if ((name === "transform" || name === "gradientTransform") && !/^(translate|scale|rotate|matrix)\([0-9\s.,+-]+\)$/.test(value)) fail("invalid-svg");
+      if (name === "viewBox" && !/^-?\d+(?:\.\d+)?(?:\s+-?\d+(?:\.\d+)?){3}$/.test(value)) fail("invalid-svg");
+      attrs.push(name + '="' + esc(value) + '"');
+    }
+    if (tag === "svg") {
+      if (!attrs.some(a => a.startsWith('viewBox='))) fail("invalid-svg");
+      attrs.push('aria-hidden="true"','focusable="false"');
+    }
+    out += "<" + tag + (attrs.length ? " " + attrs.join(" ") : "") + (selfClose ? "/>" : ">");
+    if (!selfClose) stack.push(tag);
+  }
+  if (!rootSeen || stack.length) fail("invalid-svg");
+  return out;
+}
+function validateThemeStickers(obj) {
+  if (obj === undefined) return undefined;
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) throw new Error(t("theme.packageInvalid", { slot: "stickers" }));
+  const out = {};
+  for (const k of Object.keys(obj)) {
+    if (!THEME_STICKER_SLOTS.includes(k)) throw new Error(t("theme.packageInvalid", { slot: k }));
+    out[k] = sanitizeThemeSvg(obj[k], k);
+  }
+  if (!Object.keys(out).length) throw new Error(t("theme.packageInvalid", { slot: "stickers" }));
+  return out;
+}
 function validateCustomTheme(obj) {
   const fail = (msg) => { throw new Error(msg); };
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) fail("File tema bukan objek JSON.");
   for (const k of Object.keys(obj)) {
     if (["__proto__","constructor","prototype"].includes(k)) fail("Kunci berbahaya ditolak: " + k);
-    if (!["schemaVersion","name","author","baseTheme","tokens"].includes(k)) fail("Kunci tidak dikenal: " + k);
+    if (!["schemaVersion","name","author","version","license","baseTheme","tokens","stickers"].includes(k)) fail("Kunci tidak dikenal: " + k);
   }
-  if (obj.schemaVersion !== 1) fail(obj.schemaVersion > 1
+  if (![1,2].includes(obj.schemaVersion)) fail(obj.schemaVersion > 2
     ? "File tema ini dari versi skema yang lebih baru. Perbarui Sodium dulu."
-    : "schemaVersion tema harus 1.");
-  if (!THEMES.includes(obj.baseTheme)) fail("baseTheme harus obsidian, obsidian-light, graphite, atau glass.");
+    : "schemaVersion tema harus 1 atau 2.");
+  if (!BASE_THEMES.includes(obj.baseTheme)) fail("baseTheme harus obsidian, obsidian-light, graphite, atau glass.");
   const name = typeof obj.name === "string" ? obj.name.trim() : "";
   if (!name || name.length > 60) fail("Nama tema wajib diisi, maksimal 60 karakter.");
   const author = obj.author === undefined ? "" : (typeof obj.author === "string" ? obj.author.trim() : null);
   if (author === null || author.length > 60) fail("Penulis tema maksimal 60 karakter teks.");
+  const version = obj.version === undefined ? "" : (typeof obj.version === "string" ? obj.version.trim() : null);
+  if (version === null || version.length > 20 || (version && !/^[0-9A-Za-z.+-]+$/.test(version))) fail(t("theme.packageVersion"));
+  const license = obj.license === undefined ? "" : (typeof obj.license === "string" ? obj.license.trim() : null);
+  if (license === null || license.length > 40) fail("Lisensi tema maksimal 40 karakter teks.");
+  if (obj.schemaVersion === 1 && obj.stickers !== undefined) fail(t("theme.packageSchema"));
+  const stickers = validateThemeStickers(obj.stickers);
   const t = obj.tokens;
   if (!t || typeof t !== "object" || Array.isArray(t)) fail("Token tema hilang.");
   const allowed = new Set([...Object.keys(CUSTOM_THEME_COLOR_TOKENS), ...Object.keys(CUSTOM_THEME_RADIUS), "blur", "shadow"]);
@@ -579,7 +1413,7 @@ function validateCustomTheme(obj) {
   if (dist < 30) fail("Tema ditolak: teks bahaya tidak beda dari teks biasa.");
   const tokens = {};
   for (const k of Object.keys(t)) tokens[k] = k === "shadow" ? shadow : t[k];
-  return { schemaVersion: 1, name, author, baseTheme: obj.baseTheme, tokens, warnings };
+  return { schemaVersion: obj.schemaVersion, name, author, ...(version ? { version } : {}), ...(license ? { license } : {}), baseTheme: obj.baseTheme, tokens, ...(stickers ? { stickers } : {}), warnings };
 }
 function loadStoredCustomTheme() {
   try {
@@ -626,7 +1460,7 @@ function paintCustomThemeUi() {
   const nameEl = document.getElementById("customThemeName");
   if (!nameEl) return;
   const active = theme === "custom" && customTheme;
-  nameEl.textContent = active ? customTheme.name + (customTheme.author ? " oleh " + customTheme.author : "") : (customTheme ? customTheme.name + " (tidak aktif)" : "Belum ada");
+  nameEl.textContent = active ? customTheme.name + (customTheme.version ? " v" + customTheme.version : "") + (customTheme.author ? " oleh " + customTheme.author : "") : (customTheme ? customTheme.name + " (tidak aktif)" : "Belum ada");
   document.getElementById("themeExportBtn").disabled = !customTheme;
   document.getElementById("themeDeleteBtn").disabled = !customTheme;
   const sel = document.getElementById("themeSel");
@@ -641,7 +1475,20 @@ function paintCustomThemeUi() {
     else opt.remove();
   }
   sel.value = theme;
+  const cards = document.getElementById("themeCards");
+  if (cards) {
+    for (const card of cards.querySelectorAll(".themeCard")) {
+      const on = previewCustomTheme ? card.dataset.theme === "custom" : card.dataset.theme === theme;
+      card.classList.toggle("sel", on);
+      card.setAttribute("aria-checked", on ? "true" : "false");
+      card.tabIndex = on ? 0 : -1;
+      if (card.dataset.theme === "custom") card.disabled = !customTheme && !previewCustomTheme;
+    }
+    const cn = document.getElementById("themeCustomCardName");
+    if (cn) cn.textContent = customTheme ? customTheme.name : t("theme.customNone");
+  }
 }
+function paintThemeCards() { paintCustomThemeUi(); }
 if (theme === "custom" && !customTheme) theme = "obsidian";
 function applyTheme() {
   const ct = previewCustomTheme || (theme === "custom" ? customTheme : null);
@@ -656,6 +1503,7 @@ function applyTheme() {
   const note = document.getElementById("glassMigrateNote");
   if (note) note.hidden = document.documentElement.getAttribute("data-theme") !== "glass" || !!ct;
   paintCustomThemeUi();
+  paintThemeStickers();
 }
 applyTheme();
 
@@ -921,16 +1769,16 @@ function fmtClock(ms) {
   return window.SodiumI18n.formatClock(ms);
 }
 function muteDaysLabel() {
-  if (muteCfg.schedDays === "everyday") return "Setiap hari";
-  if (muteCfg.schedDays === "weekdays") return "Hari kerja";
-  if (muteCfg.schedDays === "weekend") return "Akhir pekan";
-  return "Hari pilihan";
+  if (muteCfg.schedDays === "everyday") return t("quiet.everyDay");
+  if (muteCfg.schedDays === "weekdays") return t("quiet.weekdays");
+  if (muteCfg.schedDays === "weekend") return t("quiet.weekend");
+  return t("quiet.chosenDays");
 }
 function muteStatusText() {
-  if (muteEff.manual) return muteEff.manualEnd ? "Senyap sampai " + fmtClock(muteEff.manualEnd) : "Senyap sampai dimatikan";
-  if (muteEff.sched) return "Jadwal Tenang aktif · " + window.SodiumI18n.formatTimeString(muteCfg.schedStart) + "–" + window.SodiumI18n.formatTimeString(muteCfg.schedEnd);
-  if (muteCfg.schedOn) return "Nonaktif · Jadwal Tenang " + window.SodiumI18n.formatTimeString(muteCfg.schedStart) + "–" + window.SodiumI18n.formatTimeString(muteCfg.schedEnd) + " · " + muteDaysLabel();
-  return "Nonaktif";
+  if (muteEff.manual) return muteEff.manualEnd ? t("quiet.untilStatus", { time: fmtClock(muteEff.manualEnd) }) : t("quiet.untilOffStatus");
+  if (muteEff.sched) return t("quiet.scheduleActiveStatus", { start: window.SodiumI18n.formatTimeString(muteCfg.schedStart), end: window.SodiumI18n.formatTimeString(muteCfg.schedEnd) });
+  if (muteCfg.schedOn) return t("quiet.scheduleOffStatus", { start: window.SodiumI18n.formatTimeString(muteCfg.schedStart), end: window.SodiumI18n.formatTimeString(muteCfg.schedEnd), days: muteDaysLabel() });
+  return t("common.off");
 }
 
 // Recompute the effective state, push the bool to Rust when
@@ -952,7 +1800,9 @@ function evaluateMute() {
 function paintMuteChrome(stateFlipped) {
   const btn = el("muteBtn");
   btn.classList.toggle("on", muteEff.on);
-  btn.title = muteEff.on ? "Mode Senyap — " + muteStatusText() : "Mode Senyap";
+  btn.setAttribute("aria-pressed", muteEff.on ? "true" : "false");
+  btn.title = muteEff.on ? t("quiet.title") + " — " + muteStatusText() : t("quiet.title");
+  btn.setAttribute("aria-label", btn.title);
   el("muteStatus").textContent = muteStatusText();
   // S9 (v0.17.2): the pill gets its own active variant, so the
   // state is visible at a glance instead of only in the text.
@@ -962,6 +1812,9 @@ function paintMuteChrome(stateFlipped) {
     // badge repaints itself, the sidebar tiles need a render.
     renderInboxBadge(false);
     render();
+    // Isi notifikasi ikut tersembunyi selama Senyap.
+    if (muteEff.on) closeInboxPeek(false);
+    if (!inboxPanel.hidden) renderInbox();
   }
 }
 // After config.json or an import replaced the stored
@@ -1155,10 +2008,46 @@ function drawerStripOccupied() {
     !(inboxPinnedPref && window.innerWidth < INBOX_PIN_MIN_W);
 }
 const RIGHT_RAIL_W = 52;
+// Panel geser: satu lebar strip bersama untuk notifikasi dan
+// unduhan, terakhir diubah diikuti keduanya. Maksimal 360
+// (ukuran sebelum fitur ini, panel melayang 340), minimal 280
+// supaya tombol dan teks panel tetap utuh.
+const DRAWER_W_MIN = 280;
+const DRAWER_W_MAX = 360;
+function normalizeDrawerWidth(raw) {
+  const w = parseFloat(raw);
+  if (!Number.isFinite(w)) return DRAWER_W_MAX;
+  return Math.min(DRAWER_W_MAX, Math.max(DRAWER_W_MIN, Math.round(w)));
+}
+let drawerWidthPref = normalizeDrawerWidth(localStorage.getItem("sodium.drawerWidth"));
 function drawerWidthPx() {
   return drawerStripOccupied()
-    ? Math.min(360, Math.max(0, window.innerWidth - railWidthFor() - RIGHT_RAIL_W - 32))
+    ? Math.min(drawerWidthPref, Math.max(0, window.innerWidth - railWidthFor() - RIGHT_RAIL_W - 32))
     : 0;
+}
+function paintDrawerWidth() {
+  document.documentElement.style.setProperty("--drawer-w", drawerWidthPref + "px");
+  for (const h of document.querySelectorAll(".drawerResize")) {
+    h.setAttribute("aria-valuenow", String(drawerWidthPref));
+  }
+}
+function applyDrawerWidth(w, opts) {
+  const o = opts || {};
+  drawerWidthPref = normalizeDrawerWidth(w);
+  paintDrawerWidth();
+  if (o.push !== false) invoke("set_drawer_width", { width: drawerWidthPref }).catch(() => {});
+  if (o.persist) {
+    localStorage.setItem("sodium.drawerWidth", String(drawerWidthPref));
+    scheduleConfigSave();
+  }
+  layoutSplitChrome();
+  paintCrashPanel();
+  paintLoadBars();
+}
+// Sesudah config.json, impor, atau rollback mengganti
+// localStorage: baca ulang lebar tersimpan dan dorong ke Rust.
+function applyDrawerWidthPref() {
+  applyDrawerWidth(localStorage.getItem("sodium.drawerWidth"), {});
 }
 function reloadSplitPrefs() {
   const r = parseFloat(localStorage.getItem("sodium.splitRatio") || "0.5");
@@ -1251,7 +2140,7 @@ function renderCompanionBar() {
   const ic = el("companionIcon");
   ic.innerHTML = "";
   ic.style.background = "";
-  el("companionName").textContent = s ? s.name : "";
+  el("companionName").textContent = s ? s.name + " \u00b7 " + t("split.companionLabel") + " 2" : "";
   if (!s) return;
   if (s.img) {
     const im = document.createElement("img");
@@ -1311,7 +2200,7 @@ async function enterSplit(restoreCompanion = true) {
   splitPicking = false;
   saveSplitPrefs();
   refreshSplitBtn();
-  try { await invoke("split_enter", { ratio: splitRatio }); } catch { /* gate still rules in Rust */ }
+  try { await invoke("split_enter", { ratio: splitRatio }); } catch { layoutTimeoutToast(); return; }
   if (restoreCompanion && companionId) {
     const comp = services.find(s => s.id === companionId);
     if (comp && comp.id !== activeId && !disabled.has(comp.id)) {
@@ -1332,13 +2221,13 @@ async function exitSplit() {
   saveSplitPrefs();
   refreshSplitBtn();
   layoutSplitChrome();
-  try { await invoke("split_exit"); } catch { /* nothing to undo */ }
+  try { await invoke("split_exit"); } catch { layoutTimeoutToast(); }
 }
 // Pick a companion: its webview is created through the same
 // path as a normal switch (own zoom pushed first, profile and
 // permission handlers from Rust's create path), so the
 // first-open permission ask (v0.8.8) fires for it too.
-async function setCompanion(s) {
+async function setCompanionNow(s) {
   // A choice ends any replace pick in progress (Rust's
   // split_set_companion resets its picking flag too): the old
   // companion is hidden by the layout, never closed, and the
@@ -1351,15 +2240,25 @@ async function setCompanion(s) {
     await invoke("set_service_zoom", { id: s.id, scale: zoomFor(s.id) });
     opened = await invokeServiceOpen("split_set_companion", s);
     if (!opened) showToast("Layanan \"" + s.name + "\" tidak dibuka karena koneksi http belum disetujui. Layanan tetap tersimpan.");
-  } catch { /* pane stays empty; the picker remains available */ }
+  } catch (err) {
+    // Layout pendamping belum terbukti: antrean menandai
+    // gagal dan tombol coba lagi mengulang companion yang
+    // sama. Fokus dan dialog izin tidak dibuka.
+    if (isLayoutTimeout(err)) layoutTimeoutToast();
+  }
   layoutSplitChrome();
   if (opened && !s.permAsked) openPermDialog(s);
+  return opened;
+}
+function setCompanion(s) {
+  if (disabled.has(s.id)) return Promise.resolve(false);
+  return enqueueService(s, "companion");
 }
 async function clearCompanion() {
   splitPicking = false;
   companionId = null;
   saveSplitPrefs();
-  try { await invoke("split_set_companion", { id: null, url: null, httpAck: false }); } catch { /* already gone */ }
+  try { await invoke("split_set_companion", { id: null, url: null, httpAck: false }); } catch { layoutTimeoutToast(); }
   layoutSplitChrome();
   if (splitOn) renderSplitPicker();
 }
@@ -1460,13 +2359,14 @@ const groupNamePanel = el("groupNamePanel");
 // never tears Kelola down underneath it.
 const groupMenu = el("groupMenu");
 const parkedPanel = el("parkedPanel");
+const splitSwapPanel = el("splitSwapPanel");
 // Modal panels only (v0.19.0): the two drawers left this list
 // when the notification panel learned to pin — a pinned panel
 // coexists with the services and is suspended under modals
 // instead of being closed by them. The drawer state machine
 // below owns dlPanel / inboxPanel; openPanel / closePanels
 // own everything in this list.
-const allPanels = [pickerPanel, ctxPanel, editPanel, confirmPanel, settingsPanel, updatePanel, quickPanel, groupPanel, notifMenu, muteMenu, permPanel, groupNamePanel, parkedPanel];
+const allPanels = [pickerPanel, ctxPanel, editPanel, confirmPanel, settingsPanel, updatePanel, quickPanel, groupPanel, notifMenu, muteMenu, permPanel, groupNamePanel, parkedPanel, splitSwapPanel];
 let ctxService = null;
 
 let lastFocus = null;
@@ -1489,7 +2389,7 @@ async function openPanel(panel) {
   // Settings, not the drawers, not the update prompt (it is
   // deferred until unlock). closePanels stays usable: locking
   // itself closes whatever is open.
-  if (appLocked) return;
+  if (appLocked || bootGatePending) return false;
   // A confirm dialog with a waiting caller (the http ack
   // dialog) that another panel takes over counts as refused,
   // so the caller never waits forever.
@@ -1536,15 +2436,50 @@ async function openPanel(panel) {
     paintDrawer();
   }
   modalOpen = true;
-  await syncDrawerStrip();
+  const seq = panelSeq;
+  const stripOk = await syncDrawerStrip();
+  // Kunci atau panel lain mengambil alih selama await:
+  // batal, jangan parkir pane atau tampilkan panel di
+  // atas layar kunci dan jangan curi fokus PIN.
+  if (appLocked || seq !== panelSeq) return false;
+  if (!stripOk) {
+    // Strip drawer belum terbukti mendarat: panel tidak
+    // tampil, modalOpen tetap true supaya closePanels
+    // (Esc/klik luar/switch) atau klik ulang tombol yang
+    // sama menjadi jalan coba lagi yang aman. Scrim dan
+    // aria-expanded tidak mengklaim panel terbuka, fokus
+    // tidak pindah dari tombol pemanggil.
+    el("scrim").hidden = true;
+    el("muteBtn").setAttribute("aria-expanded", "false");
+    el("notifBtn").setAttribute("aria-expanded", "false");
+    layoutTimeoutToast();
+    return false;
+  }
   // Park the panes shown off-screen at their final size
   // (v0.19.2), never hide: the old hide/show cycle painted
   // a black first frame and reflowed the page on close.
-  await invoke("set_services_parked", { parked: true });
+  // Waiter layout timeout = parkir belum terbukti:
+  // panel tidak tampil dan fokus tidak pindah, karena
+  // pane native masih bisa menutupi panel atau menerima
+  // ketikan. modalOpen tetap true; klik ulang membuka
+  // lagi dari awal, Esc menutup lewat unpark.
+  try {
+    await invoke("set_services_parked", { parked: true });
+  } catch (err) {
+    if (seq === panelSeq && !appLocked) {
+      el("scrim").hidden = true;
+      el("muteBtn").setAttribute("aria-expanded", "false");
+      el("notifBtn").setAttribute("aria-expanded", "false");
+      layoutTimeoutToast();
+    }
+    return false;
+  }
+  if (appLocked || seq !== panelSeq) return false;
   panel.hidden = false;
   paintLoadBars();
   const f = panel.querySelector("input:not([type='file']), button:not([disabled])");
   if (f) f.focus();
+  return true;
 }
 
 async function closePanels() {
@@ -1579,7 +2514,7 @@ async function closePanels() {
     for (const p of open) p.classList.add("closing");
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     await new Promise(r => setTimeout(r, reduced ? 0 : 115));
-    if (seq !== panelSeq) return; // a newer open/close took over
+    if (seq !== panelSeq) return false; // a newer open/close took over
     for (const p of open) { p.hidden = true; p.classList.remove("closing"); }
   }
   el("scrim").hidden = true;
@@ -1597,16 +2532,38 @@ async function closePanels() {
   paintDrawer();
   // Sync any strip change the modal caused while the panes
   // are still parked, so a resize lands off-screen, then
-  // move the panes back (v0.19.2).
-  await syncDrawerStrip();
+  // move the panes back (v0.19.2). Strip atau unpark yang
+  // timeout berarti pane belum terbukti kembali: modal
+  // tetap dianggap terbuka, fokus tidak dikembalikan ke
+  // layanan, dan closePanels berikutnya (Esc/klik luar/
+  // switch) mengulang unpark yang sama.
+  const stripOk = await syncDrawerStrip();
+  if (!stripOk && !appLocked) {
+    modalOpen = true;
+    layoutTimeoutToast();
+    return false;
+  }
   if (wasSuspended) inboxBecameVisible();
   // While the app is locked (v0.15.0) the services stay hidden
   // no matter which close path ran — the lock screen owns the
   // window until unlockApp restores them, and locking clears
   // the modal park in Rust, so there is nothing to restore.
-  if (!appLocked) await invoke("set_services_parked", { parked: false });
+  if (!appLocked) {
+    try {
+      await invoke("set_services_parked", { parked: false });
+    } catch (err) {
+      modalOpen = true;
+      layoutTimeoutToast();
+      return false;
+    }
+  }
   paintLoadBars();
-  if (lastFocus && document.contains(lastFocus) && !lastFocus.closest("[hidden]")) lastFocus.focus();
+  // Fokus hanya kembali ke elemen yang masih terlihat,
+  // tidak inert, dan shell tidak terkunci/boot: elemen di
+  // panel yang gagal buka atau sudah hidden tidak dicuri.
+  if (!appLocked && !bootGatePending && lastFocus && document.contains(lastFocus)
+      && !lastFocus.closest("[hidden]") && !lastFocus.closest("[inert]")) lastFocus.focus();
+  return true;
 }
 
 // ------------------------------------------------------------------
@@ -1629,7 +2586,7 @@ function paintDrawer() {
   const vis = drawerVisible();
   const showInbox = vis && (drawerState === "inbox" || drawerState === "inboxPinned");
   const showDl = vis && (drawerState === "downloads" || drawerState === "downloadsOverPin");
-  if (!showInbox) hideInboxMenu();
+  if (!showInbox) { hideInboxMenu(); closeInboxPeek(false); }
   if (!showDl) hideDlMenu();
   inboxPanel.hidden = !showInbox;
   dlPanel.hidden = !showDl;
@@ -1647,15 +2604,190 @@ async function syncDrawerStrip() {
   // Frozen while a modal owns the screen (v0.19.2): the Rust
   // flag keeps the pre-modal geometry until closePanels
   // syncs the final state with the panes still parked.
+  let ok = true;
   if (!modalOpen && occupied !== drawerStripSent) {
-    drawerStripSent = occupied;
-    await invoke("set_drawer_open", { open: occupied }).catch(() => {});
+    try {
+      await invoke("set_drawer_open", { open: occupied });
+      drawerStripSent = occupied;
+    } catch (err) {
+      // Strip belum terbukti: drawerStripSent tidak maju,
+      // jadi pemanggil berikutnya mengulang sync yang
+      // sama. Pemanggil yang membuka panel/layanan wajib
+      // berhenti, bukan lanjut di geometri lama.
+      ok = false;
+    }
   }
   layoutSplitChrome();
   paintCrashPanel();
   paintLoadBars();
   paintAliveMarkers();
+  return ok;
 }
+// Pegangan geser panel: ada di kedua panel, satu lebar
+// bersama. Rust satu-satunya pemilik drag: polling kursor
+// native tetap jalan saat kursor menyeberangi webview
+// layanan, lalu lebar terbaru dikirim balik sebagai event.
+// UI tidak invoke layout native dari pointermove; dua
+// penggerak bersamaan membuat antrean set_drawer_width dan
+// layout penuh menumpuk sampai Sodium not responding.
+// Panah kiri melebar, kanan menyempit, Home tersempit,
+// End terlebar, klik dua kali bawaan 360, Esc membatalkan
+// drag dan kembali ke lebar awal.
+let drawerDrag = null;
+let drawerPaintPending = null;
+let drawerPaintFrame = 0;
+function scheduleDrawerPaint(w) {
+  // Event lebar dari Rust digabung ke frame berikutnya:
+  // hanya lebar terbaru yang dicat, tidak ada antrean paint.
+  drawerPaintPending = w;
+  if (drawerPaintFrame) return;
+  drawerPaintFrame = requestAnimationFrame(() => {
+    drawerPaintFrame = 0;
+    const latest = drawerPaintPending;
+    drawerPaintPending = null;
+    if (latest !== null && Number.isFinite(latest)) {
+      applyDrawerWidth(latest, { push: false });
+    }
+  });
+}
+function cancelDrawerPaint() {
+  drawerPaintPending = null;
+  if (drawerPaintFrame) cancelAnimationFrame(drawerPaintFrame);
+  drawerPaintFrame = 0;
+}
+function clearDrawerDragChrome() {
+  document.body.classList.remove("drawerResizing");
+  for (const h of document.querySelectorAll(".drawerResize")) {
+    h.classList.remove("dragging");
+  }
+}
+function armDrawerDragWatchdog() {
+  if (!drawerDrag) return;
+  clearTimeout(drawerDrag.watchdog);
+  // Watchdog hanya untuk sesi yang macet tanpa event akhir.
+  // Rust normalnya mengakhiri drag saat tombol dilepas;
+  // 15 detik tanpa kabar berarti sesi dianggap selesai dan
+  // lebar terakhir disimpan sekali lewat drawer-drag-end
+  // atau, bila event itu pun hilang, dari lebar UI kini.
+  drawerDrag.watchdog = setTimeout(() => {
+    if (!drawerDrag) return;
+    const stuck = drawerDrag;
+    drawerDrag = null;
+    clearDrawerDragChrome();
+    cancelDrawerPaint();
+    // Reset klik dua yang tiba saat sesi macet tetap
+    // dijalankan sesudah Rust berhenti, supaya lebar native
+    // ikut 360 dan bukan hanya lebar UI.
+    invoke("drawer_drag_stop", { cancel: false }).catch(() => {}).then(() => {
+      applyDrawerWidth(stuck.resetOnEnd ? DRAWER_W_MAX : drawerWidthPref, {
+        push: !!stuck.resetOnEnd,
+        persist: true,
+      });
+    });
+    try { stuck.handle.releasePointerCapture(stuck.pointerId); } catch {}
+  }, 15000);
+}
+function finishDrawerDrag(cancel) {
+  if (!drawerDrag) return;
+  const drag = drawerDrag;
+  // Esc/pointercancel menang atas reset klik dua yang
+  // sempat tertandai: batal berarti kembali lebar awal.
+  if (cancel) drag.resetOnEnd = false;
+  // Kelas dan watchdog dibersihkan saat event akhir Rust
+  // tiba. Bila invoke gagal, watchdog tetap jadi jalan
+  // keluar supaya UI tidak terkunci di keadaan drag.
+  invoke("drawer_drag_stop", { cancel: !!cancel }).catch(() => {
+    if (drawerDrag === drag) {
+      drawerDrag = null;
+      clearTimeout(drag.watchdog);
+      clearDrawerDragChrome();
+      cancelDrawerPaint();
+      applyDrawerWidth(drag.resetOnEnd && !cancel ? DRAWER_W_MAX : cancel ? drag.startW : drawerWidthPref, {
+        push: true,
+        persist: true,
+      });
+    }
+  });
+}
+for (const handle of document.querySelectorAll(".drawerResize")) {
+  handle.addEventListener("pointerdown", (e) => {
+    if (drawerDrag) return;
+    if (e.button !== 0 && e.pointerType === "mouse") return;
+    e.preventDefault();
+    drawerDrag = {
+      handle,
+      pointerId: e.pointerId,
+      startW: drawerWidthPref,
+      watchdog: 0,
+      resetOnEnd: false,
+    };
+    handle.classList.add("dragging");
+    document.body.classList.add("drawerResizing");
+    try { handle.setPointerCapture(e.pointerId); } catch {}
+    const grab = drawerWidthPref - (window.innerWidth - RIGHT_RAIL_W - e.clientX);
+    armDrawerDragWatchdog();
+    invoke("drawer_drag_start", { grabOffset: grab }).catch(() => {
+      finishDrawerDrag(true);
+    });
+  });
+  // Sengaja tanpa pointermove: lebar datang dari Rust saja.
+  handle.addEventListener("pointerup", () => finishDrawerDrag(false));
+  handle.addEventListener("pointercancel", () => finishDrawerDrag(true));
+  handle.addEventListener("dblclick", () => {
+    // Klik dua bisa tiba sebelum event drawer-drag-end dari
+    // klik pertama. Jangan buang resetnya: tandai sesi yang
+    // sedang berakhir, handler event akhir menerapkan 360.
+    if (drawerDrag) drawerDrag.resetOnEnd = true;
+    else applyDrawerWidth(DRAWER_W_MAX, { persist: true });
+  });
+  handle.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && drawerDrag) {
+      e.preventDefault();
+      e.stopPropagation();
+      finishDrawerDrag(true);
+      return;
+    }
+    const step = e.shiftKey ? 1 : 10;
+    let w = null;
+    if (e.key === "ArrowLeft") w = drawerWidthPref + step;
+    else if (e.key === "ArrowRight") w = drawerWidthPref - step;
+    else if (e.key === "Home") w = DRAWER_W_MIN;
+    else if (e.key === "End") w = DRAWER_W_MAX;
+    if (w === null) return;
+    e.preventDefault();
+    applyDrawerWidth(w, { persist: true });
+  });
+}
+window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && drawerDrag) {
+    e.preventDefault();
+    e.stopPropagation();
+    finishDrawerDrag(true);
+  }
+}, true);
+window.__TAURI__.event.listen("drawer-width", (e) => {
+  const w = Number(e.payload);
+  if (!Number.isFinite(w)) return;
+  armDrawerDragWatchdog();
+  scheduleDrawerPaint(w);
+});
+// Rust mengirim denyut selama tombol masih ditahan, walau
+// kursor diam dan lebar tidak berubah. Tanpa ini watchdog
+// 15 detik membunuh drag sah yang ditahan diam: sesi hilang,
+// lebar tersimpan, gerakan berikutnya dan Esc tidak bekerja.
+window.__TAURI__.event.listen("drawer-drag-alive", () => {
+  armDrawerDragWatchdog();
+});
+window.__TAURI__.event.listen("drawer-drag-end", (e) => {
+  const w = Number(e.payload);
+  const reset = !!(drawerDrag && drawerDrag.resetOnEnd);
+  if (drawerDrag) clearTimeout(drawerDrag.watchdog);
+  drawerDrag = null;
+  clearDrawerDragChrome();
+  cancelDrawerPaint();
+  if (reset) applyDrawerWidth(DRAWER_W_MAX, { persist: true });
+  else if (Number.isFinite(w)) applyDrawerWidth(w, { push: false, persist: true });
+});
 // Show a drawer state. `animate` is false for content swaps
 // (notifications <-> downloads over the pin) and for panels
 // returning from suspension, so the slide-in never replays
@@ -1693,12 +2825,22 @@ async function showDrawer(state, opts) {
   const panel = (state === "downloads" || state === "downloadsOverPin") ? dlPanel : inboxPanel;
   panel.classList.toggle("noDrawerAnim", swap || !!(opts && opts.noAnim));
   paintDrawer();
-  await syncDrawerStrip();
+  const stripOk = await syncDrawerStrip();
+  if (!stripOk && !modalOpen) {
+    // Strip belum mendarat: drawer UI kembali ke keadaan
+    // sebelumnya, fokus tidak masuk panel yang masih
+    // bisa tertutup pane native. Klik ulang mencoba lagi.
+    drawerState = prevState;
+    paintDrawer();
+    layoutTimeoutToast();
+    return false;
+  }
   if (prevState === "downloadsOverPin" && state === "inboxPinned") inboxBecameVisible();
   if (opts && opts.focus) {
     const f = el(panel === dlPanel ? "dlMenuBtn" : "inboxMenuBtn");
     if (f) f.focus();
   }
+  return true;
 }
 // The inbox search word lives in its input, outside the list
 // that renderInbox rebuilds, so typing keeps focus and the
@@ -1720,9 +2862,10 @@ function clearInboxSearch() {
 // the expanding service cannot cover it mid-slide — the same
 // order the old panel machinery used.
 async function closeDrawer() {
+  closeInboxPeek(false);
   hideInboxMenu();
   hideDlMenu();
-  if (drawerState === "closed" && !drawerClosing) { paintDrawer(); return; }
+  if (drawerState === "closed" && !drawerClosing) { paintDrawer(); return syncDrawerStrip(); }
   const panel = !inboxPanel.hidden ? inboxPanel : (!dlPanel.hidden ? dlPanel : null);
   const wasInbox = drawerState === "inbox" || drawerState === "inboxPinned" || drawerState === "downloadsOverPin";
   const seq = ++drawerSeq;
@@ -1733,19 +2876,27 @@ async function closeDrawer() {
     panel.classList.add("closing");
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     await new Promise(r => setTimeout(r, reduced ? 0 : 115));
-    if (seq !== drawerSeq) return; // reopened mid-beat
+    if (seq !== drawerSeq) return false; // reopened mid-beat
     panel.hidden = true;
     panel.classList.remove("closing");
     drawerClosing = false;
   }
   if (wasInbox) clearInboxSearch();
   paintDrawer();
-  await syncDrawerStrip();
+  const stripOk = await syncDrawerStrip();
+  if (!stripOk) {
+    // Strip masih diambil di Rust: fokus tidak kembali
+    // seolah layanan sudah melebar. Sync berikutnya
+    // (buka/tutup drawer, switch) mengulang strip ini.
+    layoutTimeoutToast();
+    return false;
+  }
   // Sidebar kanan (v0.21.0): fokus keyboard kembali ke tombol
   // pembuka sesudah panel tutup, termasuk lewat Escape.
   const opener = el(wasInbox ? "inboxBtn" : "dlBtn");
   if (opener && document.activeElement && document.activeElement !== document.body
       && !modalOpen) opener.focus();
+  return true;
 }
 // Persist the pin preference (sodium.inboxPinned rides
 // CFG_KEYS, so it survives the config mirror, export and
@@ -1809,8 +2960,9 @@ function drawerOutsidePress() {
 // they run focuses the target service. If another panel took
 // over during the exit beat, focus stays where it is.
 async function dismissQuickSwitch() {
-  await closePanels();
-  if (allPanels.every(p => p.hidden)) {
+  const closed = await closePanels();
+  // Fokus layanan hanya sesudah unpark terbukti mendarat.
+  if (closed && allPanels.every(p => p.hidden)) {
     invoke("focus_active_service").catch(() => {});
   }
 }
@@ -1852,6 +3004,14 @@ document.addEventListener("click", (e) => {
     if (open === groupNamePanel && groupNameIsDirty()) { askDiscardGroupName(); return; }
     if (open === settingsPanel && settingsReturnEditId) { closeSettingsOrReturn(); return; }
     if (open === quickPanel) { dismissQuickSwitch(); return; }
+    closePanels();
+    return;
+  }
+  // Modal gagal buka/tutup (panel hidden, pane parkir):
+  // klik luar adalah coba lagi unpark. Klik sidebar biar
+  // switch yang mengulang closePanels lebih dulu, klik
+  // tombol rel/topbar biar handler tombolnya yang jalan.
+  if (modalOpen && !path.some(n => n && (n.id === "sidebar" || n.id === "topbar" || n.id === "rightRail"))) {
     closePanels();
     return;
   }
@@ -1948,14 +3108,6 @@ function iconVisual(s, px) {
   return sp;
 }
 
-// True for the YouTube service (and any custom service on a YouTube
-// host): those get the extra "Adblock YouTube" menu item / dialog
-// button, and their webviews get the adblock script injected.
-function isYouTubeService(s) {
-  const h = hostOf(s.url);
-  return h === "youtube.com" || h.endsWith(".youtube.com");
-}
-
 // The right-click menu is a panel like the others: opening it
 // hides the service webviews; it shows as a centred modal.
 let ctxFromParked = false;
@@ -1974,7 +3126,6 @@ async function openCtx(s, fromParked) {
   // through setCompanion, which swaps the right pane without
   // closing the old companion's webview.
   el("ctxSplit").hidden = !splitGateOk || disabled.has(s.id) || s.id === activeId || (splitOn && s.id === companionId);
-  el("ctxAdblock").hidden = !isYouTubeService(s);
   await openPanel(ctxPanel);
   el("ctxPin").focus();
 }
@@ -1999,6 +3150,16 @@ function popBadge(bd) {
 function railServices() {
   return services.filter(s => !disabled.has(s.id));
 }
+// The companion rides its own labelled section below the
+// main list while split is on, so the main list (and the
+// Ctrl+1..9 numbers that follow it) excludes it. Stored
+// order never changes; only the display splits.
+function isSplitCompanion(s) {
+  return !!(splitOn && companionId && activeId && s && s.id === companionId && s.id !== activeId && !disabled.has(s.id));
+}
+function mainRailServices() {
+  return railServices().filter(s => !isSplitCompanion(s));
+}
 function parkedServices() {
   return services.filter(s => disabled.has(s.id));
 }
@@ -2020,8 +3181,10 @@ function updateBadge(id, popped) {
     if (bd) bd.remove();
     const svc0 = services.find(x => x.id === id);
     if (svc0) {
-      const base0 = svc0.name + (pinned.has(id) ? " (di-pin, tetap hidup)" : "")
-        + (id === activeId ? " (sedang dibuka)" : "");
+      const base0 = isSplitCompanion(svc0)
+        ? t("split.companionAria", { name: svc0.name })
+        : svc0.name + (pinned.has(id) ? " (di-pin, tetap hidup)" : "")
+          + (id === activeId ? " (sedang dibuka)" : "");
       btn.dataset.labelBase = base0;
       btn.title = base0;
       btn.setAttribute("aria-label", base0);
@@ -2036,8 +3199,10 @@ function updateBadge(id, popped) {
   bd.textContent = n > 99 ? "99+" : String(n);
   const svc = services.find(x => x.id === id);
   if (svc) {
-    const base = svc.name + (pinned.has(id) ? " (di-pin, tetap hidup)" : "")
-      + (id === activeId ? " (sedang dibuka)" : "") + ", " + n + " belum dibaca";
+    const base = (isSplitCompanion(svc)
+      ? t("split.companionAria", { name: svc.name })
+      : svc.name + (pinned.has(id) ? " (di-pin, tetap hidup)" : "")
+        + (id === activeId ? " (sedang dibuka)" : "")) + ", " + n + " belum dibaca";
     btn.dataset.labelBase = base;
     btn.title = base;
     btn.setAttribute("aria-label", base);
@@ -2060,7 +3225,20 @@ function render() {
   // ones park behind the foot button. Separators are computed
   // from the visible neighbours, so a group whose members all
   // parked leaves no orphan hairline behind.
-  for (const s of railServices()) {
+  const companionSvc = railServices().find(s => isSplitCompanion(s)) || null;
+  const railOrder = companionSvc
+    ? [...mainRailServices(), companionSvc]
+    : railServices();
+  for (const s of railOrder) {
+    const isCompanion = isSplitCompanion(s);
+    if (isCompanion) {
+      const lab = document.createElement("div");
+      lab.className = "svcCompanionLabel";
+      lab.textContent = t("split.companionLabel");
+      lab.setAttribute("aria-hidden", "true");
+      nav.appendChild(lab);
+      prevGroup = null;
+    }
     // Group separator: a hairline between two neighbours whose
     // groups differ (when at least one of them is grouped). The
     // divider that introduces a named group carries the group:
@@ -2093,11 +3271,13 @@ function render() {
     }
     prevGroup = g;
     const b = document.createElement("button");
-    b.className = "svc" + (s.id === activeId ? " active" : "");
+    b.className = "svc" + (s.id === activeId ? " active" : "") + (isCompanion ? " companionTile" : "");
     b.dataset.svc = s.id;
     const unreadN = muteOnNow() ? 0 : (unread.get(s.id) || 0);
-    const labelBase = s.name + (pinned.has(s.id) ? " (di-pin, tetap hidup)" : "")
-      + (s.id === activeId ? " (sedang dibuka)" : "")
+    const labelBase = (isCompanion
+        ? t("split.companionAria", { name: s.name })
+        : s.name + (pinned.has(s.id) ? " (di-pin, tetap hidup)" : "")
+          + (s.id === activeId ? " (sedang dibuka)" : ""))
       + (unreadN ? ", " + unreadN + " belum dibaca" : "")
       + (crashedServices.has(s.id) ? " (berhenti, klik untuk memulihkan)" : "");
     b.dataset.labelBase = labelBase;
@@ -2121,6 +3301,12 @@ function render() {
     }
     if (pinned.has(s.id)) {
       const p = document.createElement("span"); p.className = "pin"; b.appendChild(p);
+    }
+    if (isCompanion) {
+      const m = document.createElement("span");
+      m.className = "companionMark"; m.textContent = "2";
+      m.setAttribute("aria-hidden", "true");
+      b.appendChild(m);
     }
     if (crashedServices.has(s.id)) {
       const cm = document.createElement("span"); cm.className = "crashMark"; b.appendChild(cm);
@@ -2205,7 +3391,7 @@ function renderParkedGrid() {
   if (!parked.length) {
     const d = document.createElement("div");
     d.className = "parkedEmpty";
-    d.textContent = "Tidak ada layanan nonaktif. Semua layanan tampil di sidebar. Nonaktifkan layanan dari klik kanan ikonnya atau dari Pengaturan, nanti ikonnya parkir di sini.";
+    d.textContent = "Tidak ada layanan nonaktif. Semua layanan tampil di sidebar. Nonaktifkan layanan dari klik kanan ikonnya atau dari Pengaturan, nanti ikonnya tampil di panel layanan nonaktif.";
     grid.appendChild(d);
     return;
   }
@@ -2398,10 +3584,54 @@ el("svcScrollThumb").addEventListener("pointerdown", (e) => {
   thumb.addEventListener("pointercancel", up);
 });
 let lastRailW = railWidthFor();
+// Resize jendela: cat UI digabung per frame, pekerjaan
+// terakhir menang. Class windowResizing dari Rust mematikan
+// blur dan bayangan berat selama drag; timer jaga melepas
+// class bila event akhir hilang.
+let resizePaintQueued = false;
+const resizePaintJobs = new Set();
+function scheduleResizePaint(job) {
+  resizePaintJobs.add(job);
+  if (resizePaintQueued) return;
+  resizePaintQueued = true;
+  requestAnimationFrame(() => {
+    resizePaintQueued = false;
+    const jobs = [...resizePaintJobs];
+    resizePaintJobs.clear();
+    for (const run of jobs) run();
+  });
+}
+let windowResizingGuard = null;
+let windowResizingGen = 0;
+function setWindowResizing(on) {
+  document.body.classList.toggle("windowResizing", !!on);
+  clearTimeout(windowResizingGuard);
+  if (on) {
+    windowResizingGuard = setTimeout(
+      () => document.body.classList.remove("windowResizing"), 3000);
+  }
+}
+window.__TAURI__.event.listen("window-resizing", (e) => {
+  // Payload membawa generasi transisi: false burst lama
+  // yang tiba terlambat tidak mematikan class burst baru.
+  const p = e.payload;
+  if (p && typeof p === "object" && typeof p.gen === "number") {
+    if (p.gen < windowResizingGen) return;
+    windowResizingGen = p.gen;
+    setWindowResizing(!!p.on);
+  } else {
+    setWindowResizing(!!p);
+  }
+});
 window.addEventListener("resize", () => {
-  const w = railWidthFor();
-  if (w !== lastRailW) { lastRailW = w; applySidebarMode(true); }
-  positionPill(true); updateSvcFades();
+  if (document.body.classList.contains("windowResizing")) {
+    setWindowResizing(true);
+  }
+  scheduleResizePaint(() => {
+    const w = railWidthFor();
+    if (w !== lastRailW) { lastRailW = w; applySidebarMode(true); }
+    positionPill(true); updateSvcFades();
+  });
 });
 
 // Session usage order for the command palette's "Terakhir
@@ -2432,42 +3662,257 @@ function scrollActiveTileIntoView() {
   if (active) active.scrollIntoView({ block: "nearest", behavior: "auto" });
 }
 
-async function switchTo(s) {
+
+// Antrean aktivasi layanan: satu layanan dibuat pada satu
+// waktu, langsung muat tanpa menunggu apa pun. Klik dobel
+// layanan yang sama mengembalikan janji yang sama.
+const svcQueue = [];
+const svcQueueById = new Map();
+let svcQueueBusy = false;
+let queueHideTimer = null;
+
+function paintQueue(item) {
+  const box = el("queueStatus");
+  if (!item) { box.hidden = true; return; }
+  clearTimeout(queueHideTimer);
+  box.hidden = false;
+  const key = item.cancelled ? "queue.cancelled" : "queue." + item.state;
+  const more = svcQueue.length > 1 ? t("queue.more", { count: svcQueue.length - 1 }) : "";
+  el("queueText").textContent = t(key, { name: item.service.name }) + more;
+  el("queueCancel").textContent = t("queue.cancel");
+  el("queueRetry").textContent = t("queue.retry");
+  el("queueCancel").hidden = item.cancelled || item.state !== "waiting";
+  el("queueRetry").hidden = item.cancelled || item.state !== "failed";
+  box.dataset.queueId = item.service.id;
+  box.dataset.queueKind = item.kind;
+  box.dataset.queueState = item.cancelled ? "cancelled" : item.state;
+  if (item.state === "ready") {
+    queueHideTimer = setTimeout(() => { box.hidden = true; }, 1600);
+  }
+}
+
+async function processSvcQueue() {
+  if (svcQueueBusy) return;
+  svcQueueBusy = true;
+  while (svcQueue.length) {
+    const item = svcQueue[0];
+    const queuedAt = item.queuedAt;
+    try {
+      if (item.cancelled) {
+        item.state = "cancelled";
+        paintQueue(item);
+        item.resolve(false);
+      } else {
+        item.state = "loading"; paintQueue(item);
+        const loadStarted = performance.now();
+        const ok = item.kind === "hidden"
+          ? await invokeServiceOpen("start_service_hidden", item.service).catch(() => false)
+          : item.kind === "companion"
+            ? await setCompanionNow(item.service)
+            : item.kind === "swap"
+              ? await swapSplitRolesNow(item.service)
+              : await switchToNow(item.service);
+        console.log("Sodium service queue", item.service.id,
+          "waitMs", Math.round(loadStarted - queuedAt),
+          "loadMs", Math.round(performance.now() - loadStarted), "ok", !!ok);
+        item.state = ok ? "ready" : "failed";
+        paintQueue(item);
+        item.resolve(!!ok);
+      }
+    } catch (err) {
+      console.log("Sodium service queue failed", item.service.id, String(err));
+      item.state = "failed"; paintQueue(item);
+      item.resolve(false);
+    }
+    // Remove this exact item, never blindly shift: a cancel
+    // that spliced the head used to make shift() drop the
+    // next waiting service without opening it.
+    const doneIdx = svcQueue.indexOf(item);
+    if (doneIdx >= 0) svcQueue.splice(doneIdx, 1);
+    if (svcQueueById.get(item.service.id) === item) svcQueueById.delete(item.service.id);
+    if (svcQueue.length && item.state !== "ready" && item.state !== "failed") paintQueue(svcQueue[0]);
+    // Jeda napas antar pembuatan webview supaya shell dan
+    // title bar tetap responsif di mesin lambat.
+    await new Promise((r) => setTimeout(r, 60));
+  }
+  svcQueueBusy = false;
+}
+
+function enqueueService(service, kind) {
+  const existing = svcQueueById.get(service.id);
+  if (existing) {
+    showToast(t(existing.state === "loading" ? "queue.loading" : "queue.waiting", { name: service.name }));
+    if (existing.kind === kind) return existing.promise;
+    // Same service, different door (split companion vs switch):
+    // run this kind after the in-flight one, still one at a time.
+    return existing.promise.then(() => enqueueService(service, kind));
+  }
+  const item = {
+    service, kind, state: "waiting", cancelled: false,
+    queuedAt: performance.now(),
+    resolve: null, promise: null,
+  };
+  item.promise = new Promise((resolve) => { item.resolve = resolve; });
+  svcQueue.push(item);
+  svcQueueById.set(service.id, item);
+  paintQueue(svcQueue[0]);
+  processSvcQueue();
+  return item.promise;
+}
+
+// The companion never becomes the main service by a plain
+// switch, from any door: sidebar icon, Ctrl+1..9, palette,
+// notification, inbox row, group start. Every door funnels
+// through switchTo, so the guard lives here: it warns near
+// the icon and offers the explicit role swap instead.
+// Nothing changes unless "Tukar peran" is chosen.
+let splitSwapService = null;
+async function openSplitSwapWarning(s) {
+  if (appLocked || !isSplitCompanion(s)) return false;
+  const main = services.find(x => x.id === activeId);
+  if (!main) return false;
+  splitSwapService = s;
+  el("splitSwapTitle").textContent = t("split.swapTitle", { name: s.name });
+  el("splitSwapBody").textContent = t("split.swapBody", { name: s.name, main: main.name });
+  const tile = nav.querySelector('.svc[data-svc="' + s.id + '"]');
+  if (tile) {
+    const r = tile.getBoundingClientRect();
+    const top = Math.min(Math.max(r.top + r.height / 2, 170), Math.max(170, window.innerHeight - 170));
+    splitSwapPanel.style.top = top + "px";
+  } else {
+    splitSwapPanel.style.top = "";
+  }
+  await openPanel(splitSwapPanel);
+  if (!splitSwapPanel.hidden) el("splitSwapCancel").focus();
+  return true;
+}
+el("splitSwapCancel").addEventListener("click", async () => {
+  splitSwapService = null;
+  await closePanels();
+});
+el("splitSwapGo").addEventListener("click", async () => {
+  const s = splitSwapService;
+  splitSwapService = null;
+  await closePanels();
+  if (s && isSplitCompanion(s)) {
+    const ok = await enqueueService(s, "swap");
+    if (!ok) showToast(t("split.swapFailed"));
+  }
+});
+// The explicit swap, serialized through the service queue
+// like every other open, so it cannot race a companion
+// still loading or a switch already in flight. Rust
+// re-validates split, gate, lock, modal, preview, and
+// popup; a refusal leaves both roles exactly as they were.
+async function swapSplitRolesNow(s) {
+  const settled = (typeof closeInboxPeek === "function" && inboxPeekItem)
+    ? await closeInboxPeek(false)
+    : (typeof disarmPreview === "function" ? await disarmPreview() : true);
+  if (settled === false) { layoutTimeoutToast(); return false; }
+  if (appLocked || modalOpen || linkPopupOpen || !isSplitCompanion(s)) return false;
+  if (editIsDirty()) { confirmDiscardEdit(() => enqueueService(s, "swap")); return true; }
+  if ((modalOpen || allPanels.some(p => !p.hidden)) && !(await closePanels())) return false;
+  if (drawerState === "inbox" || drawerState === "downloads") { if (!(await closeDrawer())) return false; }
+  else if (drawerState === "downloadsOverPin") { if (!(await showDrawer("inboxPinned", { noAnim: true }))) return false; }
+  if (!isSplitCompanion(s)) return false;
+  const prevMainId = activeId;
+  try { await invoke("split_swap"); } catch { return false; }
+  splitPicking = false;
+  companionId = prevMainId;
+  saveSplitPrefs();
+  activeId = s.id;
+  localStorage.setItem("sodium.lastActive", s.id); scheduleConfigSave();
+  noteRecentUse(s.id);
+  el("activeName").textContent = s.name;
+  render();
+  scrollActiveTileIntoView(); positionPill(true);
+  showZoom();
+  invoke("service_nav_state", { id: s.id }).catch(() => {});
+  refreshAliveMarkers();
+  return true;
+}
+function switchTo(s) {
+  // Gerbang boot/PIN belum selesai: layanan tampil di
+  // sidebar tetapi tidak bisa dibuka sebelum unlock.
+  if (bootGatePending || appLocked) return Promise.resolve(false);
+  if (disabled.has(s.id)) return Promise.resolve(false);
+  if (isSplitCompanion(s)) {
+    openSplitSwapWarning(s);
+    return Promise.resolve(false);
+  }
+  // Shortcut atau klik sidebar saat arm atau preview
+  // terbuka: tutup preview atau lepas arm, tunggu
+  // unpark mendarat, baru switch. Switch tidak boleh
+  // mendarat di pane parkir intent dan fokusnya tidak
+  // boleh ditolak gerbang preview.
+  const settle = (typeof closeInboxPeek === "function" && inboxPeekItem)
+    ? closeInboxPeek(false)
+    : (typeof disarmPreview === "function" ? disarmPreview() : Promise.resolve(true));
+  return Promise.resolve(settle).then((ok) => {
+    // Unpark preview belum terbukti: switch tidak jalan
+    // ke pane parkir. Klik layanan lagi mencoba ulang.
+    if (ok === false) { layoutTimeoutToast(); return false; }
+    return enqueueService(s, "switch");
+  });
+}
+function enqueueHidden(s) {
+  if (disabled.has(s.id)) return Promise.resolve(false);
+  return enqueueService(s, "hidden");
+}
+
+el("queueCancel").addEventListener("click", () => {
+  const item = svcQueueById.get(el("queueStatus").dataset.queueId);
+  if (!item || item.cancelled) return;
+  const idx = svcQueue.indexOf(item);
+  if (idx < 0) return;
+  if (idx > 0) {
+    // Not the head: nobody is awaiting this item yet, so it
+    // can leave the queue at once.
+    svcQueue.splice(idx, 1);
+    if (svcQueueById.get(item.service.id) === item) svcQueueById.delete(item.service.id);
+    item.cancelled = true;
+    item.resolve(false);
+    paintQueue(svcQueue[0] || null);
+    return;
+  }
+  // Head item: processSvcQueue owns removing it. Splicing it
+  // here made the loop shift() the next waiting service away.
+  // Mark cancelled instead; the loop settles it and removes
+  // exactly this item.
+  if (item.state === "loading" || item.state === "ready" || item.state === "failed") return;
+  item.cancelled = true;
+  paintQueue(item);
+});
+el("queueRetry").addEventListener("click", () => {
+  const box = el("queueStatus");
+  const item = svcQueueById.get(box.dataset.queueId);
+  // A failed service item has already left the queue and the
+  // by-id map; retry from the painted dataset instead of a
+  // lookup that can never find it.
+  if (box.dataset.queueState !== "failed") return;
+  const s = services.find((x) => x.id === box.dataset.queueId);
+  if (s) enqueueService(s, box.dataset.queueKind || "switch");
+});
+async function switchToNow(s) {
   const mySwitch = ++switchSeq;
-  if (disabled.has(s.id)) return;
-  if (linkPopupOpen) await closeLinkPopup();
+  if (disabled.has(s.id)) return false;
+  if (linkPopupOpen && !(await closeLinkPopup())) return false;
   // Switching away would close the panels: a dirty edit draft
   // asks first instead of being discarded silently.
-  if (editIsDirty()) { confirmDiscardEdit(() => switchTo(s)); return; }
-  if (allPanels.some(p => !p.hidden)) await closePanels();
+  if (editIsDirty()) { confirmDiscardEdit(() => switchTo(s)); return false; }
+  if ((modalOpen || allPanels.some(p => !p.hidden)) && !(await closePanels())) return false;
   // Drawer on a switch (v0.19.0): a temporary drawer closes
   // as it always did; downloads over the pin collapse back to
   // the pinned notifications; the pinned panel itself stays
   // put across switches, Ctrl+Tab included.
-  if (drawerState === "inbox" || drawerState === "downloads") await closeDrawer();
-  else if (drawerState === "downloadsOverPin") await showDrawer("inboxPinned", { noAnim: true });
-  // Split view: "switching" to the service that is currently
-  // the companion swaps the two panes instead of switching —
-  // the companion becomes the main service and the main becomes
-  // the companion. Both webviews already exist, so this goes
-  // through split_swap, never switch_service (which would park
-  // the old main and collapse the pair onto one service).
-  if (splitOn && companionId && activeId && s.id === companionId && s.id !== activeId) {
-    const prevMainId = activeId;
-    try { await invoke("split_swap"); } catch { return; }
-    splitPicking = false;
-    companionId = prevMainId;
-    saveSplitPrefs();
-    activeId = s.id;
-    localStorage.setItem("sodium.lastActive", s.id); scheduleConfigSave();
-    noteRecentUse(s.id);
-    el("activeName").textContent = s.name;
-    render();
-    scrollActiveTileIntoView(); positionPill(true);
-    showZoom();
-    invoke("service_nav_state", { id: s.id }).catch(() => {});
-    refreshAliveMarkers();
-    return;
+  if (drawerState === "inbox" || drawerState === "downloads") { if (!(await closeDrawer())) return false; }
+  else if (drawerState === "downloadsOverPin") { if (!(await showDrawer("inboxPinned", { noAnim: true }))) return false; }
+  // A switch queued before this service became the
+  // companion lands here: it must not swap silently.
+  // Warn instead; only "Tukar peran" swaps the roles.
+  if (isSplitCompanion(s)) {
+    await openSplitSwapWarning(s);
+    return false;
   }
   activeId = s.id; render();
   scrollActiveTileIntoView(); positionPill(true);
@@ -2489,7 +3934,7 @@ async function switchTo(s) {
         el("ramNote").textContent = "Layanan ini tidak dibuka karena koneksi http belum disetujui. Layanan tetap tersimpan.";
         el("ramNote").classList.add("error");
       }
-      return;
+      return false;
     }
     showZoom();
     invoke("service_nav_state", { id: s.id }).catch(() => {});
@@ -2503,7 +3948,12 @@ async function switchTo(s) {
   } catch (err) {
     if (mySwitch === switchSeq) {
       el("welcome").style.display = "";
-      el("ramNote").textContent = "Gagal membuka " + s.name + ": " + err;
+      // Layout timeout: layanan tidak diklaim terbuka,
+      // fokus tidak diberikan Rust, antrean menandai
+      // gagal dengan tombol coba lagi untuk layanan ini.
+      el("ramNote").textContent = isLayoutTimeout(err)
+        ? t("layout.timeout")
+        : "Gagal membuka " + s.name + ": " + err;
       el("ramNote").classList.add("error");
     }
   }
@@ -2512,6 +3962,7 @@ async function switchTo(s) {
   // also covers every pre-v0.8.8 service on its first open after
   // the update — none of them carries permAsked yet.
   if (openedOk && !s.permAsked) openPermDialog(s);
+  return openedOk;
 }
 
 // Service picker (first run + "+" button)
@@ -2604,8 +4055,7 @@ async function openPicker() {
   searchInput.value = "";
   el("pickerSkip").textContent = localStorage.getItem("sodium.onboarded") ? "Tutup" : "Lewati";
   renderPicker();
-  await openPanel(pickerPanel);
-  searchInput.focus();
+  if (await openPanel(pickerPanel)) searchInput.focus();
 }
 
 // Right-click menu actions: pin, disable, and the door to the
@@ -2640,10 +4090,6 @@ el("ctxDisable").addEventListener("click", async () => {
 el("ctxManage").addEventListener("click", async () => {
   await openManage();
 });
-el("ctxAdblock").addEventListener("click", async () => {
-  await openSettings("adblock");
-});
-
 el("addBtn").addEventListener("click", openPicker);
 searchInput.addEventListener("input", renderPicker);
 el("pickerSkip").addEventListener("click", async () => { markOnboarded(); await closePanels(); });
@@ -2844,7 +4290,7 @@ async function setServiceDisabled(s, off) {
     if (activeId === id) {
       activeId = null;
       if (localStorage.getItem("sodium.lastActive") === id) localStorage.removeItem("sodium.lastActive"); scheduleConfigSave();
-      el("activeName").textContent = "Sodium";
+      el("activeName").textContent = "Sodium Dev";
       el("welcome").style.display = "";
       showZoom();
     }
@@ -2896,11 +4342,18 @@ async function deleteService(id) {
   crashedServices.delete(id);
   if (activeId === id) {
     activeId = null;
-    el("activeName").textContent = "Sodium";
+    el("activeName").textContent = "Sodium Dev";
     el("welcome").style.display = "";
   }
   if (localStorage.getItem("sodium.lastActive") === id) localStorage.removeItem("sodium.lastActive"); scheduleConfigSave();
   await invoke("close_webview", { id });
+  // Deleting a service also deletes its stored notification
+  // history, in memory and in notifications.json. The login
+  // profile stays, as the delete copy promises.
+  await invoke("notifications_delete_service", { serviceId: id }).catch(() => {});
+  inboxItems = inboxItems.filter(x => x.service_id !== id);
+  renderInboxBadge(false);
+  if (!inboxPanel.hidden) renderInbox();
   render();
 }
 
@@ -2935,6 +4388,7 @@ function editFormState() {
     disabled: el("editDisabled").checked,
     notif: el("editNotif").value,
     media: el("editMedia").value,
+    zoom: el("editZoom").value,
     draft: editDraft,
   });
 }
@@ -2964,8 +4418,8 @@ function refreshGroupDatalist() {
 }
 
 async function openEditDialog(s, opts) {
-  // keepDraft (T4): returning from Settings via the Adblock
-  // door reopens the dialog with the unsaved draft intact —
+  // keepDraft (T4): returning from Settings reopens the
+  // dialog with the unsaved draft intact —
   // the form fields still hold the user's edits (the panel was
   // only hidden, never rebuilt) and editDraft/editSnapshot are
   // untouched. Rebuilding here would silently throw the draft
@@ -2991,10 +4445,10 @@ async function openEditDialog(s, opts) {
     el("editDisabled").checked = disabled.has(s.id);
     el("editNotif").value = notifModeOf(s);
     el("editMedia").value = mediaModeOf(s);
+    el("editZoom").value = zoomByService[s.id] ? String(zoomByService[s.id]) : "";
     el("editIconMsg").textContent = "";
     el("editErr").hidden = true;
   }
-  el("editAdblockBtn").hidden = !isYouTubeService(s);
   refreshGroupDatalist();
   paintEditWarn();
   paintEditIcon();
@@ -3167,9 +4621,6 @@ el("hueReset").addEventListener("click", () => {
   editDraft.hue = 0;
   paintEditIcon();
 });
-el("editAdblockBtn").addEventListener("click", async () => {
-  if (editId) await openSettings("adblock", { returnEditId: editId });
-});
 el("editDuplicate").addEventListener("click", async () => {
   const s = services.find(x => x.id === editId);
   if (!s) return;
@@ -3241,6 +4692,10 @@ el("editSave").addEventListener("click", async () => {
   }
   await proceed();
 });
+el("editDelete").addEventListener("click", () => {
+  const s = services.find(x => x.id === editId);
+  if (s) askDeleteService(s);
+});
 async function saveEditService(s, name, url, httpConfirmed) {
   const urlChanged = url !== s.url;
   const wasDisabled = disabled.has(s.id);
@@ -3270,6 +4725,14 @@ async function saveEditService(s, name, url, httpConfirmed) {
   // Microphone/camera mode: same storage semantics as notif.
   const wantMedia = el("editMedia").value;
   if (wantMedia === "default" || wantMedia === "deny") s.media = wantMedia; else delete s.media;
+  // Field pengecualian adblock lama dibersihkan saat edit
+  // disimpan; config lama tidak error, hanya diabaikan.
+  delete s.adblock;
+  const wantZoom = parseFloat(el("editZoom").value);
+  if (ZOOM_STEPS.includes(wantZoom)) zoomByService[s.id] = wantZoom; else delete zoomByService[s.id];
+  localStorage.setItem("sodium.zoomByService", JSON.stringify(zoomByService)); scheduleConfigSave();
+  invoke("set_service_zoom", { id: s.id, scale: zoomFor(s.id) }).catch(() => {});
+  showZoom();
 
   // Icon draft: the chosen mode clears whatever it overrides, so
   // the explicit choice always wins over the brand logo.
@@ -3359,7 +4822,7 @@ function openConfirm({ title, body, okLabel, onOk, onCancel, fromManage, returnT
         (drawerState === "downloads" || drawerState === "downloadsOverPin"))) {
     drawerReturn = drawerState;
   }
-  openPanel(confirmPanel);
+  openPanel(confirmPanel).then((ok) => { if (ok) el("confirmCancel").focus(); });
 }
 async function cancelConfirm() {
   const onCancel = confirmCancelAction;
@@ -3388,6 +4851,11 @@ async function cancelConfirm() {
 }
 el("confirmCancel").addEventListener("click", cancelConfirm);
 el("confirmOk").addEventListener("click", async () => {
+  if (el("confirmOk").disabled) return;
+  el("confirmOk").disabled = true;
+  el("confirmCancel").disabled = true;
+  const okLabel = el("confirmOk").textContent;
+  el("confirmOk").textContent = t("common.working");
   const f = confirmAction;
   const back = confirmFromManage;
   confirmAction = null; confirmCancelAction = null; confirmFromManage = false; confirmReturnTo = null;
@@ -3402,6 +4870,9 @@ el("confirmOk").addEventListener("click", async () => {
     catch (err) { showToast("Tindakan gagal: " + (err && err.message ? err.message : String(err || "gagal"))); }
   }
   if (back) await openManage();
+  el("confirmOk").disabled = false;
+  el("confirmCancel").disabled = false;
+  el("confirmOk").textContent = okLabel;
 });
 
 // Ask before an implicit dismissal throws away a dirty edit
@@ -3441,22 +4912,19 @@ const manageList = el("manageList");
 // Doors: the sidebar gear (this section's last-used section),
 // the sidebar Kelola button (straight to Layanan — managing
 // services is the frequent task, so it stays one click), the
-// YouTube adblock doors in the context menu / edit dialog
-// (straight to Adblock), Ctrl+, and a Quick Switcher action
+// Ctrl+, and a Quick Switcher action
 // row. The panel is a normal member of allPanels, so the
 // shared machinery gives it the scrim, the exit beat, focus
 // restore, and the rule that every service-switch path closes
 // it before switching (switchTo closes all panels first).
 let settingsSectionName = "umum";
 const SET_COLLAPSED_KEY = "sodium.setCollapsed";
-// Set when the panel was opened from the edit dialog's
-// adblock door: the X button then hands the user back to that
-// dialog, mirroring the old adblock panel's Tutup button. Any
-// other way out (Esc, outside click, another door) just
-// closes, as the old panel did.
+// Set when the panel was opened with a return edit dialog:
+// the X button then hands the user back to that dialog.
 let settingsReturnEditId = null;
 
 async function openSettings(section, opts) {
+  if (bootGatePending || appLocked) return;
   if (section) settingsSectionName = section;
   // Grup pertama seksi yang dibuka selalu terbuka (v0.19.10
   // gabungan), supaya isi Pengaturan terlihat sekilas.
@@ -3483,7 +4951,121 @@ async function openManage() {
   await openSettings("layanan");
 }
 
+let autostartBusy = false;
+let autostartState = null; // {enabled,tray} | null = tidak terbaca
+let autostartWant = null; // pilihan terakhir yang gagal, untuk Coba lagi
+let autostartError = "";
+function paintAutostart() {
+  const start = el("autostartToggle"), tray = el("autostartTrayToggle");
+  const err = el("autostartErr"), retry = el("autostartRetry"), help = el("autostartTrayHelp");
+  if (!autostartState) {
+    start.disabled = true; tray.disabled = true;
+    err.textContent = autostartError || t("common.statusUnavailable");
+    err.hidden = false; retry.hidden = false;
+    return;
+  }
+  start.disabled = autostartBusy;
+  start.checked = !!autostartState.enabled;
+  tray.checked = !!autostartState.enabled && !!autostartState.tray;
+  tray.disabled = autostartBusy || !autostartState.enabled;
+  help.textContent = autostartState.enabled ? t("autostart.trayHelp") : t("autostart.trayNeedStart");
+  err.textContent = autostartError;
+  err.hidden = !autostartError;
+  retry.hidden = !autostartError;
+}
+function autostartDetail(e) {
+  const raw = String((e && e.message) || e || "");
+  // Sebab dari Rust berbentuk tahap + kode Win32, atau mismatch
+  // baca ulang. Tampilkan apa adanya, potong supaya ringkas.
+  return raw ? " (" + raw.slice(0, 140) + ")" : "";
+}
+async function refreshAutostart() {
+  if (autostartBusy) return;
+  try {
+    const st = await invoke("autostart_status");
+    autostartState = typeof st === "boolean" ? { enabled: st, tray: st } : { enabled: !!st.enabled, tray: !!st.tray };
+    if (!autostartWant) autostartError = "";
+  } catch (e) {
+    autostartState = null;
+    autostartError = t("common.statusUnavailable") + autostartDetail(e);
+  }
+  paintAutostart();
+}
+async function applyAutostart(want, focusId) {
+  if (autostartBusy) return;
+  if (!want.enabled) want.tray = false;
+  autostartBusy = true; paintAutostart();
+  try {
+    const st = await invoke("set_autostart", want);
+    const got = typeof st === "boolean" ? { enabled: st, tray: want.tray && st } : { enabled: !!st.enabled, tray: !!st.tray };
+    if (got.enabled !== want.enabled || (want.enabled && got.tray !== want.tray)) {
+      throw new Error("autostart readback mismatch");
+    }
+    autostartState = got;
+    autostartWant = null;
+    autostartError = "";
+  } catch (e) {
+    // Jangan tampilkan keadaan lama seolah pasti: sebagian
+    // tulisan registry bisa sudah mendarat. Baca keadaan
+    // sebenarnya, saklar mengikuti itu, pilihan gagal disimpan
+    // supaya Coba lagi mengulang perubahan yang sama.
+    autostartWant = { ...want };
+    try {
+      const st = await invoke("autostart_status");
+      autostartState = typeof st === "boolean" ? { enabled: st, tray: st } : { enabled: !!st.enabled, tray: !!st.tray };
+    } catch (_) {
+      autostartState = null;
+    }
+    autostartError = t("autostart.failed") + autostartDetail(e);
+  } finally {
+    autostartBusy = false; paintAutostart();
+    const focusEl = focusId && el(focusId);
+    if (focusEl && !focusEl.disabled) focusEl.focus({ preventScroll: true });
+  }
+}
+function changeAutostart(e) {
+  if (autostartBusy || !autostartState) return;
+  const want = { enabled: el("autostartToggle").checked, tray: el("autostartTrayToggle").checked };
+  applyAutostart(want, e && e.target && e.target.id);
+}
+el("autostartToggle").addEventListener("change", changeAutostart);
+el("autostartTrayToggle").addEventListener("change", changeAutostart);
+el("autostartRetry").addEventListener("click", () => {
+  if (autostartWant && autostartState) applyAutostart({ ...autostartWant }, "autostartToggle");
+  else { autostartWant = null; refreshAutostart(); }
+});
+// Ukuran buka jendela: pilihan eksplisit disimpan di
+// sodium.windowOpenMode dan dibaca Rust sebelum window
+// dibuat. Tanpa pilihan, bawaan diputuskan Rust saat
+// setup, pengguna lama ingat terakhir dan instalasi baru
+// tengah 50%, jadi select menanyakan bawaan itu sekali.
+// Mengganti pilihan berlaku pada buka berikut.
+let windowOpenModeAsked = false;
+function paintWindowOpenMode() {
+  const sel = el("windowOpenModeSel");
+  if (!sel) return;
+  const raw = localStorage.getItem("sodium.windowOpenMode");
+  if (["remember", "center", "full"].includes(raw)) { sel.value = raw; return; }
+  if (windowOpenModeAsked) return;
+  windowOpenModeAsked = true;
+  invoke("window_open_mode").then((mode) => {
+    if (["remember", "center", "full"].includes(mode)
+        && !["remember", "center", "full"].includes(localStorage.getItem("sodium.windowOpenMode"))) {
+      sel.value = mode;
+    }
+  }).catch(() => { windowOpenModeAsked = false; });
+}
+el("windowOpenModeSel").addEventListener("change", () => {
+  const v = el("windowOpenModeSel").value;
+  const mode = ["remember", "center", "full"].includes(v) ? v : "remember";
+  try { localStorage.setItem("sodium.windowOpenMode", mode); } catch { /* abaikan */ }
+  // Tulis segera, bukan debounce: tutup lalu buka lagi
+  // harus membaca pilihan baru dari config.json.
+  saveConfigNow().catch(() => { scheduleConfigSave(); });
+});
 function paintSettings() {
+  refreshAutostart();
+  paintWindowOpenMode();
   renderManage();
   paintAdblockPanel();
   paintMuteSettings();
@@ -3495,14 +5077,22 @@ function paintSettings() {
     dz = ZOOM_STEPS.reduce((a, b) => Math.abs(b - dz) < Math.abs(a - dz) ? b : a, 1);
   }
   el("defaultZoomSel").value = String(dz);
-  el("settingsVersion").textContent = appVer ? "Sodium v" + appVer : "Sodium";
+  el("settingsVersion").textContent = appVer ? "Sodium Dev v" + appVer : "Sodium Dev";
   paintLanguageSel();
   paintSettingsSection();
+  refreshAliveMarkers();
+  paintPerfStatus();
+  paintThemeCards();
   paintSettingsSearch();
   paintSetGroups();
   paintRestoreBackupBtn();
 }
 
+const SETTINGS_SECTIONS = ["layanan", "umum", "notifikasi", "performa", "tampilan", "keamanan", "adblock", "data"];
+function sectionLabel(name) {
+  const tab = settingsPanel.querySelector('.setNavItem[data-section="' + name + '"] span');
+  return tab ? tab.textContent : name;
+}
 function paintSettingsSection() {
   for (const b of settingsPanel.querySelectorAll(".setNavItem")) {
     const on = b.dataset.section === settingsSectionName;
@@ -3512,8 +5102,62 @@ function paintSettingsSection() {
   }
   for (const sec of settingsPanel.querySelectorAll(".setSection")) {
     sec.hidden = sec.dataset.section !== settingsSectionName;
+    if (!sec.hidden) { const sc = sec.querySelector(".setScroll"); if (sc) sc.scrollTop = 0; }
+  }
+  const sel = el("settingsSectionSel");
+  if (sel) {
+    if (!sel.options.length) {
+      for (const name of SETTINGS_SECTIONS) {
+        const o = document.createElement("option"); o.value = name; o.textContent = sectionLabel(name); sel.appendChild(o);
+      }
+    } else {
+      for (const o of sel.options) o.textContent = sectionLabel(o.value);
+    }
+    sel.value = settingsSectionName;
   }
 }
+el("settingsSectionSel").addEventListener("change", () => {
+  settingsSectionName = el("settingsSectionSel").value;
+  paintSettingsSection();
+});
+function paintPerfStatus() {
+  const status = el("perfStatus");
+  if (!status) return;
+  const seg = el("maxAliveSeg");
+  const current = el("maxAlive").value || localStorage.getItem("sodium.maxAlive") || "1";
+  if (seg) for (const b of seg.querySelectorAll("button[data-v]")) {
+    const on = b.dataset.v === String(current);
+    b.classList.toggle("sel", on); b.setAttribute("aria-checked", on ? "true" : "false"); b.tabIndex = on ? 0 : -1;
+  }
+  const retry = el("perfRetry"), err = el("perfErr");
+  if (!aliveKnown || aliveReadFailed) {
+    status.textContent = t("common.statusUnavailable");
+    if (retry) retry.hidden = false;
+    if (err) { err.textContent = t("common.statusUnavailable"); err.hidden = false; }
+    return;
+  }
+  if (retry) retry.hidden = true;
+  if (err) err.hidden = true;
+  const count = aliveIds.size;
+  const limit = Number(current);
+  status.textContent = limit === 0
+    ? t(count === 1 ? "perf.statusUnlimited.one" : "perf.statusUnlimited.other", { count })
+    : t(count === 1 ? "perf.status.one" : "perf.status.other", { count, limit });
+}
+el("perfRetry").addEventListener("click", async () => { await refreshAliveMarkers(); paintPerfStatus(); });
+el("maxAliveSeg").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-v]"); if (!b) return;
+  const sel = el("maxAlive"); sel.value = b.dataset.v; sel.dispatchEvent(new Event("change", { bubbles: true })); paintPerfStatus();
+});
+el("maxAliveSeg").addEventListener("keydown", (e) => {
+  if (!["ArrowRight","ArrowLeft","ArrowDown","ArrowUp"].includes(e.key)) return;
+  const items = [...el("maxAliveSeg").querySelectorAll("button[data-v]")];
+  const i = items.indexOf(document.activeElement); if (i < 0) return;
+  e.preventDefault();
+  const next = items[(i + (e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length];
+  next.focus(); next.click();
+});
+el("notifPerServiceBtn").addEventListener("click", () => { settingsSectionName = "layanan"; paintSettingsSection(); el("manageFilter").focus(); });
 
 for (const b of settingsPanel.querySelectorAll(".setNavItem")) {
   b.addEventListener("click", () => {
@@ -3525,23 +5169,41 @@ for (const b of settingsPanel.querySelectorAll(".setNavItem")) {
 // Tambah entri di sini tiap pengaturan baru. Hasil melompat ke
 // seksi, membuka grup, menyorot baris, dan memindahkan fokus.
 const SETTINGS_INDEX = [
-  { title: "Bahasa", section: "umum", group: "bahasa", target: "#languageSel", keys: "bahasa language indonesia english inggris locale terjemahan translation" },
-  { title: "Hidup bareng", section: "umum", group: "hidup", target: "#maxAlive", keys: "tidur sleep ram hemat hidup bareng keep awake batas limit layanan service memori memory" },
-  { title: "Bebaskan RAM", section: "umum", group: "ram", target: "#freeRamBtn", keys: "tidur sleep ram hemat bebaskan free up memori memory tutup close layanan service" },
-  { title: "Pintasan ganti cepat", section: "umum", group: "pintasan", target: "#quickShortcutChange", keys: "pintasan hotkey shortcut alt space ganti cepat quick switch keyboard" },
-  { title: "Zoom bawaan", section: "umum", group: "zoom", target: "#defaultZoomSel", keys: "zoom besar kecil skala scale tampilan display layanan service default bawaan" },
-  { title: "Mode Senyap dan Jadwal Tenang", section: "umum", group: "senyap", target: "#muteSchedOn", keys: "senyap quiet jangan ganggu do not disturb jadwal schedule tenang notifikasi notification bisu diam silent mute" },
-  { title: "Kunci Aplikasi dan PIN", section: "keamanan", group: "kunci", target: "#lockOnToggle", keys: "kunci lock pin sidik jari fingerprint keamanan security hello wajah face password" },
-  { title: "Ukuran ikon sidebar", section: "tampilan", group: null, target: "#iconSizeSel", keys: "nama name ikon icon sidebar tooltip rel rail ukuran size" },
-  { title: "Tema", section: "tampilan", group: null, target: "#themeSel", keys: "tema theme terang light gelap dark obsidian graphite glass warna colour color tampilan appearance custom impor import galeri gallery website unduh download" },
-  { title: "Pemblokir iklan", section: "adblock", group: null, target: "#adblockToggle", keys: "iklan ads blokir blocker adblock youtube" },
-  { title: "Pembaruan", section: "data", group: "pembaruan", target: "#settingsUpdateBtn", keys: "pembaruan update versi version cek check" },
-  { title: "Ekspor, impor, dan pulihkan cadangan", section: "data", group: "konfigurasi", target: "#exportBtn", keys: "cadangan backup ekspor export impor import pulihkan restore konfigurasi configuration data" },
-  { title: "Layanan", section: "layanan", group: null, target: "#manageFilter", keys: "layanan services service tambah add hapus delete edit kelompok group pin nonaktif inactive" },
+  { id:"services", idLabel:"Layanan", enLabel:"Services", section:"layanan", group:null, target:"#manageFilter", keys:"layanan services service tambah add hapus delete remove edit kelompok group pin aktif active nonaktif inactive disable deactivate saring filter", help:"Tambah layanan Add service Saring layanan Filter services" },
+  { id:"service-active", idLabel:"Aktif", enLabel:"Active", section:"layanan", group:null, target:"#manageList", keys:"nonaktifkan parkir disable deactivate inactive aktif active saklar switch", help:"Pilih layanan untuk diedit Choose a service to edit", editService:true },
+  { id:"language", idLabel:"Bahasa", enLabel:"Language", section:"umum", group:"bahasa", target:"#languageSel", keys:"bahasa language indonesia english inggris locale terjemahan translation", help:"Ikut sistem Follow system" },
+  { id:"startup", idLabel:"Jalankan saat Windows mulai", enLabel:"Start with Windows", section:"umum", group:"startup", target:"#autostartToggle", keys:"otomatis buka auto start startup boot mulai windows login jalankan", help:"Mulai diam di tray Start quietly in tray" },
+  { id:"window-open", idLabel:"Saat dibuka", enLabel:"When opened", section:"umum", group:"jendela", target:"#windowOpenModeSel", keys:"jendela window ukuran size tengah center full maximized layar screen buka open posisi position", help:"Ingat terakhir Tengah 50% Full area kerja Remember last Centered 50% Full work area" },
+  { id:"startup-tray", idLabel:"Mulai diam di tray", enLabel:"Start quietly in tray", section:"umum", group:"startup", target:"#autostartTrayToggle", keys:"tray diam quiet startup boot windows", help:"Jendela tidak dibuka saat startup The window stays closed at startup" },
+  { id:"shortcut", idLabel:"Pintasan ganti cepat", enLabel:"Quick switch shortcut", section:"umum", group:"pintasan", target:"#quickShortcutChange", keys:"pintasan hotkey shortcut alt space ganti cepat quick switch keyboard", help:"" },
+  { id:"silent", idLabel:"Mode Senyap", enLabel:"Silent mode", section:"notifikasi", group:"senyap", target:"#muteDurSel", keys:"bisu diam jangan ganggu mute do not disturb senyap silent notifikasi notification", help:"Senyapkan notifikasi sekarang Silence notifications now" },
+  { id:"quiet-hours", idLabel:"Jadwal Tenang", enLabel:"Quiet hours", section:"notifikasi", group:"senyap", target:"#muteSchedOn", keys:"jam tenang malam quiet hours schedule jadwal tenang", help:"Jam mulai Start time Jam selesai End time Hari Days" },
+  { id:"limit", idLabel:"Batas layanan hidup", enLabel:"Running service limit", section:"performa", group:"hidup", target:"#maxAliveSeg", keys:"hidup bareng lemot memori limit memory slow batas keep awake", help:"Hanya menghitung layanan non-pin Counts non-pinned services only" },
+  { id:"free-ram", idLabel:"Bebaskan RAM", enLabel:"Free up RAM", section:"performa", group:"ram", target:"#freeRamBtn", keys:"bersihkan memori tutup layanan free memory close services ram", help:"Menutup layanan yang tidak sedang dipakai Closes services you are not using" },
+  { id:"theme", idLabel:"Tema", enLabel:"Theme", section:"tampilan", group:null, target:"#themeCards", keys:"warna gelap terang kaca theme dark light glass obsidian graphite custom galeri gallery tengah malam midnight musiman seasonal tahun baru new year", help:"Tema custom Custom theme Impor tema Import theme Stiker tema Theme stickers" },
+  { id:"theme-stickers", idLabel:"Stiker tema", enLabel:"Theme stickers", section:"tampilan", group:null, target:"#newYearStickersToggle", keys:"stiker sticker tahun baru new year tengah malam midnight musiman seasonal balon balloon kembang api fireworks", help:"Stiker tampil hanya saat add-on tema aktif Stickers show only while a theme add-on is active" },
+  { id:"icon-size", idLabel:"Ukuran ikon sidebar", enLabel:"Sidebar icon size", section:"tampilan", group:null, target:"#iconSizeSel", keys:"ikon kecil ikon besar icon size sidebar", help:"Sangat kecil Kecil Sedang Besar Extra small Small Medium Large" },
+  { id:"zoom", idLabel:"Zoom bawaan", enLabel:"Default zoom", section:"tampilan", group:"zoom", target:"#defaultZoomSel", keys:"perbesar ukuran teks scale text size zoom default bawaan", help:"Layanan dengan zoom sendiri tidak berubah Services with their own zoom do not change" },
+  { id:"lock", idLabel:"Kunci Aplikasi dengan PIN", enLabel:"App lock with PIN", section:"keamanan", group:"kunci", target:"#lockOnToggle", keys:"kunci lock pin keamanan security hello wajah face sidik jari fingerprint", help:"PIN bukan enkripsi A PIN is not encryption" },
+  { id:"forgot-pin", idLabel:"Lupa PIN", enLabel:"Forgot PIN", section:"keamanan", group:"kunci", target:"#lockForgotDetails", keys:"terkunci reset PIN forgot locked out lupa", help:"Windows Hello config.json sodium.lock" },
+  { id:"adblock", idLabel:"Skrip ekstra YouTube", enLabel:"YouTube extra script", section:"adblock", group:null, target:"#adblockToggle", keys:"iklan adblock ads ad blocker youtube skrip script", help:"Cek skrip Check script" },
+  { id:"update", idLabel:"Cek pembaruan", enLabel:"Check for updates", section:"data", group:"pembaruan", target:"#settingsUpdateBtn", keys:"update versi baru new version pembaruan", help:"Catatan rilis Release notes Unduh installer Download installer" },
+  { id:"export-import", idLabel:"Ekspor konfigurasi", enLabel:"Export configuration", section:"data", group:"konfigurasi", target:"#exportBtn", keys:"cadangan pindah laptop backup transfer ekspor export impor import pulihkan restore", help:"PIN dan sesi login tidak ikut PIN and login sessions are not included" },
+  { id:"import", idLabel:"Impor konfigurasi", enLabel:"Import configuration", section:"data", group:"konfigurasi", target:"#importBtn", keys:"cadangan pindah laptop backup transfer impor import", help:"Autostart dan pengaturan kunci tidak diimpor" },
+  { id:"restore", idLabel:"Pulihkan cadangan sebelum impor", enLabel:"Restore pre-import backup", section:"data", group:"konfigurasi", target:"#restoreBackupBtn", keys:"cadangan backup pulihkan restore impor import", help:"Belum ada cadangan No backup yet" },
 ];
 let settingsSearchQuery = "";
 function normalizeSearch(text) {
-  return text.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+  return String(text || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+}
+function settingsSearchRank(entry, words) {
+  const label = normalizeSearch(entry.idLabel + " " + entry.enLabel);
+  const keys = normalizeSearch(entry.keys);
+  const help = normalizeSearch(entry.help || "");
+  if (words.every(w => label.includes(w))) return 0;
+  if (words.every(w => (label + " " + keys).includes(w))) return 1;
+  if (words.every(w => (label + " " + keys + " " + help).includes(w))) return 2;
+  return -1;
 }
 function paintSettingsSearch() {
   const input = el("settingsSearch");
@@ -3550,57 +5212,63 @@ function paintSettingsSearch() {
   input.value = settingsSearchQuery;
   const q = normalizeSearch(settingsSearchQuery.trim());
   box.innerHTML = "";
-  if (!q) {
-    box.hidden = true;
-    count.textContent = "";
-    return;
-  }
-  const words = q.split(/\s+/);
-  const hits = SETTINGS_INDEX.filter(entry => {
-    const hay = normalizeSearch(entry.title + " " + entry.keys);
-    return words.every(w => hay.includes(w));
-  });
+  if (!q) { box.hidden = true; count.textContent = ""; return; }
+  const words = q.split(/\s+/).filter(Boolean);
+  const hits = SETTINGS_INDEX
+    .map((entry, i) => ({ entry, i, rank: settingsSearchRank(entry, words) }))
+    .filter(x => x.rank >= 0)
+    .sort((a, b) => a.rank - b.rank || a.i - b.i)
+    .map(x => x.entry);
   box.hidden = false;
-  count.textContent = hits.length ? t("count.result", { count: hits.length }) : t("settings.noResults");
+  count.textContent = hits.length ? t("count.result", { count: hits.length }) : t("settings.nothingFound");
   if (!hits.length) {
     const empty = document.createElement("div");
     empty.className = "settingsSearchEmpty";
     const text = document.createElement("span");
-    text.textContent = "Tidak ada pengaturan untuk \"" + settingsSearchQuery.trim() + "\".";
+    text.textContent = t("settings.nothingFound");
     const clear = document.createElement("button");
-    clear.type = "button";
-    clear.className = "btnGhost";
-    clear.textContent = "Bersihkan pencarian";
-    clear.addEventListener("click", () => {
-      settingsSearchQuery = "";
-      paintSettingsSearch();
-      input.focus();
-    });
-    empty.append(text, clear);
-    box.appendChild(empty);
-    return;
+    clear.type = "button"; clear.className = "btnGhost"; clear.textContent = t("settings.clearSearch");
+    clear.addEventListener("click", () => { settingsSearchQuery = ""; paintSettingsSearch(); input.focus(); });
+    empty.append(text, clear); box.appendChild(empty); return;
   }
+  const en = window.SodiumI18n.active === "en";
   for (const hit of hits) {
     const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "settingsSearchHit";
+    btn.type = "button"; btn.className = "settingsSearchHit";
     btn.innerHTML = "<strong></strong><span></span>";
-    btn.querySelector("strong").textContent = window.SodiumI18n.translateText(hit.title);
-    btn.querySelector("span").textContent = "Buka pengaturan ini";
-    btn.addEventListener("click", () => {
-      settingsSectionName = hit.section;
-      paintSettingsSection();
-      if (hit.group) openSetGroup(hit.group);
-      const target = settingsPanel.querySelector(hit.target);
-      const row = target ? (target.closest(".setGroup, .setCard, .mgSetItem, .setRow") || target) : null;
-      settingsPanel.querySelectorAll(".searchHit").forEach(n => n.classList.remove("searchHit"));
-      if (row) {
-        row.classList.add("searchHit");
-        row.scrollIntoView({ block: "center" });
-      }
-      if (target) target.focus({ preventScroll: true });
+    btn.querySelector("strong").textContent = en ? hit.enLabel : hit.idLabel;
+    btn.querySelector("span").textContent = sectionLabel(hit.section) + (hit.group ? " · " + hit.group : "");
+    btn.addEventListener("click", () => openSettingsSearchHit(hit));
+    btn.addEventListener("keydown", (e) => {
+      const items = [...box.querySelectorAll(".settingsSearchHit")];
+      const i = items.indexOf(btn);
+      if (e.key === "ArrowDown" && items[i + 1]) { e.preventDefault(); items[i + 1].focus(); }
+      else if (e.key === "ArrowUp") { e.preventDefault(); (items[i - 1] || input).focus(); }
+      else if (e.key === "Enter") { e.preventDefault(); openSettingsSearchHit(hit); }
     });
     box.appendChild(btn);
+  }
+}
+function openSettingsSearchHit(hit) {
+  settingsSectionName = hit.section;
+  paintSettingsSection();
+  if (hit.group) openSetGroup(hit.group);
+  let target = settingsPanel.querySelector(hit.target);
+  if (target && target.hidden) target = target.closest(".setGroup, .setCard") || target;
+  if (target && target.disabled && target.id === "autostartTrayToggle") target = el("autostartToggle");
+  if (target && target.disabled && target.id === "restoreBackupBtn") target = el("restoreBackupNote") || target;
+  const row = target ? (target.closest(".setGroup, .setCard, .mgSetItem, .setRow, .themeCards") || target) : null;
+  settingsPanel.querySelectorAll(".searchHit").forEach(n => n.classList.remove("searchHit"));
+  if (row) {
+    row.classList.add("searchHit");
+    row.scrollIntoView({ block: "center" });
+    setTimeout(() => row.classList.remove("searchHit"), 2000);
+  }
+  if (hit.editService) showToast(t("settings.chooseServiceEdit"));
+  const focusTarget = target && typeof target.focus === "function" && !target.disabled ? target : row;
+  if (focusTarget) {
+    if (!focusTarget.hasAttribute("tabindex") && focusTarget === row) focusTarget.setAttribute("tabindex", "-1");
+    focusTarget.focus({ preventScroll: true });
   }
 }
 el("settingsSearch").addEventListener("input", () => {
@@ -3629,12 +5297,19 @@ function repaintLanguageChrome() {
   refreshNotifBtn();
   refreshSplitBtn();
   refreshUpdateDot();
+  const lockBtn = el("lockBtn");
+  if (lockBtn) {
+    const lockLabel = lockConfigured ? t("lock.lockApp") : t("lock.setupApp");
+    lockBtn.title = lockLabel;
+    lockBtn.setAttribute("aria-label", lockLabel);
+  }
   paintAdblockPanel();
   paintRestoreBackupBtn();
   render();
   if (!inboxPanel.hidden) renderInbox();
   if (!dlPanel.hidden) renderDownloads();
   if (!settingsPanel.hidden) paintSettings();
+  if (typeof paintQueue === "function" && svcQueue.length) paintQueue(svcQueue[0]);
 }
 function resyncLanguage(hadData) {
   const raw = localStorage.getItem("sodium.language");
@@ -3659,6 +5334,11 @@ el("languageSel").addEventListener("change", () => {
 });
 
 el("settingsSearch").addEventListener("keydown", (e) => {
+  if (e.key === "ArrowDown") {
+    const first = el("settingsSearchResults").querySelector(".settingsSearchHit");
+    if (first) { e.preventDefault(); first.focus(); }
+    return;
+  }
   if (e.key === "Escape" && settingsSearchQuery) {
     e.preventDefault();
     e.stopPropagation();
@@ -3757,7 +5437,7 @@ settingsPanel.querySelector(".settingsNav").addEventListener("keydown", (e) => {
 // only checked the settings panel, so Tab escaped every other
 // dialog (edit, confirm, group prompt, ...) to the sidebar and
 // topbar behind the scrim — the scrim starts at left:76px,
-// top:44px, so those controls sit outside it and stay
+// top:42px, so those controls sit outside it and stay
 // reachable. Drawers (inbox/dl, class "drawer") are not modal —
 // the services stay visible beside them — so they are exempt.
 // The focus trap (v0.12.1, T1): Tab inside an open panel must
@@ -3818,8 +5498,8 @@ el("lockBtn").addEventListener("click", async () => {
   await openSettings("keamanan");
   openLockForm("setup");
 });
-// Leaving Settings back to the edit dialog it came from (the
-// Adblock door, T4): reopen the dialog with the unsaved draft
+// Leaving Settings back to the edit dialog it came from:
+// reopen the dialog with the unsaved draft
 // intact (keepDraft) instead of rebuilding it from the saved
 // service. The X button, Esc, and outside click all use this
 // same path, so no way out of Settings can silently drop the
@@ -3838,7 +5518,7 @@ async function closeSettingsOrReturn() {
 el("settingsClose").addEventListener("click", async () => { await closeSettingsOrReturn(); });
 el("settingsUpdateBtn").addEventListener("click", () => {
   if (pendingLatest) { openPanel(updatePanel); return; }
-  checkUpdate(true);
+  checkUpdate(true).finally(() => { el("settingsUpdateBtn").disabled = false; });
 });
 el("defaultZoomSel").addEventListener("change", () => {
   const v = parseFloat(el("defaultZoomSel").value);
@@ -3849,6 +5529,7 @@ el("defaultZoomSel").addEventListener("change", () => {
 
 el("manageAdd").addEventListener("click", openPicker);
 el("manageFilter").addEventListener("input", () => renderManage());
+el("manageFilterClear").addEventListener("click", () => { el("manageFilter").value = ""; renderManage(); el("manageFilter").focus(); });
 el("manageFilter").addEventListener("keydown", (e) => {
   if (e.key === "Escape" && el("manageFilter").value) {
     e.preventDefault();
@@ -3877,6 +5558,28 @@ el("themeSel").addEventListener("change", () => {
   applyTheme();
   el("themeSel").focus({ preventScroll: true });
 });
+el("themeCards").addEventListener("click", (e) => {
+  const card = e.target.closest(".themeCard"); if (!card || card.disabled) return;
+  const sel = el("themeSel"); sel.value = card.dataset.theme;
+  sel.dispatchEvent(new Event("change", { bubbles: true }));
+  card.focus({ preventScroll: true });
+});
+el("themeCards").addEventListener("keydown", (e) => {
+  if (!["ArrowRight","ArrowLeft","ArrowDown","ArrowUp"].includes(e.key)) return;
+  const items = [...el("themeCards").querySelectorAll(".themeCard:not([disabled])")];
+  const i = items.indexOf(document.activeElement); if (i < 0) return;
+  e.preventDefault();
+  const next = items[(i + (e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length];
+  next.focus(); next.click();
+});
+el("newYearStickersToggle").addEventListener("change", () => {
+  themeStickers = el("newYearStickersToggle").checked;
+  localStorage.setItem("sodium.newYearStickers", themeStickers ? "1" : "0");
+  scheduleConfigSave();
+  paintThemeStickers();
+  renderDownloads();
+  renderInbox();
+});
 el("glassBackBtn").addEventListener("click", () => {
   theme = "obsidian";
   el("themeSel").value = theme;
@@ -3895,13 +5598,13 @@ el("themeImportBtn").addEventListener("click", async () => {
   try { text = await invoke("import_theme_file"); }
   catch (e) { showToast(String(e || "File tema tidak bisa dibaca.")); return; }
   if (!text) return;
-  if (new Blob([text]).size > CUSTOM_THEME_MAX_BYTES) { showToast("File tema terlalu besar, maksimal 64 KB."); return; }
+  if (new Blob([text]).size > CUSTOM_THEME_MAX_BYTES) { showToast(t("theme.packageTooLarge")); return; }
   let parsed;
   try { parsed = validateCustomTheme(JSON.parse(text)); }
   catch (e) { showToast(e && e.message ? e.message : "File tema tidak valid."); return; }
   previewCustomTheme = parsed;
   applyTheme();
-  el("themePreviewTitle").textContent = "Pratinjau tema " + parsed.name + " (basis " + parsed.baseTheme + ")";
+  el("themePreviewTitle").textContent = "Pratinjau tema " + parsed.name + (parsed.version ? " v" + parsed.version : "") + " (basis " + parsed.baseTheme + (parsed.stickers ? ", dengan stiker" : "") + ")" + (customTheme ? ". Memakai tema ini menggantikan tema custom " + customTheme.name + "." : "");
   el("themePreviewName").value = parsed.name;
   const warn = el("themePreviewWarn");
   warn.innerHTML = "";
@@ -3911,7 +5614,7 @@ el("themeImportBtn").addEventListener("click", async () => {
     warn.appendChild(li);
   }
   el("themePreviewBox").hidden = false;
-  el("themePreviewUse").focus({ preventScroll: true });
+  el("themePreviewCancel").focus({ preventScroll: true });
 });
 el("themePreviewCancel").addEventListener("click", () => {
   previewCustomTheme = null;
@@ -3947,8 +5650,8 @@ el("themeExportBtn").addEventListener("click", async () => {
 el("themeDeleteBtn").addEventListener("click", () => {
   if (!customTheme) return;
   openConfirm({
-    title: "Hapus tema custom",
-    body: "Tema custom " + customTheme.name + " dihapus dan tampilan kembali ke tema dasarnya. File tema di website atau folder unduhan tidak berubah. Lanjutkan?",
+    title: t("theme.deleteCustom"),
+    body: "Tema custom " + customTheme.name + " dihapus dan tampilan kembali ke tema dasarnya. File tema di website atau folder unduhan tidak berubah.",
     okLabel: "Hapus",
     returnTo: settingsPanel,
     onOk: () => {
@@ -3956,7 +5659,7 @@ el("themeDeleteBtn").addEventListener("click", () => {
       customTheme = null;
       previewCustomTheme = null;
       localStorage.removeItem("sodium.customTheme");
-      if (theme === "custom") theme = THEMES.includes(base) ? base : "obsidian";
+      if (theme === "custom") theme = BASE_THEMES.includes(base) ? base : "obsidian";
       localStorage.setItem("sodium.theme", theme);
       scheduleConfigSave();
       el("themePreviewBox").hidden = true;
@@ -4152,9 +5855,22 @@ function renderManageInner() {
   let shown = 0;
   manageList.innerHTML = "";
   let prevGroup = null;
-  services.forEach((s, idx) => {
-    if (!manageFilterMatch(s, q)) return;
+  let prevStatus = null;
+  const orderedManage = services.map((s, idx) => ({ s, idx }))
+    .filter(x => manageFilterMatch(x.s, q))
+    .sort((a, b) => Number(disabled.has(a.s.id)) - Number(disabled.has(b.s.id)));
+  el("manageFilterClear").hidden = !filtering;
+  if (!services.length && !filtering) {
+    const empty = document.createElement("div"); empty.className = "mgEmpty"; empty.textContent = t("settings.noServices"); manageList.appendChild(empty);
+  }
+  orderedManage.forEach(({ s, idx }) => {
     shown += 1;
+    const statusName = disabled.has(s.id) ? "inactive" : "active";
+    if (statusName !== prevStatus) {
+      const h = document.createElement("h4"); h.className = "mgStatusHead";
+      h.textContent = t(statusName === "active" ? "settings.activeGroup" : "settings.inactiveGroup");
+      manageList.appendChild(h); prevStatus = statusName; prevGroup = null;
+    }
     // Group header: the first VISIBLE row of a named group is
     // preceded by its header, like the sidebar's separators, so
     // a filtered-out group never leaves an orphan header. Empty
@@ -4305,7 +6021,7 @@ function renderManageInner() {
     const nm = document.createElement("div");
     nm.className = "mgName"; nm.textContent = s.name;
     const sub = document.createElement("div");
-    sub.className = "mgSub"; sub.textContent = s.url; sub.title = s.url;
+    sub.className = "mgSub"; sub.textContent = (groupOf(s) ? groupOf(s) + " · " : "") + s.url; sub.title = s.url;
     info.append(nm, sub);
     const slot = document.createElement("div");
     slot.className = "mgStatusSlot";
@@ -4321,10 +6037,21 @@ function renderManageInner() {
     }
     const acts = document.createElement("div");
     acts.className = "mgActs";
-    acts.append(
-      mgIconButton("edit", "", "Edit layanan", () => openEditDialog(s)),
-      mgIconButton("trash", "danger", "Hapus layanan", () => askDeleteService(s)),
-    );
+    const activeLabel = document.createElement("label");
+    activeLabel.className = "mgSetItem mgActiveSwitch";
+    const activeText = document.createElement("span"); activeText.textContent = t("service.active");
+    const activeInput = document.createElement("input");
+    activeInput.type = "checkbox"; activeInput.checked = !disabled.has(s.id);
+    activeInput.setAttribute("aria-label", t("service.active") + " " + s.name);
+    const activeVisual = document.createElement("span"); activeVisual.className = "switchVisual"; activeVisual.setAttribute("aria-hidden", "true");
+    activeInput.addEventListener("change", async () => {
+      activeInput.disabled = true;
+      try { await setServiceDisabled(s, !activeInput.checked); }
+      catch { activeInput.checked = !disabled.has(s.id); showToast(t("common.failedRetry")); }
+      renderManage();
+    });
+    activeLabel.append(activeText, activeInput, activeVisual);
+    acts.append(mgIconButton("edit", "", t("service.edit") + " " + s.name, () => openEditDialog(s)), activeLabel);
     row.append(grip, ic, info, slot, acts);
     manageList.appendChild(row);
   });
@@ -4334,8 +6061,12 @@ function renderManageInner() {
   if (filtering && shown === 0) {
     const empty = document.createElement("div");
     empty.className = "mgEmpty";
-    empty.textContent = "Tidak ada layanan yang cocok dengan saringan.";
+    empty.textContent = t("settings.noMatchingServices");
     manageList.appendChild(empty);
+  }
+  if (!filtering && services.length && !services.some(s => disabled.has(s.id))) {
+    const h = document.createElement("h4"); h.className = "mgStatusHead"; h.textContent = t("settings.inactiveGroup"); manageList.appendChild(h);
+    const empty = document.createElement("div"); empty.className = "mgEmpty"; empty.textContent = t("settings.noInactiveServices"); manageList.appendChild(empty);
   }
   // Empty groups (v0.8.8): dimmed header + dashed drop slot, in
   // the persistent list's order. Dropping a service row on a slot
@@ -4363,9 +6094,9 @@ function renderManageInner() {
 
 function askDeleteService(s) {
   openConfirm({
-    title: "Hapus layanan",
-    body: "Hapus \"" + s.name + "\" dari Sodium? Webview-nya akan ditutup dan layanan hilang dari daftar. Sesi login tetap tersimpan di perangkat ini, jadi menambah layanan yang sama lagi akan memulihkan loginnya.",
-    okLabel: "Hapus",
+    title: t("service.remove"),
+    body: t("service.removeBody"),
+    okLabel: t("common.delete"),
     fromManage: true,
     onOk: async () => { await deleteService(s.id); renderManage(); },
   });
@@ -4641,13 +6372,11 @@ el("groupNameInput").addEventListener("keydown", (e) => {
 const linkBar = el("linkBar");
 let linkPopupOpen = false;
 let currentLink = "";
-window.__TAURI__.event.listen("link-clicked", async (e) => {
-  // Payload is [sourceId, url] since v0.18.2 (a plain string stays
-  // readable for anything still emitting the old shape).
-  const pair = Array.isArray(e.payload) ? e.payload : [null, e.payload];
-  const source = typeof pair[0] === "string" && pair[0] ? pair[0] : null;
-  const url = String(pair[1] || "");
-  if (!url) return;
+async function openLinkPopupFromUi(url, source) {
+  // Preview bacaan yang sedang membuka atau terbuka
+  // menang: popup tautan tidak boleh menyalip antre
+  // parkir lalu membatalkan parkir efektif di Rust.
+  if (!url || appLocked || modalOpen || inboxPeekItem) return;
   currentLink = url;
   el("linkUrlText").textContent = url;
   el("linkUrlText").title = url;
@@ -4656,14 +6385,45 @@ window.__TAURI__.event.listen("link-clicked", async (e) => {
   linkPopupOpen = true;
   paintLoadBars();
   try { await invoke("open_link_popup", { url, source }); }
-  catch { /* popup failed to open; the bar still offers copy / external */ }
+  catch (e) {
+    // Gerbang kunci/modal menolak atau layout popup belum
+    // terbukti mendarat: Rust sudah menutup gerbang popup
+    // dan menyembunyikannya, jadi bar ikut tutup. UI tidak
+    // mengklaim popup terbuka dan layanan tidak tertahan
+    // di belakang popup yang tidak ada. Klik tautan lagi
+    // adalah coba lagi yang aman.
+    if (String(e).includes("gate-blocked") || isLayoutTimeout(e)) {
+      linkPopupOpen = false; linkBar.hidden = true; paintLoadBars();
+      if (isLayoutTimeout(e)) layoutTimeoutToast();
+    }
+    /* popup failed to open; the bar still offers copy / external */
+  }
+}
+window.__TAURI__.event.listen("link-clicked", async (e) => {
+  // Payload is [sourceId, url] since v0.18.2 (a plain string stays
+  // readable for anything still emitting the old shape).
+  const pair = Array.isArray(e.payload) ? e.payload : [null, e.payload];
+  const source = typeof pair[0] === "string" && pair[0] ? pair[0] : null;
+  const url = String(pair[1] || "");
+  await openLinkPopupFromUi(url, source);
 });
 async function closeLinkPopup() {
-  if (!linkPopupOpen) return;
-  linkPopupOpen = false;
+  if (!linkPopupOpen) return true;
   linkBar.hidden = true;
   paintLoadBars();
-  await invoke("close_link_popup");
+  try {
+    await invoke("close_link_popup");
+    linkPopupOpen = false;
+    return true;
+  } catch (err) {
+    // Layout sesudah popup tutup belum terbukti: bar tetap
+    // tutup, tetapi linkPopupOpen tetap true supaya
+    // switch/Esc/unlock berikutnya mengulang invoke tutup
+    // yang sama, bukan mengira popup sudah selesai dan
+    // lanjut ke pane yang belum terbukti kembali.
+    layoutTimeoutToast();
+    return false;
+  }
 }
 el("linkClose").addEventListener("click", closeLinkPopup);
 el("linkExternal").addEventListener("click", async () => {
@@ -4895,7 +6655,7 @@ window.__TAURI__.event.listen("service-evicted", async (e) => {
     activeId = null;
     if (localStorage.getItem("sodium.lastActive") === id) localStorage.removeItem("sodium.lastActive");
     scheduleConfigSave();
-    el("activeName").textContent = "Sodium";
+    el("activeName").textContent = "Sodium Dev";
     el("welcome").style.display = "";
     showZoom();
   }
@@ -5134,7 +6894,11 @@ function renderDownloadsInner() {
   if (!running.length && !downloads.length) {
     const d = document.createElement("div");
     d.className = "dlEmpty";
-    d.textContent = "Belum ada unduhan.";
+    const ny = themeEmptySticker("downloads");
+    if (ny) d.appendChild(ny);
+    const tx = document.createElement("div");
+    tx.textContent = "Belum ada unduhan.";
+    d.appendChild(tx);
     list.appendChild(d);
     return;
   }
@@ -5411,10 +7175,12 @@ function inboxDayLabel(ms) {
 // q arrives trimmed and lowercased; an empty q matches all.
 // The tag and the relative time are never searched: neither
 // is text the user reads as content.
-function inboxFilterMatch(n, svcName, q) {
+function inboxFilterMatch(n, svcName, q, hideContent) {
   if (!q) return true;
-  if ((n.title || "").toLowerCase().includes(q)) return true;
-  if ((n.body || "").toLowerCase().includes(q)) return true;
+  // Mode Senyap hides title and body alike: neither may leak
+  // through search. Only the service name stays searchable.
+  if (!hideContent && (n.title || "").toLowerCase().includes(q)) return true;
+  if (!hideContent && (n.body || "").toLowerCase().includes(q)) return true;
   return (svcName || "").toLowerCase().includes(q);
 }
 
@@ -5432,6 +7198,337 @@ function refreshInboxTimes(now) {
 }
 setInterval(() => refreshInboxTimes(), 30000);
 
+// Intip notifikasi: membaca isi tersimpan (judul maks 300,
+// isi maks 1000 karakter dari pencatatan native) di dalam
+// panel. Teks polos lewat textContent, tautan tidak aktif,
+// tidak pindah layanan, tidak menandai chat terbaca, tidak
+// membaca halaman layanan. Mode Senyap dan kunci aplikasi
+// menyembunyikan isi: bacaan ditutup dan teksnya dibersihkan.
+let inboxPeekItem = null;
+let inboxPeekReturn = null;
+let inboxPeekSeq = 0;
+// Arm preview: tombol Baca tidak dapat diklik sebelum
+// pane parkir efektif. Hover, fokus, atau sentuhan pada
+// Baca memulai arm (intent lalu parkir antre); tombol
+// baru aktif sesudah ack parkir dari Rust. Tanpa ini
+// jeda klik Baca ke intent adalah celah klik native ke
+// halaman layanan yang membuka chat atau tautan dan
+// membatalkan preview. Keluar drawer melepas arm.
+let previewArmState = "off";
+let previewArmPromise = null;
+// Generasi token untuk Rust, naik tiap arm dan tiap
+// disarm/close. Basis waktu supaya UI yang dimuat ulang
+// tidak memakai generasi lebih tua dari yang sudah
+// diterima Rust di sesi UI sebelumnya.
+let previewArmSeq = Date.now();
+let previewDisarmTimer = 0;
+let previewArmSuppressFocus = false;
+let inboxPeekParkChain = Promise.resolve();
+let previewOpsPending = 0;
+let peekDownOutside = false;
+// Semua invoke preview (intent, parkir, unpark) berjalan
+// serial lewat satu antre dengan token generasi. Dulu
+// intent terbang di luar antre: disarm mengantre unpark
+// yang mendarat duluan, lalu intent lama mendarat dan
+// memarkir pane sesudah UI off dan scrim hilang, konten
+// kosong tanpa jalan pulih. Sekarang urutan invoke sama
+// dengan urutan keputusan UI, generasi lama dibatalkan
+// sebelum invoke-nya sempat terbit, dan Rust menolak
+// generasi yang lebih tua dari unpark terakhir.
+function queuePreviewOp(op) {
+  previewOpsPending++;
+  paintPreviewArm();
+  const run = inboxPeekParkChain.then(op, op);
+  inboxPeekParkChain = run.then(() => {}, () => {});
+  return run.finally(() => {
+    previewOpsPending--;
+    paintPreviewArm();
+  });
+}
+function queuePreviewPark(parked, gen) {
+  // Nilai balik adalah parkir efektif dari Rust, bukan
+  // sekadar invoke selesai: kunci atau popup tautan yang
+  // menang membuat Rust menolak parkir, dan preview
+  // tidak boleh tampil di atas halaman yang belum
+  // parkir. Invoke gagal sama dengan ditolak.
+  // Parkir sukses = efektif true. Unpark sukses = invoke
+  // selesai (nilai efektifnya false). Timeout sekarang
+  // Err dari Rust untuk dua arah, jadi catch = belum
+  // terbukti dan pemanggil wajib berhenti, bukan lanjut
+  // switch ke pane yang mungkin masih parkir.
+  return queuePreviewOp(() => invoke("set_preview_parked", { parked, gen }))
+    .then((effective) => parked ? effective === true : true)
+    .catch(() => false);
+}
+function paintPreviewArm() {
+  for (const btn of document.querySelectorAll(".inboxReadBtn")) {
+    btn.setAttribute("aria-disabled", previewArmState === "armed" ? "false" : "true");
+  }
+  // Scrim tampil sejak arm mulai dan selama operasi
+  // preview masih terbang: pane parkir atau sedang
+  // diparkir di luar layar, area konten redup, klik di
+  // sana mendarat di shell, bukan di halaman layanan.
+  // Scrim baru hilang sesudah unpark mendarat, jadi
+  // tidak ada keadaan UI off dengan pane masih parkir
+  // dan konten kosong tanpa scrim.
+  if (!inboxPeekItem) {
+    el("peekScrim").hidden = previewArmState === "off" && previewOpsPending === 0;
+  }
+}
+function armPreview() {
+  clearTimeout(previewDisarmTimer);
+  if (previewArmState === "armed") return Promise.resolve(true);
+  if (previewArmPromise) return previewArmPromise;
+  if (appLocked || muteOnNow() || modalOpen || inboxPanel.hidden) return Promise.resolve(false);
+  const seq = ++previewArmSeq;
+  previewArmState = "arming";
+  paintPreviewArm();
+  // Intent dan parkir satu langkah antre: disarm yang
+  // datang selama langkah ini berjalan mengantre unpark
+  // sesudahnya dengan generasi lebih baru, dan cek seq
+  // sebelum tiap invoke membatalkan sisa langkah lama
+  // supaya tidak ada parkir sesudah switch, drawer
+  // tutup, modal, kunci, atau Senyap.
+  previewArmPromise = queuePreviewOp(async () => {
+    if (seq !== previewArmSeq) return false;
+    const intentOk = await invoke("set_preview_intent", { open: true, gen: seq }).catch(() => false);
+    if (intentOk !== true || seq !== previewArmSeq) {
+      // Intent ditolak kunci atau popup: arm gagal utuh,
+      // state kembali off dan Baca tetap aria-disabled
+      // sampai hover atau fokus berikutnya arm lagi.
+      if (seq === previewArmSeq) { previewArmState = "off"; paintPreviewArm(); }
+      return false;
+    }
+    const parkedOk = await invoke("set_preview_parked", { parked: true, gen: seq })
+      .then((effective) => effective === true)
+      .catch(() => false);
+    if (seq !== previewArmSeq) return false;
+    previewArmState = parkedOk ? "armed" : "off";
+    paintPreviewArm();
+    return parkedOk;
+  }).finally(() => { if (seq === previewArmSeq) previewArmPromise = null; });
+  return previewArmPromise;
+}
+function disarmPreview() {
+  clearTimeout(previewDisarmTimer);
+  if (previewArmState === "off" && !previewArmPromise && previewOpsPending === 0) {
+    return inboxPeekParkChain;
+  }
+  // Generasi naik dulu: arm lama yang masih antre batal
+  // sebelum invoke terbit, intent yang sudah terbang
+  // selesai di antre yang sama, lalu unpark generasi
+  // baru ini mendarat terakhir dan pane selalu pulih.
+  const gen = ++previewArmSeq;
+  previewArmState = "off";
+  previewArmPromise = null;
+  paintPreviewArm();
+  // Nilai balik selesai sesudah unpark mendarat: switch
+  // dan tukar peran menunggu ini supaya invoke mereka
+  // tidak mendarat di pane yang masih parkir intent.
+  return inboxPeekItem ? inboxPeekParkChain : queuePreviewPark(false, gen);
+}
+function scheduleDisarmPreview() {
+  clearTimeout(previewDisarmTimer);
+  previewDisarmTimer = setTimeout(() => {
+    if (!inboxPeekItem) disarmPreview();
+  }, 500);
+}
+function setInboxPeekInert(on) {
+  // The peek covers the whole drawer and traps Tab, so it is
+  // modal within the panel: the drawer behind it goes inert
+  // while it is open, matching aria-modal="true". The
+  // drawer resize handle stays live: resizing the panel
+  // while reading is not an outside click.
+  for (const node of inboxPanel.children) {
+    if (node.id !== "inboxPeek" && !node.classList.contains("drawerResize")) node.inert = on;
+  }
+}
+function closeInboxPeek(restoreFocus) {
+  const peek = el("inboxPeek");
+  inboxPeekSeq++;
+  peekDownOutside = false;
+  setInboxPeekInert(false);
+  el("peekScrim").hidden = true;
+  const wasOpen = !!(peek && !peek.hidden) || !!inboxPeekItem;
+  const wasArmed = previewArmState !== "off" || !!previewArmPromise || previewOpsPending > 0;
+  const gen = ++previewArmSeq;
+  previewArmState = "off";
+  previewArmPromise = null;
+  if (peek) peek.hidden = true;
+  el("inboxPeekTitle").textContent = "";
+  el("inboxPeekBody").textContent = "";
+  el("inboxPeekSvc").textContent = "";
+  el("inboxPeekTime").textContent = "";
+  inboxPeekItem = null;
+  if (restoreFocus && inboxPeekReturn && document.contains(inboxPeekReturn)) {
+    // Fokus kembali programatik tidak boleh arm lagi:
+    // preview baru ditutup, pane harus kembali, bukan
+    // parkir lagi karena tombol Baca menerima fokus.
+    previewArmSuppressFocus = true;
+    inboxPeekReturn.focus();
+    previewArmSuppressFocus = false;
+  }
+  inboxPeekReturn = null;
+  paintPreviewArm();
+  // Unpark only this preview's own flag in Rust: a modal
+  // or the lock screen owning the panes stays in charge.
+  // Arm tanpa preview terbuka juga wajib unpark, atau
+  // pane terdampar parkir sesudah drawer tutup.
+  return (wasOpen || wasArmed) ? queuePreviewPark(false, gen) : inboxPeekParkChain;
+}
+async function openInboxPeek(n, svc, btn) {
+  if (appLocked || muteOnNow() || modalOpen || inboxPanel.hidden) return;
+  // Klaim urutan sejak awal dan pasang item sekarang:
+  // guard capture langsung aktif selama jeda parkir,
+  // jadi klik shell di jeda itu ditelan, dan pembukaan
+  // kedua atau penutupan di tengah jalan membatalkan
+  // pembukaan ini lewat seq. Isi tetap tersembunyi
+  // sampai parkir efektif terbukti.
+  const seq = ++inboxPeekSeq;
+  inboxPeekItem = n;
+  inboxPeekReturn = btn || null;
+  el("inboxPeekSvc").textContent = svc ? svc.name : n.service_id;
+  el("inboxPeekTime").textContent = relTimeNotif(n.at_ms);
+  el("inboxPeekTitle").textContent = n.title || t("inbox.noTitle");
+  el("inboxPeekBody").textContent = n.body || "";
+  el("inboxPeekOpen").hidden = !(svc && !disabled.has(svc.id));
+  const aborted = () => seq !== inboxPeekSeq || appLocked || muteOnNow()
+    || modalOpen || linkPopupOpen || inboxPanel.hidden;
+  // Baca hanya aktif sesudah arm, tetapi jalur sentuh dan
+  // keyboard dapat sampai sini sebelum ack: arm dulu,
+  // preview hanya tampil sesudah parkir efektif. Selama
+  // arm, guard capture shell aktif dan pane parkir oleh
+  // intent di Rust, jadi klik native tidak membuka chat
+  // atau tautan dan tidak membatalkan pembukaan ini.
+  if (previewArmState !== "armed") {
+    const armedOk = await armPreview();
+    if (!armedOk || aborted()) {
+      // Parkir belum terbukti: isi preview tidak tampil.
+      // Hover arm yang gagal diam saja; klik Baca yang
+      // gagal memberi tahu dan bisa dicoba lagi.
+      if (!armedOk && seq === inboxPeekSeq && !appLocked && !modalOpen) layoutTimeoutToast();
+      if (seq === inboxPeekSeq) closeInboxPeek(false);
+      return;
+    }
+  }
+  // The link popup is a native webview over the scrim: it
+  // closes first, or an outside click would land on it.
+  if (linkPopupOpen && !(await closeLinkPopup())) { if (seq === inboxPeekSeq) closeInboxPeek(false); return; }
+  if (aborted()) {
+    if (seq === inboxPeekSeq) closeInboxPeek(false);
+    return;
+  }
+  // Arm sudah membuktikan intent dan parkir efektif di
+  // Rust sebelum Baca aktif. Cek ulang keadaan yang
+  // dapat berubah selama await di atas; parkir yang
+  // ditolak tidak pernah sampai sini karena arm gagal.
+  if (aborted()) {
+    if (seq === inboxPeekSeq) closeInboxPeek(false);
+    return;
+  }
+  el("peekScrim").hidden = false;
+  el("inboxPeek").hidden = false;
+  setInboxPeekInert(true);
+  el("inboxPeekBody").scrollTop = 0;
+  el("inboxPeekClose").focus();
+}
+// Outside press while the preview is up: swallow the whole
+// gesture in the capture phase so nothing behind it is
+// pressed, dragged, or switched, then close on the click.
+// A press that starts inside (scroll, select text) and
+// releases outside never closes. Right and middle presses
+// are swallowed without closing. The drawer resize handle
+// is exempt. Window resize edges are native and stay live.
+function peekOutsidePath(e) {
+  const path = e.composedPath ? e.composedPath() : [e.target];
+  if (path.includes(el("inboxPeek"))) return false;
+  if (path.some(n => n && n.classList && n.classList.contains("drawerResize"))) return false;
+  return true;
+}
+document.addEventListener("pointerdown", (e) => {
+  if (!inboxPeekItem || !peekOutsidePath(e)) return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (e.button === 0) peekDownOutside = true;
+}, true);
+document.addEventListener("mousedown", (e) => {
+  if (!inboxPeekItem || !peekOutsidePath(e)) return;
+  e.preventDefault();
+  e.stopPropagation();
+}, true);
+document.addEventListener("contextmenu", (e) => {
+  if (!inboxPeekItem || !peekOutsidePath(e)) return;
+  e.preventDefault();
+  e.stopPropagation();
+}, true);
+document.addEventListener("auxclick", (e) => {
+  if (!inboxPeekItem || !peekOutsidePath(e)) return;
+  e.preventDefault();
+  e.stopPropagation();
+}, true);
+document.addEventListener("wheel", (e) => {
+  if (!inboxPeekItem || !peekOutsidePath(e)) return;
+  e.preventDefault();
+  e.stopPropagation();
+}, { capture: true, passive: false });
+document.addEventListener("click", (e) => {
+  if (!inboxPeekItem) return;
+  const downOutside = peekDownOutside;
+  peekDownOutside = false;
+  if (!downOutside || !peekOutsidePath(e)) return;
+  e.preventDefault();
+  e.stopPropagation();
+  closeInboxPeek(true);
+}, true);
+document.addEventListener("keydown", (e) => {
+  // Tab from the exempt drawer handle returns into the
+  // preview instead of escaping to the shell behind it.
+  if (!inboxPeekItem || e.key !== "Tab") return;
+  const ae = document.activeElement;
+  if (ae && ae.classList && ae.classList.contains("drawerResize")) {
+    e.preventDefault();
+    el("inboxPeekClose").focus();
+  }
+}, true);
+el("inboxPeekClose").addEventListener("click", () => closeInboxPeek(true));
+el("inboxPeek").addEventListener("keydown", (e) => {
+  if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeInboxPeek(true); return; }
+  if (e.key !== "Tab") return;
+  const items = trapCandidates(el("inboxPeek"));
+  if (!items.length) return;
+  const first = items[0], last = items[items.length - 1];
+  if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+});
+el("inboxPeekOpen").addEventListener("click", async () => {
+  const n = inboxPeekItem;
+  if (!n) return;
+  const svc = services.find(x => x.id === n.service_id);
+  await closeInboxPeek(false);
+  if (svc && !disabled.has(svc.id)) switchTo(svc);
+});
+inboxPanel.addEventListener("pointerenter", () => clearTimeout(previewDisarmTimer));
+inboxPanel.addEventListener("pointerleave", () => scheduleDisarmPreview());
+inboxPanel.addEventListener("focusin", () => clearTimeout(previewDisarmTimer));
+inboxPanel.addEventListener("focusout", (e) => {
+  if (!inboxPanel.contains(e.relatedTarget)) scheduleDisarmPreview();
+});
+el("inboxPeekDelete").addEventListener("click", async () => {
+  const n = inboxPeekItem;
+  if (!n) return;
+  await closeInboxPeek(false);
+  const ok = await invoke("notifications_delete", {
+    serviceId: n.service_id, atMs: n.at_ms, tag: n.tag || "",
+    title: n.title || "", body: n.body || "",
+  }).catch(() => false);
+  if (ok) {
+    inboxItems = inboxItems.filter(x => x !== n);
+    renderInboxBadge(false);
+    renderInbox();
+    showToast(t("inbox.deletedOne"));
+  }
+});
+
 function renderInbox() {
   const box = el("inboxList");
   const saved = captureFocus(box);
@@ -5447,7 +7544,7 @@ function renderInboxInner() {
   const shownItems = filtering
     ? inboxItems.filter(n => {
         const s = services.find(x => x.id === n.service_id);
-        return inboxFilterMatch(n, s ? s.name : n.service_id, q);
+        return inboxFilterMatch(n, s ? s.name : n.service_id, q, muteOnNow());
       })
     : inboxItems;
   const count = el("inboxSearchCount");
@@ -5465,7 +7562,8 @@ function renderInboxInner() {
     const sub = document.createElement("div");
     sub.className = "inboxEmptySub";
     sub.textContent = "Notifikasi dari semua layanan akan terkumpul di sini.";
-    wrap.append(ic, t, sub);
+    const ny = themeEmptySticker("notifications");
+    if (ny) wrap.append(ny, t, sub); else wrap.append(ic, t, sub);
     list.appendChild(wrap);
     return;
   }
@@ -5528,9 +7626,21 @@ function renderInboxInner() {
     main.className = "inboxMain";
     const head = document.createElement("div");
     head.className = "inboxHead";
-    const svc = document.createElement("span");
-    svc.className = "inboxSvc";
+    const canOpen = !!(s && !disabled.has(s.id));
+    const quiet = muteOnNow();
+    // The open control is its own button, sibling of Baca
+    // notifikasi: a role=button row wrapping a real button
+    // is nested interactive content. Its label never carries
+    // the notification title, quiet or not.
+    const svc = document.createElement(canOpen ? "button" : "span");
+    svc.className = "inboxSvc" + (canOpen ? " inboxOpenBtn" : "");
     svc.textContent = s ? s.name : n.service_id;
+    if (canOpen) {
+      svc.type = "button";
+      svc.title = "Buka " + s.name;
+      svc.setAttribute("aria-label", "Buka " + s.name);
+      svc.addEventListener("click", (e) => { e.stopPropagation(); switchTo(s); });
+    }
     const time = document.createElement("span");
     time.className = "inboxTime";
     time.dataset.atMs = String(n.at_ms);
@@ -5543,28 +7653,55 @@ function renderInboxInner() {
       head.appendChild(dot);
     }
     const title = document.createElement("div");
-    title.className = "inboxTitle";
-    title.textContent = n.title || "(tanpa judul)";
+    title.className = "inboxTitle" + (quiet ? " inboxBodyHidden" : "");
+    // Quiet hides the title too, not only the body: a chat
+    // title often carries the sender and the message itself.
+    title.textContent = quiet ? t("inbox.hiddenQuiet") : (n.title || t("inbox.noTitle"));
     main.append(head, title);
-    if (n.body) {
-      const body = document.createElement("div");
-      body.className = "inboxBody";
-      body.textContent = n.body;
-      main.appendChild(body);
+    if (!quiet && (n.body || (n.title || "").length > 40)) {
+      if (n.body) {
+        const body = document.createElement("div");
+        body.className = "inboxBody";
+        body.textContent = n.body;
+        main.appendChild(body);
+      }
+      const readBtn = document.createElement("button");
+      readBtn.type = "button";
+      readBtn.className = "inboxReadBtn";
+      readBtn.textContent = t("inbox.read");
+      readBtn.setAttribute("aria-disabled", previewArmState === "armed" ? "false" : "true");
+      readBtn.addEventListener("pointerenter", () => { armPreview(); });
+      readBtn.addEventListener("focus", () => { if (!previewArmSuppressFocus) armPreview(); });
+      readBtn.addEventListener("keydown", (e) => {
+        if ((e.key === "Enter" || e.key === " ") && previewArmState !== "armed") {
+          e.preventDefault();
+          e.stopPropagation();
+          armPreview().then((ok) => { if (ok) openInboxPeek(n, s, readBtn); });
+        }
+      });
+      readBtn.addEventListener("pointerdown", (e) => {
+        e.stopPropagation();
+        if (previewArmState !== "armed") {
+          // Sentuh: arm dulu, buka sesudah parkir efektif.
+          // Klik yang menyusul ditelan guard di bawah.
+          armPreview().then((ok) => { if (ok) openInboxPeek(n, s, readBtn); });
+        }
+      });
+      readBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (previewArmState !== "armed") return;
+        openInboxPeek(n, s, readBtn);
+      });
+      readBtn.addEventListener("keydown", (e) => e.stopPropagation());
+      main.appendChild(readBtn);
     }
     row.append(ic, main);
-    if (s && !disabled.has(s.id)) {
+    if (canOpen) {
       row.classList.add("clickable");
       row.title = "Buka " + s.name;
-      row.tabIndex = 0;
-      row.setAttribute("role", "button");
-      row.setAttribute("aria-label", "Buka " + s.name + ": " + (n.title || "notifikasi"));
-      row.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); switchTo(s); }
-      });
-      // The same path as a sidebar click: switchTo carries
-      // the split-swap semantics and closes the panels (which
-      // restores the service rect the drawer pushed).
+      // The same path as a sidebar click: switchTo warns
+      // instead of switching when this is the split
+      // companion, and closes the panels otherwise.
       row.addEventListener("click", () => switchTo(s));
     }
     list.appendChild(row);
@@ -5693,6 +7830,7 @@ el("inboxClear").addEventListener("click", () => {
     okLabel: "Bersihkan",
     returnTo: inboxPanel,
     onOk: async () => {
+      closeInboxPeek(false);
       await invoke("notifications_clear").catch(() => {});
       inboxItems = [];
       renderInboxBadge(false);
@@ -5732,6 +7870,11 @@ window.__TAURI__.event.listen("notif-replaced", () => {
 });
 
 window.__TAURI__.event.listen("page-pointer", () => {
+  // Backstop while the reading preview is up: the panes
+  // are parked, so a page press should not arrive at
+  // all; if one does, it closes the preview only and
+  // never the drawer behind it.
+  if (inboxPeekItem) { closeInboxPeek(true); return; }
   drawerOutsidePress();
 });
 
@@ -5747,6 +7890,8 @@ invoke("notifications_list").then((list) => {
 // panel reopens from the preference once boot restore
 // finishes (applyInboxPinnedPref), not from here.
 invoke("set_drawer_open", { open: false }).catch(() => {});
+paintDrawerWidth();
+invoke("set_drawer_width", { width: drawerWidthPref }).catch(() => {});
 el("reloadBtn").addEventListener("click", () => { invoke("reload_service").catch(() => {}); });
 
 // Back / forward / copy-address (v0.18.3). The buttons paint
@@ -5972,17 +8117,17 @@ function paintCrashPanel() {
     : name + " berhenti tiba-tiba dan pemulihan otomatisnya tidak berhasil. Sesi login tetap tersimpan, muat ulang untuk melanjutkan.";
   el("crashWait").hidden = kind !== "unresponsive";
   // Geometry mirrors layout_services in Rust: content starts
-  // after the 76px rail and 44px topbar; an occupied drawer
+  // after the 76px rail and 42px topbar; an occupied drawer
   // strip pushes the single-mode service (and this panel) by
   // its width, and in split mode both panes share what the
   // drawer leaves (v0.19.0) at splitRatio with a 6px divider.
   const W = window.innerWidth, H = window.innerHeight;
-  let left = railWidthFor(), top = 44, width = W - railWidthFor() - RIGHT_RAIL_W, height = H - 44;
+  let left = railWidthFor(), top = 42, width = W - railWidthFor() - RIGHT_RAIL_W, height = H - 42;
   if (splitOn && splitGateOk) {
     const avail = width - drawerWidthPx() - 6;
     let mainW = avail * splitRatio;
     mainW = Math.max(400, Math.min(avail - 400, mainW));
-    if (role === "companion") { left = railWidthFor() + mainW + 6; width = avail - mainW; top = 44 + 32; height = H - 44 - 32; }
+    if (role === "companion") { left = railWidthFor() + mainW + 6; width = avail - mainW; top = 42 + 32; height = H - 42 - 32; }
     else width = mainW;
   } else {
     width -= drawerWidthPx();
@@ -6012,18 +8157,18 @@ el("crashWait").addEventListener("click", () => {
   render();
   invoke("service_wait_recovery", { id }).catch(() => {});
 });
-window.addEventListener("resize", () => { paintCrashPanel(); paintLoadBars(); });
+window.addEventListener("resize", () => scheduleResizePaint(() => { paintCrashPanel(); paintLoadBars(); }));
 // Pin suspension at narrow widths (v0.19.0): crossing 1100px
 // either way repaints the drawer and re-syncs the strip, so
 // the panel hides when the window gets narrow and returns by
 // itself when there is room again. The preference is never
 // touched by a resize.
-window.addEventListener("resize", () => {
+window.addEventListener("resize", () => scheduleResizePaint(() => {
   const wasOccupied = drawerStripSent;
   paintDrawer();
   syncDrawerStrip();
   if (drawerVisible() && !wasOccupied) inboxBecameVisible();
-});
+}));
 window.__TAURI__.event.listen("service-crashed", (e) => {
   const [id, kind] = e.payload || [];
   if (!id) return;
@@ -6085,8 +8230,8 @@ for (const b of notifMenu.querySelectorAll(".popItem")) {
 }
 
 // ------------------------------------------------------------------
-// Mode Senyap controls (v0.13.0): the moon button in the top
-// bar opens the duration menu (the same popMenu pattern as
+// Mode Senyap controls (v0.13.0): the moon button in the
+// right rail (rel kanan C) opens the duration menu (the same popMenu pattern as
 // the bell); the tray item arrives as a "mute-toggle" event
 // and flips the manual silence as an until-off toggle; the
 // full controls live in Pengaturan → Umum. A 30 s tick
@@ -6094,14 +8239,14 @@ for (const b of notifMenu.querySelectorAll(".popItem")) {
 // and expiring durations land on time.
 el("muteBtn").addEventListener("click", async () => {
   if (!muteMenu.hidden) { await closePanels(); return; }
-  el("muteMenuTitle").textContent = muteEff.on ? "Mode Senyap — " + muteStatusText() : "Mode Senyap";
+  el("muteMenuTitle").textContent = muteEff.on ? t("quiet.title") + " — " + muteStatusText() : t("quiet.title");
   const endItem = el("muteEndItem");
   endItem.hidden = !muteEff.manual;
-  endItem.textContent = muteEff.manual && muteEff.sched ? "Akhiri senyap manual" : "Akhiri sekarang";
+  endItem.textContent = muteEff.manual && muteEff.sched ? t("quiet.endManual") : t("quiet.endNow");
   const r = el("muteBtn").getBoundingClientRect();
   const menuLeft = Math.max(8, Math.min(r.left, window.innerWidth - 224));
   muteMenu.style.left = menuLeft + "px";
-  muteMenu.style.top = (r.bottom + 6) + "px";
+  muteMenu.style.top = Math.max(8, Math.min(r.bottom + 6, window.innerHeight - 300)) + "px";
   const originX = Math.max(0, Math.min(r.left + r.width / 2 - menuLeft, 208));
   muteMenu.style.transformOrigin = originX + "px 0px";
   await openPanel(muteMenu);
@@ -6140,28 +8285,39 @@ function aliveClosableIds() {
   return [...aliveIds].filter(id => id !== activeId && id !== companionId
     && !pinned.has(id) && !downloading.has(id));
 }
-async function doFreeRam() {
+async function doFreeRam(expected) {
+  const status = el("freeRamStatus");
   try {
     const n = await invoke("free_ram");
-    showToast(n > 0
-      ? "Bebaskan RAM: " + n + " layanan ditutup, sesi tetap tersimpan."
-      : "Tidak ada layanan lain yang hidup.");
-  } catch { showToast("Bebaskan RAM gagal."); }
-  refreshAliveMarkers();
+    const text = n > 0 ? t(n === 1 ? "freeRam.closed.one" : "freeRam.closed.other", { count: n }) : t("freeRam.none");
+    if (status) { status.textContent = text; status.hidden = false; }
+    showToast(text);
+    return n;
+  } catch {
+    if (status) { status.textContent = t("common.failedRetry"); status.hidden = false; }
+    showToast(t("common.failedRetry"));
+    return 0;
+  } finally { refreshAliveMarkers(); }
 }
 async function freeRam(fromSettings) {
   if (appLocked) return;
   await refreshAliveMarkers();
   const closable = aliveClosableIds();
-  if (!closable.length) { await doFreeRam(); return; }
+  if (!closable.length) {
+    const status = el("freeRamStatus");
+    if (status) { status.textContent = t("freeRam.none"); status.hidden = false; }
+    if (!fromSettings) showToast(t("freeRam.none"));
+    return;
+  }
   openConfirm({
-    title: "Bebaskan RAM?",
-    body: closable.length + " layanan yang hidup akan ditutup. Audio yang sedang diputar berhenti dan draf pesan yang belum terkirim bisa hilang. Sesi login tetap tersimpan.",
-    okLabel: "Bebaskan RAM",
+    title: t("freeRam.title"),
+    body: t("freeRam.confirmBody", { count: closable.length }),
+    okLabel: t("freeRam.closeServices"),
     returnTo: fromSettings ? settingsPanel : null,
     onOk: async () => {
-      await doFreeRam();
-      if (fromSettings) await openSettings("umum");
+      await refreshAliveMarkers();
+      await doFreeRam(aliveClosableIds().length);
+      if (fromSettings) await openSettings("performa");
     },
   });
 }
@@ -6189,9 +8345,9 @@ function paintMuteSettings() {
   if (warn) {
     let text = "";
     if (muteCfg.schedOn && muteCfg.schedDays === "custom" && !muteCfg.schedCustom.length) {
-      text = "Jadwal Tenang aktif tetapi belum ada hari yang dipilih, jadi jadwal ini tidak akan pernah berjalan. Pilih minimal satu hari.";
+      text = t("quiet.scheduleNoDays");
     } else if (muteCfg.schedOn && muteCfg.schedStart === muteCfg.schedEnd) {
-      text = "Jam mulai sama dengan jam selesai, jadi Jadwal Tenang berjalan 24 jam pada hari yang dipilih.";
+      text = t("quiet.schedule24h");
     }
     warn.textContent = text;
     warn.hidden = !text;
@@ -6239,6 +8395,30 @@ for (const c of el("muteSchedCustom").querySelectorAll("input[data-mute-day]")) 
 // ignored below. Closing the window to the tray stays allowed;
 // reopening it lands on this same screen.
 let appLocked = false;
+// Gerbang boot fail-closed: sejak paint pertama shell inert
+// (sidebar ter-render dari localStorage, terlihat, tidak bisa
+// diklik/fokus) sampai initLockGate selesai memeriksa status
+// PIN. Jeda config/split sebelum gerbang itu bukan
+// lagi celah klik layanan atau Pengaturan, dan PIN tidak
+// bisa diisi sebelum layar kunci benar-benar siap.
+let bootGatePending = true;
+function setShellInert(on) {
+  document.body.classList.toggle("bootGate", on);
+  for (const node of document.body.children) {
+    if (node.id === "lockScreen" || node.id === "bootGate") continue;
+    if (node.id === "topbar") {
+      // Kontrol jendela tetap hidup: pengguna selalu bisa
+      // meminimalkan atau menutup selama gerbang boot.
+      for (const child of node.children) {
+        if (child.id !== "winControls") child.inert = on;
+      }
+      continue;
+    }
+    if (node.tagName !== "SCRIPT") node.inert = on;
+  }
+  const gate = el("bootGate");
+  if (gate) gate.hidden = !on;
+}
 let lockConfigured = false;
 let lockHelloOn = false;
 // Sisa tunggu PIN hanya dilukis di sini dari angka Rust
@@ -6247,7 +8427,124 @@ let lockHelloOn = false;
 let lockWaitUntil = 0;
 let lockWaitTimer = null;
 let deferredRestore = null; // boot restore, run on first unlock
-let lockFormMode = null; // "setup" | "change" | "disable" | "hello"
+let lockFormMode = null;
+// Hide pane belum terbukti (timeout/gagal invoke): PIN
+// nonaktif, ketikan tidak diklaim masuk PIN, tombol Buka
+// menjadi coba lagi membuktikan hide. Fail-closed.
+let lockHidePending = false;
+// Single-flight transisi kunci: lock, unlock (PIN/Hello/
+// Lupa), boot gate, dan retry bukti hide berbagi satu
+// gerbang. Klik + Enter + digit keenam, Hello bersamaan
+// PIN, atau lock event di tengah unlock tidak pernah
+// menjalankan dua invoke transisi paralel. Pemanggil
+// unlock/boot yang datang saat sibuk ditolak (false) dan
+// pengguna mengulang sesudah kontrol aktif lagi. Intent
+// KUNCI tidak pernah ditolak: tray, Alt+Shift+L, idle,
+// atau tombol kunci di tengah unlock/boot disimpan
+// pending dan dijalankan dalam flight yang sama sesudah
+// transisi berjalan selesai, jadi unlock yang berhasil
+// tidak menelan perintah kunci yang datang di tengahnya.
+let lockBusy = false;
+let pendingLockIntent = false;
+let lockFocusAfter = null;
+function lockWaitActive() { return lockWaitUntil > Date.now(); }
+function paintLockControls() {
+  const waiting = lockWaitActive();
+  const pin = el("lockPin"), unlock = el("lockUnlockBtn");
+  const hello = el("lockHelloBtn"), forgot = el("lockForgot");
+  pin.disabled = lockBusy || lockHidePending || waiting;
+  pin.setAttribute("aria-label", t("lock.pinAria"));
+  if (lockHidePending) pin.removeAttribute("aria-invalid");
+  // Buka hanya aktif sebagai coba lagi bukti hide selama
+  // hide belum terbukti; selama transisi atau jeda PIN
+  // tombol ini nonaktif seperti kontrol lain.
+  unlock.disabled = lockBusy || (waiting && !lockHidePending);
+  unlock.textContent = lockBusy ? t("lock.processing")
+    : lockHidePending ? t("common.retry") : t("lock.unlock");
+  unlock.setAttribute("aria-label", lockBusy ? t("lock.processingAria")
+    : lockHidePending ? t("lock.retryHideAria") : t("lock.unlock"));
+  hello.disabled = lockBusy || lockHidePending || waiting;
+  forgot.disabled = lockBusy || lockHidePending || waiting;
+  el("bootGateRetry").disabled = lockBusy;
+  el("lockBtn").disabled = lockBusy;
+  el("lockNowBtn").disabled = lockBusy;
+  el("lockScreen").setAttribute("aria-busy", String(lockBusy));
+  el("bootGate").setAttribute("aria-busy", String(lockBusy));
+}
+// Fokus tidak pernah diarahkan ke kontrol nonaktif di
+// tengah transisi: niat fokus disimpan dan diterapkan
+// sesudah busy lepas dan kontrol dilukis ulang.
+function focusLockControl(which) {
+  if (lockBusy) { lockFocusAfter = which; return; }
+  const target = which === "pin" ? el("lockPin")
+    : which === "unlock" ? el("lockUnlockBtn")
+    : which === "hello" ? el("lockHelloBtn")
+    : which === "forgot" ? el("lockForgot")
+    : which === "screen" ? el("lockScreen")
+    : el("bootGateRetry");
+  if (!target || target.disabled || target.hidden) return;
+  if ((which === "pin" || which === "unlock" || which === "hello" || which === "forgot" || which === "screen")
+      && (!appLocked || el("lockScreen").hidden)) return;
+  if (which === "bootRetry" && el("bootGate").hidden) return;
+  target.focus();
+}
+async function runLockTransition(fn) {
+  if (lockBusy) return false;
+  lockBusy = true;
+  lockFocusAfter = null;
+  paintLockControls();
+  let result, fnErr = null;
+  try {
+    result = await fn();
+  } catch (err) { fnErr = err; }
+  try {
+    // Drain intent kunci yang datang selama transisi ini,
+    // masih di dalam flight yang sama: tidak ada jeda
+    // shell bebas yang bisa diklik antara unlock selesai
+    // dan kunci pending jalan. Unlock gagal berarti sudah
+    // terkunci, lockAppInner menjadi no-op dan intent
+    // selesai. Intent baru selama drain ikut putaran ini.
+    while (pendingLockIntent && !bootGatePending) {
+      pendingLockIntent = false;
+      // PIN tidak terkonfigurasi: intent tidak punya
+      // layar kunci untuk dijalankan, selesai di sini
+      // dan shell tidak ditahan inert selamanya.
+      if (!lockConfigured) break;
+      await lockAppInner();
+    }
+    if (fnErr) throw fnErr;
+    return result;
+  } finally {
+    lockBusy = false;
+    paintLockControls();
+    const which = lockFocusAfter;
+    lockFocusAfter = null;
+    if (which) focusLockControl(which);
+  }
+}
+async function proveLockedHide(boot, gen) {
+  // Bukti dua lapis: gerbang Rust tertutup + hide langsung
+  // + fokus OS ke UI (set_app_locked), lalu layout hide
+  // mendarat (set_services_visible). Satu gagal = belum
+  // terbukti, walau invoke lain Ok.
+  try {
+    if (boot) {
+      await bootSetLocked(true, gen);
+      await bootInvoke("set_services_visible", { visible: false, bootGen: gen },
+        "boot_set_locked_enter", "boot_set_locked_done",
+        "boot_set_locked_timeout", gen);
+    } else {
+      await lockStateInvoke("set_app_locked", { locked: true, bootGen: null });
+      await lockStateInvoke("set_services_visible", { visible: false, bootGen: null });
+    }
+    return true;
+  } catch { return false; }
+}
+function paintLockHidePending(pending) {
+  lockHidePending = pending;
+  paintLockControls();
+  if (pending) lockMsg(t("layout.timeout"));
+} // "setup" | "change" | "disable" | "hello" | "forgot"
 
 function lockAutoMinutes() {
   const v = parseInt(localStorage.getItem("sodium.lockAuto") || "15", 10);
@@ -6288,50 +8585,193 @@ function paintLockNote() {
   n.hidden = !text;
 }
 
-async function lockApp() {
-  if (!lockConfigured || appLocked) return;
+async function lockAppInner() {
+  if (!lockConfigured || appLocked) return false;
   appLocked = true;
+  // Timer jeda siklus sebelumnya mati sebelum paint apa
+  // pun: callback lama tidak boleh mengaktifkan PIN,
+  // mencuri fokus, atau menimpa pesan hide-pending.
+  if (lockWaitTimer) { clearInterval(lockWaitTimer); lockWaitTimer = null; }
+  lockWaitUntil = 0;
+  // Shell inert dan layar kunci tampil sejak transisi
+  // mulai, bukan sesudah hide terbukti: klik selama jeda
+  // layout tidak menyentuh layanan atau Pengaturan, dan
+  // gerbang Rust di bawah menutup show pane native.
+  setShellInert(true);
+  el("bootGate").hidden = true;
+  el("lockScreen").hidden = false;
+  // PIN nonaktif sampai hide pane terbukti: pane native
+  // masih dapat menutup layar kunci selama transisi, dan
+  // ketikan tidak boleh diklaim masuk PIN sebelum fokus
+  // OS terbukti di UI.
+  paintLockHidePending(true);
+  el("lockMsg").hidden = true;
   // The drawer hides for the lock (v0.19.0): a temporary
   // drawer ends, downloads over the pin collapse back to it,
   // and the pinned panel itself waits behind the lock screen
   // with its preference untouched.
   drawerLocked = true;
+  closeInboxPeek(false);
   if (drawerState === "inbox" || drawerState === "downloads") drawerState = "closed";
   if (drawerState === "downloadsOverPin") drawerState = "inboxPinned";
   paintDrawer();
   syncDrawerStrip();
-  invoke("set_app_locked", { locked: true }).catch(() => {});
-  // The countdown painting from a previous lock cycle ends
-  // here. The Rust counter itself survives relocking: the
-  // next attempt is answered with the remaining wait.
-  if (lockWaitTimer) { clearInterval(lockWaitTimer); lockWaitTimer = null; }
-  lockWaitUntil = 0;
-  el("lockPin").disabled = false;
-  el("lockUnlockBtn").disabled = false;
-  await closePanels().catch(() => {});
+  // Gerbang Rust ditutup lebih dulu dan ditunggu: switch
+  // dan popup ditolak sejak titik ini, bukan sesudah
+  // layar kunci tampil.
+  // Gagal di sini bukan ditelan: bukti akhir di bawah
+  // mengulang gerbang + hide dan PIN tetap nonaktif
+  // selama belum terbukti.
+  let gateOk = true;
+  try { await lockStateInvoke("set_app_locked", { locked: true, bootGen: null }); } catch { gateOk = false; }
+  // The Rust counter itself survives relocking: the next
+  // attempt is answered with the remaining wait.
+  await closePanels();
+  // Kunci mengambil alih modal: scrim dan klaim modal
+  // tidak boleh tertinggal di atas layar kunci.
+  modalOpen = false;
+  el("scrim").hidden = true;
+  // Popup tautan ikut ditutup; timeout mempertahankan
+  // linkPopupOpen supaya unlock mengulang tutupnya
+  // sebelum layanan ditampilkan lagi.
+  if (linkPopupOpen) await closeLinkPopup();
   lockMuteHold = true;
   evaluateMute();
   el("lockPin").value = "";
   el("lockMsg").hidden = true;
   el("lockForgotText").hidden = true;
   el("lockHelloBtn").hidden = !lockHelloOn;
-  el("lockScreen").hidden = false;
+  document.body.classList.add("locked");
+  document.title = t("topbar.lockedTitle");
   paintLoadBars();
-  await invoke("set_services_visible", { visible: false }).catch(() => {});
-  el("lockPin").focus();
+  // Layanan sembunyi dulu, layar kunci kemudian: await
+  // ini selesai hanya sesudah layout pemilik menerapkan
+  // hide, jadi tidak ada kilatan chat di atas layar kunci
+  // dan tidak ada pane yang menutupinya. Timeout bukan
+  // sukses: layar kunci tetap tampil dan shell tetap
+  // inert (fail-closed), pesan layout terbaca, dan
+  // percobaan buka kunci berikutnya mengulang jalur
+  // visible yang sama. Ketikan tetap ke PIN karena Rust
+  // mengembalikan fokus ke UI saat hide dimulai.
+  const hideOk = gateOk && await proveLockedHide();
+  setShellInert(true);
+  el("bootGate").hidden = true;
+  el("lockScreen").hidden = false;
+  paintLockHidePending(!hideOk);
+  if (hideOk) { el("lockMsg").hidden = true; focusLockControl("pin"); }
+  else focusLockControl("unlock");
+  return true;
+}
+function lockApp() {
+  // Sibuk atau gerbang boot belum selesai: simpan intent,
+  // jangan tolak. Selama boot status PIN belum tentu
+  // terbaca (lockConfigured bisa masih false), jadi
+  // memeriksa configured di sini akan membuang intent;
+  // lockAppInner yang memeriksa sesudah boot selesai.
+  if (lockBusy || bootGatePending) {
+    pendingLockIntent = true;
+    // Tutup gerbang Rust sekarang juga bila PIN sudah
+    // diketahui terkonfigurasi dan shell belum terkunci
+    // (jalur bebas boot idle, deferred restore sesudah
+    // unlock): pane native sembunyi dan fokus OS ke UI
+    // tanpa menunggu transisi berjalan selesai, jadi
+    // jeda drain bukan celah klik layanan. Gagal invoke
+    // tidak membuang intent: pending tetap, keputusan
+    // sesudah await dan drain mengulang kunci terbukti.
+    // PIN belum diketahui/tidak terkonfigurasi tidak
+    // ditutup di sini: tidak ada layar kunci untuk
+    // membukanya lagi, keputusan boot yang memeriksa.
+    if (lockConfigured && !appLocked) {
+      // Lewat antre serial yang sama: invoke intent tidak
+      // boleh mendarat sesudah keputusan retry yang lebih
+      // baru. Selama boot ia membawa generasi percobaan
+      // berjalan; retry menaikkan generasi dan intent basi
+      // tidak dikirim, pendingLockIntent yang mengemudikan
+      // keputusan retry ke jalur terkunci.
+      if (bootGatePending) {
+        enqueueLockInvoke(() => {
+          if (bootInvokeGen !== bootAttemptGen) throw new Error("boot-invoke-stale");
+          return invoke("set_app_locked", { locked: true, bootGen: bootAttemptGen });
+        }).catch(() => {});
+      } else {
+        lockStateInvoke("set_app_locked", { locked: true, bootGen: null }).catch(() => {});
+      }
+    }
+    return Promise.resolve(false);
+  }
+  return runLockTransition(lockAppInner);
 }
 
-async function unlockApp() {
-  if (!appLocked) return;
+// unlockAppInner hanya dipanggil dari dalam transisi
+// single-flight tryUnlock/Hello/Lupa yang sudah memegang
+// gerbang busy; jangan panggil langsung dari handler lain.
+async function unlockAppInner() {
+  if (!appLocked) return false;
+  // PIN sudah benar, tetapi shell belum bebas sebelum
+  // layout layanan terbukti mendarat. Urutan fail-closed:
+  // gerbang Rust dibuka, layanan ditampilkan dan ditunggu,
+  // baru appLocked false, inert lepas, restore jalan.
+  // Timeout di tengah: tetap terkunci, layar kunci tetap
+  // tampil, PIN dikosongkan, pengguna mengulang PIN
+  // sebagai coba lagi yang aman.
+  try {
+    // Popup yang gagal ditutup saat lock ditutup ulang
+    // lebih dulu; timeout berarti tetap terkunci.
+    if (linkPopupOpen && !(await closeLinkPopup())) throw new Error("layout-timeout");
+    await lockStateInvoke("set_app_locked", { locked: false, bootGen: null });
+    await lockStateInvoke("set_services_visible", { visible: true, bootGen: null });
+    // Intent kunci datang selama unlock: jangan bebaskan
+    // shell dulu baru mengunci di drain. Perlakukan sama
+    // seperti unlock gagal di bawah: kunci ulang terbukti,
+    // tetap terkunci, intent selesai di sini.
+    if (pendingLockIntent) {
+      pendingLockIntent = false;
+      throw new Error("lock-intent-pending");
+    }
+  } catch (err) {
+    // Fail-closed penuh: kunci lagi di Rust dan sembunyikan
+    // layanan lagi, supaya trailing pass tidak menampilkan
+    // pane di atas layar kunci. Shell tetap inert, drawer
+    // dan Senyap tetap tertahan kunci, PIN dikosongkan.
+    // Kunci ulang dibuktikan, bukan ditelan catch: dua
+    // percobaan gerbang + hide; belum terbukti berarti
+    // PIN nonaktif dan tombol Buka menjadi coba lagi.
+    let relockOk = await proveLockedHide();
+    if (!relockOk) relockOk = await proveLockedHide();
+    drawerLocked = true;
+    lockMuteHold = true;
+    evaluateMute();
+    document.body.classList.add("locked");
+    setShellInert(true);
+    el("bootGate").hidden = true;
+    el("lockScreen").hidden = false;
+    el("lockPin").value = "";
+    paintLockHidePending(!relockOk);
+    if (relockOk && err && err.message === "lock-intent-pending") {
+      // PIN benar, kunci pending yang menang: bukan pesan
+      // timeout, layar kunci bersih siap PIN berikutnya.
+      el("lockMsg").hidden = true;
+      focusLockControl("pin");
+    } else if (relockOk) { lockMsg(t("layout.timeout")); focusLockControl("pin"); }
+    else focusLockControl("unlock");
+    return false;
+  }
   appLocked = false;
-  invoke("set_app_locked", { locked: false }).catch(() => {});
   if (lockWaitTimer) { clearInterval(lockWaitTimer); lockWaitTimer = null; }
   lockWaitUntil = 0;
   lockMuteHold = false;
   evaluateMute();
+  document.body.classList.remove("locked");
+  document.title = "Sodium Dev";
   el("lockScreen").hidden = true;
   el("lockPin").value = "";
-  await invoke("set_services_visible", { visible: true }).catch(() => {});
+  // Shell tetap inert selama deferred restore dan strip
+  // drawer ditunggu: intent kunci yang datang di jeda
+  // itu tidak menemukan shell bebas yang bisa diklik
+  // sebelum drain mengunci. Overlay boot tetap sembunyi,
+  // ini bukan gerbang boot lagi.
+  setShellInert(true);
+  el("bootGate").hidden = true;
   if (deferredRestore) {
     const f = deferredRestore;
     deferredRestore = null;
@@ -6341,93 +8781,286 @@ async function unlockApp() {
   // deferred boot restore has had its say.
   drawerLocked = false;
   paintDrawer();
-  await syncDrawerStrip();
+  const stripOk = await syncDrawerStrip();
+  if (!stripOk) layoutTimeoutToast();
+  // Intent kunci selama restore/strip menang sebelum
+  // shell bebas: kunci lagi di dalam flight ini, bukan
+  // bebas dulu baru drain. Pemanggil (PIN/Hello/Lupa)
+  // menerima false dan tidak membuka Pengaturan.
+  if (pendingLockIntent && lockConfigured) {
+    pendingLockIntent = false;
+    await lockAppInner();
+    return false;
+  }
+  pendingLockIntent = false;
+  setShellInert(false);
   paintLoadBars();
   inboxBecameVisible();
+  return true;
+}
+
+// Invoke gerbang boot berbatas waktu dan serial bergenerasi:
+// thread utama Rust yang macet tidak boleh meninggalkan teks
+// Checking selamanya tanpa tombol coba lagi. Timeout atau
+// gagal sama-sama jatuh ke overlay fail-closed yang sudah
+// ada, shell tetap inert.
+//
+// Race yang ditutup (penahan Mika): invoke percobaan lama
+// yang timeout dapat mendarat terlambat di Rust sesudah
+// retry mengirim keputusan berlawanan (false lalu true,
+// atau true lalu false), membebaskan gerbang Rust di bawah
+// layar kunci atau mengunci Rust di bawah shell bebas.
+// Dua lapis penutup:
+// 1. Antre serial: semua invoke keadaan kunci (boot,
+//    intent, lock, unlock, bukti hide) dikirim satu-satu.
+//    Retry tidak mengirim invoke baru sebelum invoke lama
+//    yang timeout benar-benar selesai di Rust, jadi urutan
+//    mendarat sama dengan urutan keputusan. Invoke yang
+//    belum terkirim saat generasinya basi dibatalkan
+//    sebelum dikirim, bukan dikirim lalu diabaikan.
+// 2. Token generasi ke Rust (bootGen): Rust menolak
+//    generasi lebih tua dari yang sudah diterapkan,
+//    atomik dengan flip gerbangnya, jadi invoke basi yang
+//    entah bagaimana tetap mendarat tidak membalik keadaan.
+// Timeout mencakup tunggu antre: retry saat invoke lama
+// belum selesai kembali ke overlay coba lagi, shell tetap
+// inert, tidak ada keputusan baru yang dikirim mendahului.
+const BOOT_INVOKE_TIMEOUT_MS = 6000;
+let bootAttemptGen = 0;
+let bootInvokeGen = 0;
+let lockInvokeQueue = Promise.resolve();
+function enqueueLockInvoke(task) {
+  const run = lockInvokeQueue.then(task, task);
+  lockInvokeQueue = run.then(() => {}, () => {});
+  return run;
+}
+function lockStateInvoke(cmd, args) {
+  return enqueueLockInvoke(() => invoke(cmd, args));
+}
+async function bootInvoke(cmd, args, enterStage, doneStage, timeoutStage, gen) {
+  startupLog(enterStage);
+  let timedOut = false;
+  const queued = enqueueLockInvoke(() => {
+    if (gen !== bootAttemptGen) {
+      startupLog("boot_invoke_stale");
+      throw new Error("boot-invoke-stale");
+    }
+    bootInvokeGen = gen;
+    return invoke(cmd, args);
+  });
+  const guarded = queued.then(
+    value => { startupLog(doneStage); return value; },
+    err => { if (!timedOut) startupLog(timeoutStage); throw err; }
+  );
+  return Promise.race([
+    guarded,
+    new Promise((_, reject) => setTimeout(() => {
+      timedOut = true;
+      startupLog(timeoutStage);
+      reject(new Error("boot-invoke-timeout"));
+    }, BOOT_INVOKE_TIMEOUT_MS)),
+  ]);
+}
+function bootLockStatus(gen) {
+  return bootInvoke("lock_status", { bootGen: gen },
+    "boot_lock_status_enter", "boot_lock_status_done",
+    "boot_lock_status_timeout", gen);
+}
+function bootSetLocked(locked, gen) {
+  return bootInvoke("set_app_locked", { locked, bootGen: gen },
+    "boot_set_locked_enter", "boot_set_locked_done",
+    "boot_set_locked_timeout", gen);
 }
 
 // The boot gate: asked BEFORE the pinned services start and
 // before the session restore, so a locked startup never shows
 // a frame of chat content — the restore is deferred whole and
 // runs on the first unlock instead.
-async function initLockGate() {
+async function initLockGateInner() {
+  const gen = ++bootAttemptGen;
   pushLockIdle();
+  // Shell inert sejak paint; status pemeriksaan terbaca di
+  // overlay boot. Kegagalan membaca status = tetap inert
+  // (fail-closed) dengan tombol coba lagi, bukan shell bebas.
+  setShellInert(true);
+  el("bootGateText").textContent = t("lock.checking");
+  el("bootGateRetry").hidden = true;
   let st = null;
-  try { st = await invoke("lock_status"); } catch { st = null; }
-  lockConfigured = !!(st && st.configured);
-  lockHelloOn = !!(st && st.hello_on);
-  if (!lockConfigured) return;
+  try { st = await bootLockStatus(gen); } catch { st = null; }
+  if (!st) {
+    el("bootGateText").textContent = t("lock.checkFailed");
+    el("bootGateRetry").hidden = false;
+    focusLockControl("bootRetry");
+    return;
+  }
+  lockConfigured = !!st.configured;
+  lockHelloOn = !!st.hello_on;
   // Startup lock choice: "idle" opens without the lock; the
   // independent idle watcher above still follows its duration.
-  if (lockTriggerMode() !== "startup") return;
+  if (!lockConfigured || (lockTriggerMode() !== "startup" && !pendingLockIntent)) {
+    // Laporkan gerbang selesai ke Rust sebelum shell bebas:
+    // switch Rust menolak selama boot gate belum dilaporkan.
+    // Laporan gagal = shell tetap inert dengan coba lagi,
+    // bukan bebas klik sementara Rust masih menolak switch.
+    // Intent yang datang selama await ini (tray,
+    // Alt+Shift+L, idle) membuat keputusan bebas basi:
+    // jangan buang pending dan jangan bebaskan shell,
+    // jatuh ke jalur terkunci di bawah. PIN tidak
+    // terkonfigurasi tidak punya layar kunci, intent
+    // selesai dan shell bebas seperti biasa.
+    let reportOk = true;
+    try {
+      await bootSetLocked(false, gen);
+    } catch (err) { reportOk = false; }
+    if (!reportOk) {
+      el("bootGateText").textContent = t("lock.checkFailed");
+      el("bootGateRetry").hidden = false;
+      focusLockControl("bootRetry");
+      return;
+    }
+    if (!(pendingLockIntent && lockConfigured)) {
+      bootGatePending = false;
+      pendingLockIntent = false;
+      // Retry sesudah gerbang boot gagal: deferred
+      // restore yang ditahan init jalan di sini, shell
+      // tetap inert selama restore ditunggu dan intent
+      // baru di jeda itu mengunci sebelum shell bebas.
+      if (deferredRestore) {
+        const f = deferredRestore;
+        deferredRestore = null;
+        setShellInert(true);
+        el("bootGate").hidden = true;
+        await f();
+        if (pendingLockIntent && lockConfigured) {
+          pendingLockIntent = false;
+          await lockAppInner();
+          return;
+        }
+        pendingLockIntent = false;
+      }
+      setShellInert(false);
+      return;
+    }
+  }
+  // Intent kunci selama boot dengan mode idle, atau
+  // intent yang datang selama laporan bebas di atas:
+  // jalur terkunci di bawah yang menjalankannya. Pending
+  // baru selesai sesudah layar kunci tercapai, supaya
+  // invoke terkunci yang gagal dan overlay coba lagi
+  // tidak membuang intent pada retry berikutnya.
   appLocked = true;
   drawerLocked = true; // a pinned panel waits behind the lock
-  invoke("set_app_locked", { locked: true }).catch(() => {});
   lockMuteHold = true;
   evaluateMute();
   el("lockHelloBtn").hidden = !lockHelloOn;
+  document.body.classList.add("locked");
+  document.title = t("topbar.lockedTitle");
+  // Layanan sembunyi dulu, layar kunci kemudian, gerbang
+  // boot selesai terakhir: appLocked false tidak pernah
+  // mendahului status PIN yang selesai. Hide timeout
+  // tetap fail-closed: layar kunci tampil, shell inert,
+  // pesan layout terbaca. Laporan gerbang ke Rust gagal
+  // berarti overlay boot tetap tampil dengan coba lagi;
+  // PIN tidak bisa diisi sebelum gerbang terbukti.
+  // Gerbang Rust ditutup lebih dulu (flag sembunyi atomik
+  // + hide langsung), baru hide layout ditunggu sebagai
+  // bukti. Laporan gagal: overlay boot tetap tampil,
+  // shell inert, gerbang boot Rust tetap tertutup.
+  try {
+    await bootSetLocked(true, gen);
+  } catch (err) {
+    el("bootGateText").textContent = t("lock.checkFailed");
+    el("bootGateRetry").hidden = false;
+    focusLockControl("bootRetry");
+    return;
+  }
+  const hideOk = await proveLockedHide(true, gen);
+  pendingLockIntent = false;
+  bootGatePending = false;
+  el("bootGate").hidden = true;
   el("lockScreen").hidden = false;
-  await invoke("set_services_visible", { visible: false }).catch(() => {});
-  el("lockPin").focus();
+  paintLockHidePending(!hideOk);
+  if (hideOk) focusLockControl("pin");
+  else focusLockControl("unlock");
 }
+function initLockGate() { return runLockTransition(initLockGateInner); }
 
-function lockMsg(text) {
+function lockMsg(text, pinInvalid) {
   const m = el("lockMsg");
   m.textContent = text;
   m.hidden = false;
-  el("lockPin").setAttribute("aria-invalid", "true");
+  // aria-invalid hanya untuk PIN yang benar-benar salah,
+  // bukan pesan layout, jeda, atau Hello gagal.
+  if (pinInvalid) el("lockPin").setAttribute("aria-invalid", "true");
+  else el("lockPin").removeAttribute("aria-invalid");
 }
 function shakePin() {
   const p = el("lockPin");
   p.classList.remove("shake");
   void p.offsetWidth;
   p.classList.add("shake");
-  p.focus();
+  focusLockControl("pin");
 }
 function paintLockWait() {
   const left = Math.ceil((lockWaitUntil - Date.now()) / 1000);
   if (left <= 0) {
     if (lockWaitTimer) { clearInterval(lockWaitTimer); lockWaitTimer = null; }
+    lockWaitUntil = 0;
+    paintLockControls();
+    // Pesan dan fokus hide-pending tidak ditimpa timer:
+    // PIN tetap nonaktif dan Buka tetap coba lagi bukti.
+    if (lockHidePending) { lockMsg(t("layout.timeout")); focusLockControl("unlock"); return; }
     el("lockMsg").hidden = true;
-    el("lockPin").disabled = false;
-    el("lockUnlockBtn").disabled = false;
-    el("lockPin").focus();
+    focusLockControl("pin");
     return;
   }
-  el("lockPin").disabled = true;
-  el("lockUnlockBtn").disabled = true;
-  lockMsg("Terlalu banyak percobaan, tunggu " + left + " detik lagi.");
+  paintLockControls();
+  if (!lockHidePending) lockMsg(t("lock.wait", { seconds: left }), true);
 }
 
-async function tryUnlock() {
+async function tryUnlockInner() {
   if (!appLocked) return;
+  if (lockHidePending) {
+    // Tombol Buka = coba lagi membuktikan hide pane.
+    const ok = await proveLockedHide();
+    paintLockHidePending(!ok);
+    if (ok) { el("lockMsg").hidden = true; focusLockControl("pin"); }
+    else focusLockControl("unlock");
+    return;
+  }
+  if (lockWaitActive()) return;
   const pin = el("lockPin").value.trim();
-  if (!/^\d{4,6}$/.test(pin)) { lockMsg("PIN salah"); shakePin(); return; }
+  if (!/^\d{4,6}$/.test(pin)) { lockMsg(t("lock.pinWrong"), true); shakePin(); return; }
   let res = null;
   try { res = await invoke("lock_verify", { pin }); } catch { res = null; }
-  if (res && res.ok) { await unlockApp(); return; }
+  if (res && res.ok) { await unlockAppInner(); return; }
   el("lockPin").value = "";
   const waitSecs = res && typeof res.waitSecs === "number" ? res.waitSecs : 0;
   if (waitSecs > 0) {
     // Rust owns the escalating pause. The UI only paints the
     // countdown from the seconds Rust reported.
     lockWaitUntil = Date.now() + waitSecs * 1000;
+    lockMsg(t("lock.pinWrong"), true);
     paintLockWait();
     if (lockWaitTimer) clearInterval(lockWaitTimer);
     lockWaitTimer = setInterval(paintLockWait, 500);
+    focusLockControl("screen");
   } else {
-    lockMsg("PIN salah");
+    lockMsg(t("lock.pinWrong"), true);
     shakePin();
   }
 }
+function tryUnlock() { return runLockTransition(tryUnlockInner); }
 
-async function tryHelloUnlock() {
-  if (!appLocked) return;
+async function tryHelloUnlockInner() {
+  if (!appLocked || lockHidePending || lockWaitActive()) return;
   let ok = false;
   try { ok = await invoke("lock_hello_verify"); } catch { ok = false; }
-  if (ok) { await unlockApp(); return; }
-  lockMsg("Windows Hello tidak berhasil — coba lagi atau pakai PIN.");
+  if (ok) { await unlockAppInner(); return; }
+  lockMsg(t("lock.helloFailed"));
+  focusLockControl("hello");
 }
+function tryHelloUnlock() { return runLockTransition(tryHelloUnlockInner); }
 
 el("lockUnlockBtn").addEventListener("click", tryUnlock);
 el("lockHelloBtn").addEventListener("click", tryHelloUnlock);
@@ -6437,13 +9070,29 @@ el("lockPin").addEventListener("keydown", (e) => {
 el("lockPin").addEventListener("input", () => {
   const p = el("lockPin");
   p.value = p.value.replace(/\D/g, "").slice(0, 6);
+  p.removeAttribute("aria-invalid");
   // A 6-digit PIN submits itself on the last digit; shorter
   // PINs use Enter / the Buka button.
   if (p.value.length === 6) tryUnlock();
 });
 el("lockForgot").addEventListener("click", () => {
-  el("lockForgotText").hidden = !el("lockForgotText").hidden;
+  runLockTransition(async () => {
+    if (!appLocked || lockHidePending || lockWaitActive()) return;
+    el("lockForgotText").hidden = false;
+    if (!lockHelloOn) { focusLockControl("forgot"); return; }
+    let ok = false;
+    try { ok = await invoke("lock_forgot_hello_verify"); } catch { ok = false; }
+    if (!ok) { lockMsg(t("lock.helloFailed")); focusLockControl("forgot"); return; }
+    if (!(await unlockAppInner())) return;
+    await openSettings("keamanan");
+    // Intent kunci selama Pengaturan dibuka: drain
+    // mengunci sesudah flight ini, form PIN baru tidak
+    // dibuka di shell yang akan terkunci.
+    if (pendingLockIntent) return;
+    openLockForm("forgot");
+  });
 });
+paintLockControls();
 // Tray "Kunci Sodium", Alt+Shift+L and the Rust idle watcher
 // all arrive as this one event; lockApp no-ops when no PIN is
 // configured or the app is already locked.
@@ -6456,23 +9105,28 @@ window.__TAURI__.event.listen("lock-app", () => { lockApp(); });
 // (each mode shows only the fields it needs).
 async function paintLockSettings() {
   let st = null;
-  try { st = await invoke("lock_status"); } catch { st = null; }
+  try { st = await invoke("lock_status", { bootGen: null }); } catch { st = null; }
   lockConfigured = !!(st && st.configured);
   lockHelloOn = !!(st && st.hello_on);
   el("lockOnToggle").checked = lockConfigured;
   el("lockControls").hidden = !lockConfigured;
   el("lockAutoSel").value = String(lockAutoMinutes());
   el("lockTriggerSel").value = lockTriggerMode();
+  el("lockTriggerToggle").checked = lockTriggerMode() === "startup";
+  if (!st) {
+    el("lockOnToggle").disabled = true;
+    const note = el("lockHelloNote"); note.hidden = false; note.textContent = t("common.statusUnavailable");
+  } else el("lockOnToggle").disabled = false;
   paintLockNote();
-  // Sidebar lock button title follows the PIN state (v0.16.12):
+  // Right-rail lock button title follows the PIN state (v0.16.12):
   // "Kunci aplikasi" locks at once, "Atur kunci aplikasi" opens
   // the PIN setup. Placed before the early return below so it
   // updates even when no PIN is configured yet.
   const lockBtn = el("lockBtn");
   if (lockBtn) {
-    const t = lockConfigured ? "Kunci aplikasi" : "Atur kunci aplikasi";
-    lockBtn.title = t;
-    lockBtn.setAttribute("aria-label", t);
+    const lockLabel = lockConfigured ? t("lock.lockApp") : t("lock.setupApp");
+    lockBtn.title = lockLabel;
+    lockBtn.setAttribute("aria-label", lockLabel);
   }
   const helloToggle = el("lockHelloToggle");
   helloToggle.checked = lockHelloOn;
@@ -6511,9 +9165,9 @@ function openLockForm(mode) {
   el("lockFormErr").hidden = true;
   const old = el("lockOldPin"), nw = el("lockNewPin"), nw2 = el("lockNewPin2");
   old.value = ""; nw.value = ""; nw2.value = "";
-  old.hidden = mode === "setup";
+  old.hidden = mode === "setup" || mode === "forgot";
   nw.hidden = nw2.hidden = mode === "disable" || mode === "hello";
-  (mode === "setup" ? nw : old).focus();
+  (mode === "setup" || mode === "forgot" ? nw : old).focus();
 }
 function closeLockForm() {
   lockFormMode = null;
@@ -6541,6 +9195,14 @@ async function saveLockForm() {
       await invoke("lock_setup", { pin: nw });
       lockConfigured = true;
       showToast("Kunci aplikasi aktif.");
+    } else if (lockFormMode === "forgot") {
+      if (!pinRe.test(nw)) return lockFormError(t("lock.newPinMustDigits"));
+      if (nw !== nw2) return lockFormError(t("lock.repeatMismatch"));
+      let ok = false;
+      try { ok = await invoke("lock_reset_pin", { newPin: nw }); }
+      catch { return lockFormError(t("lock.resetFailed")); }
+      if (!ok) return lockFormError(t("lock.resetPermitExpired"));
+      showToast(t("lock.pinChangedToast"));
     } else if (lockFormMode === "change") {
       if (!pinRe.test(nw)) return lockFormError("PIN baru harus 4–6 digit angka.");
       if (nw !== nw2) return lockFormError("Ulangi PIN baru tidak sama.");
@@ -6609,6 +9271,10 @@ el("lockAutoSel").addEventListener("change", () => {
   scheduleConfigSave();
   pushLockIdle();
   paintLockNote();
+});
+el("lockTriggerToggle").addEventListener("change", () => {
+  el("lockTriggerSel").value = el("lockTriggerToggle").checked ? "startup" : "idle";
+  el("lockTriggerSel").dispatchEvent(new Event("change", { bubbles: true }));
 });
 el("lockTriggerSel").addEventListener("change", () => {
   localStorage.setItem("sodium.lockTrigger", el("lockTriggerSel").value === "idle" ? "idle" : "startup");
@@ -6705,7 +9371,7 @@ window.__TAURI__.event.listen("split-gate", (e) => {
   }
   refreshSplitBtn();
 });
-window.addEventListener("resize", () => layoutSplitChrome());
+window.addEventListener("resize", () => scheduleResizePaint(() => layoutSplitChrome()));
 
 // ------------------------------------------------------------------
 // First-open permission dialog (v0.8.8). WebView2 has no native
@@ -6816,6 +9482,8 @@ function updateNote(text) {
   if (!n) return;
   n.textContent = text;
   n.hidden = !text;
+  const st = el("updateStatus");
+  if (st && text) { st.textContent = text; st.hidden = false; }
 }
 async function verifyInstaller() {
   let st = null;
@@ -6851,19 +9519,20 @@ async function verifyInstaller() {
   }
   refreshUpdateButtons();
 }
-// Persistent dot on the top-bar update button while a newer
+// Persistent dot on the right-rail Info button while a newer
 // version is known to exist: it survives the panel being closed
-// and only clears once Sodium is up to date again.
+// and only clears once Sodium is up to date again. Versi dan
+// cek pembaruan tinggal di Pengaturan, Data dan Tentang.
 function refreshUpdateDot() {
   el("updateDot").hidden = !pendingLatest;
-  const btn = el("updateBtn");
+  const btn = el("infoBtn");
   const label = pendingLatest
-    ? "Versi baru Sodium v" + pendingLatest + " tersedia. Klik untuk melihat pembaruan"
-    : "Klik untuk cek pembaruan";
+    ? t("rightRail.infoUpdate", { version: pendingLatest })
+    : t("rightRail.info");
   btn.title = label;
   btn.setAttribute("aria-label", label);
   el("updateSr").textContent = pendingLatest
-    ? "Versi baru tersedia, Sodium v" + pendingLatest + "." : "";
+    ? t("rightRail.infoUpdateSr", { version: pendingLatest }) : "";
 }
 function versionNewer(latest, current) {
   const a = String(latest).split(".").map(n => parseInt(n, 10) || 0);
@@ -6874,8 +9543,14 @@ function versionNewer(latest, current) {
   return false;
 }
 
+function paintUpdateStatus(text) {
+  const n = el("updateStatus"); if (!n) return;
+  n.textContent = text || ""; n.hidden = !text;
+  const note = el("updateNote");
+  if (note && text) { note.textContent = text; note.hidden = false; }
+}
 async function checkUpdate(manual) {
-  if (manual) el("updateSr").textContent = "Memeriksa pembaruan.";
+  if (manual) { el("updateSr").textContent = t("common.working"); paintUpdateStatus(t("common.working")); el("settingsUpdateBtn").disabled = true; }
   try {
     const res = await fetch("https://api.github.com/repos/aindranto/Sodium/releases/latest", {
       headers: { "Accept": "application/vnd.github+json" },
@@ -6896,7 +9571,7 @@ async function checkUpdate(manual) {
       try { await invoke("clear_update_installer", {}); } catch { /* slot sudah kosong */ }
       refreshUpdateDot();
       refreshUpdateButtons();
-      if (manual) { showToast("Sodium sudah versi terbaru (v" + appVer + ")."); el("updateSr").textContent = "Sodium sudah versi terbaru."; }
+      if (manual) { const msg = t("update.upToDate", { version: "v" + appVer }); showToast(msg); el("updateSr").textContent = msg; paintUpdateStatus(msg); }
       return;
     }
     const asset = (rel.assets || []).find(a => /setup\.exe$/i.test(a.name));
@@ -6952,12 +9627,14 @@ async function checkUpdate(manual) {
     el("updateBody").textContent = (rel.body || "").trim() || t("update.releaseNotesUnavailable");
     // Automatic checks only light the dot; the panel opens from the
     // button (or a manual check), never by popping up on its own.
+    paintUpdateStatus("Sodium v" + latest + " tersedia");
     if (manual) openPanel(updatePanel);
   } catch {
-    if (manual) { showToast("Gagal memeriksa update — periksa koneksi internet."); el("updateSr").textContent = "Gagal memeriksa pembaruan."; }
+    if (manual) { showToast(t("update.checkFailed")); el("updateSr").textContent = t("update.checkFailed"); paintUpdateStatus(t("update.checkFailed")); }
   }
 }
 
+// (settingsUpdateBtn re-enabled in checkUpdate wrapper below)
 // Automatic checks: once shortly after startup, then every 6 hours
 // while Sodium keeps running — a release dropped mid-day is noticed
 // without waiting for a restart or the next day.
@@ -6966,10 +9643,7 @@ function scheduleAutoUpdateChecks() {
   setInterval(() => checkUpdate(false), 6 * 60 * 60 * 1000);
 }
 
-el("updateBtn").addEventListener("click", () => {
-  if (pendingLatest) { openPanel(updatePanel); return; }
-  checkUpdate(true);
-});
+el("infoBtn").addEventListener("click", () => { openSettings("data"); });
 el("updateLater").addEventListener("click", closePanels);
 el("updateBrowser").addEventListener("click", () => {
   if (updateReleaseUrl) invoke("open_external", { url: updateReleaseUrl }).catch(() => {});
@@ -6994,7 +9668,7 @@ el("updateInstall").addEventListener("click", async () => {
   try {
     await invoke("run_installer", {});
   } catch (err) {
-    showToast("Instalasi ditolak: " + errText(err) + ". Unduh lagi installer dari panel update.");
+    paintUpdateStatus(t("update.installFailed")); showToast("Instalasi ditolak: " + errText(err) + ". Unduh lagi installer dari panel update.");
     await verifyInstaller();
   }
 });
@@ -7034,7 +9708,9 @@ function ytAdblockVersion() {
   return ytAdblockInfo().version || ADBLOCK_BUNDLED_VERSION;
 }
 async function pushAdblockToRust() {
-  try { await invoke("set_adblock_enabled", { enabled: ytAdblockEnabled }); } catch { /* older Rust */ }
+  startupLog("yt_script_push_enter");
+  await invokeWithTimeout(invoke("set_adblock_enabled", { enabled: ytAdblockEnabled }), 1500, null);
+  startupLog("yt_script_push_enabled_done");
   const script = localStorage.getItem("sodium.ytAdblockScript");
   if (!script) return;
   // R41: the stored script may predate the hash pin (or have
@@ -7050,7 +9726,8 @@ async function pushAdblockToRust() {
       return;
     }
   } catch { return; }
-  try { await invoke("set_adblock_script", { script }); } catch { /* older Rust */ }
+  await invokeWithTimeout(invoke("set_adblock_script", { script }), 1500, null);
+  startupLog("yt_script_push_done");
 }
 async function checkYtAdblock(manual) {
   try {
@@ -7094,14 +9771,11 @@ function scheduleYtAdblockCheck() {
   setTimeout(() => checkYtAdblock(false), 7000);
 }
 
-// The adblock controls live in the Settings panel's Adblock
-// section since v0.12.0 (the standalone panel is gone); the
-// paint function below just fills its toggle + version meta.
 function paintAdblockPanel() {
   const info = ytAdblockInfo();
   el("adblockToggle").checked = ytAdblockEnabled;
-  el("adblockVersion").textContent = "v" + ytAdblockVersion() + " (" + (info.source || "Bawaan") + ")";
-  el("adblockChecked").textContent = info.lastCheck ? window.SodiumI18n.formatDateTime(info.lastCheck) : "Belum pernah";
+  el("adblockVersion").textContent = "v" + ytAdblockVersion() + " (" + (info.source || t("adblock.bundled")) + ")";
+  el("adblockChecked").textContent = info.lastCheck ? window.SodiumI18n.formatDateTime(info.lastCheck) : t("common.never");
 }
 el("adblockToggle").addEventListener("change", async () => {
   ytAdblockEnabled = el("adblockToggle").checked;
@@ -7112,7 +9786,7 @@ el("adblockCheckBtn").addEventListener("click", () => checkYtAdblock(true));
 
 // Read the version from the app so it cannot go stale.
 window.__TAURI__.app.getVersion()
-  .then(v => { appVer = v; el("appVersion").textContent = "Sodium v" + v; el("settingsVersion").textContent = "Sodium v" + v; refreshUpdateDot(); })
+  .then(v => { appVer = v; el("settingsVersion").textContent = "Sodium Dev v" + v; refreshUpdateDot(); })
   .catch(() => {});
 
 // Unread badge counts from Rust (page-title watcher in each service
@@ -7141,12 +9815,54 @@ async function switchOrOpenCtx(s) {
   await switchTo(s);
 }
 
+// Hasil akhir worker shortcut fokus: combo yang disimpan
+// saat blur, retry sesudah swap gagal, dan unregister
+// blur dilaporkan apa adanya. Kegagalan tidak tampil
+// sebagai sukses di Pengaturan dan toast tidak berulang
+// untuk kegagalan yang sama sampai ada sukses.
+window.__TAURI__.event.listen("quick-shortcut-worker", (e) => {
+  const payload = e.payload || {};
+  // Event worker basi: combo sudah diganti atau seq
+  // permintaan lebih baru sudah jalan. Hasil lama
+  // tidak menimpa status, error, atau toast baru.
+  if (!payload.combo || typeof payload.seq !== "number" || payload.seq < quickShortcutSeq) return;
+  if (quickShortcutConfigInvalid) return;
+  if (payload.combo !== quickShortcut) {
+    // Hasil worker mendahului hasil invoke hanya dibuffer
+    // bila pending ini pemilik seq-nya. Tanpa pending,
+    // combo beda adalah hasil basi: buang, jangan buffer.
+    if ((quickShortcutPending && payload.seq === quickShortcutPendingSeq)
+        || payload.combo === quickShortcutInFlightCombo) {
+      quickShortcutWorkerBuffer = payload;
+      startupLog("quick_shortcut_worker_buffered");
+    }
+    return;
+  }
+  if (payload.ok) {
+    quickShortcutStatus = payload.focused ? "registered" : "stored";
+    quickShortcutFailureToastKey = "";
+    if (quickShortcutErrorState && [
+      "hotkey.workerFailed", "hotkey.workerUnregisterFailed",
+      "hotkey.timeoutPending", "hotkey.oldStillRegistered",
+      "hotkey.swapFailedUnrestored",
+    ].includes(quickShortcutErrorState.key)) {
+      quickShortcutErrorState = null;
+    }
+  } else {
+    quickShortcutStatus = "failed";
+    const key = payload.focused ? "hotkey.workerFailed" : "hotkey.workerUnregisterFailed";
+    quickShortcutErrorState = { key, params: { combo: quickShortcutLabel(quickShortcut) } };
+    quickShortcutToastOnce(key, { combo: quickShortcutLabel(quickShortcut) });
+  }
+  paintQuickShortcut();
+});
+
 window.__TAURI__.event.listen("shortcut-switch", (e) => {
   if (appLocked) return; // v0.15.0: all global shortcuts are dead while locked
   // Ctrl+1..9 follows the main rail (v0.19.0), parked
   // disabled services hold no number — same list the JS
   // fallback shortcut uses.
-  const s = railServices()[Number(e.payload)];
+  const s = mainRailServices()[Number(e.payload)];
   if (s) switchOrOpenCtx(s);
 });
 
@@ -7165,7 +9881,7 @@ function cycleStep(n, cur, dir) {
 window.__TAURI__.event.listen("shortcut-cycle", (e) => {
   if (appLocked) return; // v0.15.0: all global shortcuts are dead while locked
   const dir = Number(e.payload) >= 0 ? 1 : -1;
-  const enabled = services.filter(s => !disabled.has(s.id));
+  const enabled = services.filter(s => !disabled.has(s.id) && !isSplitCompanion(s));
   if (enabled.length < 2) return;
   let idx = enabled.findIndex(s => s.id === activeId);
   if (idx < 0) idx = dir > 0 ? -1 : 0;
@@ -7200,10 +9916,9 @@ async function startGroup(name) {
     // it is not started hidden first. A http member then
     // asks its one confirmation once, not twice on refusal.
     if (m.id === activeId || m === members[0]) continue;
-    try {
-      const opened = await invokeServiceOpen("start_service_hidden", m);
+    enqueueHidden(m).then((opened) => {
       if (!opened) showToast("Layanan \"" + m.name + "\" tidak dibuka karena koneksi http belum disetujui. Layanan tetap tersimpan.");
-    } catch { /* ignore */ }
+    });
   }
   if (members.length) switchTo(members[0]);
 }
@@ -7529,6 +10244,12 @@ function quickServiceEntry(s, namePos, groupPos) {
     p.textContent = "Aktif";
     row.appendChild(p);
   }
+  if (isSplitCompanion(s)) {
+    const p = document.createElement("span");
+    p.className = "mgPill pin";
+    p.textContent = t("split.companionLabel") + " 2";
+    row.appendChild(p);
+  }
   return { svc: s, row };
 }
 
@@ -7780,47 +10501,101 @@ function paintRestoreBackupBtn() {
   const b = readPreImportBackup();
   const btn = el("restoreBackupBtn");
   btn.disabled = !b;
-  btn.title = b ? "Cadangan dari " + window.SodiumI18n.formatDateTime(b.at) : "Belum ada cadangan impor";
+  btn.title = b ? "Cadangan dari " + window.SodiumI18n.formatDateTime(b.at) : t("data.noBackup");
+  const note = el("restoreBackupNote");
+  if (note) note.hidden = !!b;
 }
-el("restoreBackupBtn").addEventListener("click", () => {
+function paintDataStatus(text) {
+  const n = el("dataStatus"); if (!n) return;
+  n.textContent = text || ""; n.hidden = !text;
+}
+function importSummaryText(snap, failed) {
+  const report = snap._report || { rejected: 0, unknown: 0 };
+  const applied = failed ? 0 : (typeof report.applied === "number" ? report.applied
+    : Object.keys(snap.data).filter(k => CFG_KEYS.includes(k)).length);
+  let text = t("data.importSummary", { applied, rejected: report.rejected || 0, failed: failed ? 1 : 0 });
+  if (report.unknown) text += " " + t("data.unknownRemoved", { count: report.unknown });
+  text += " " + t("data.autostartLockNotImported");
+  if (failed) text += " " + t("data.importFailedOld");
+  return text;
+}
+async function importImpact(snap, importedServices) {
+  await refreshAliveMarkers();
+  const byId = new Map(importedServices.map(x => [x.id, x]));
+  let importedDisabled = new Set(), importedPinned = new Set();
+  try { importedDisabled = new Set(JSON.parse(snap.data["sodium.disabled"] || "[]")); } catch {}
+  try { importedPinned = new Set(JSON.parse(snap.data["sodium.pinned"] || "[]")); } catch {}
+  const closing = new Set();
+  for (const id of aliveIds) {
+    const now = byId.get(id);
+    const before = services.find(x => x.id === id);
+    if (!now || (before && before.url !== now.url) || importedDisabled.has(id)) closing.add(id);
+  }
+  const nextMax = Number(snap.data["sodium.maxAlive"] || localStorage.getItem("sodium.maxAlive") || "1");
+  if (nextMax > 0) {
+    const aliveNonPinned = [...aliveIds].filter(id => !importedPinned.has(id) && !closing.has(id)).length;
+    const excess = Math.max(0, aliveNonPinned - nextMax);
+    const closable = aliveClosableIds().filter(id => !closing.has(id) && !importedPinned.has(id));
+    for (const id of closable.slice(0, excess)) closing.add(id);
+  }
+  return { closeCount: closing.size };
+}
+function importDialogBody(snap, importedServices, impact, restore) {
+  const parts = [restore ? t("data.restoreReplace") : t("data.importReplace", { count: importedServices.length })];
+  if (impact.closeCount > 0) parts.push(t("data.closeImpact", { count: impact.closeCount }));
+  parts.push(restore ? t("data.autostartLockUnchanged") : t("data.autostartLockNotImported"));
+  parts.push(t("data.sessionUnchanged"));
+  return parts.join(" ");
+}
+el("restoreBackupBtn").addEventListener("click", async () => {
   const b = readPreImportBackup();
   if (!b) { showToast("Belum ada cadangan impor."); return; }
   // Pemeriksaan yang sama seperti impor, sampul dulu, sebelum
   // dialog konfirmasi. Cadangan lama tanpa schemaVersion
   // diterima sebagai versi 0.
-  const snap = { schemaVersion: b.schemaVersion, rev: b.rev, data: b.data };
-  try { validateImport(snap); }
+  const snap = { schemaVersion: b.schemaVersion, rev: b.rev, data: { ...b.data } };
+  let importedServices;
+  try { importedServices = validateImport(snap); }
   catch (err) {
     showToast(err && err.message === "schema-newer"
       ? "Cadangan ini dari versi Sodium yang lebih baru. Perbarui Sodium dulu, lalu pulihkan lagi. Konfigurasi saat ini tidak berubah."
       : "Cadangan sebelum impor tidak valid.");
     return;
   }
-  const when = b.at ? window.SodiumI18n.formatDateTime(b.at) : "";
+  const impact = await importImpact(snap, importedServices);
   openConfirm({
-    title: "Pulihkan cadangan sebelum impor",
-    body: "Mengembalikan konfigurasi ke keadaan sebelum impor terakhir" + (when ? " (" + when + ")" : "") + ". Konfigurasi saat ini akan diganti. Sesi login di tiap layanan tidak berubah. Lanjutkan?",
+    title: t("data.restoreBackup"),
+    body: importDialogBody(snap, importedServices, impact, true),
     okLabel: "Pulihkan",
     returnTo: settingsPanel,
     onOk: async () => {
-      try { await applyImport(snap); }
-      catch { showToast("Pemulihan cadangan gagal."); return; }
+      // Baca ulang saat Pulihkan ditekan: cadangan bisa sudah
+      // diganti impor lain selagi dialog terbuka.
+      const fresh = readPreImportBackup();
+      if (!fresh) { paintDataStatus(t("data.noBackup")); showToast(t("data.noBackup")); return; }
+      const freshSnap = { schemaVersion: fresh.schemaVersion, rev: fresh.rev, data: { ...fresh.data } };
+      try { validateImport(freshSnap); }
+      catch { paintDataStatus(t("data.fileUnreadable")); showToast(t("data.fileUnreadable")); return; }
+      try { await applyImport(freshSnap, true); }
+      catch { paintDataStatus(importSummaryText(freshSnap, true)); showToast(t("data.importFailedOld")); return; }
       await openSettings("data");
+      paintDataStatus(importSummaryText(freshSnap, false));
       showToast("Cadangan sebelum impor dipulihkan.");
     },
   });
 });
 
+const EXPORT_KEYS = ["sodium.services","sodium.pinned","sodium.disabled","sodium.groups","sodium.zoom","sodium.zoomByService","sodium.maxAlive","sodium.iconSize","sodium.ytAdblock","sodium.ytAdblockInfo","sodium.inboxPinned","sodium.drawerWidth","sodium.mute","sodium.theme","sodium.customTheme","sodium.newYearStickers","sodium.quickShortcut","sodium.language"];
 async function exportConfig() {
   const data = {};
-  for (const k of CFG_KEYS) {
+  for (const k of EXPORT_KEYS) {
     const v = localStorage.getItem(k);
     if (v !== null) data[k] = v;
   }
   try {
     const done = await invoke("export_config", { data: JSON.stringify({ schemaVersion: 1, rev: cfgRev, data }) });
-    if (done) showToast("Konfigurasi diekspor.");
-  } catch { showToast("Gagal mengekspor konfigurasi."); }
+    if (done) { showToast("Konfigurasi diekspor."); paintDataStatus(t("data.exportWarn") + " " + t("data.exportNameWarn")); }
+  } catch { paintDataStatus(t("common.failedRetry")); showToast("Gagal mengekspor konfigurasi."); }
 }
 
 // Import hardening (v0.12.0, from the external plan review):
@@ -7850,11 +10625,28 @@ function validateImport(snap) {
     if (snap.schemaVersion > 1) throw new Error("schema-newer");
   }
   if (!snap.data || typeof snap.data !== "object" || Array.isArray(snap.data)) throw new Error("data");
+  const beforeData = { ...snap.data };
+  // Lock asing tingkat atas berkas impor tidak pernah
+  // dipercaya/dihitung terpasang; hanya sodium.lock disk.
+  const hadTopLock = "sodium.lock" in snap;
+  if (hadTopLock) delete snap["sodium.lock"];
+  const knownKeys = new Set([...CFG_KEYS, "sodium.sidebarMode", "sodium.showNames", "sodium.dnsMode", "sodium.ytAdblockScript", "sodium.lock", "sodium.adblock", "sodium.adblockPausedUntil", "sodium.adblockInfo"]);
+  let unknownCount = 0;
+  for (const k of Object.keys(snap.data)) {
+    if (!knownKeys.has(k)) { delete snap.data[k]; unknownCount++; }
+  }
+  // Rahasia tidak pernah ikut impor, walau berkas jahat membawanya.
+  for (const k of ["sodium.lock", "sodium.ytAdblockScript", "sodium.dnsMode"]) {
+    if (k in snap.data) { delete snap.data[k]; unknownCount++; }
+  }
+  if (hadTopLock) unknownCount++;
+  snap._report = { rejected: unknownCount, unknown: unknownCount, themeRejected: false };
   if (snap.rev !== undefined && typeof snap.rev !== "number") throw new Error("rev");
   const raw = snap.data["sodium.services"];
   if (typeof raw !== "string") throw new Error("services");
   const list = JSON.parse(raw);
   if (!Array.isArray(list) || !list.length) throw new Error("services list");
+  if (list.length > 500) throw new Error("too-many");
   const hex = /^#[0-9a-fA-F]{3,8}$/;
   for (const s of list) {
     if (!s || typeof s !== "object" || Array.isArray(s)) throw new Error("entry");
@@ -7870,13 +10662,21 @@ function validateImport(snap) {
     // bukan data yang bisa dibawa file. Layanan http hasil
     // impor meminta konfirmasi sekali saat pertama dibuka.
     delete s.httpAck;
+    delete s.adblock; // pengecualian adblock lama diabaikan
+    if (s.notif !== undefined && s.notif !== "default" && s.notif !== "deny") delete s.notif;
+    if (s.media !== undefined && s.media !== "default" && s.media !== "deny") delete s.media;
     if (s.img !== undefined) {
       const img = String(s.img);
-      const imgOk = (img.startsWith("data:image/") && img.includes(";base64,") && img.length <= 700 * 1024)
-        || /^https:\/\//i.test(img);
-      if (!imgOk) delete s.img;
+      // Hanya data:image dari berkas sendiri. URL https
+      // adalah piksel pelacak tiap render sidebar; favicon
+      // sah diturunkan ulang dari host.
+      const imgOk = img.startsWith("data:image/") && img.includes(";base64,") && img.length <= 700 * 1024;
+      if (!imgOk) { delete s.img; snap._report.rejected++; }
     }
-    if (s.color !== undefined && !hex.test(String(s.color))) s.color = "#262a33";
+    for (const f of ["icon", "glyph", "slug", "brand"]) {
+      if (s[f] !== undefined && (typeof s[f] !== "string" || s[f].length > 80)) { delete s[f]; snap._report.rejected++; }
+    }
+    if (s.color !== undefined && !hex.test(String(s.color))) { s.color = "#262a33"; snap._report.rejected++; }
     if (s.iconColor !== undefined && !hex.test(String(s.iconColor))) s.iconColor = "#ffffff";
   }
   // Duplicate ids inside the file are healed, not rejected
@@ -7901,6 +10701,16 @@ function validateImport(snap) {
       snap.data["sodium.groups"] = JSON.stringify(importedGroups.map(g => normalizeGroupName(g)).filter(Boolean));
     }
   } catch { /* leave the group list as the file has it */ }
+  {
+    const groupNames = new Set();
+    for (const svc of list) if (svc.group) groupNames.add(String(svc.group).trim().toLowerCase());
+    try {
+      for (const g of JSON.parse(snap.data["sodium.groups"] || "[]")) {
+        const n = String(g || "").trim().toLowerCase(); if (n) groupNames.add(n);
+      }
+    } catch { snap._report.rejected++; delete snap.data["sodium.groups"]; }
+    if (groupNames.size > 100) throw new Error("too-many");
+  }
   // The sanitised list is what applyImport will store.
   snap.data["sodium.services"] = JSON.stringify(list);
   // sodium.maxAlive must be one of the values the settings
@@ -7955,6 +10765,13 @@ function validateImport(snap) {
       && snap.data["sodium.inboxPinned"] !== "1") {
     delete snap.data["sodium.inboxPinned"];
   }
+  // Lebar panel bersama: nilai rusak dibuang (jatuh bawaan
+  // 360), nilai sah dijepit 280 sampai 360.
+  if (snap.data["sodium.drawerWidth"] !== undefined) {
+    const dw = parseFloat(snap.data["sodium.drawerWidth"]);
+    if (Number.isFinite(dw)) snap.data["sodium.drawerWidth"] = String(normalizeDrawerWidth(dw));
+    else delete snap.data["sodium.drawerWidth"];
+  }
   const splitR = parseFloat(snap.data["sodium.splitRatio"]);
   if (snap.data["sodium.splitRatio"] !== undefined && !(Number.isFinite(splitR) && splitR > 0 && splitR < 1)) {
     delete snap.data["sodium.splitRatio"];
@@ -8003,6 +10820,10 @@ function validateImport(snap) {
       delete ct.warnings;
       snap.data["sodium.customTheme"] = JSON.stringify(ct);
     } catch { delete snap.data["sodium.customTheme"]; }
+  }
+  if (snap.data["sodium.newYearStickers"] !== undefined
+      && !["0", "1"].includes(snap.data["sodium.newYearStickers"])) {
+    delete snap.data["sodium.newYearStickers"];
   }
   if (snap.data["sodium.theme"] !== undefined) {
     const tv = snap.data["sodium.theme"];
@@ -8065,12 +10886,50 @@ function validateImport(snap) {
       if (!verOk || !checkOk) delete snap.data["sodium.ytAdblockInfo"];
     } catch { delete snap.data["sodium.ytAdblockInfo"]; }
   }
+  // Pilihan Cloudflare dicabut: kunci DNS lama dari impor
+  // dibuang, resolver selalu mengikuti sistem.
+  delete snap.data["sodium.dnsMode"];
+  // Kunci adblock penuh lama diabaikan: tidak error, tidak
+  // diterapkan, tidak ditulis lagi. Berkas impor lama tetap sah.
+  delete snap.data["sodium.adblock"];
+  delete snap.data["sodium.adblockPausedUntil"];
+  delete snap.data["sodium.adblockInfo"];
+  if (snap.data["sodium.mute"] !== undefined) {
+    try {
+      const mute = JSON.parse(snap.data["sodium.mute"]);
+      const daysOk = ["everyday","weekdays","weekend","custom"].includes(mute && mute.schedDays);
+      const timeOk = v => typeof v === "string" && /^\d{2}:\d{2}$/.test(v);
+      if (!mute || typeof mute !== "object" || Array.isArray(mute) || !daysOk || !timeOk(mute.schedStart) || !timeOk(mute.schedEnd)) throw new Error("mute");
+    } catch { delete snap.data["sodium.mute"]; }
+  }
+  for (const k of ["sodium.splitOn", "sodium.onboarded", "sodium.ytAdblock"]) {
+    if (snap.data[k] !== undefined && !["0","1"].includes(String(snap.data[k]))) { delete snap.data[k]; }
+  }
+  if (snap.data["sodium.lastActive"] !== undefined && !serviceIds.has(String(snap.data["sodium.lastActive"]))) {
+    delete snap.data["sodium.lastActive"];
+  }
+  if (snap.data["sodium.customTheme"] === undefined && beforeData["sodium.customTheme"] !== undefined) {
+    snap._report.themeRejected = true;
+  }
+  // Isian pilihan yang dibuang/dikoersi di atas dihitung dari
+  // selisih data, di luar inti layanan/kelompok dan kunci yang
+  // sengaja ditimpa nilai saat ini.
+  for (const k of Object.keys(beforeData)) {
+    if (["sodium.services","sodium.groups","sodium.language","sodium.lockAuto","sodium.lockTrigger","sodium.lock","sodium.ytAdblockScript","sodium.dnsMode"].includes(k)) continue;
+    if (beforeData[k] !== snap.data[k] && knownKeys.has(k)) snap._report.rejected++;
+  }
   // Bahasa (v0.23.0): nilai sah auto/id/en dipertahankan, nilai
   // rusak jatuh Indonesia, file lama tanpa bahasa adalah config
   // lama berisi data jadi dimigrasi Indonesia eksplisit. Impor
   // tidak pernah gagal karena bahasa.
   snap.data["sodium.language"] =
     window.SodiumI18n.normalizePref(snap.data["sodium.language"], true);
+  // Diterapkan = kunci CFG yang dibawa berkas dan lolos.
+  // Kunci kunci ditimpa nilai kini, bahasa suntikan migrasi
+  // tidak dihitung.
+  snap._report.applied = Object.keys(snap.data).filter(k =>
+    CFG_KEYS.includes(k) && k in beforeData
+    && k !== "sodium.lockAuto" && k !== "sodium.lockTrigger").length;
   return list;
 }
 
@@ -8099,9 +10958,9 @@ function backupCurrentConfig() {
 async function importConfig() {
   let text;
   try { text = await invoke("import_config"); }
-  catch { showToast("File konfigurasi tidak bisa dibaca (atau terlalu besar)."); return; }
+  catch { paintDataStatus(t("data.fileUnreadable")); showToast(t("data.fileUnreadable")); return; }
   if (!text) return; // dialog cancelled
-  if (text.length > IMPORT_MAX_CHARS) { showToast("File konfigurasi terlalu besar (maks 16 MB)."); return; }
+  if (new Blob([text]).size > 16 * 1024 * 1024 || text.length > IMPORT_MAX_CHARS) { paintDataStatus(t("data.fileTooLarge")); showToast(t("data.fileTooLarge")); return; }
   let snap;
   let importedServices;
   try {
@@ -8111,49 +10970,42 @@ async function importConfig() {
     // Penolakan sampul terjadi sebelum dialog konfirmasi dan
     // sebelum cadangan pra-impor ditulis, jadi tidak ada yang
     // berubah.
-    showToast(err && err.message === "schema-newer"
+    const msg = err && err.message === "schema-newer"
       ? "File ini dari versi Sodium yang lebih baru. Perbarui Sodium dulu, lalu impor lagi. Konfigurasi saat ini tidak berubah."
-      : "File konfigurasi tidak valid.");
+      : err && err.message === "too-many" ? t("data.tooMany")
+      : err && err.message === "url" ? t("data.addressRejected")
+      : t("data.fileUnreadable");
+    paintDataStatus(msg); showToast(msg);
     return;
   }
 
-  // The confirm dialog summarises what the file carries, so
-  // the user confirms contents, not just a filename (v0.12.0).
-  const grpNames = new Set();
-  for (const s of importedServices) {
-    const g = (s.group ? String(s.group) : "").trim().toLowerCase();
-    if (g) grpNames.add(g);
-  }
-  try {
-    for (const g of JSON.parse(snap.data["sodium.groups"] || "[]")) {
-      const n = String(g || "").trim().toLowerCase();
-      if (n) grpNames.add(n);
-    }
-  } catch { /* the services' own groups already counted */ }
-
-  // Replacing the whole configuration is destructive enough to
-  // ask first (v0.8.6): the file was validated above, and only a
-  // confirmed import proceeds to applyImport. Cancelling returns
-  // to the Kelola panel with the current configuration untouched.
+  const impact = await importImpact(snap, importedServices);
   openConfirm({
-    title: "Impor konfigurasi",
-    body: "Impor akan mengganti seluruh konfigurasi Sodium saat ini — daftar layanan, pin, kelompok, zoom, dan pengaturan — dengan isi file ini: " + importedServices.length + " layanan dan " + grpNames.size + " kelompok. Sesi login di tiap layanan tidak berubah. Cadangan konfigurasi saat ini disimpan otomatis sebelum impor. Lanjutkan?",
+    title: t("data.import"),
+    body: importDialogBody(snap, importedServices, impact, false),
     okLabel: "Impor",
-    fromManage: true,
+    returnTo: settingsPanel,
     onOk: async () => {
-      // R35: a failed pre-import backup must not stay silent —
-      // the import still runs (it validates first), but the
-      // user is told there is no backup to roll back to.
       if (!backupCurrentConfig()) {
-        showToast("Cadangan konfigurasi gagal disimpan (penyimpanan penuh) — impor tetap lanjut tanpa cadangan.");
+        // Tanpa cadangan tidak ada jalan pulang: berhenti.
+        paintDataStatus(t("data.backupFailedStopped"));
+        showToast(t("data.backupFailedStopped"));
+        return;
       }
-      try { await applyImport(snap); }
-      catch { showToast("Impor gagal — konfigurasi lama dipulihkan."); }
+      try {
+        await applyImport(snap);
+        await openSettings("data");
+        paintDataStatus(importSummaryText(snap, false));
+      } catch {
+        await openSettings("data");
+        paintDataStatus(importSummaryText(snap, true));
+        showToast(t("data.importFailedOld"));
+      }
     },
   });
 }
 
-async function applyImport(snap) {
+async function applyImport(snap, fullReplace) {
   const oldUrls = new Map(services.map(s => [s.id, s.url]));
   const oldPinned = new Set(pinned);
   // Snapshot the current configuration before touching it
@@ -8166,7 +11018,10 @@ async function applyImport(snap) {
   try {
     for (const k of CFG_KEYS) {
       if (k in snap.data) localStorage.setItem(k, snap.data[k]);
-      else localStorage.removeItem(k);
+      // Berkas ekspor tidak membawa semua CFG: kunci yang
+      // tidak ada tetap, bukan dihapus. Pulihkan cadangan
+      // salinan penuh, di sana tidak ada berarti dulu tidak ada.
+      else if (fullReplace) localStorage.removeItem(k);
     }
     if (typeof snap.rev === "number") cfgRev = snap.rev;
     localStorage.setItem("sodium.cfgRev", String(cfgRev));
@@ -8222,6 +11077,7 @@ async function reloadImportedState(oldUrls, oldPinned) {
   disabled = store.disabled();
   loadGroups();
   reloadSplitPrefs();
+  applyDrawerWidthPref();
   migrateSidebarKeys();
   iconSize = parseInt(localStorage.getItem("sodium.iconSize") || "48", 10) || 48;
   applyIconSize();
@@ -8229,6 +11085,7 @@ async function reloadImportedState(oldUrls, oldPinned) {
   previewCustomTheme = null;
   theme = localStorage.getItem("sodium.theme") || "obsidian";
   if (!THEMES.includes(theme) && !(theme === "custom" && customTheme)) theme = "obsidian";
+  themeStickers = localStorage.getItem("sodium.newYearStickers") !== "0";
   applyTheme();
   try { zoomByService = JSON.parse(localStorage.getItem("sodium.zoomByService") || "{}"); } catch { zoomByService = {}; }
   try { downloads = JSON.parse(localStorage.getItem("sodium.downloads") || "[]"); } catch { downloads = []; }
@@ -8242,13 +11099,33 @@ async function reloadImportedState(oldUrls, oldPinned) {
   // stored string can never reach set_max_alive as NaN.
   const importedMax = parseInt(localStorage.getItem("sodium.maxAlive") || "1", 10);
   invoke("set_max_alive", { max: Number.isNaN(importedMax) ? 1 : importedMax });
-  quickShortcut = storedQuickShortcut();
-  paintQuickShortcut();
-  applyQuickShortcut(quickShortcut, { quiet: true }).then(ok => {
-    if (!ok) showToast("Pintasan ganti cepat dari konfigurasi tidak bisa didaftarkan, kemungkinan sudah dipakai aplikasi lain.");
-  });
+  // Impor di tengah pending: combo impor B diantre,
+  // variabel/label tetap combo pending A sampai drain
+  // menjalankan B dengan prevCombo A yang benar.
+  const prevInvalidFlag = quickShortcutConfigInvalid;
+  const importedCombo = storedQuickShortcut();
+  const importedInvalid = quickShortcutConfigInvalid;
+  if (quickShortcutBusy()) {
+    quickShortcutConfigInvalid = prevInvalidFlag;
+    if (importedInvalid) queueQuickShortcutApply(importedCombo, true, true, quickShortcutReserved(importedCombo) || "hotkey.fromConfigFailed");
+    else applyQuickShortcut(importedCombo, { fromConfig: true });
+    paintQuickShortcut();
+  } else {
+    if (!quickShortcutConfigInvalid) {
+      quickShortcut = importedCombo;
+      paintQuickShortcut();
+      applyQuickShortcut(quickShortcut, { fromConfig: true });
+    } else {
+      // Impor invalid: combo lama wajib dilepas di Rust,
+      // bukan hanya label failed di atas combo lama hidup.
+      applyQuickShortcut(importedCombo, { fromConfig: true, invalid: true });
+    }
+  }
   resyncMute();
   resyncLanguage(true);
+  ytAdblockEnabled = localStorage.getItem("sodium.ytAdblock") !== "0";
+  await invokeWithTimeout(pushAdblockToRust(), 2500, null, () => startupLog("yt_script_push_late_done"));
+  startupLog("yt_script_push_done_or_timeout", performance.now() - initStarted);
   repaintLanguageChrome();
   for (const id of pinned) invoke("set_pinned", { id, pinned: true });
   for (const s of services) { pushNotifPolicy(s); pushMediaPolicy(s); }
@@ -8269,7 +11146,7 @@ async function reloadImportedState(oldUrls, oldPinned) {
   if (activeId && !services.some(s => s.id === activeId)) activeGone = true;
   if (activeGone) {
     activeId = null;
-    el("activeName").textContent = "Sodium";
+    el("activeName").textContent = "Sodium Dev";
     el("welcome").style.display = "";
     showZoom();
   }
@@ -8280,7 +11157,7 @@ async function reloadImportedState(oldUrls, oldPinned) {
     companionId = null;
     splitPicking = false;
     saveSplitPrefs();
-    invoke("split_set_companion", { id: null, url: null, httpAck: false }).catch(() => {});
+    await invoke("split_set_companion", { id: null, url: null, httpAck: false }).catch(() => layoutTimeoutToast());
   }
   if (activeGone && splitOn) await exitSplit();
   // A service the import disabled must not stay alive behind
@@ -8293,7 +11170,7 @@ async function reloadImportedState(oldUrls, oldPinned) {
     await invoke("close_webview", { id: s.id }).catch(() => {});
     if (activeId === s.id) {
       activeId = null;
-      el("activeName").textContent = "Sodium";
+      el("activeName").textContent = "Sodium Dev";
       el("welcome").style.display = "";
       showZoom();
       if (splitOn) await exitSplit();
@@ -8302,7 +11179,7 @@ async function reloadImportedState(oldUrls, oldPinned) {
       companionId = null;
       splitPicking = false;
       saveSplitPrefs();
-      invoke("split_set_companion", { id: null, url: null, httpAck: false }).catch(() => {});
+      await invoke("split_set_companion", { id: null, url: null, httpAck: false }).catch(() => layoutTimeoutToast());
     }
   }
   layoutSplitChrome();
@@ -8332,12 +11209,21 @@ window.addEventListener("keydown", async (e) => {
   if (e.key === "Escape") {
     // Replace-picking has its own Esc: back to the companion
     // that is parked behind the picker (v0.9.1).
+    if (!el("inboxPeek").hidden) { closeInboxPeek(true); return; }
     if (splitPicking) { await cancelSplitPick(); return; }
     if (!groupMenu.hidden) { hideGroupMenu(); return; }
     if (!inboxMenu.hidden) { hideInboxMenu(); return; }
     if (!dlMenu.hidden) { hideDlMenu(); return; }
     if (linkPopupOpen) { await closeLinkPopup(); return; }
+    if (!settingsPanel.hidden && !el("themePreviewBox").hidden) { el("themePreviewCancel").click(); return; }
+    if (!settingsPanel.hidden && settingsSearchQuery) {
+      settingsSearchQuery = ""; paintSettingsSearch(); el("settingsSearch").focus(); return;
+    }
     const open = allPanels.find(p => !p.hidden);
+    // Modal gagal buka/tutup: panel hidden tetapi pane
+    // masih parkir. Esc adalah coba lagi unpark, bukan
+    // perintah drawer di geometri parkir.
+    if (!open && modalOpen) { await closePanels(); return; }
     if (open) {
       // Same implicit-dismiss guards as the outside-click path:
       // Escape on the discard confirmation cancels back to the
@@ -8365,7 +11251,7 @@ window.addEventListener("keydown", async (e) => {
   if ((e.ctrlKey || e.metaKey) && /^[1-9]$/.test(e.key)) {
     // Ctrl+1..9 follows the main rail (v0.19.0): parked
     // disabled services are not on it, so they hold no number.
-    const s = railServices()[Number(e.key) - 1];
+    const s = mainRailServices()[Number(e.key) - 1];
     if (s) switchOrOpenCtx(s);
   }
   // Ctrl+, opens Settings (v0.12.0) — same fallback role as
@@ -8417,25 +11303,58 @@ init();
 // welcome screen. Pure, so the logic test can cover it.
 function bootRestoreNote(last, isDisabled) {
   if (!last) return "Layanan terakhir sudah tidak ada — pilih layanan di sidebar.";
-  if (isDisabled) return "Layanan terakhir (" + last.name + ") nonaktif dan parkir di tombol layanan nonaktif di bawah sidebar.";
+  if (isDisabled) return "Layanan terakhir (" + last.name + ") nonaktif dan ada di tombol layanan nonaktif di bawah sidebar.";
   return "";
 }
 
 async function init() {
+  // Inert sebelum render pertama: render tetap jalan dan
+  // sidebar tampil, klik/fokus menunggu gerbang PIN.
+  setShellInert(true);
+  el("bootGateRetry").addEventListener("click", () => { initLockGate(); });
+  const initStarted = performance.now();
+  startupLog("ui_init_enter", initStarted);
+  // Blur Glass/Graphite dan bayangan berat mati sampai
+  // shell sempat paint dan merespons; pulih otomatis.
+  setTimeout(() => {
+    document.body.classList.remove("startupLite");
+    startupLog("shell_lite_off", performance.now() - initStarted);
+  }, 1200);
+  // Sidebar dari localStorage tampil sebelum await Rust apa pun.
+  // Thread utama Rust yang macet tidak boleh meninggalkan
+  // sidebar kosong; config yang lebih baru me-render ulang.
+  const renderStarted = performance.now();
+  try {
+    render(); renderDlBtn();
+    startupLog("render_first", performance.now() - renderStarted);
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      startupLog("shell_responsive", performance.now() - initStarted);
+    }));
+  } catch { startupLog("render_first_failed"); }
+  const configStarted = performance.now();
   const configApplied = await applyConfigFromRust();
+  startupLog("config_apply_done", performance.now() - configStarted);
   resyncLanguage(configApplied || window.SodiumI18n.hadExistingData);
+  try { render(); renderDlBtn(); startupLog("render_after_config"); } catch {}
 
   // Split gate, asked once up front; Rust recomputes it on
   // resize / move / scale changes and reports flips as
   // "split-gate" events.
-  try { splitGateOk = await invoke("split_gate"); } catch { splitGateOk = false; }
+  startupLog("split_gate_enter");
+  splitGateOk = await invokeWithTimeout(invoke("split_gate"), 1500, false, late => {
+    splitGateOk = !!late;
+    refreshSplitBtn();
+    startupLog("split_gate_late_done");
+  });
+  startupLog("split_gate_done_or_timeout", performance.now() - initStarted);
   refreshSplitBtn();
 
-  // Adblock state goes to Rust before any service webview is
+  // YouTube script state goes to Rust before any service webview is
   // created below: the script and the switch only apply at
   // webview-creation time.
   ytAdblockEnabled = localStorage.getItem("sodium.ytAdblock") !== "0";
-  await pushAdblockToRust();
+  await invokeWithTimeout(pushAdblockToRust(), 2500, null, () => startupLog("yt_script_push_late_done"));
+  startupLog("yt_script_push_done_or_timeout", performance.now() - initStarted);
 
   // "Hidup bareng" setting: how many non-pinned services may stay
   // alive. Stored locally, pushed to Rust on startup and on change.
@@ -8445,6 +11364,17 @@ async function init() {
   const savedMaxParsed = parseInt(savedMax, 10);
   invoke("set_max_alive", { max: Number.isNaN(savedMaxParsed) ? 1 : savedMaxParsed });
   let appliedMaxAlive = savedMax;
+  function maxAliveCloseCount(nextN) {
+    if (nextN === 0) return 0;
+    const aliveNonPinned = [...aliveIds].filter(id => !pinned.has(id)).length;
+    return Math.max(0, Math.min(aliveClosableIds().length, aliveNonPinned - nextN));
+  }
+  async function applyMaxAlive(next, nextN) {
+    appliedMaxAlive = next;
+    localStorage.setItem("sodium.maxAlive", next); scheduleConfigSave();
+    invoke("set_max_alive", { max: nextN });
+    await refreshAliveMarkers(); paintPerfStatus();
+  }
   maxAliveSel.addEventListener("change", async () => {
     const next = maxAliveSel.value;
     const nextN = Number(next);
@@ -8452,46 +11382,84 @@ async function init() {
     const lowering = nextN !== 0 && (prevN === 0 || nextN < prevN);
     if (lowering) {
       await refreshAliveMarkers();
-      const closable = aliveClosableIds();
-      const aliveNonPinned = [...aliveIds].filter(id => !pinned.has(id)).length;
-      if (closable.length && aliveNonPinned > nextN) {
+      const count = maxAliveCloseCount(nextN);
+      if (count > 0) {
+        maxAliveSel.value = appliedMaxAlive; paintPerfStatus();
         openConfirm({
-          title: "Turunkan Hidup bareng?",
-          body: "Batas baru " + nextN + " akan langsung menutup layanan yang melebihi batas. Audio yang sedang diputar berhenti dan draf pesan yang belum terkirim bisa hilang. Sesi login tetap tersimpan.",
-          okLabel: "Turunkan",
+          title: t("keepAwake.lower"),
+          body: t("keepAwake.confirmBody", { count }),
+          okLabel: t("keepAwake.lower"),
           returnTo: settingsPanel,
           onOk: async () => {
-            appliedMaxAlive = next;
-            localStorage.setItem("sodium.maxAlive", next); scheduleConfigSave();
-            invoke("set_max_alive", { max: nextN });
-            refreshAliveMarkers();
-            await openSettings("umum");
+            await refreshAliveMarkers();
+            maxAliveSel.value = next;
+            await applyMaxAlive(next, nextN);
+            await openSettings("performa");
           },
-          onCancel: () => { maxAliveSel.value = appliedMaxAlive; },
+          onCancel: () => { maxAliveSel.value = appliedMaxAlive; paintPerfStatus(); },
         });
         return;
       }
     }
-    appliedMaxAlive = next;
-    localStorage.setItem("sodium.maxAlive", next); scheduleConfigSave();
-    invoke("set_max_alive", { max: nextN });
-    refreshAliveMarkers();
+    await applyMaxAlive(next, nextN);
   });
   // Pintasan ganti cepat: dorong kombinasi tersimpan ke Rust
   // supaya pendaftaran yang bentrok aplikasi lain dilaporkan,
   // bukan diam. Kegagalan tidak mengubah kombinasi tersimpan.
   paintQuickShortcut();
-  applyQuickShortcut(quickShortcut, { quiet: true }).then(ok => {
-    if (!ok) showToast("Pintasan ganti cepat " + quickShortcutLabel(quickShortcut) + " tidak bisa didaftarkan, kemungkinan sudah dipakai aplikasi lain. Ganti di Pengaturan, bagian Umum.");
+  // Rust sumber kebenaran combo startup (config B vs
+  // lokal A, off/reserved/unreadable): sinkronkan
+  // variabel+lokal+label dari Rust, baru buktikan apply.
+  const startupSeq = quickShortcutSeq;
+  const startupTouched = quickShortcutUserTouched;
+  invoke("quick_shortcut_state").then(state => {
+    // Balapan startup async: pengguna sudah mengganti/
+    // apply combo selagi state Rust terbang, hasil lama
+    // tidak menimpa variabel/lokal/label pengguna.
+    if (quickShortcutSeq !== startupSeq || quickShortcutUserTouched !== startupTouched || quickShortcutBusy()) {
+      startupLog("quick_shortcut_state_stale");
+      return;
+    }
+    if (state && typeof state.combo === "string") {
+      const clean = normalizeQuickShortcut(state.combo);
+      const display = typeof state.display === "string" && state.display
+        ? state.display : (clean || "off");
+      quickShortcutConfigInvalid = !!state.invalid || (!clean && state.combo !== "off");
+      // Label reserved apa adanya; combo effective tetap
+      // off di Rust dan tidak didaftarkan. Unreadable:
+      // label off + failed, lokal tidak ditimpa off.
+      quickShortcut = quickShortcutConfigInvalid ? display : (clean || "off");
+      if (!quickShortcutConfigInvalid) {
+        storeQuickShortcutLocal(quickShortcut);
+      } else if (display !== "off") {
+        storeQuickShortcutLocal(display);
+      }
+      paintQuickShortcut();
+    }
+    if (quickShortcutConfigInvalid) {
+      quickShortcutStatus = "failed";
+      quickShortcutError("hotkey.fromConfigFailed", { combo: quickShortcutLabel(quickShortcut) });
+    } else if (state && ["registered", "stored"].includes(state.status)) {
+      // Rust sudah membuktikan set fokus terdaftar/
+      // tersimpan tray: status dipakai apa adanya,
+      // startup tidak invoke swap/noop ulang.
+      quickShortcutStatus = state.status;
+      paintQuickShortcut();
+    } else {
+      applyQuickShortcut(quickShortcut, { fromConfig: true });
+    }
+  }).catch(() => {
+    if (quickShortcutSeq !== startupSeq || quickShortcutUserTouched !== startupTouched || quickShortcutBusy()) return;
+    if (!quickShortcutConfigInvalid) applyQuickShortcut(quickShortcut, { fromConfig: true });
   });
   el("quickShortcutChange").addEventListener("click", () => {
     quickShortcutCapturing = !quickShortcutCapturing;
-    quickShortcutError(quickShortcutCapturing ? "Tekan kombinasi baru sekarang. Esc untuk batal." : "");
-    paintQuickShortcut();
+    quickShortcutError(quickShortcutCapturing ? "hotkey.pressNewNow" : "");
   });
   el("quickShortcutReset").addEventListener("click", () => applyQuickShortcut(QUICK_SHORTCUT_DEFAULT));
   el("quickShortcutToggle").addEventListener("click", () => {
-    applyQuickShortcut(quickShortcut === "off" ? QUICK_SHORTCUT_DEFAULT : "off");
+    const shownCombo = quickShortcutPendingCombo || quickShortcutInFlightCombo || quickShortcut;
+    applyQuickShortcut(shownCombo === "off" ? QUICK_SHORTCUT_DEFAULT : "off");
   });
 
   // Restore pinned flags into the Rust side on startup
@@ -8516,17 +11484,21 @@ async function init() {
 
   // One-time favicon fetch for services that still have no icon image
   // (new custom services fetch theirs when they are added).
-  for (const s of services) fetchFaviconFor(s);
+  setTimeout(() => { for (const s of services) fetchFaviconFor(s); }, 2000);
 
   // Pinned services start hidden so their notifications work from
   // boot; the visible restore below reuses the webview if the
   // restored service is the pinned one.
-  for (const id of pinned) {
-    const s = services.find(x => x.id === id);
-    if (s && !disabled.has(id)) {
-      try { await invokeServiceOpen("start_service_hidden", s); } catch {}
+  // Pinned hidden masuk antrean yang sama, tidak ditunggu di
+  // sini: shell tampil dan bisa diklik lebih dulu. Layanan
+  // terakhir aktif diantrekan restoreSession di bawah; bila
+  // terkunci, pinned tetap jalan di latar seperti sebelumnya.
+  const enqueuePinnedHidden = () => {
+    for (const id of pinned) {
+      const s = services.find(x => x.id === id);
+      if (s && !disabled.has(id)) enqueueHidden(s);
     }
-  }
+  };
 
   // First run: show the service picker once. Otherwise reopen the
   // service that was active when Sodium was closed, like Ferdium
@@ -8535,13 +11507,14 @@ async function init() {
   // runs on unlock (pinned services above still start hidden —
   // they are parked, never shown, while locked).
   const restoreSession = async () => {
+    startupLog("restore_start");
     if (!localStorage.getItem("sodium.onboarded")) {
       openPicker();
     } else {
       const lastId = localStorage.getItem("sodium.lastActive");
       const last = services.find(s => s.id === lastId);
       let mainRestored = false;
-      if (last && !disabled.has(last.id)) { await switchTo(last); mainRestored = true; }
+      if (last && !disabled.has(last.id)) { mainRestored = await switchTo(last); }
       else if (lastId) {
         // S18 (v0.17.2): say why the welcome screen is showing
         // instead of the last service.
@@ -8564,15 +11537,33 @@ async function init() {
       }
     }
   };
-  if (appLocked) deferredRestore = restoreSession;
-  else await restoreSession();
+  const restoreSessionLogged = async () => {
+    try { await restoreSession(); } finally { startupLog("restore_done"); }
+  };
+  if (appLocked) { deferredRestore = restoreSessionLogged; enqueuePinnedHidden(); }
+  else if (bootGatePending) {
+    // Gerbang boot gagal dan overlay coba lagi tampil:
+    // status PIN belum terbukti, restore dan pinned
+    // hidden tidak jalan di belakang overlay. Keduanya
+    // ditahan sebagai deferred restore: retry bebas
+    // menjalankannya sebelum shell bebas, retry
+    // terkunci menjalankannya pada unlock pertama.
+    deferredRestore = async () => { await restoreSessionLogged(); enqueuePinnedHidden(); };
+  }
+  else {
+    // Jangan tunggu antrean selesai: shell, sidebar, panel, dan
+    // title bar harus responsif sementara layanan memuat.
+    const restoring = restoreSessionLogged();
+    enqueuePinnedHidden();
+    restoring.catch(() => {});
+  }
   // A pinned notification panel reopens now (v0.19.0): config
   // is loaded and the last session restored, so it never
   // flashes over the welcome screen or steals focus. Behind
   // the lock or the first-run picker it stays suspended and
   // returns when they close.
   drawerBootReady = true;
-  await applyInboxPinnedPref();
+  setTimeout(() => { applyInboxPinnedPref().catch(() => {}); }, 600);
   scheduleAutoUpdateChecks();
   scheduleYtAdblockCheck();
   applyIconSize();
@@ -8606,14 +11597,41 @@ async function applyConfigFromRust() {
     }
     if (!text) { scheduleConfigSave(); return; }
     const snap = JSON.parse(text);
-    if (!snap || !snap.data || !(snap.rev > cfgRev)) return false;
+    if (!snap || !snap.data || typeof snap.data !== "object" || Array.isArray(snap.data) || !(snap.rev > cfgRev)) return false;
+    const localServicesRaw = localStorage.getItem("sodium.services");
+    const localServices = healthyServicesRaw(localServicesRaw);
     applyingConfig = true;
     for (const k of CFG_KEYS) {
-      if (k in snap.data) localStorage.setItem(k, snap.data[k]);
-      else localStorage.removeItem(k);
+      // Snapshot parsial tidak menghapus kunci yang absen.
+      if (!(k in snap.data) || typeof snap.data[k] !== "string") continue;
+      if (k === "sodium.services") {
+        const incoming = healthyServicesRaw(snap.data[k]);
+        if (!incoming) continue;
+        // Daftar sehat lokal tidak ditimpa [] tanpa bukti
+        // eksplisit penghapusan semua layanan.
+        if (incoming.length === 0 && localServices && localServices.length > 0) continue;
+      }
+      localStorage.setItem(k, snap.data[k]);
     }
     cfgRev = snap.rev;
     localStorage.setItem("sodium.cfgRev", String(cfgRev));
+    // Config B menang atas variabel lokal A: variabel,
+    // label, dan apply startup wajib combo segar config,
+    // bukan mendorong A balik menimpa pendaftaran Rust B.
+    const prevInvalidFlag = quickShortcutConfigInvalid;
+    const configCombo = storedQuickShortcut();
+    const configInvalid = quickShortcutConfigInvalid;
+    if (quickShortcutBusy()) {
+      // Config B di tengah pending/flight A: antre B, label
+      // dan variabel tetap A sampai pending lepas.
+      quickShortcutConfigInvalid = prevInvalidFlag;
+      if (configInvalid) queueQuickShortcutApply(configCombo, true, true, quickShortcutReserved(configCombo) || "hotkey.fromConfigFailed");
+      else applyQuickShortcut(configCombo, { fromConfig: true });
+    } else {
+      quickShortcut = configCombo;
+      quickShortcutStatus = null;
+    }
+    paintQuickShortcut();
     applyingConfig = false;
     services = store.load();
     if (healDuplicateIds(services) > 0) store.save(services);
@@ -8621,6 +11639,7 @@ async function applyConfigFromRust() {
     disabled = store.disabled();
     loadGroups();
     reloadSplitPrefs();
+    applyDrawerWidthPref();
     migrateSidebarKeys();
     iconSize = parseInt(localStorage.getItem("sodium.iconSize") || "48", 10) || 48;
     applyIconSize();
@@ -8628,10 +11647,72 @@ async function applyConfigFromRust() {
     previewCustomTheme = null;
     theme = localStorage.getItem("sodium.theme") || "obsidian";
     if (!THEMES.includes(theme) && !(theme === "custom" && customTheme)) theme = "obsidian";
+    themeStickers = localStorage.getItem("sodium.newYearStickers") !== "0";
     applyTheme();
     try { zoomByService = JSON.parse(localStorage.getItem("sodium.zoomByService") || "{}"); } catch { zoomByService = {}; }
     paintSidebarMigrateNote();
     el("themeSel").value = theme;
+    cfgLastGood = cfgDataNow();
+    cfgFailedData = null;
+    startupLog("config_applied");
     return true;
-  } catch { applyingConfig = false; return false; }
+  } catch (err) {
+    applyingConfig = false;
+    // Config ada tetapi tidak terbaca: jangan seed
+    // snapshot lokal di atasnya; Rust save juga menolak.
+    if (String(err && err.message ? err.message : err || "").includes("config-unreadable")) {
+      showToast(t("config.unreadable"));
+      startupLog("config_apply_unreadable");
+    }
+    return false;
+  }
 }
+
+// Title bar varian A: caption buttons, drag area kosong, klik dua
+// kali maximize atau restore. Tombol HTML bukan caption native,
+// jadi snap flyout hover Windows 11 tidak muncul; Win+panah dan
+// seret ke tepi tetap ditangani Windows.
+(function wireWindowControls() {
+  const maxBtn = el("winMax");
+  function paintMaximized(maximized) {
+    el("winMaxIcon").hidden = !!maximized;
+    el("winRestoreIcon").hidden = !maximized;
+    const key = maximized ? "topbar.restoreWindow" : "topbar.maximizeWindow";
+    maxBtn.title = t(key);
+    maxBtn.setAttribute("aria-label", t(key));
+    maxBtn.dataset.i18nTitle = key;
+    maxBtn.dataset.i18nAriaLabel = key;
+  }
+  async function control(action) {
+    try { paintMaximized(await invoke("window_control", { action })); } catch { /* abaikan */ }
+  }
+  el("winMin").addEventListener("click", () => control("minimize"));
+  maxBtn.addEventListener("click", () => control("toggle-maximize"));
+  el("winClose").addEventListener("click", () => control("close"));
+  invoke("window_is_maximized").then(paintMaximized).catch(() => {});
+  let resizeTimer = null;
+  window.addEventListener("resize", () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      invoke("window_is_maximized").then(paintMaximized).catch(() => {});
+    }, 120);
+  });
+  const bar = el("topbar");
+  const brand = el("brand");
+  if (brand) {
+    brand.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
+      invoke("window_drag_start").catch(() => {});
+    });
+    brand.addEventListener("dblclick", () => control("toggle-maximize"));
+  }
+  bar.addEventListener("mousedown", (e) => {
+    if (e.button !== 0) return;
+    if (e.target.closest("button, a, input, select, textarea, [role='button']")) return;
+    invoke("window_drag_start").catch(() => {});
+  });
+  bar.addEventListener("dblclick", (e) => {
+    if (e.target.closest("button, a, input, select, textarea, [role='button']")) return;
+    control("toggle-maximize");
+  });
+})();

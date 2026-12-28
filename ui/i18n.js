@@ -410,7 +410,7 @@
     if (VALID.includes(nextPref)) pref = nextPref;
     active = pref === "auto" ? systemLanguage() : pref;
     document.documentElement.lang = active;
-    document.title = "Sodium";
+    document.title = "Sodium Dev";
     applyStatic(document);
     processTree(document.body, true);
     startObserver();

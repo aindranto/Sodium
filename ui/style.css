@@ -100,16 +100,10 @@ body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--
 .mgAct[disabled]:hover{background:transparent;color:var(--muted)}
 .mgAct.on{background:var(--accent-dim);color:var(--accent-text)}
 .mgAct.warn.on{background:var(--danger-bg);color:var(--danger-text)}
-.mgForm{grid-column:1/-1;border-top:1px solid var(--border-strong);padding-top:10px;margin-top:2px}
 .mgFormGrid{display:grid;grid-template-columns:minmax(130px,1fr) minmax(190px,1.6fr);gap:12px}
 @media (max-width:580px){.mgFormGrid{grid-template-columns:1fr}}
-.mgForm label{display:block;font-size:12px;color:var(--muted);margin:0}
-.mgForm input{display:block;width:100%;margin-top:4px;padding:8px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg);color:var(--text)}
 .mgWarn{font-size:12px;color:var(--danger-text);line-height:1.45;margin:8px 0 0}
-.mgFormBtns{display:flex;justify-content:space-between;gap:8px;margin-top:12px;flex-wrap:wrap}
-.mgFormBtnsSide{display:flex;gap:8px;flex-wrap:wrap}
-.mgFormBtns button{padding:7px 12px;border-radius:8px;border:0;font-weight:600;cursor:pointer;font-size:12px}
-#topbar{position:fixed;left:var(--rail);top:0;right:0;height:44px;background:var(--chrome);border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:flex-start;gap:12px;padding:0 14px;z-index:9}
+#topbar{position:fixed;left:var(--rail);top:0;right:0;height:42px;background:var(--chrome);border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:flex-start;gap:12px;padding:0 14px;z-index:9}
 /* Loading bar (v0.19.1): a 3px accent line on the bottom edge
    of the chrome that owns the pane (topbar, companion header,
    link bar), because an HTML bar over the native service area
@@ -119,9 +113,9 @@ body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--
    painted by paintLoadBars in main.js. */
 .loadBar{position:fixed;height:3px;background:var(--accent-dim);pointer-events:none;z-index:9;overflow:hidden}
 .loadBar[hidden]{display:none}
-#loadBarMain{left:var(--rail);top:41px}
-#loadBarCompanion{top:73px;z-index:8}
-#loadBarPopup{left:100px;top:81px}
+#loadBarMain{left:var(--rail);top:39px}
+#loadBarCompanion{top:71px;z-index:8}
+#loadBarPopup{left:100px;top:79px}
 .loadBarFill{height:100%;width:100%;background:var(--accent);border-radius:0 2px 2px 0;transform-origin:left;transform:scaleX(0);transition:transform .18s var(--ease-out),opacity .12s ease}
 .loadBar.creeping .loadBarFill{transition:transform 2.5s var(--ease-out),opacity .12s ease}
 .loadBar.waiting .loadBarFill{animation:loadPulse 1.6s ease-in-out infinite}
@@ -139,17 +133,17 @@ body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--
 .zoomCtl button{background:var(--raised);color:var(--text);border:1px solid var(--border-strong);border-radius:8px;min-width:32px;height:32px;font-weight:600;cursor:pointer}
 .zoomCtl button:hover{background:var(--hover)}
 #zoomLabel{min-width:54px;font-size:12px;font-variant-numeric:tabular-nums}
-#crashPanel{position:fixed;left:var(--rail);right:0;top:44px;bottom:0;z-index:7;background:var(--bg);display:flex;align-items:center;justify-content:center;padding:24px;overflow-y:auto}
+#crashPanel{position:fixed;left:var(--rail);right:0;top:42px;bottom:0;z-index:7;background:var(--bg);display:flex;align-items:center;justify-content:center;padding:24px;overflow-y:auto}
 #crashPanel[hidden]{display:none}
 .crashCard{max-width:420px;text-align:center}
 .crashCard h2{margin:0 0 10px;font-size:20px}
 .crashCard p{margin:0 0 20px;font-size:13px;line-height:1.55;color:var(--muted)}
 .crashBtns{display:flex;gap:10px;justify-content:center;flex-wrap:wrap}
 .crashBtns button{padding:9px 16px;border-radius:8px;border:0;font-weight:600;cursor:pointer;font-size:13px}
-#linkBar{position:fixed;left:var(--rail);right:0;top:44px;height:40px;background:var(--panel);border-bottom:1px solid var(--border-strong);display:flex;align-items:center;gap:12px;padding:0 12px;z-index:9}
+#linkBar{position:fixed;left:var(--rail);right:0;top:42px;height:40px;background:var(--panel);border-bottom:1px solid var(--border-strong);display:flex;align-items:center;gap:12px;padding:0 12px;z-index:9}
 #linkBar[hidden]{display:none}
-body.drawerOccupied #linkBar{right:min(360px,calc(100vw - 108px))}
-body.drawerOccupied #welcome{margin-right:min(360px,calc(100vw - 108px))}
+body.drawerOccupied #linkBar{right:min(var(--drawer-w,360px),calc(100vw - 108px))}
+body.drawerOccupied #welcome{margin-right:min(var(--drawer-w,360px),calc(100vw - 108px))}
 #linkUrlText{flex:1;font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .linkBtns{display:flex;gap:6px}
 .linkBtns button{background:var(--raised);color:var(--text);border:1px solid var(--border-strong);border-radius:8px;padding:5px 10px;font-size:12px;font-weight:600;cursor:pointer}
@@ -215,7 +209,6 @@ body.drawerOccupied #welcome{margin-right:min(360px,calc(100vw - 108px))}
 .dlNameLink:hover{color:var(--accent-text);text-decoration:underline;text-underline-offset:2px}
 .dlRow.stale{opacity:.55}
 .dlStatusFail{color:var(--danger-text)}
-.dlStatusMuted{color:var(--muted)}
 #inboxBtn{position:relative}
 .inboxBadge{position:absolute;top:-3px;right:-3px;min-width:17px;height:17px;border-radius:9px;background:var(--badge);color:#fff;font-size:10px;font-weight:700;font-variant-numeric:tabular-nums;display:flex;align-items:center;justify-content:center;padding:0 4px;pointer-events:none;transition:transform .15s var(--ease-out)}
 .inboxBadge.pop{transform:scale(1.25)}
@@ -228,7 +221,7 @@ body.drawerOccupied #welcome{margin-right:min(360px,calc(100vw - 108px))}
    is mirrored in Rust (drawer_width, shared with the
    downloads drawer since v0.14.0) — keep the two in step.
    The header stays fixed; only the list scrolls. */
-.drawer{position:fixed;top:44px;right:0;bottom:0;width:min(360px,calc(100vw - 108px));background:var(--panel);color:var(--text);border-left:1px solid var(--border-strong);z-index:30;display:flex;flex-direction:column;box-shadow:var(--shadow)}
+.drawer{position:fixed;top:42px;right:0;bottom:0;width:min(var(--drawer-w,360px),calc(100vw - 108px));background:var(--panel);color:var(--text);border-left:1px solid var(--border-strong);z-index:30;display:flex;flex-direction:column;box-shadow:var(--shadow)}
 .drawer[hidden]{display:none}
 .drawer:not([hidden]){animation:drawerIn .18s var(--ease-out)}
 .drawer.noDrawerAnim:not([hidden]){animation:none}
@@ -263,7 +256,7 @@ body.drawerOccupied #welcome{margin-right:min(360px,calc(100vw - 108px))}
 .inboxEmptyTitle{font-size:14px;font-weight:600;color:var(--text-2)}
 .inboxEmptySub{font-size:12.5px;color:var(--muted);line-height:1.55}
 .updateBody{white-space:pre-wrap;font-size:13px;line-height:1.5;color:var(--text-2);overflow-y:auto;overscroll-behavior:contain;max-height:300px}
-#welcome{margin-left:var(--rail);margin-top:44px;height:calc(100vh - 44px);overflow-y:auto;display:flex;flex-direction:column;align-items:center;justify-content:safe center;text-align:center;padding:32px 24px}
+#welcome{margin-left:var(--rail);margin-top:42px;height:calc(100vh - 42px);overflow-y:auto;display:flex;flex-direction:column;align-items:center;justify-content:safe center;text-align:center;padding:32px 24px}
 #welcome h1{font-size:36px;margin:0 0 10px}
 .tagline{color:var(--muted);font-size:16px;line-height:1.55;margin:0;max-width:520px}
 .featureCards{display:flex;gap:12px;flex-wrap:wrap;justify-content:center;margin:30px 0 6px;max-width:780px}
@@ -293,12 +286,12 @@ body.drawerOccupied #welcome{margin-right:min(360px,calc(100vw - 108px))}
 #ramNote.error{color:var(--danger-text);font-weight:600}
 .pickerEmpty{grid-column:1/-1;color:var(--muted);font-size:13px;padding:18px 4px;line-height:1.5}
 
-.picker{position:fixed;left:calc(var(--rail) + (100vw - var(--rail))/2);top:calc(44px + (100vh - 44px)/2);transform:translate(-50%,-50%);width:min(620px,calc(100vw - 108px));max-height:min(640px,calc(100vh - 96px));background:var(--panel);color:var(--text);border:1px solid var(--border-strong);border-radius:16px;padding:20px;z-index:30;display:flex;flex-direction:column;box-shadow:var(--shadow)}
+.picker{position:fixed;left:calc(var(--rail) + (100vw - var(--rail))/2);top:calc(42px + (100vh - 42px)/2);transform:translate(-50%,-50%);width:min(620px,calc(100vw - 108px));max-height:min(640px,calc(100vh - 96px));background:var(--panel);color:var(--text);border:1px solid var(--border-strong);border-radius:16px;padding:20px;z-index:30;display:flex;flex-direction:column;box-shadow:var(--shadow)}
 .picker:not([hidden]){animation:panelIn .18s var(--ease-out)}
 #quickPanel:not([hidden]){animation:none}
 @keyframes panelIn{from{opacity:0;transform:translate(-50%,-50%) translateY(6px) scale(.95)}to{opacity:1;transform:translate(-50%,-50%) translateY(0) scale(1)}}
 #ctxPanel{width:min(340px,calc(100vw - 108px))}
-#scrim{position:fixed;left:var(--rail);top:44px;right:0;bottom:0;background:rgba(0,0,0,.5);z-index:25}
+#scrim{position:fixed;left:var(--rail);top:42px;right:0;bottom:0;background:rgba(0,0,0,.5);z-index:25}
 #scrim[hidden]{display:none}
 #scrim:not([hidden]){animation:fadeIn .14s var(--ease-out)}
 @keyframes fadeIn{from{opacity:0}}
@@ -451,8 +444,8 @@ body.drawerOccupied #welcome{margin-right:min(360px,calc(100vw - 108px))}
    so the six sidebar/topbar controls below also darken to --pressed
    on :active — the same pattern .btnGhost:active already uses.
    Scale is kept; the background-color transition above covers it. */
-.svc,.tile,.toolBtn,.btnGhost,.btnPrimary,.btnDanger,.mgAct,.mgFormBtns button,.zoomCtl button,.linkBtns button,.compBtn,#addBtn,#parkedBtn,#settingsBtn,#lockBtn,.swatch,.glyphBtn,.pickerFoot button,.customRow button,.imgRow button,.dlActBtn,.dlIconBtn,.popItem,.qRow,.iconModes button,.permSeg button,.mgAddGroup,.setNavItem,.inboxRow.clickable{transition:background-color .12s ease,color .12s ease,border-color .12s ease,transform .12s ease}
-.svc:active,.tile:active,.toolBtn:active,.compBtn:active,#addBtn:active,#parkedBtn:active,#settingsBtn:active,#lockBtn:active,.zoomCtl button:active,.linkBtns button:active,.pickerFoot button:active,.mgAct:active,.mgFormBtns button:active,.customRow button:active,.glyphBtn:active,.dlActBtn:active,.dlIconBtn:active,.popItem:active,.qRow:active,.iconModes button:active,.permSeg button:active,.mgAddGroup:active,.setNavItem:active,.inboxRow.clickable:active,.swatch:active,.imgRow button:active{transform:scale(.98)}
+.svc,.tile,.toolBtn,.btnGhost,.btnPrimary,.btnDanger,.mgAct,.zoomCtl button,.linkBtns button,.compBtn,#addBtn,#parkedBtn,#settingsBtn,#lockBtn,.swatch,.glyphBtn,.pickerFoot button,.customRow button,.imgRow button,.dlActBtn,.dlIconBtn,.popItem,.qRow,.iconModes button,.permSeg button,.mgAddGroup,.setNavItem,.inboxRow.clickable{transition:background-color .12s ease,color .12s ease,border-color .12s ease,transform .12s ease}
+.svc:active,.tile:active,.toolBtn:active,.compBtn:active,#addBtn:active,#parkedBtn:active,#settingsBtn:active,#lockBtn:active,.zoomCtl button:active,.linkBtns button:active,.pickerFoot button:active,.mgAct:active,.customRow button:active,.glyphBtn:active,.dlActBtn:active,.dlIconBtn:active,.popItem:active,.qRow:active,.iconModes button:active,.permSeg button:active,.mgAddGroup:active,.setNavItem:active,.inboxRow.clickable:active,.swatch:active,.imgRow button:active{transform:scale(.98)}
 .svc:active,#addBtn:active,#parkedBtn:active,#settingsBtn:active,#lockBtn:active,.toolBtn:active,.zoomCtl button:active,.linkBtns button:active{background:var(--pressed)}
 /* Exit states (v0.8.6): closePanels() adds .closing for one short
    beat before [hidden] lands, so dismissal is faster than entry
@@ -489,7 +482,6 @@ body.drawerOccupied #welcome{margin-right:min(360px,calc(100vw - 108px))}
 .editMediaLabel{display:flex;flex-direction:column;gap:2px;color:var(--text);font-size:13px}
 .editMediaLabel small{color:var(--muted);font-size:11px;line-height:1.4}
 .editMediaRow select{flex:none}
-#editAdblockBtn{margin-top:14px;padding:8px 14px;border-radius:8px;border:0;font-weight:600;cursor:pointer}
 .pickerFoot .footLeft{margin-right:auto}
 #updateBtn{position:relative}
 .updateDot{position:absolute;top:4px;right:4px;width:8px;height:8px;border-radius:50%;background:var(--badge);pointer-events:none}
@@ -551,11 +543,11 @@ body.drawerOccupied #welcome{margin-right:min(360px,calc(100vw - 108px))}
    panes are native webviews and move instantly. */
 #splitBtn.on{background:var(--accent-dim);color:var(--accent-text)}
 #splitBtn[hidden]{display:none}
-#splitDivider{position:fixed;top:44px;bottom:0;width:6px;cursor:ew-resize;z-index:8;touch-action:none}
+#splitDivider{position:fixed;top:42px;bottom:0;width:6px;cursor:ew-resize;z-index:8;touch-action:none}
 #splitDivider::after{content:"";position:absolute;left:2px;top:0;bottom:0;width:2px;border-radius:1px;background:var(--border-strong)}
 #splitDivider:hover::after,#splitDivider:focus-visible::after,#splitDivider.dragging::after{background:var(--accent)}
 #splitDivider[hidden]{display:none}
-#splitPicker{position:fixed;top:44px;right:0;bottom:0;background:var(--bg);z-index:7;padding:20px;display:flex;flex-direction:column}
+#splitPicker{position:fixed;top:42px;right:0;bottom:0;background:var(--bg);z-index:7;padding:20px;display:flex;flex-direction:column}
 #splitPicker[hidden]{display:none}
 #splitPicker h2{margin:0 0 6px;font-size:18px;font-weight:600}
 /* Compact tiles (v0.9.1): same tile as the catalog picker, but
@@ -576,7 +568,7 @@ body.drawerOccupied #welcome{margin-right:min(360px,calc(100vw - 108px))}
    width, exactly like the picker. It gives the companion a
    visible identity and the two controls split view lacked:
    Ganti (re-pick the companion) and Tutup (leave split). */
-#companionBar{position:fixed;top:44px;right:0;height:32px;background:var(--chrome);border-bottom:1px solid var(--border);display:flex;align-items:center;gap:8px;padding:0 8px 0 10px;z-index:7}
+#companionBar{position:fixed;top:42px;right:0;height:32px;background:var(--chrome);border-bottom:1px solid var(--border);display:flex;align-items:center;gap:8px;padding:0 8px 0 10px;z-index:7}
 #companionBar[hidden]{display:none}
 #companionIcon{width:20px;height:20px;border-radius:6px;display:flex;align-items:center;justify-content:center;overflow:hidden;flex:none;font-size:11px;font-weight:700}
 #companionName{flex:1;min-width:0;font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -632,6 +624,7 @@ body.drawerOccupied #welcome{margin-right:min(360px,calc(100vw - 108px))}
   .setGroupChev,.setGroupBody{transition:none}
 }
 .setHelp{font-size:12px;color:var(--muted);line-height:1.55;margin:4px 0 8px}
+#quickShortcutStatus:empty,#quickShortcutErr:empty{margin:0}
 .setRow{display:flex;align-items:center;gap:16px}
 .setBtnRow{display:flex;gap:8px;flex-wrap:wrap;margin-top:4px}
 .setBtnRow button{padding:8px 14px;border-radius:8px;border:0;font-weight:600;cursor:pointer}
@@ -670,10 +663,6 @@ body.drawerOccupied #welcome{margin-right:min(360px,calc(100vw - 108px))}
 .setSection .mgSetItem input[type="checkbox"]:disabled ~ .switchVisual,.editToggles .mgSetItem input[type="checkbox"]:disabled ~ .switchVisual{opacity:.45;cursor:not-allowed}
 .setSection .mgSetItem{font-size:13px}
 .setSection .manageList{margin-bottom:2px}
-.comingSoon{border:1px solid var(--border);border-radius:12px;padding:12px 14px}
-.soonRow{display:flex;flex-direction:column;gap:2px;padding:9px 0 2px;border-top:1px solid var(--border);margin-top:9px}
-.soonName{font-size:13px;font-weight:600;color:var(--text-2);display:flex;align-items:center;gap:8px}
-.soonDesc{font-size:12px;color:var(--muted);line-height:1.5}
 .dataRow{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:2px 0 10px;border-bottom:1px solid var(--border);font-size:13px;margin-bottom:16px}
 .dataRow span{color:var(--muted)}
 .settingsFoot{margin-top:12px;padding-top:10px;border-top:1px solid var(--border);font-size:12px;color:var(--muted);display:flex;align-items:center;gap:8px;flex:none}
@@ -688,8 +677,15 @@ body.drawerOccupied #welcome{margin-right:min(360px,calc(100vw - 108px))}
    Not a panel — no scrim, no dismiss path; it sits above
    every other UI layer and the service webviews behind it
    are hidden from Rust while it is up. */
-#lockScreen{position:fixed;inset:0;background:var(--bg);z-index:90;display:flex;align-items:center;justify-content:center}
+#lockScreen{position:fixed;inset:0;background:linear-gradient(var(--bg),var(--bg)),#0e0f12;z-index:90;display:flex;align-items:center;justify-content:center}
 #lockScreen[hidden]{display:none}
+/* Gerbang boot PIN: area konten opaque selama status kunci
+   belum selesai, sidebar tetap terlihat tetapi inert. */
+#bootGate{position:fixed;top:42px;right:var(--right-rail-w,52px);bottom:0;left:var(--rail,76px);background:linear-gradient(var(--bg),var(--bg)),#0e0f12;z-index:80;display:flex;align-items:center;justify-content:center}
+#bootGate[hidden]{display:none}
+.bootGateCard{display:flex;flex-direction:column;align-items:center;gap:12px;text-align:center;padding:24px}
+.bootGateCard p{margin:0;font-size:14px;color:var(--muted)}
+body.bootGate #welcome{background:var(--bg)}
 .lockCard{display:flex;flex-direction:column;align-items:center;gap:12px;width:min(320px,calc(100vw - 48px));max-height:calc(100vh - 48px);overflow-y:auto;overscroll-behavior:contain;padding:24px 0;text-align:center}
 .lockCard .naTile{margin:0}
 .lockCard h1{font-size:20px;margin:0}
@@ -699,6 +695,10 @@ body.drawerOccupied #welcome{margin-right:min(360px,calc(100vw - 108px))}
 .lockMsg{font-size:12.5px;color:var(--danger-text);line-height:1.5;margin:0;min-height:0}
 .lockLink{background:none;border:0;color:var(--muted);font-size:12.5px;cursor:pointer;text-decoration:underline;text-underline-offset:3px;padding:2px}
 .lockLink:hover{color:var(--text)}
+.lockLink:disabled{opacity:.45;cursor:not-allowed;text-decoration:none}
+#lockPin:disabled{opacity:.55}
+#lockUnlockBtn:disabled{opacity:.45;cursor:not-allowed}
+#lockScreen:focus{outline:none}
 .lockForgotText{font-size:12px;color:var(--muted);line-height:1.55;margin:0}
 .lockBtnRow{margin:10px 0 12px}
 .lockPinRow{flex-wrap:wrap;margin-top:10px}
@@ -716,7 +716,7 @@ body.drawerOccupied #welcome{margin-right:min(360px,calc(100vw - 108px))}
    radius, margin melayang, lebar rail, tinggi topbar tidak
    berubah antar tema, warna permukaan saja yang beda. */
 :root{
-  --rail-w:76px; --topbar-h:44px; --float-gap:10px;
+  --rail-w:76px; --topbar-h:42px; --float-gap:10px;
   --radius-s:8px; --radius-m:12px; --radius-l:16px; --radius-xl:18px;
   --control-h:36px; --text-s:12px; --text-m:13px; --text-l:14px;
   --opacity-off:.45; --opacity-sleep:.55; --opacity-dim:.72;
@@ -760,6 +760,24 @@ body.drawerOccupied #welcome{margin-right:min(360px,calc(100vw - 108px))}
   backdrop-filter:blur(18px) saturate(1.35);
   -webkit-backdrop-filter:blur(18px) saturate(1.35);
 }
+
+/* Stiker add-on tema: SVG tersanitasi, dekorasi murni.
+   Tidak menerima klik, tidak masuk urutan Tab, disembunyikan
+   dari pembaca layar lewat aria-hidden di markup. */
+.nySticker{display:none;pointer-events:none;flex:none}.nySticker svg{display:block;width:100%;height:100%}
+body[data-ny-stickers="1"] .nySticker{display:block}
+.nySidebar{width:44px;height:44px;animation:nyBob 3.2s ease-in-out infinite alternate}
+.nySettings{position:absolute;top:2px;right:8px;width:64px;height:64px;opacity:.95;animation:nyBob 3.8s ease-in-out infinite alternate}
+#secTampilan{position:relative}
+.nyEmpty{width:76px;height:76px;margin:0 auto 4px;animation:nyBob 3.4s ease-in-out infinite alternate}
+.nyEmpty svg{display:block}
+.nyToggleRow{min-height:36px}
+@keyframes nyBob{from{transform:translateY(0) rotate(-1.5deg)}to{transform:translateY(-3px) rotate(1.5deg)}}
+@media (max-height:640px){.nySidebar{width:32px;height:32px}.nySidebar svg{width:32px;height:32px}}
+@media (max-height:520px){body[data-ny-stickers="1"] .nySidebar{display:none}}
+@media (max-width:640px){.nySettings{width:44px;height:44px}.nySettings svg{width:44px;height:44px}}
+@media (max-width:420px){body[data-ny-stickers="1"] .nySettings{display:none}}
+@media (prefers-reduced-motion:reduce){.nySticker{animation:none}}
 /* Graphite dan Glass melayang: chrome kartu berjarak tepi.
    Margin menyusut di jendela kecil, geometri rail tetap. */
 :root[data-theme="graphite"] #sidebar,
@@ -833,9 +851,9 @@ body.drawerOccupied #welcome{margin-right:min(360px,calc(100vw - 108px))}
 /* Jendela kecil dan skala 150 persen */
 #settingsPanel{width:min(720px,calc(100vw - var(--rail-w) - 24px));max-width:calc(100vw - 16px)}
 .picker{width:min(620px,calc(100vw - var(--rail-w) - 24px))}
-.drawer{width:min(360px,calc(100vw - var(--rail-w) - 32px))}
-body.drawerOccupied #linkBar{right:min(360px,calc(100vw - var(--rail-w) - 32px))}
-body.drawerOccupied #welcome{margin-right:min(360px,calc(100vw - var(--rail-w) - 32px))}
+.drawer{width:min(var(--drawer-w,360px),calc(100vw - var(--rail-w) - 32px))}
+body.drawerOccupied #linkBar{right:min(var(--drawer-w,360px),calc(100vw - var(--rail-w) - 32px))}
+body.drawerOccupied #welcome{margin-right:min(var(--drawer-w,360px),calc(100vw - var(--rail-w) - 32px))}
 #welcome{overflow-y:auto;justify-content:safe center}
 @media (max-width:900px){
   .topTools{gap:8px}
@@ -1059,12 +1077,17 @@ body.drawerOccupied #welcome{margin-right:min(360px,calc(100vw - var(--rail-w) -
 .drawer{
   top:calc(var(--topbar-h) + var(--float-gap));
   right:var(--float-gap);bottom:var(--float-gap);
-  width:min(360px,calc(100vw - var(--rail-w) - 32px));
+  width:min(var(--drawer-w,360px),calc(100vw - var(--rail-w) - 32px));
   border:1px solid var(--border-strong);border-radius:var(--radius-xl);
   overflow:hidden;
 }
+/* Obsidian menempel ke rel kanan, bukan tepi jendela.
+   Nilai kanan nol lama menang specificity atas .drawer generik,
+   sedangkan Rust menyusutkan layanan strip + rel 52,
+   jadi tersisa celah 52. Custom berbasis Obsidian ikut
+   aturan ini karena data-theme memakai tema dasarnya. */
 :root[data-theme="obsidian"] .drawer,
-:root[data-theme="obsidian-light"] .drawer{top:44px;right:0;bottom:0;border-radius:0;border-right:0;border-bottom:0}
+:root[data-theme="obsidian-light"] .drawer{top:42px;right:var(--right-rail-w);bottom:0;border-radius:0;border-right:0;border-bottom:0}
 @media (prefers-reduced-transparency: reduce){
   :root[data-theme="glass"] #sidebar,
   :root[data-theme="glass"] #topbar,
@@ -1159,7 +1182,7 @@ body.drawerOccupied #welcome{margin-right:min(360px,calc(100vw - var(--rail-w) -
    panel menyesuaikan. Obsidian tetap nempel radius 0. */
 :root[data-theme="graphite"] .drawer,
 :root[data-theme="glass"] .drawer{
-  width:calc(min(360px,calc(100vw - var(--rail-w) - 32px)) - var(--float-gap) * 2);
+  width:calc(min(var(--drawer-w,360px),calc(100vw - var(--rail-w) - 32px)) - var(--float-gap) * 2);
   /* Bayangan luar digeser kanan dan sebaran dikecilkan,
      tepi kiri hanya float-gap dari webview layanan,
      bayangan besar terpotong strip terlihat garis keras. */
@@ -1180,7 +1203,7 @@ body[data-custom-theme="1"] .drawer,body[data-custom-theme="1"] .picker,body[dat
    selalu terlihat, panel membuka di kiri rel. Layanan selalu
    menyusut 52, panel terbuka menambah strip 360. */
 :root{--right-rail-w:52px}
-#rightRail{position:fixed;right:0;top:0;bottom:0;width:var(--right-rail-w);background:var(--chrome);border-left:1px solid var(--border);display:flex;flex-direction:column;align-items:center;padding:52px 0 10px;gap:4px;z-index:11}
+#rightRail{position:fixed;right:0;top:0;bottom:0;width:var(--right-rail-w);background:var(--chrome);border-left:1px solid var(--border);display:flex;flex-direction:column;align-items:center;padding:50px 0 10px;gap:4px;z-index:11}
 .rightRailBtn{position:relative;width:44px;min-width:44px;height:44px;border-radius:12px;flex:none}
 .rightRailBtn[aria-expanded="true"]{color:var(--text)}
 .rightRailBtn[aria-expanded="true"]::before{content:"";position:absolute;left:-4px;top:10px;bottom:10px;width:3px;border-radius:2px;background:var(--accent)}
@@ -1188,14 +1211,343 @@ body[data-custom-theme="1"] .drawer,body[data-custom-theme="1"] .picker,body[dat
 #topbar{right:var(--right-rail-w)}
 #crashPanel,#linkBar,#scrim{right:var(--right-rail-w)}
 #welcome{margin-right:var(--right-rail-w)}
-.drawer{right:var(--right-rail-w);width:min(360px,calc(100vw - var(--rail-w) - var(--right-rail-w) - 32px))}
-body.drawerOccupied #linkBar{right:calc(var(--right-rail-w) + min(360px,calc(100vw - var(--rail-w) - var(--right-rail-w) - 32px)))}
-body.drawerOccupied #welcome{margin-right:calc(var(--right-rail-w) + min(360px,calc(100vw - var(--rail-w) - var(--right-rail-w) - 32px)))}
+.drawer{right:var(--right-rail-w);width:min(var(--drawer-w,360px),calc(100vw - var(--rail-w) - var(--right-rail-w) - 32px))}
+body.drawerOccupied #linkBar{right:calc(var(--right-rail-w) + min(var(--drawer-w,360px),calc(100vw - var(--rail-w) - var(--right-rail-w) - 32px)))}
+body.drawerOccupied #welcome{margin-right:calc(var(--right-rail-w) + min(var(--drawer-w,360px),calc(100vw - var(--rail-w) - var(--right-rail-w) - 32px)))}
 :root[data-theme="graphite"] #rightRail,:root[data-theme="glass"] #rightRail{top:var(--float-gap);bottom:var(--float-gap);right:var(--float-gap);width:calc(var(--right-rail-w) - var(--float-gap));border:1px solid var(--border);border-radius:var(--radius-xl);box-shadow:var(--shadow)}
 :root[data-theme="graphite"] #topbar,:root[data-theme="glass"] #topbar{right:calc(var(--right-rail-w) + var(--float-gap))}
-:root[data-theme="graphite"] .drawer,:root[data-theme="glass"] .drawer{right:calc(var(--right-rail-w) + var(--float-gap));width:calc(min(360px,calc(100vw - var(--rail-w) - var(--right-rail-w) - 32px)) - var(--float-gap) * 2)}
+:root[data-theme="graphite"] #bootGate,:root[data-theme="glass"] #bootGate{right:calc(var(--right-rail-w) + var(--float-gap))}
+:root[data-theme="graphite"] .drawer,:root[data-theme="glass"] .drawer{right:calc(var(--right-rail-w) + var(--float-gap));width:calc(min(var(--drawer-w,360px),calc(100vw - var(--rail-w) - var(--right-rail-w) - 32px)) - var(--float-gap) * 2)}
 :root[data-theme="glass"] #rightRail{background-image:linear-gradient(160deg,rgba(255,255,255,.14),rgba(90,120,180,.18) 60%,rgba(245,197,24,.10));box-shadow:inset 0 1px 0 rgba(255,255,255,.35),inset -1px 0 0 rgba(255,255,255,.14),var(--shadow)}
 :root[data-theme="graphite"] .rightRailBtn,:root[data-theme="glass"] .rightRailBtn{background:transparent;border-color:transparent}
 :root[data-theme="graphite"] .rightRailBtn:hover,:root[data-theme="glass"] .rightRailBtn:hover,:root[data-theme="graphite"] .rightRailBtn:focus-visible,:root[data-theme="glass"] .rightRailBtn:focus-visible{background:var(--hover);border-color:var(--border-strong)}
 body[data-custom-theme="1"] #rightRail{backdrop-filter:blur(var(--custom-blur,0px)) saturate(1.3);-webkit-backdrop-filter:blur(var(--custom-blur,0px)) saturate(1.3)}
 @media (forced-colors:active){body[data-custom-theme="1"] #rightRail{backdrop-filter:none;-webkit-backdrop-filter:none}.rightRailBtn[aria-expanded="true"]::before{background:Highlight}}
+
+/* Panel geser: satu lebar bersama notifikasi dan unduhan.
+   --drawer-w adalah lebar strip (maks 360, panel melayang
+   340 sesudah float-gap dua sisi). Pegangan di tepi kiri. */
+.drawerResize{position:absolute;left:0;top:0;bottom:0;width:12px;cursor:ew-resize;touch-action:none;z-index:6}
+.drawerResize::after{content:"";position:absolute;left:3px;top:50%;width:3px;height:44px;transform:translateY(-50%);border-radius:2px;background:var(--border-strong);opacity:0;transition:opacity .15s}
+.drawerResize:hover::after,.drawerResize:focus-visible::after,.drawerResize.dragging::after{opacity:1;background:var(--accent)}
+.drawerResize:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+body.drawerResizing{cursor:ew-resize}
+body.drawerResizing *{cursor:ew-resize!important}
+/* Intip notifikasi: bacaan isi tersimpan di dalam panel. */
+.inboxPeek{position:absolute;inset:0;z-index:7;background:var(--panel);color:var(--text);display:flex;flex-direction:column;padding:14px 16px;gap:10px}
+.inboxPeek[hidden]{display:none}
+#peekScrim{position:fixed;left:var(--rail);top:42px;right:var(--right-rail-w);bottom:0;background:rgba(0,0,0,.45);z-index:24}
+#peekScrim[hidden]{display:none}
+.svcCompanionLabel{flex:none;margin-top:6px;padding-top:8px;border-top:1px dashed var(--border-dash);width:64px;text-align:center;font-size:8px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:var(--muted);white-space:nowrap;overflow:hidden}
+.svc.companionTile{border-color:var(--border-dash);border-style:dashed}
+.svc .companionMark{position:absolute;bottom:-5px;left:-5px;min-width:17px;height:17px;border-radius:9px;background:var(--accent-dim);color:var(--accent-text);border:1px solid var(--accent-text);font-size:10px;font-weight:800;display:flex;align-items:center;justify-content:center;padding:0 4px;z-index:2}
+.splitSwapPanel{width:min(360px,calc(100vw - var(--rail-w) - 24px));left:calc(var(--rail) + 204px)}
+.splitSwapPanel h2{margin:0;font-size:17px;font-weight:650}
+.splitSwapBody{margin:10px 0 0;line-height:1.55;font-size:13.5px}
+@media (max-width:640px){.splitSwapPanel{left:calc(var(--rail) + (100vw - var(--rail))/2)}}
+.inboxPeekHead{display:flex;align-items:center;gap:8px}
+.inboxPeekMeta{flex:1;min-width:0;display:flex;gap:8px;font-size:11px;color:var(--muted);font-weight:600}
+.inboxPeekMeta span:first-child{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.inboxPeek h3{margin:0;font-size:15px;line-height:1.4;overflow-wrap:anywhere}
+.inboxPeekBody{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13.5px;line-height:1.6;color:var(--text-2);-webkit-user-select:text;user-select:text;padding-right:4px}
+.inboxPeekNote{margin:0;font-size:11.5px;line-height:1.5;color:var(--muted)}
+.inboxPeekBtns{display:flex;justify-content:space-between;gap:8px}
+.inboxPeekBtns button{padding:8px 14px;border-radius:8px;border:1px solid var(--border-strong);font:inherit;font-size:13px;cursor:pointer}
+.inboxReadBtn{margin-top:6px;padding:4px 10px;border-radius:99px;border:1px solid var(--border-strong);background:transparent;color:var(--text-2);font:inherit;font-size:11.5px;cursor:pointer}
+.inboxReadBtn:hover{border-color:var(--muted);color:var(--text)}
+.inboxReadBtn[aria-disabled="true"]{opacity:.55;cursor:wait}
+.inboxBodyHidden{font-style:italic}
+@media (forced-colors:active){.drawerResize:hover::after,.drawerResize:focus-visible::after{background:Highlight}}
+.inboxOpenBtn{background:none;border:0;padding:0;font:inherit;text-align:left;cursor:pointer}
+.inboxOpenBtn:hover{color:var(--text)}
+.inboxOpenBtn:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:4px}
+
+/* Pengaturan delapan seksi: dropdown sempit, kartu tema,
+   segmentasi, lipatan, baris layanan Aktif/Nonaktif. */
+.settingsSectionPick{display:none}
+.settingsContent{max-width:720px}
+.setDetails{margin:8px 0}
+.setDetails summary{cursor:pointer;font-size:13px;font-weight:600;color:var(--text);padding:6px 0}
+.setDetails summary:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
+.lockForgotSteps{text-align:left;margin:8px 0;padding-left:20px;line-height:1.55}
+.segRow{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
+.segRow button{min-height:36px;padding:7px 12px;border-radius:8px;border:1px solid var(--border-strong);background:var(--raised);color:var(--text);font:inherit;font-size:13px;cursor:pointer}
+.segRow button.sel{background:var(--accent-dim);color:var(--accent-text);border-color:var(--accent-text);font-weight:700}
+.themeCards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));grid-auto-rows:min-content;align-items:start;gap:8px;margin:6px 0 14px}
+.themeCard{display:flex;flex-direction:row;align-items:center;gap:10px;min-height:52px;height:100%;padding:8px 10px;border-radius:10px;border:1px solid var(--border-strong);background:var(--raised);color:var(--text);font:inherit;text-align:left;cursor:pointer}
+.themeCard strong{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}
+.themeCard span{font-size:12px;color:var(--muted);flex:none;max-width:40%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.themeCard.sel{outline:2px solid var(--focus-ring);outline-offset:1px;background:var(--accent-dim)}
+.themeCard.sel::after{content:"\2713";flex:none;font-weight:700;color:var(--accent-text)}
+.themeCard:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
+.themeCard:disabled{opacity:.5;cursor:not-allowed}
+.themeSwatch{width:34px;height:34px;flex:none;border-radius:8px;border:1px solid var(--border-strong)}
+.swObsidian{background:linear-gradient(135deg,#14161a,#262a33)}
+.swLight{background:linear-gradient(135deg,#fbfaf6,#e7e3d8)}
+.swGraphite{background:linear-gradient(135deg,#17191e,#2b2f38)}
+.swGlass{background:linear-gradient(135deg,rgba(245,197,24,.45),rgba(90,120,180,.55))}
+.swCustom{background:linear-gradient(135deg,var(--accent-dim),var(--raised))}
+.mgStatusHead{margin:16px 0 8px;font-size:13px;color:var(--muted)}
+.mgStatusHead:first-child{margin-top:4px}
+.mgActiveSwitch{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted)}
+.btnDangerText{color:var(--danger-text)}
+#settingsPanel .setRow{flex-wrap:wrap}
+#settingsPanel select,#settingsPanel input[type="time"]{max-width:100%}
+@media (max-width:640px){
+  #settingsPanel{width:calc(100vw - 16px);height:min(680px,calc(100vh - 24px));padding:14px}
+  .settingsNav{display:none}
+  .settingsSectionPick{display:block;padding:10px 0 0}
+  .settingsSectionPick select{width:100%;min-height:40px;padding:8px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg);color:var(--text);font:inherit}
+  .settingsBody{flex-direction:column}
+  .setSection{padding:12px 0 0}
+  .setRow,.mgSetItem{flex-wrap:wrap}
+  .mgRow{grid-template-columns:20px 32px 1fr;gap:8px}
+  .mgRow .mgStatusSlot{grid-column:3}
+  .mgRow .mgActs{grid-column:3;justify-content:flex-start;flex-wrap:wrap}
+  .pickerHead{flex-wrap:wrap}
+  .settingsSearch{order:3;flex-basis:100%;margin:8px 0 0}
+  .themeCards{grid-template-columns:1fr}
+}
+@media (prefers-reduced-motion:reduce){
+  .picker:not([hidden]),.picker.closing{animation:none}
+  *{scroll-behavior:auto!important}
+}
+
+/* Title bar varian A: caption buttons standar Windows. Lebar 46,
+   tinggi penuh bar 42, close nempel ujung kanan tanpa celah.
+   Tombol tidak pernah menyusut; tab, pill, dan zoom yang mengalah
+   lebih dulu di jendela sempit. Stiker add-on tidak boleh menimpa
+   area ini (z-index di atas chrome, validator SVG tetap). */
+#winControls{position:fixed;top:0;right:0;height:42px;display:flex;z-index:40;background:var(--chrome)}
+.winBtn{width:46px;height:42px;flex:none;display:flex;align-items:center;justify-content:center;background:transparent;border:0;color:var(--text);cursor:pointer;padding:0}
+.winBtn:hover{background:var(--hover)}
+.winBtn:active{background:var(--pressed)}
+.winBtn:focus-visible{outline:2px solid var(--focus-ring);outline-offset:-2px}
+/* Bukti lapangan 27 Des: hidden pada SVG tidak efektif di tombol flex WebView2, dua ikon tampil berdampingan. Paksa satu ikon. */
+#winMaxIcon[hidden],#winRestoreIcon[hidden]{display:none!important}
+.winClose:hover{background:#c42b1c;color:#fff}
+.winClose:active{background:#b02318;color:#fff}
+:root[data-theme="obsidian-light"] .winBtn{color:#1c1a14}
+:root[data-theme="obsidian-light"] .winClose:hover{color:#fff}
+/* Glass: lapisan gelap di belakang ikon dan pill supaya tetap
+   terbaca di wallpaper terang. */
+:root[data-theme="glass"] #winControls{background:rgba(10,12,20,.55);backdrop-filter:blur(10px)}
+:root[data-theme="glass"] .winBtn{color:#fff}
+:root[data-theme="glass"] .versionBtn{background:rgba(10,12,20,.45);border-radius:99px;padding:4px 10px;color:#fff}
+/* Graphite dan Glass melayang: caption ikut kartu topbar. */
+:root[data-theme="graphite"] #winControls,:root[data-theme="glass"] #winControls{top:var(--float-gap);right:var(--float-gap);height:calc(var(--topbar-h) - var(--float-gap));border-radius:0 var(--radius-l) var(--radius-l) 0;overflow:hidden}
+:root[data-theme="graphite"] .winBtn,:root[data-theme="glass"] .winBtn{height:calc(var(--topbar-h) - var(--float-gap))}
+/* Sempit: pill versi hilang lebih dulu, zoom tinggal ikon label,
+   tab nama layanan dipotong. Caption tetap 46. */
+@media (max-width:1100px){.versionBtn{display:none}}
+@media (max-width:900px){#zoomOut,#zoomIn{display:none}}
+body.locked #inboxBadge,body.locked #dlCount{display:none!important}
+/* Antrean aktivasi layanan: satu indikator jujur di kiri bawah,
+   tidak menutup sidebar dan tidak menimpa caption. */
+#queueStatus{position:fixed;left:calc(var(--rail-w) + 12px);bottom:12px;z-index:41;display:flex;align-items:center;gap:8px;background:var(--raised);color:var(--text);border:1px solid var(--border-strong);border-radius:99px;padding:6px 8px 6px 14px;font-size:12px;box-shadow:var(--shadow);max-width:min(520px,calc(100vw - var(--rail-w) - 24px))}
+#queueStatus[hidden]{display:none}
+#queueText{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#queueStatus button{background:var(--hover);color:var(--text);border:1px solid var(--border-strong);border-radius:99px;padding:3px 10px;font:inherit;font-size:12px;cursor:pointer;flex:none}
+#queueStatus button:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
+
+/* Patch penghalang Zonya/Mika/Aurum: caption 138 adalah item
+   flex topbar, bukan overlay. Topbar sampai ujung kanan,
+   rel kanan mulai di bawah topbar, jadi pill versi, zoom,
+   Senyap, dan pill unduhan tidak pernah tertutup caption. */
+#topbar{right:0;padding-right:0}
+#rightRail{top:42px;padding-top:8px}
+#winControls{position:static;flex:none;margin-left:8px;height:42px}
+.winBtn{height:42px}
+.topTools{min-width:0}
+.topTools>*{flex:none}
+#dlPill{max-width:140px;overflow:hidden;text-overflow:ellipsis}
+.versionBtn{max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+:root[data-theme="graphite"] #topbar,:root[data-theme="glass"] #topbar{right:var(--float-gap)}
+:root[data-theme="graphite"] #rightRail,:root[data-theme="glass"] #rightRail{top:calc(var(--topbar-h) + var(--float-gap));padding-top:8px}
+:root[data-theme="graphite"] #winControls,:root[data-theme="glass"] #winControls{position:static;height:calc(var(--topbar-h) - var(--float-gap))}
+:root[data-theme="graphite"] .winBtn,:root[data-theme="glass"] .winBtn{height:calc(var(--topbar-h) - var(--float-gap))}
+/* Sempit: zoom tinggal label, pill unduhan menyusut, Senyap
+   dan caption tidak mengalah. */
+@media (max-width:900px){
+  .zoomCtl{display:flex}
+  #zoomOut,#zoomIn{display:none}
+  #dlPill{max-width:72px}
+}
+#queueStatus button{min-height:28px}
+body.locked #queueStatus{display:none!important}
+
+/* Patch Aurum lengkap: caption tidak pernah tertimpa isi
+   topbar. topTools boleh menyusut dan memotong isinya sendiri;
+   pill unduhan dan pill versi yang mengalah, Senyap dan zoom
+   tetap utuh, caption 138 tetap di ujung kanan sebagai item
+   flex terakhir. Toast dibatasi sebelum area caption dan
+   tidak menerima klik. */
+.topLeft{flex:1 1 auto;overflow:hidden}
+.topTools{flex:0 1 auto;overflow:hidden;justify-content:flex-end}
+.topTools .zoomCtl,.topTools #muteBtn{flex:none}
+.topTools #dlPill,.topTools .versionBtn{flex:0 1 auto;min-width:0}
+#winControls{flex:0 0 138px;position:relative;z-index:2}
+#toast{pointer-events:none;max-width:min(520px,calc(100% - 340px))}
+@media (max-width:1100px){
+  #dlPill{max-width:96px}
+}
+@media (max-width:900px){
+  #dlPill{max-width:64px}
+  .topTools{gap:6px}
+}
+
+/* Patch visual B melayang dirapikan + brand Sodium tanpa frame.
+   Kartu Graphite/Glass tetap melayang celah 10 konsisten.
+   Caption transparan mengikuti permukaan topbar, tidak ada
+   blok chrome gelap blur yang memotong gradasi sudut.
+   Brand di luar rel list ikon layanan, dekorasi aria-hidden,
+   area drag jendela, bukan tombol dan tidak masuk Tab. */
+#brand{position:fixed;left:14px;top:0;width:136px;height:42px;display:flex;align-items:center;gap:8px;z-index:12;color:var(--text);background:none;border:0;pointer-events:auto;cursor:default}
+#brand svg{flex:none;display:block}
+.brandName{font-size:17px;font-weight:600;letter-spacing:.2px;line-height:1;white-space:nowrap}
+.brandDev{font-size:10px;font-weight:700;letter-spacing:1px;color:var(--accent);line-height:1;align-self:center}
+:root[data-theme="obsidian-light"] #brand{color:#1c1a14}
+:root[data-theme="obsidian-light"] .brandDev{color:#8a6400}
+:root[data-theme="glass"] #brand{color:#fff;text-shadow:0 1px 8px rgba(0,0,0,.55),0 0 2px rgba(0,0,0,.45)}
+:root[data-theme="glass"] #brand svg{filter:drop-shadow(0 1px 6px rgba(0,0,0,.5))}
+#sidebar{top:42px}
+#topbar{left:160px}
+:root[data-theme="graphite"] #brand,:root[data-theme="glass"] #brand{left:14px;top:var(--float-gap);height:calc(var(--topbar-h) - var(--float-gap))}
+:root[data-theme="graphite"] #sidebar,:root[data-theme="glass"] #sidebar{top:calc(var(--topbar-h) + var(--float-gap))}
+:root[data-theme="graphite"] #topbar,:root[data-theme="glass"] #topbar{left:160px;overflow:hidden}
+/* Caption satu permukaan dengan topbar di semua tema. */
+#winControls{background:transparent!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important}
+.winBtn:hover{background:var(--hover)}
+:root[data-theme="glass"] .winBtn:hover{background:rgba(255,255,255,.12)}
+.winClose:hover{background:#c42b1c;color:#fff}
+:root[data-theme="graphite"] .winClose:hover,:root[data-theme="glass"] .winClose:hover{border-radius:0 calc(var(--radius-l) - 1px) calc(var(--radius-l) - 1px) 0}
+/* Gradasi Glass satu arah untuk sidebar, topbar, drawer, rel
+   kanan: tidak ada tiga potong terang yang berbeda arah. */
+:root[data-theme="glass"] #sidebar,
+:root[data-theme="glass"] #topbar,
+:root[data-theme="glass"] .drawer,
+:root[data-theme="glass"] #rightRail{
+  background-image:linear-gradient(160deg,rgba(255,255,255,.13),rgba(255,255,255,.02) 42%,rgba(90,120,180,.16) 78%,rgba(245,197,24,.09));
+}
+/* Stiker add-on sidebar tidak menimpa brand. */
+.nySidebar{pointer-events:none}
+/* Responsif brand: menengah DEV hilang, sempit teks hilang
+   spiral tetap, caption Senyap zoom unduhan tidak makan. */
+@media (max-width:1100px){
+  .brandDev{display:none}
+  #brand{width:112px}
+  #topbar{left:136px}
+  :root[data-theme="graphite"] #topbar,:root[data-theme="glass"] #topbar{left:136px}
+}
+@media (max-width:900px){
+  .brandName,.brandDev{display:none}
+  #brand{width:36px;left:10px}
+  #topbar{left:56px}
+  :root[data-theme="graphite"] #topbar,:root[data-theme="glass"] #topbar{left:56px}
+}
+@media (prefers-reduced-transparency:reduce){
+  :root[data-theme="glass"] #brand{text-shadow:none}
+  :root[data-theme="glass"] #brand svg{filter:none}
+}
+
+/* Patch rel kanan C + restore panah + caption pill B
+   (gas Agung 27 Des 2026 22:21 dan 22:22 WIB).
+   Urutan rel: Info, Notifikasi, Unduhan, Tambah layanan,
+   Senyap, spacer, Pengaturan, Kunci. Senyap dan pill versi
+   keluar topbar; versi dan pembaruan di Data dan Tentang,
+   titik update di tombol Info. Restore panah kecilkan
+   diagonal masuk, bukan dua kotak. */
+#rightRail{overflow-y:auto;overflow-x:hidden;scrollbar-width:none}
+#rightRail::-webkit-scrollbar{display:none;width:0;height:0}
+.railSep{width:24px;flex:none;border-top:1px solid var(--border-strong);margin:3px 0}
+.railSpacer{flex:1 1 auto;min-height:8px}
+#rightRail .rightRailBtn{
+  width:44px;min-width:44px;height:44px;flex:none;padding:0;
+  display:flex;align-items:center;justify-content:center;
+  border-radius:12px;border:1px solid transparent;
+  background:transparent;color:var(--muted);cursor:pointer;
+}
+#rightRail .rightRailBtn:hover,
+#rightRail .rightRailBtn:focus-visible{
+  background:var(--hover);color:var(--text);border-color:var(--border-strong);
+}
+#sidebar #addBtn{flex:none;display:flex;align-items:center;justify-content:center;border:1px dashed var(--border-dash)}
+#sidebar #addBtn:hover,#sidebar #addBtn:focus-visible{border:1px solid var(--border-strong)}
+/* Senyap aktif: aksen lembut plus garis samping, bukan warna
+   saja; label status ada di tooltip dan aria-label. */
+#rightRail #muteBtn.on{background:var(--accent-dim);color:var(--accent-text)}
+#rightRail #muteBtn.on::before{
+  content:"";position:absolute;left:-4px;top:10px;bottom:10px;
+  width:3px;border-radius:2px;background:var(--accent);
+}
+:root[data-theme="obsidian-light"] #rightRail #muteBtn.on::before{background:#6e5200}
+/* Titik pembaruan di tombol Info, bukan pill versi. */
+#infoBtn .updateDot{
+  position:absolute;top:7px;right:7px;width:8px;height:8px;
+  border-radius:50%;background:var(--accent);pointer-events:none;
+}
+body.locked #updateDot{display:none!important}
+@media (forced-colors:active){
+  #rightRail #muteBtn.on::before{background:Highlight}
+  .railSep{border-top-color:CanvasText}
+}
+/* Caption pill B: Graphite dan Glass saja. Minimize,
+   maximize/restore, close satu pill rounded terpisah dari
+   topbar dengan celah float-gap yang sama. Tombol tetap
+   46, total 138, urutan Windows. Obsidian Gelap dan Terang
+   caption menyatu topbar seperti sebelumnya. Custom ikut
+   tier dasarnya karena data-theme memakai tema dasar. */
+:root[data-theme="graphite"] #topbar,
+:root[data-theme="glass"] #topbar{
+  right:calc(var(--float-gap) * 2 + 138px);padding-right:10px;
+}
+:root[data-theme="graphite"] #winControls,
+:root[data-theme="glass"] #winControls{
+  position:fixed;top:var(--float-gap);right:var(--float-gap);
+  width:138px;height:calc(var(--topbar-h) - var(--float-gap));
+  margin-left:0;overflow:hidden;z-index:40;
+  background:var(--chrome)!important;
+  border:1px solid var(--border);border-radius:99px;
+  box-shadow:var(--shadow);
+}
+:root[data-theme="glass"] #winControls{
+  border-color:rgba(255,255,255,.22);
+  background-image:linear-gradient(160deg,rgba(255,255,255,.13),rgba(255,255,255,.02) 42%,rgba(90,120,180,.16) 78%,rgba(245,197,24,.09))!important;
+}
+:root[data-theme="graphite"] #winControls .winBtn,
+:root[data-theme="glass"] #winControls .winBtn{width:46px;height:100%}
+:root[data-theme="graphite"] #winControls .winBtn:first-child,
+:root[data-theme="glass"] #winControls .winBtn:first-child{border-radius:99px 0 0 99px}
+:root[data-theme="graphite"] #winControls .winClose,
+:root[data-theme="glass"] #winControls .winClose{border-radius:0 99px 99px 0}
+:root[data-theme="graphite"] #winControls .winBtn:hover,
+:root[data-theme="glass"] #winControls .winBtn:hover{background:var(--hover)}
+:root[data-theme="glass"] #winControls .winBtn:hover{background:rgba(255,255,255,.12)}
+:root[data-theme="graphite"] #winControls .winClose:hover,
+:root[data-theme="glass"] #winControls .winClose:hover{background:#c42b1c;color:#fff}
+@media (prefers-reduced-transparency:reduce){
+  :root[data-theme="glass"] #winControls{background-image:none!important}
+}
+/* Rel Graphite/Glass lebar 42 sesudah float-gap: tombol 40
+   supaya badge dan garis aktif tidak terpotong gulir rel. */
+:root[data-theme="graphite"] #rightRail .rightRailBtn,
+:root[data-theme="glass"] #rightRail .rightRailBtn{width:40px;min-width:40px}
+:root[data-theme="graphite"] #rightRail .rightRailBtn[aria-expanded="true"]::before,
+:root[data-theme="glass"] #rightRail .rightRailBtn[aria-expanded="true"]::before,
+:root[data-theme="graphite"] #rightRail #muteBtn.on::before,
+:root[data-theme="glass"] #rightRail #muteBtn.on::before{left:0}
+
+/* Resize jendela: blur, bayangan, transisi, dan animasi
+   berat berhenti selama drag, pulih sesudah lepas. */
+body.windowResizing *,
+body.windowResizing *::before,
+body.windowResizing *::after,
+body.startupLite *,
+body.startupLite *::before,
+body.startupLite *::after{
+  backdrop-filter:none!important;
+  -webkit-backdrop-filter:none!important;
+  box-shadow:none!important;
+  transition:none!important;
+  animation-play-state:paused!important;
+}
