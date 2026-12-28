@@ -360,7 +360,10 @@ let quickShortcutCapturing = false;
 // akhir lewat event quick-shortcut-worker, failed =
 // pendaftaran terakhir gagal. null = belum terbukti.
 let quickShortcutStatus = null;
-let quickShortcutSeq = 0;
+// Seq berbasis waktu: reload UI tidak mengulang seq
+// kecil yang sudah diklaim Rust dalam proses yang sama
+// (invoke sah sesudah reload ditolak stale selamanya).
+let quickShortcutSeq = Date.now();
 let quickShortcutPending = false;
 let quickShortcutErrorState = null;
 let quickShortcutFailureToastKey = "";
@@ -430,6 +433,7 @@ async function applyQuickShortcut(combo, opts) {
     quickShortcutError(key, { combo: quickShortcutLabel(String(combo || "")) });
     return false;
   }
+  const prevCombo = quickShortcut;
   const seq = ++quickShortcutSeq;
   quickShortcutPending = true;
   paintQuickShortcut();
@@ -442,7 +446,7 @@ async function applyQuickShortcut(combo, opts) {
     ),
     new Promise(resolve => setTimeout(() => resolve({ kind: "timeout" }), 6000)),
   ]);
-  const finish = (result) => {
+  const finish = async (result) => {
     if (settled || seq !== quickShortcutSeq) return false;
     settled = true;
     quickShortcutPending = false;
@@ -464,9 +468,30 @@ async function applyQuickShortcut(combo, opts) {
       if (status === "stale") { paintQuickShortcut(); return false; }
       quickShortcut = clean;
       localStorage.setItem("sodium.quickShortcut", clean);
-      scheduleConfigSave();
       quickShortcutStatus = status === "registered" || status === "stored" || status === "pending"
         ? status : "pending";
+      if (clean !== prevCombo) {
+        // Combo baru wajib terbukti tersimpan config:
+        // save gagal tidak boleh meninggalkan Rust/UI
+        // combo baru yang hilang diam-diam saat reload.
+        try {
+          await saveConfigNow();
+        } catch {
+          const revertSeq = ++quickShortcutSeq;
+          try {
+            await invoke("set_quick_shortcut", { combo: prevCombo, seq: revertSeq });
+            quickShortcut = prevCombo;
+            localStorage.setItem("sodium.quickShortcut", prevCombo);
+            quickShortcutStatus = "pending";
+          } catch {
+            quickShortcutStatus = "failed";
+          }
+          quickShortcutError("hotkey.saveFailed", { combo: quickShortcutLabel(clean) });
+          quickShortcutToastOnce("hotkey.saveFailed", { combo: quickShortcutLabel(clean) });
+          paintQuickShortcut();
+          return false;
+        }
+      }
       quickShortcutFailureToastKey = "";
       quickShortcutError("");
       return quickShortcutStatus !== "pending";
@@ -480,16 +505,33 @@ async function applyQuickShortcut(combo, opts) {
       quickShortcutStatus = "pending";
       quickShortcutError("hotkey.oldStillRegistered", { combo: quickShortcutLabel(quickShortcut) });
       quickShortcutToastOnce("hotkey.oldStillRegistered", { combo: quickShortcutLabel(quickShortcut) });
-    } else if (code.includes("quick-shortcut-invalid")) {
-      quickShortcutError("hotkey.invalid");
-    } else {
-      // Swap gagal dan combo lama terbukti dipulihkan
-      // Rust, atau galat lain sebelum combo disimpan:
-      // combo lama tetap yang berlaku.
-      if (quickShortcutStatus !== "stored") quickShortcutStatus = "registered";
+    } else if (code.includes("quick-shortcut-swap-failed-restored-pending")) {
+      quickShortcutStatus = "pending";
       quickShortcutError("pattern.hotkeyRegisterFailed", { combo: quickShortcutLabel(clean) });
       if (!opts || !opts.quiet) {
         quickShortcutToastOnce("pattern.hotkeyRegisterFailed", { combo: quickShortcutLabel(clean) });
+      }
+    } else if (code.includes("quick-shortcut-swap-failed-restored")) {
+      // Combo lama terbukti pulih dan set fokus penuh:
+      // label lama aktif adalah klaim yang terbukti.
+      quickShortcutStatus = "registered";
+      quickShortcutError("pattern.hotkeyRegisterFailed", { combo: quickShortcutLabel(clean) });
+      if (!opts || !opts.quiet) {
+        quickShortcutToastOnce("pattern.hotkeyRegisterFailed", { combo: quickShortcutLabel(clean) });
+      }
+    } else if (code.includes("quick-shortcut-invalid")) {
+      quickShortcutError("hotkey.invalid");
+    } else {
+      // Galat lain tidak membuktikan combo lama aktif:
+      // status gagal, bukan registered dengan label
+      // combo tersimpan (kasus startup combo config
+      // gagal didaftarkan aplikasi lain).
+      quickShortcutStatus = "failed";
+      const key = opts && opts.fromConfig
+        ? "hotkey.fromConfigFailed" : "pattern.hotkeyRegisterFailed";
+      quickShortcutError(key, { combo: quickShortcutLabel(clean) });
+      if (!opts || !opts.quiet) {
+        quickShortcutToastOnce(key, { combo: quickShortcutLabel(clean) });
       }
     }
     paintQuickShortcut();
@@ -9341,10 +9383,19 @@ async function switchOrOpenCtx(s) {
 // untuk kegagalan yang sama sampai ada sukses.
 window.__TAURI__.event.listen("quick-shortcut-worker", (e) => {
   const payload = e.payload || {};
+  // Event worker basi: combo sudah diganti atau seq
+  // permintaan lebih baru sudah jalan. Hasil lama
+  // tidak menimpa status, error, atau toast baru.
+  if (!payload.combo || payload.combo !== quickShortcut) return;
+  if (typeof payload.seq !== "number" || payload.seq < quickShortcutSeq) return;
   if (payload.ok) {
     quickShortcutStatus = payload.focused ? "registered" : "stored";
     quickShortcutFailureToastKey = "";
-    if (quickShortcutErrorState && quickShortcutErrorState.key !== "hotkey.pressNewNow") {
+    if (quickShortcutErrorState && [
+      "hotkey.workerFailed", "hotkey.workerUnregisterFailed",
+      "hotkey.timeoutPending", "hotkey.oldStillRegistered",
+      "hotkey.swapFailedUnrestored",
+    ].includes(quickShortcutErrorState.key)) {
       quickShortcutErrorState = null;
     }
   } else {
@@ -10595,7 +10646,7 @@ async function reloadImportedState(oldUrls, oldPinned) {
   invoke("set_max_alive", { max: Number.isNaN(importedMax) ? 1 : importedMax });
   quickShortcut = storedQuickShortcut();
   paintQuickShortcut();
-  applyQuickShortcut(quickShortcut);
+  applyQuickShortcut(quickShortcut, { fromConfig: true });
   resyncMute();
   resyncLanguage(true);
   ytAdblockEnabled = localStorage.getItem("sodium.ytAdblock") !== "0";
@@ -10882,7 +10933,7 @@ async function init() {
   // supaya pendaftaran yang bentrok aplikasi lain dilaporkan,
   // bukan diam. Kegagalan tidak mengubah kombinasi tersimpan.
   paintQuickShortcut();
-  applyQuickShortcut(quickShortcut);
+  applyQuickShortcut(quickShortcut, { fromConfig: true });
   el("quickShortcutChange").addEventListener("click", () => {
     quickShortcutCapturing = !quickShortcutCapturing;
     quickShortcutError(quickShortcutCapturing ? "hotkey.pressNewNow" : "");
@@ -11069,7 +11120,16 @@ async function applyConfigFromRust() {
     cfgFailedData = null;
     startupLog("config_applied");
     return true;
-  } catch { applyingConfig = false; return false; }
+  } catch (err) {
+    applyingConfig = false;
+    // Config ada tetapi tidak terbaca: jangan seed
+    // snapshot lokal di atasnya; Rust save juga menolak.
+    if (String(err && err.message ? err.message : err || "").includes("config-unreadable")) {
+      showToast(t("config.unreadable"));
+      startupLog("config_apply_unreadable");
+    }
+    return false;
+  }
 }
 
 // Title bar varian A: caption buttons, drag area kosong, klik dua

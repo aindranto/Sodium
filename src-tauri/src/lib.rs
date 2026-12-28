@@ -480,8 +480,50 @@ fn read_text_capped(path: &Path, max_bytes: u64) -> Result<String, String> {
 /// lain dan tidak membaca tanpa batas ke memori.
 fn read_text_capped_no_follow(path: &Path, max_bytes: u64) -> Result<String, String> {
     let file = open_no_follow(path, std::fs::OpenOptions::new().read(true))
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                "file-not-found".to_string()
+            } else {
+                "file-unreadable".to_string()
+            }
+        })?;
     read_text_capped_handle(file, max_bytes)
+}
+
+/// Keadaan config.json dibedakan tegas: belum ada bukan
+/// sama dengan ada tetapi tidak terbaca (terlalu besar,
+/// symlink/reparse, izin, JSON rusak, bukan objek).
+/// Yang kedua fail-closed di gerbang PIN dan save:
+/// PIN tidak boleh hilang dari pandangan lalu shell
+/// bebas, dan save tidak boleh menimpa config yang
+/// belum terbukti isinya.
+enum ConfigRead {
+    Missing,
+    Text(String),
+    Unreadable,
+}
+
+fn read_config_state(dir: &Path) -> ConfigRead {
+    match read_text_capped_no_follow(&dir.join("config.json"), CONFIG_MAX_BYTES) {
+        Ok(text) => {
+            match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(value) if value.is_object() => ConfigRead::Text(text),
+                _ => ConfigRead::Unreadable,
+            }
+        }
+        Err(err) if err == "file-not-found" => ConfigRead::Missing,
+        Err(_) => ConfigRead::Unreadable,
+    }
+}
+
+fn parse_config_object(text: &str) -> Result<serde_json::Value, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|_| "config-unreadable".to_string())?;
+    if value.is_object() {
+        Ok(value)
+    } else {
+        Err("config-unreadable".to_string())
+    }
 }
 
 /// Baca config.json di folder data dengan cap dan
@@ -4005,6 +4047,37 @@ fn parse_quick_shortcut(
     Some(Shortcut::new(Some(modifiers), code))
 }
 
+/// Combo tersimpan config untuk setup: Rust tidak boleh
+/// mendaftarkan bawaan Alt+Space bila pengguna menyimpan
+/// combo lain atau off (mencuri Alt+Space aplikasi lain
+/// sampai UI mendorong combo, dan status startup salah
+/// bila swap kemudian gagal). Config tidak terbaca atau
+/// combo tidak sah/reserved: off sampai UI membuktikan
+/// combo sah lewat set_quick_shortcut.
+fn saved_quick_shortcut(app: &tauri::AppHandle) -> String {
+    let Ok(dir) = app.path().app_data_dir() else {
+        return "off".to_string();
+    };
+    let text = match read_config_state(&dir) {
+        ConfigRead::Missing => return "Alt+Space".to_string(),
+        ConfigRead::Unreadable => return "off".to_string(),
+        ConfigRead::Text(text) => text,
+    };
+    let Ok(value) = parse_config_object(&text) else {
+        return "off".to_string();
+    };
+    match value
+        .get("data")
+        .and_then(|d| d.get("sodium.quickShortcut"))
+        .and_then(|v| v.as_str())
+    {
+        Some("off") => "off".to_string(),
+        Some(combo) if parse_quick_shortcut(combo).is_some() => combo.to_string(),
+        Some(_) => "off".to_string(),
+        None => "Alt+Space".to_string(),
+    }
+}
+
 fn focus_shortcuts(
     quick: Option<tauri_plugin_global_shortcut::Shortcut>,
 ) -> Vec<tauri_plugin_global_shortcut::Shortcut> {
@@ -7473,18 +7546,42 @@ fn focus_shortcut_skip(desired: bool, applied: Option<bool>, focused: bool) -> b
 }
 
 fn schedule_focus_shortcuts(app: &tauri::AppHandle, focused: bool) {
+    schedule_focus_shortcuts_if_gen(app, focused, None);
+}
+
+/// Jadwalkan worker hanya bila generasi desired belum
+/// bergerak sejak keputusan dibuat di bawah ops lock:
+/// blur/fokus yang masuk selama swap tidak boleh
+/// ditimpa jadwal basi dari command yang selesai
+/// belakangan (combo terdaftar lagi di aplikasi lain).
+/// Generasi naik di bawah desired lock yang sama,
+/// jadi cek dan jadwal atomik terhadap event fokus.
+fn schedule_focus_shortcuts_if_gen(
+    app: &tauri::AppHandle,
+    focused: bool,
+    expected_gen: Option<u64>,
+) {
     let state = app.state::<AppState>();
     {
         let mut desired = lock_recover(&state.focus_shortcut_desired);
+        if let Some(gen) = expected_gen {
+            if state
+                .focus_shortcut_gen
+                .load(std::sync::atomic::Ordering::SeqCst)
+                != gen
+            {
+                return;
+            }
+        }
         let applied = *lock_recover(&state.focus_shortcut_applied);
         if focus_shortcut_skip(*desired, applied, focused) {
             return;
         }
         *desired = focused;
+        state
+            .focus_shortcut_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
-    state
-        .focus_shortcut_gen
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if state
         .focus_shortcut_worker
         .swap(true, std::sync::atomic::Ordering::SeqCst)
@@ -7505,6 +7602,8 @@ fn schedule_focus_shortcuts(app: &tauri::AppHandle, focused: bool) {
         // dulu. Generasi bergerak di tengah retry berarti
         // keadaan fokus baru menang, retry lama berhenti.
         let mut applied_ok = false;
+        let mut worker_combo = String::new();
+        let mut worker_seq = 0u64;
         for attempt in 0..3 {
             if attempt > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(150 * attempt));
@@ -7520,9 +7619,13 @@ fn schedule_focus_shortcuts(app: &tauri::AppHandle, focused: bool) {
             // tidur backoff: command set_quick_shortcut
             // menunggu percobaan ini selesai, bukan retry.
             let _ops_guard = lock_recover(&state.focus_shortcut_ops);
-            let quick = parse_quick_shortcut(
-                &lock_recover(&state.quick_shortcut),
-            );
+            // Combo + seq yang benar-benar dicoba worker:
+            // event hasil basi (combo sudah diganti UI
+            // sesudah percobaan ini) dikenali dan dibuang
+            // UI, tidak menimpa status/toast yang baru.
+            worker_combo = lock_recover(&state.quick_shortcut).clone();
+            worker_seq = *lock_recover(&state.quick_shortcut_seq);
+            let quick = parse_quick_shortcut(&worker_combo);
             let set = focus_shortcuts(quick);
             // Satu per satu dan idempoten: pendaftaran
             // sebagian dari percobaan gagal sebelumnya
@@ -7559,7 +7662,12 @@ fn schedule_focus_shortcuts(app: &tauri::AppHandle, focused: bool) {
             let _ = handle.emit_to(
                 UI_LABEL,
                 "quick-shortcut-worker",
-                serde_json::json!({ "focused": focused, "ok": applied_ok }),
+                serde_json::json!({
+                    "focused": focused,
+                    "ok": applied_ok,
+                    "combo": worker_combo,
+                    "seq": worker_seq,
+                }),
             );
         }
         if state
@@ -8657,7 +8765,7 @@ async fn set_quick_shortcut(
     // Ok((status, jadwalkan_worker_desired)) atau
     // Err((kode_error, jadwalkan_worker_desired)).
     let outcome = tauri::async_runtime::spawn_blocking(
-        move || -> Result<(&'static str, Option<bool>), (String, Option<bool>)> {
+        move || -> Result<(&'static str, Option<(bool, u64)>), (String, Option<(bool, u64)>)> {
             use tauri_plugin_global_shortcut::GlobalShortcutExt;
             let state = handle.state::<AppState>();
             // Klaim seq sebelum menunggu ops: permintaan
@@ -8677,14 +8785,22 @@ async fn set_quick_shortcut(
             }
             let gs = handle.global_shortcut();
             let old_combo = lock_recover(&state.quick_shortcut).clone();
-            let desired = *lock_recover(&state.focus_shortcut_desired);
+            let (desired, desired_gen) = {
+                let desired = lock_recover(&state.focus_shortcut_desired);
+                (
+                    *desired,
+                    state
+                        .focus_shortcut_gen
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                )
+            };
             let applied = *lock_recover(&state.focus_shortcut_applied);
             match quick_shortcut_plan(old_combo == combo, desired, applied) {
                 QuickShortcutPlan::Noop => Ok((
                     if desired { "registered" } else { "stored" },
                     None,
                 )),
-                QuickShortcutPlan::RetryWorker => Ok(("pending", Some(desired))),
+                QuickShortcutPlan::RetryWorker => Ok(("pending", Some((desired, desired_gen)))),
                 QuickShortcutPlan::StoreOnly => {
                     // Combo lama bisa masih terdaftar bila
                     // unregister blur belum jalan/gagal:
@@ -8703,7 +8819,7 @@ async fn set_quick_shortcut(
                             startup_log("quick_shortcut_store_old_still_registered");
                             return Err((
                                 "quick-shortcut-old-still-registered".to_string(),
-                                Some(false),
+                                Some((false, desired_gen)),
                             ));
                         }
                     }
@@ -8716,7 +8832,7 @@ async fn set_quick_shortcut(
                     if applied == Some(false) {
                         Ok(("stored", None))
                     } else {
-                        Ok(("pending", Some(false)))
+                        Ok(("pending", Some((false, desired_gen))))
                     }
                 }
                 QuickShortcutPlan::SwapRegistered => {
@@ -8739,7 +8855,7 @@ async fn set_quick_shortcut(
                             startup_log("quick_shortcut_swap_old_still_registered");
                             return Err((
                                 "quick-shortcut-old-still-registered".to_string(),
-                                Some(true),
+                                Some((true, desired_gen)),
                             ));
                         }
                     }
@@ -8771,17 +8887,22 @@ async fn set_quick_shortcut(
                             startup_log("quick_shortcut_swap_failed");
                             return if restored {
                                 Err((
-                                    "quick-shortcut-swap-failed-restored".to_string(),
+                                    if applied == Some(true) {
+                                        "quick-shortcut-swap-failed-restored"
+                                    } else {
+                                        "quick-shortcut-swap-failed-restored-pending"
+                                    }
+                                    .to_string(),
                                     if applied == Some(true) {
                                         None
                                     } else {
-                                        Some(true)
+                                        Some((true, desired_gen))
                                     },
                                 ))
                             } else {
                                 Err((
                                     "quick-shortcut-swap-failed-unrestored".to_string(),
-                                    Some(true),
+                                    Some((true, desired_gen)),
                                 ))
                             };
                         }
@@ -8800,7 +8921,7 @@ async fn set_quick_shortcut(
                         // satu, combo baru yang sudah
                         // terdaftar dilewati, hasil akhir
                         // dilaporkan event worker ke UI.
-                        Ok(("pending", Some(true)))
+                        Ok(("pending", Some((true, desired_gen))))
                     }
                 }
             }
@@ -8810,14 +8931,14 @@ async fn set_quick_shortcut(
     .map_err(|e| e.to_string())?;
     match outcome {
         Ok((status, schedule)) => {
-            if let Some(desired) = schedule {
-                schedule_focus_shortcuts(&app, desired);
+            if let Some((desired, gen)) = schedule {
+                schedule_focus_shortcuts_if_gen(&app, desired, Some(gen));
             }
             Ok(QuickShortcutOutcome { status })
         }
         Err((code, schedule)) => {
-            if let Some(desired) = schedule {
-                schedule_focus_shortcuts(&app, desired);
+            if let Some((desired, gen)) = schedule {
+                schedule_focus_shortcuts_if_gen(&app, desired, Some(gen));
             }
             Err(code)
         }
@@ -10465,29 +10586,40 @@ fn backup_config_capped(dir: &Path, max_bytes: u64) -> Result<bool, String> {
     // sebelum rename. Pemanggil memegang config_lock,
     // jadi backup tidak balapan save config lain.
     let text = read_text_capped_no_follow(&src, max_bytes)?;
+    // Config rusak/bukan objek tidak menimpa .bak lama
+    // yang mungkin masih sehat.
+    parse_config_object(&text)?;
     write_data_file_atomic(dir, "config.json.bak", &text).map_err(|e| e.to_string())?;
     Ok(true)
 }
 
-fn backup_config_once(dir: &Path) {
+fn backup_config_once(dir: &Path) -> Result<(), String> {
     // Klaim hanya sesudah backup benar-benar terjadi:
     // config belum ada, terlalu besar, atau gagal tulis
     // tidak menghabiskan kesempatan proses ini, save
     // berikut mencoba lagi. Pemanggil memegang
     // config_lock, jadi tidak ada dua backup bersamaan.
     if CONFIG_BACKED_UP.load(std::sync::atomic::Ordering::SeqCst) {
-        return;
+        return Ok(());
     }
     match backup_config_capped(dir, CONFIG_BACKUP_MAX_BYTES) {
         Ok(true) => {
             CONFIG_BACKED_UP.store(true, std::sync::atomic::Ordering::SeqCst);
             startup_log("config_backup_done");
+            Ok(())
         }
-        Ok(false) => {}
-        Err(err) if err == "file-too-large" => {
-            startup_log("config_backup_skipped_too_large")
+        Ok(false) => Ok(()),
+        Err(err) => {
+            // Backup gagal (terlalu besar, symlink, rusak,
+            // tulis gagal): save yang memanggil wajib
+            // berhenti, bukan menimpa config tanpa backup.
+            startup_log(if err == "file-too-large" {
+                "config_backup_skipped_too_large"
+            } else {
+                "config_backup_failed"
+            });
+            Err("config-backup-failed".to_string())
         }
-        Err(_) => startup_log("config_backup_failed"),
     }
 }
 
@@ -10495,24 +10627,36 @@ fn backup_config_once(dir: &Path) {
 /// The UI keeps its working copy in localStorage, which dies with
 /// the webview profile data; this file survives that.
 #[tauri::command]
-async fn load_config(app: tauri::AppHandle) -> Option<String> {
+async fn load_config(app: tauri::AppHandle) -> Result<Option<String>, String> {
     // Async + spawn_blocking + cap no-follow: baca
     // config sinkron tanpa batas di thread utama dapat
     // menahan handler event (kelas hang startup yang
     // sama) dan mengikuti symlink ke berkas lain.
     startup_log_once("config_load_enter");
-    let dir = app.path().app_data_dir().ok()?;
-    let text = tauri::async_runtime::spawn_blocking(move || {
-        read_text_capped_no_follow(&dir.join("config.json"), CONFIG_MAX_BYTES)
-    })
-    .await
-    .ok()?;
-    startup_log_once(match &text {
-        Ok(_) => "config_load_done",
-        Err(err) if err == "file-too-large" => "config_load_too_large",
-        Err(_) => "config_load_missing_or_failed",
-    });
-    text.ok()
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|_| "config-unreadable".to_string())?;
+    let state = tauri::async_runtime::spawn_blocking(move || read_config_state(&dir))
+        .await
+        .map_err(|_| "config-unreadable".to_string())?;
+    match state {
+        ConfigRead::Missing => {
+            startup_log_once("config_load_missing");
+            Ok(None)
+        }
+        ConfigRead::Text(text) => {
+            startup_log_once("config_load_done");
+            Ok(Some(text))
+        }
+        ConfigRead::Unreadable => {
+            // Ada tetapi tidak terbaca bukan config kosong:
+            // UI tidak boleh men-seed snapshot lokal di
+            // atasnya dan PIN tidak boleh fail-open.
+            startup_log_once("config_load_unreadable");
+            Err("config-unreadable".to_string())
+        }
+    }
 }
 
 /// Write the settings file atomically (temp file + rename), so a
@@ -10537,8 +10681,19 @@ async fn save_config(app: tauri::AppHandle, data: String) -> Result<(), String> 
         let _config_guard = lock_recover(&state.config_lock);
         let dir = handle.path().app_data_dir().map_err(|e| e.to_string())?;
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        backup_config_once(&dir);
-        let existing = read_config_text(&dir);
+        // Config ada tetapi tidak terbaca: berhenti
+        // sebelum backup/save menimpa apa pun. Snapshot
+        // masuk juga wajib objek JSON yang sah.
+        parse_config_object(&data)?;
+        let existing = match read_config_state(&dir) {
+            ConfigRead::Missing => None,
+            ConfigRead::Text(text) => Some(text),
+            ConfigRead::Unreadable => {
+                startup_log_once("config_save_refused_unreadable");
+                return Err("config-unreadable".to_string());
+            }
+        };
+        backup_config_once(&dir)?;
         let data = preserve_healthy_services(existing.as_deref(), data);
         let data = preserve_lock_key(existing.as_deref(), data);
         startup_log_once("config_save_enter");
@@ -10630,27 +10785,52 @@ fn config_file_path(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
     app.path().app_data_dir().ok().map(|d| d.join("config.json"))
 }
 
-fn read_config_value(app: &tauri::AppHandle) -> serde_json::Value {
-    let Some(path) = config_file_path(app) else {
-        return serde_json::Value::Null;
-    };
-    let Ok(text) = read_text_capped_no_follow(&path, CONFIG_MAX_BYTES) else {
-        return serde_json::Value::Null;
-    };
-    serde_json::from_str(&text).unwrap_or(serde_json::Value::Null)
+fn read_config_value(
+    app: &tauri::AppHandle,
+) -> Result<Option<serde_json::Value>, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|_| "config-unreadable".to_string())?;
+    match read_config_state(&dir) {
+        ConfigRead::Missing => Ok(None),
+        ConfigRead::Text(text) => parse_config_object(&text).map(Some),
+        ConfigRead::Unreadable => Err("config-unreadable".to_string()),
+    }
 }
 
 fn write_config_value(app: &tauri::AppHandle, value: &serde_json::Value) -> Result<(), String> {
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    backup_config_once(&dir);
+    if !value.is_object() {
+        return Err("config-unreadable".to_string());
+    }
+    // Existing tidak terbaca tidak ditimpa; backup gagal
+    // juga menghentikan tulis.
+    match read_config_state(&dir) {
+        ConfigRead::Missing | ConfigRead::Text(_) => {}
+        ConfigRead::Unreadable => return Err("config-unreadable".to_string()),
+    }
+    backup_config_once(&dir)?;
     let text = serde_json::to_string(value).map_err(|e| e.to_string())?;
     write_data_file_atomic(&dir, "config.json", &text).map_err(|e| e.to_string())
 }
 
-fn read_lock_store(app: &tauri::AppHandle) -> Option<LockStore> {
-    let cfg = read_config_value(app);
-    serde_json::from_value(cfg.get("sodium.lock")?.clone()).ok()
+fn read_lock_store(app: &tauri::AppHandle) -> Result<Option<LockStore>, String> {
+    let Some(cfg) = read_config_value(app)? else {
+        return Ok(None);
+    };
+    let Some(lock) = cfg.get("sodium.lock") else {
+        return Ok(None);
+    };
+    // Kunci PIN ada tetapi rusak bukan berarti PIN
+    // tidak ada: fail-closed, gerbang boot coba lagi.
+    let store: LockStore =
+        serde_json::from_value(lock.clone()).map_err(|_| "config-lock-unreadable".to_string())?;
+    if store.v == 0 || b64_decode(&store.pin).is_none() {
+        return Err("config-lock-unreadable".to_string());
+    }
+    Ok(Some(store))
 }
 
 fn write_lock_store(app: &tauri::AppHandle, store: Option<&LockStore>) -> Result<(), String> {
@@ -10661,10 +10841,10 @@ fn write_lock_store(app: &tauri::AppHandle, store: Option<&LockStore>) -> Result
     // outlives the temporary `app.state::<AppState>()`.)
     let state = app.state::<AppState>();
     let _config_guard = state.config_lock.lock().unwrap();
-    let mut cfg = read_config_value(app);
-    if !cfg.is_object() {
-        cfg = serde_json::json!({});
-    }
+    // Config hilang mulai objek kosong; config ada
+    // tetapi tidak terbaca/bukan objek tidak diganti
+    // {} yang menghapus isi lain diam-diam.
+    let mut cfg = read_config_value(app)?.unwrap_or_else(|| serde_json::json!({}));
     let obj = cfg.as_object_mut().expect("config object");
     match store {
         Some(s) => {
@@ -10882,7 +11062,9 @@ async fn lock_status(app: tauri::AppHandle, state: State<'_, AppState>, boot_gen
         startup_log("boot_invoke_stale_rejected");
         return Err("boot-invoke-stale".to_string());
     }
-    let status = match read_lock_store(&app) {
+    // Config/PIN tidak terbaca = Err, shell boot tetap
+    // inert dengan coba lagi, bukan configured=false.
+    let status = match read_lock_store(&app)? {
         Some(s) => LockStatus {
             configured: true,
             hello_on: s.hello_on && s.hello.is_some(),
@@ -10910,7 +11092,7 @@ fn lock_setup(
     }
     // R42: setup must not silently replace an existing PIN —
     // changing the PIN goes through lock_change (old PIN first).
-    if read_lock_store(&app).is_some() {
+    if read_lock_store(&app)?.is_some() {
         return Err(pick(lang_is_en(&state), "PIN sudah diatur — pakai Ganti PIN.", "PIN is already set. Use Change PIN.").to_string());
     }
     let en = lang_is_en(&state);
@@ -10948,7 +11130,7 @@ async fn lock_verify(
     state: State<'_, AppState>,
     pin: String,
 ) -> Result<LockVerifyResult, String> {
-    let Some(store) = read_lock_store(&app) else {
+    let Some(store) = read_lock_store(&app)? else {
         return Ok(LockVerifyResult {
             ok: false,
             wait_secs: 0,
@@ -10969,7 +11151,7 @@ fn lock_change(app: tauri::AppHandle, state: State<'_, AppState>, old_pin: Strin
     if !valid_pin(&new_pin) {
         return Err(pick(lang_is_en(&state), "PIN baru harus 4–6 digit angka.", "New PIN must be 4–6 digits.").to_string());
     }
-    let Some(mut store) = read_lock_store(&app) else {
+    let Some(mut store) = read_lock_store(&app)? else {
         return Ok(false);
     };
     let Some(token) = unlock_token(&store, &old_pin) else {
@@ -10989,7 +11171,7 @@ fn lock_disable(
     state: State<'_, AppState>,
     pin: String,
 ) -> Result<bool, String> {
-    let Some(store) = read_lock_store(&app) else {
+    let Some(store) = read_lock_store(&app)? else {
         return Ok(false);
     };
     if unlock_token(&store, &pin).is_none() {
@@ -11090,7 +11272,7 @@ fn lock_hello_available() -> bool {
 /// only gate on that blob.
 #[tauri::command]
 fn lock_hello_setup(app: tauri::AppHandle, state: State<'_, AppState>, pin: String) -> Result<bool, String> {
-    let Some(mut store) = read_lock_store(&app) else {
+    let Some(mut store) = read_lock_store(&app)? else {
         return Ok(false);
     };
     let Some(token) = unlock_token(&store, &pin) else {
@@ -11108,7 +11290,7 @@ fn lock_hello_setup(app: tauri::AppHandle, state: State<'_, AppState>, pin: Stri
 /// behind.
 #[tauri::command]
 fn lock_hello_disable(app: tauri::AppHandle) -> Result<(), String> {
-    if let Some(mut store) = read_lock_store(&app) {
+    if let Some(mut store) = read_lock_store(&app)? {
         store.hello = None;
         store.hello_on = false;
         write_lock_store(&app, Some(&store))?;
@@ -11120,7 +11302,8 @@ fn lock_hello_disable(app: tauri::AppHandle) -> Result<(), String> {
 /// succeed AND the no-entropy blob must decrypt to the token —
 /// either one alone is not enough.
 fn lock_hello_verify_inner(app: &tauri::AppHandle, state: &AppState) -> bool {
-    let Some(store) = read_lock_store(app) else {
+    // Tidak terbaca = Hello gagal tertutup.
+    let Ok(Some(store)) = read_lock_store(app) else {
         return false;
     };
     if !store.hello_on {
@@ -11224,7 +11407,7 @@ fn lock_reset_pin(app: tauri::AppHandle, state: State<'_, AppState>, new_pin: St
         _ => return Ok(false),
     }
     let burn = |_state: &AppState| {};
-    let Some(mut store) = read_lock_store(&app) else {
+    let Some(mut store) = read_lock_store(&app)? else {
         burn(&state);
         return Ok(false);
     };
@@ -11688,6 +11871,8 @@ pub fn run() {
             let stage_started = std::time::Instant::now();
             let window = win_builder.build()?;
             startup_stage("window_created", stage_started);
+            *lock_recover(&app.state::<AppState>().quick_shortcut) =
+                saved_quick_shortcut(app.handle());
             startup_log("shortcuts_start");
             let stage_started = std::time::Instant::now();
             {
@@ -11808,7 +11993,7 @@ pub fn run() {
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_millis(800));
                     let started = std::time::Instant::now();
-                    if read_lock_store(&lock_app).is_some() {
+                    if !matches!(read_lock_store(&lock_app), Ok(None)) {
                         let state = lock_app.state::<AppState>();
                         *state.lock_configured.lock().unwrap() = true;
                         let refresh_app = lock_app.clone();
@@ -12037,7 +12222,7 @@ mod tests {
         claim_boot_gen, focus_shortcut_skip, create_new_no_follow,
         open_append_no_follow, open_truncate_no_follow,
         quick_shortcut_plan, QuickShortcutPlan, backup_config_capped,
-        claim_quick_shortcut_seq, read_config_text,
+        claim_quick_shortcut_seq, read_config_text, read_config_state, ConfigRead, parse_config_object,
     };
     use std::cell::Cell;
     use std::collections::{HashMap, HashSet, VecDeque};
@@ -13672,6 +13857,34 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn config_read_distinguishes_missing_unreadable_and_object() {
+        let dir = temp_test_dir("config-state");
+        assert!(matches!(read_config_state(&dir), ConfigRead::Missing));
+        std::fs::write(dir.join("config.json"), "bukan json").unwrap();
+        assert!(matches!(read_config_state(&dir), ConfigRead::Unreadable));
+        std::fs::write(dir.join("config.json"), "[1,2]").unwrap();
+        assert!(matches!(read_config_state(&dir), ConfigRead::Unreadable));
+        std::fs::write(dir.join("config.json"), "{\"data\":{}}").unwrap();
+        assert!(matches!(read_config_state(&dir), ConfigRead::Text(_)));
+        assert!(parse_config_object("null").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_refuses_corrupt_config_without_touching_bak() {
+        let dir = temp_test_dir("backup-corrupt");
+        std::fs::write(dir.join("config.json"), "rusak").unwrap();
+        std::fs::write(dir.join("config.json.bak"), "{\"sehat\":true}").unwrap();
+        assert!(backup_config_capped(&dir, 1024).is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("config.json.bak")).unwrap(),
+            "{\"sehat\":true}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn quick_shortcut_plan_matrix() {
         use QuickShortcutPlan::*;
         // Combo sama sudah diterapkan: boot push UI no-op,
@@ -13713,15 +13926,15 @@ mod tests {
     #[test]
     fn backup_config_capped_refuses_oversized() {
         let dir = temp_test_dir("backup-cap");
-        std::fs::write(dir.join("config.json"), "123456").unwrap();
+        std::fs::write(dir.join("config.json"), "{\"a\":1}").unwrap();
         // Di atas cap: tidak ada .bak, tidak dibaca penuh.
-        assert_eq!(backup_config_capped(&dir, 5).unwrap_err(), "file-too-large");
+        assert_eq!(backup_config_capped(&dir, 6).unwrap_err(), "file-too-large");
         assert!(!dir.join("config.json.bak").exists());
         // Di dalam cap: backup atomik seperti biasa.
-        assert!(backup_config_capped(&dir, 6).unwrap());
+        assert!(backup_config_capped(&dir, 7).unwrap());
         assert_eq!(
             std::fs::read_to_string(dir.join("config.json.bak")).unwrap(),
-            "123456"
+            "{\"a\":1}"
         );
         // Config belum ada: bukan galat.
         let dir2 = temp_test_dir("backup-missing");
