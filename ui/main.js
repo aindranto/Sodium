@@ -80,7 +80,7 @@ function storageSet(key, value) {
     const now = Date.now();
     if (now - storageFullWarnedAt > 10000) {
       storageFullWarnedAt = now;
-      showToast("Penyimpanan penuh — perubahan tidak tersimpan.");
+      showToast(t("toast.storageFull"));
     }
     return false;
   }
@@ -637,51 +637,49 @@ function validateCustomTheme(obj) {
     if (["__proto__","constructor","prototype"].includes(k)) fail("Kunci berbahaya ditolak: " + k);
     if (!["schemaVersion","name","author","version","license","baseTheme","tokens","stickers"].includes(k)) fail("Kunci tidak dikenal: " + k);
   }
-  if (![1,2].includes(obj.schemaVersion)) fail(obj.schemaVersion > 2
-    ? "File tema ini dari versi skema yang lebih baru. Perbarui Sodium dulu."
-    : "schemaVersion tema harus 1 atau 2.");
-  if (!BASE_THEMES.includes(obj.baseTheme) && !LEGACY_LAYERED_THEMES.includes(obj.baseTheme)) fail("baseTheme harus obsidian atau obsidian-light.");
+  if (![1,2].includes(obj.schemaVersion)) fail(obj.schemaVersion > 2 ? t("theme.schemaNewer") : t("theme.packageSchema"));
+  if (!BASE_THEMES.includes(obj.baseTheme) && !LEGACY_LAYERED_THEMES.includes(obj.baseTheme)) fail(t("theme.baseThemeMust"));
   const name = typeof obj.name === "string" ? obj.name.trim() : "";
-  if (!name || name.length > 60) fail("Nama tema wajib diisi, maksimal 60 karakter.");
+  if (!name || name.length > 60) fail(t("theme.nameRequired"));
   const author = obj.author === undefined ? "" : (typeof obj.author === "string" ? obj.author.trim() : null);
-  if (author === null || author.length > 60) fail("Penulis tema maksimal 60 karakter teks.");
+  if (author === null || author.length > 60) fail(t("theme.authorMax"));
   const version = obj.version === undefined ? "" : (typeof obj.version === "string" ? obj.version.trim() : null);
   if (version === null || version.length > 20 || (version && !/^[0-9A-Za-z.+-]+$/.test(version))) fail(t("theme.packageVersion"));
   const license = obj.license === undefined ? "" : (typeof obj.license === "string" ? obj.license.trim() : null);
-  if (license === null || license.length > 40) fail("Lisensi tema maksimal 40 karakter teks.");
+  if (license === null || license.length > 40) fail(t("theme.licenseMax"));
   if (obj.schemaVersion === 1 && obj.stickers !== undefined) fail(t("theme.packageSchema"));
   const stickers = validateThemeStickers(obj.stickers);
   const tok = obj.tokens;
-  if (!tok || typeof tok !== "object" || Array.isArray(t)) fail("Token tema hilang.");
+  if (!tok || typeof tok !== "object" || Array.isArray(t)) fail(t("theme.tokensMissing"));
   const allowed = new Set([...Object.keys(CUSTOM_THEME_COLOR_TOKENS), ...Object.keys(CUSTOM_THEME_RADIUS), "blur", "shadow"]);
   for (const k of Object.keys(tok)) {
-    if (["__proto__","constructor","prototype"].includes(k)) fail("Kunci token berbahaya ditolak: " + k);
-    if (!allowed.has(k)) fail("Token tidak dikenal: " + k);
+    if (["__proto__","constructor","prototype"].includes(k)) fail(t("pattern.themeDangerousTokenKey", { name: k }));
+    if (!allowed.has(k)) fail(t("pattern.themeUnknownToken", { name: k }));
   }
-  for (const k of CUSTOM_THEME_REQUIRED) if (!(k in tok)) fail("Token wajib hilang: " + k);
+  for (const k of CUSTOM_THEME_REQUIRED) if (!(k in tok)) fail(t("pattern.themeRequiredTokenMissing", { name: k }));
   const colors = {};
   for (const k of Object.keys(CUSTOM_THEME_COLOR_TOKENS)) {
     if (k in tok) {
       colors[k] = parseThemeColor(tok[k]);
-      if (!colors[k]) fail("Warna token " + k + " tidak sah.");
+      if (!colors[k]) fail(t("pattern.themeTokenColourInvalid", { name: k }));
     }
   }
   for (const k of Object.keys(CUSTOM_THEME_RADIUS)) {
-    if (typeof tok[k] !== "number" || !Number.isFinite(tok[k]) || tok[k] < 0 || tok[k] > 28) fail("Radius " + k + " harus angka 0 sampai 28.");
+    if (typeof tok[k] !== "number" || !Number.isFinite(tok[k]) || tok[k] < 0 || tok[k] > 28) fail(t("pattern.themeRadiusRange", { name: k }));
   }
-  if (typeof tok.blur !== "number" || !Number.isFinite(tok.blur) || tok.blur < 0 || tok.blur > 24) fail("Blur harus angka 0 sampai 24.");
+  if (typeof tok.blur !== "number" || !Number.isFinite(tok.blur) || tok.blur < 0 || tok.blur > 24) fail(t("theme.blurRange"));
   if (tok.blur > 0) for (const k of ["chrome","panel","raised"]) {
-    if (colors[k].a < 0.55) fail("Permukaan " + k + " terlalu tembus untuk blur, alpha minimal 0,55.");
+    if (colors[k].a < 0.55) fail(t("pattern.themeSurfaceAlpha", { name: k }));
   }
   let shadow = null;
   if (tok.shadow !== undefined) {
     const sh = tok.shadow;
-    if (!sh || typeof sh !== "object" || Array.isArray(sh)) fail("Bayangan harus objek terstruktur.");
-    for (const k of Object.keys(sh)) if (!["x","y","blur","color"].includes(k)) fail("Kunci bayangan tidak dikenal: " + k);
-    if (![sh.x, sh.y, sh.blur].every(v => typeof v === "number" && Number.isFinite(v))) fail("Bayangan x, y, blur harus angka.");
-    if (Math.abs(sh.x) > 32 || Math.abs(sh.y) > 32 || sh.blur < 0 || sh.blur > 64) fail("Bayangan di luar rentang aman.");
+    if (!sh || typeof sh !== "object" || Array.isArray(sh)) fail(t("theme.shadowObject"));
+    for (const k of Object.keys(sh)) if (!["x","y","blur","color"].includes(k)) fail(t("pattern.themeUnknownShadowKey", { name: k }));
+    if (![sh.x, sh.y, sh.blur].every(v => typeof v === "number" && Number.isFinite(v))) fail(t("theme.shadowNumbers"));
+    if (Math.abs(sh.x) > 32 || Math.abs(sh.y) > 32 || sh.blur < 0 || sh.blur > 64) fail(t("theme.shadowRange"));
     const sc = parseThemeColor(sh.color);
-    if (!sc) fail("Warna bayangan tidak sah.");
+    if (!sc) fail(t("theme.shadowColourInvalid"));
     shadow = { x: sh.x, y: sh.y, blur: sh.blur, color: themeColorCss(sc) };
   }
   // Kontras: peringatan di bawah target, blokir hanya bila
@@ -693,31 +691,31 @@ function validateCustomTheme(obj) {
   const pair = (fgKey, bgColor, bgName, target, label) => {
     const fg = compositeOver(colors[fgKey], bgColor);
     const ratio = contrastRatio(fg, bgColor);
-    if (ratio < target) warnings.push(label + " di atas " + bgName + " kontrasnya " + ratio.toFixed(2).replace(".", ",") + " banding 1, target " + String(target).replace(".", ",") + ".");
+    if (ratio < target) warnings.push(t("pattern.themeContrastWarn", { label, surface: bgName, ratio: ratio.toFixed(2), target: String(target) }));
     return ratio;
   };
   let textMin = 99;
-  for (const [c, n] of [[bg,"latar"],[surf.chrome,"chrome"],[surf.panel,"panel"],[surf.raised,"kartu"]]) {
-    textMin = Math.min(textMin, pair("text", c, n, 4.5, "Teks utama"));
-    pair("text2", c, n, 4.5, "Teks kedua");
-    pair("muted", c, n, 4.5, "Teks redup");
-    pair("faint", c, n, 4.5, "Teks paling redup");
+  for (const [c, n] of [[bg,t("theme.surfaceBackground")],[surf.chrome,t("theme.surfaceChrome")],[surf.panel,t("theme.surfacePanel")],[surf.raised,t("theme.surfacePanel")]]) {
+    textMin = Math.min(textMin, pair("text", c, n, 4.5, t("theme.labelMainText")));
+    pair("text2", c, n, 4.5, t("theme.labelSecondText"));
+    pair("muted", c, n, 4.5, t("theme.labelMutedText"));
+    pair("faint", c, n, 4.5, t("theme.labelFaintText"));
   }
-  pair("accentText", surf.panel, "panel", 4.5, "Teks aksen");
-  pair("dangerText", compositeOver(colors.dangerBg, surf.panel), "panel bahaya", 4.5, "Teks bahaya");
+  pair("accentText", surf.panel, t("theme.surfacePanel"), 4.5, t("theme.labelAccentText"));
+  pair("dangerText", compositeOver(colors.dangerBg, surf.panel), t("theme.surfaceDangerPanel"), 4.5, t("theme.labelDangerText"));
   const badgeColor = colors.badge ? compositeOver(colors.badge, bg) : { r:214,g:58,b:64,a:1 };
   const badgeRatio = contrastRatio({ r:255,g:255,b:255,a:1 }, badgeColor);
-  if (badgeRatio < 4.5) warnings.push("Angka badge putih kontrasnya " + badgeRatio.toFixed(2).replace(".", ",") + " banding 1, target 4,5.");
+  if (badgeRatio < 4.5) warnings.push(t("pattern.themeBadgeContrastWarn", { ratio: badgeRatio.toFixed(2) }));
   let focusMax = 0;
-  for (const [c, n] of [[bg,"latar"],[surf.chrome,"chrome"],[surf.panel,"panel"]]) {
-    focusMax = Math.max(focusMax, pair("focusRing", c, n, 3, "Cincin fokus"));
+  for (const [c, n] of [[bg,t("theme.surfaceBackground")],[surf.chrome,t("theme.surfaceChrome")],[surf.panel,t("theme.surfacePanel")]]) {
+    focusMax = Math.max(focusMax, pair("focusRing", c, n, 3, t("theme.labelFocusRing")));
   }
-  if (textMin <= 1.2) fail("Tema ditolak: teks utama hampir sama dengan latar, aplikasi tidak bisa dibaca.");
-  if (focusMax <= 1.5) fail("Tema ditolak: cincin fokus keyboard tidak terlihat.");
+  if (textMin <= 1.2) fail(t("theme.rejectedTextBg"));
+  if (focusMax <= 1.5) fail(t("theme.rejectedFocus"));
   const dText = compositeOver(colors.dangerText, surf.panel);
   const pText = compositeOver(colors.text, surf.panel);
   const dist = Math.hypot(dText.r-pText.r, dText.g-pText.g, dText.b-pText.b);
-  if (dist < 30) fail("Tema ditolak: teks bahaya tidak beda dari teks biasa.");
+  if (dist < 30) fail(t("theme.rejectedDanger"));
   const tokens = {};
   for (const k of Object.keys(tok)) tokens[k] = k === "shadow" ? shadow : tok[k];
   return { schemaVersion: obj.schemaVersion, name, author, ...(version ? { version } : {}), ...(license ? { license } : {}), baseTheme: flatBaseTheme(obj.baseTheme), tokens, ...(stickers ? { stickers } : {}), warnings };
@@ -2043,7 +2041,7 @@ function drawerStripOccupied() {
     !drawerLocked &&
     !(inboxPinnedPref && window.innerWidth < INBOX_PIN_MIN_W);
 }
-// Lebar strip panel kanan bersama notifikasi dan unduhan
+// Lebar strip drawer kanan bersama notifikasi dan unduhan
 // (280-360, bawaan 360), tersimpan sodium.drawerWidth.
 // Panel rata terlihat strip dikurangi celah
 // melayang kiri-kanan; geometri strip tetap lebar ini,
@@ -2123,7 +2121,7 @@ function refreshSplitBtn() {
   btn.hidden = !splitGateOk;
   btn.classList.toggle("on", splitOn);
   btn.setAttribute("aria-pressed", splitOn ? "true" : "false");
-  btn.title = splitOn ? "Matikan tampilan split" : "Tampilan split (dua layanan berdampingan)";
+  btn.title = splitOn ? t("split.turnOff") : t("split.titleHint");
 }
 // Position the divider strip, the companion picker and the
 // companion header strip over the content area. Called on
@@ -2163,9 +2161,7 @@ function layoutSplitChrome() {
     picker.hidden = false;
     picker.style.left = rightLeft + "px";
     el("splitPickerFoot").hidden = !splitPicking;
-    el("splitPickerHint").textContent = splitPicking
-      ? "Pilih layanan lain untuk mengganti pendamping di panel kanan. Batal (atau tombol Esc) menampilkan lagi pendamping yang sekarang."
-      : "Layanan ini tampil di panel kanan, berdampingan dengan layanan utama. Matikan tampilan split dari tombol split di bar atas untuk menutup pemilih ini.";
+    el("splitPickerHint").textContent = t(splitPicking ? "split.pickOtherHint" : "split.pickerHint");
   }
 }
 // Paint the companion header strip: the companion service's
@@ -2177,7 +2173,7 @@ function renderCompanionBar() {
   const ic = el("companionIcon");
   ic.innerHTML = "";
   ic.style.background = "";
-  el("companionName").textContent = s ? s.name + " \u00b7 Pendamping 2" : "";
+  el("companionName").textContent = s ? s.name + " \u00b7 " + t("split.companionLabel") + " 2" : "";
   if (!s) return;
   if (s.img) {
     const im = document.createElement("img");
@@ -2199,7 +2195,7 @@ function renderSplitPicker() {
     const t = document.createElement("button");
     t.type = "button";
     t.className = "tile";
-    t.title = "Jadikan " + s.name + " pendamping di panel kanan";
+    t.title = t("pattern.makeCompanion", { name: s.name });
     const ic = document.createElement("span");
     ic.className = "tileIcon";
     if (s.img) {
@@ -2226,7 +2222,7 @@ function renderSplitPicker() {
   if (!grid.children.length) {
     const d = document.createElement("div");
     d.className = "pickerEmpty";
-    d.textContent = "Tidak ada layanan lain yang bisa jadi pendamping. Tambah layanan dulu lewat tombol + di sidebar.";
+    d.textContent = t("split.noOtherService");
     grid.appendChild(d);
   }
 }
@@ -2565,7 +2561,7 @@ function paintDrawer() {
   const pinBtn = el("inboxPinBtn");
   pinBtn.classList.toggle("on", inboxPinnedPref);
   pinBtn.setAttribute("aria-pressed", inboxPinnedPref ? "true" : "false");
-  pinBtn.title = inboxPinnedPref ? "Lepas pin panel notifikasi" : "Pin panel notifikasi";
+  pinBtn.title = t(inboxPinnedPref ? "pin.unpinNotif" : "pin.pinNotif");
   pinBtn.setAttribute("aria-label", pinBtn.title);
   el("inboxBtn").setAttribute("aria-expanded", showInbox ? "true" : "false");
   el("dlBtn").setAttribute("aria-expanded", showDl ? "true" : "false");
@@ -2723,7 +2719,7 @@ function drawerOutsidePress() {
   }
 }
 
-// Pegangan geser panel kanan: ada di kedua panel, satu lebar
+// Pegangan geser drawer kanan: ada di kedua drawer, satu lebar
 // bersama. Rust pemilik drag (polling kursor native tetap
 // jalan saat kursor menyeberangi webview layanan), lebar
 // terbaru balik sebagai event drawer-width dan digabung per
@@ -2860,7 +2856,7 @@ async function dismissQuickSwitch() {
   }
 }
 
-// Clicking outside an open panel (welcome area, top bar) closes it.
+// Clicking outside an open panel (welcome area, topbar) closes it.
 // Sidebar clicks are excluded: they run their own open/switch logic.
 // Two implicit-dismiss guards: a dirty edit draft asks before it is
 // thrown away, and clicking outside the discard confirmation itself
@@ -3021,9 +3017,9 @@ async function openCtx(s, fromParked) {
   ctxService = s;
   ctxFromParked = !!fromParked;
   el("ctxTitle").textContent = s.name;
-  el("ctxPin").textContent = pinned.has(s.id) ? "Unpin" : "Pin (tetap hidup buat notif)";
-  el("ctxDisable").textContent = disabled.has(s.id) ? "Aktifkan lagi" : "Nonaktifkan (matikan total sementara)";
-  // "Buka di panel kanan" only makes sense for a service that
+  el("ctxPin").textContent = t(pinned.has(s.id) ? "ctx.unpin" : "ctx.pin");
+  el("ctxDisable").textContent = t(disabled.has(s.id) ? "ctx.activateAgain" : "ctx.disableTemp");
+  // "Buka di Split view" only makes sense for a service that
   // can actually open and is not already one of the two panes,
   // and only while the split gate passes (the button that
   // reveals the feature is hidden otherwise). With split
@@ -3119,7 +3115,7 @@ function render() {
     if (isCompanion) {
       const lab = document.createElement("div");
       lab.className = "svcCompanionLabel";
-      lab.textContent = "Pendamping";
+      lab.textContent = t("split.companionLabel");
       lab.setAttribute("aria-hidden", "true");
       nav.appendChild(lab);
       prevGroup = null;
@@ -3161,8 +3157,8 @@ function render() {
     const status = serviceStatus.get(s.id);
     b.dataset.status = status || "";
     b.title = (isCompanion
-      ? s.name + " (pendamping split, panel kanan). Klik untuk pilihan tukar peran."
-      : s.name + (pinned.has(s.id) ? " (pinned - tetap hidup)" : "") + (crashedServices.has(s.id) ? " (berhenti, klik untuk memulihkan)" : ""))
+      ? t("split.companionAria", { name: s.name })
+      : s.name + (pinned.has(s.id) ? t("pattern.pinnedSuffix") : "") + (crashedServices.has(s.id) ? t("pattern.crashedSuffix") : ""))
       + (status ? " — " + serviceStatusLabel(status) : "");
     b.setAttribute("aria-label", b.title);
     if (s.img) {
@@ -3519,8 +3515,8 @@ async function openSplitSwapWarning(s) {
   if (!main) return false;
   closeInboxPeek(false);
   splitSwapService = s;
-  el("splitSwapTitle").textContent = s.name + " sedang jadi pendamping";
-  el("splitSwapBody").textContent = s.name + " sedang dipakai di panel kanan split, jadi klik ikonnya tidak menjadikannya layanan utama. Tukar peran menukar " + main.name + " ke panel kanan dan " + s.name + " ke panel utama, tanpa memuat ulang. Tutup split dulu bila " + s.name + " ingin dibuka sebagai layanan tunggal.";
+  el("splitSwapTitle").textContent = t("split.swapTitle", { name: s.name });
+  el("splitSwapBody").textContent = t("split.swapBody", { name: s.name, main: main.name });
   const tile = nav.querySelector('.svc[data-svc="' + s.id + '"]');
   if (tile) {
     const r = tile.getBoundingClientRect();
@@ -3543,7 +3539,7 @@ el("splitSwapGo").addEventListener("click", async () => {
   await closePanels();
   if (s && isSplitCompanion(s)) {
     const ok = await swapSplitRoles(s);
-    if (!ok) showToast("Peran tidak ditukar. Split atau panel lain sedang menghalangi.");
+    if (!ok) showToast(t("split.swapFailed"));
   }
 });
 el("ctxSwap").addEventListener("click", async () => {
@@ -3757,7 +3753,7 @@ el("ctxSplit").addEventListener("click", async () => {
   if (!splitOn) await enterSplit(false);
   // R36: the gate can still fail between menu and click — say
   // so instead of returning to the service without a word.
-  if (!splitOn) { showToast("Tampilan split tidak tersedia di ukuran jendela ini."); return; } // the gate failed between menu and click
+  if (!splitOn) { showToast(t("toast.splitUnavailable")); return; } // the gate failed between menu and click
   if (companionId !== s.id) await setCompanion(s);
 });
 el("ctxDisable").addEventListener("click", async () => {
@@ -4850,7 +4846,7 @@ const SETTINGS_INDEX = [
   { id:"zoom", idLabel:"Zoom bawaan", enLabel:"Default zoom", section:"tampilan", group:"zoom", target:"#defaultZoomSel", keys:"perbesar ukuran teks scale text size zoom default bawaan", help:"Layanan dengan zoom sendiri tidak berubah Services with their own zoom do not change" },
   { id:"lock", idLabel:"Kunci Aplikasi dengan PIN", enLabel:"App lock with PIN", section:"keamanan", group:"kunci", target:"#lockOnToggle", keys:"kunci lock pin keamanan security hello wajah face sidik jari fingerprint", help:"PIN bukan enkripsi A PIN is not encryption" },
   { id:"forgot-pin", idLabel:"Lupa PIN", enLabel:"Forgot PIN", section:"keamanan", group:"kunci", target:"#lockForgotDetails", keys:"terkunci reset PIN forgot locked out lupa", help:"Windows Hello config.json sodium.lock" },
-  { id:"adblock", idLabel:"Skrip ekstra YouTube", enLabel:"YouTube extra script", section:"adblock", group:null, target:"#adblockToggle", keys:"iklan adblock ads ad blocker youtube skrip script", help:"Cek skrip Check script" },
+  { id:"adblock", idLabel:"Skrip YouTube", enLabel:"YouTube script", section:"adblock", group:null, target:"#adblockToggle", keys:"iklan adblock ads ad blocker youtube skrip script", help:"Cek skrip Check script" },
   { id:"update", idLabel:"Cek pembaruan", enLabel:"Check for updates", section:"data", group:"pembaruan", target:"#settingsUpdateBtn", keys:"update versi baru new version pembaruan", help:"Catatan rilis Release notes Unduh installer Download installer" },
   { id:"export-import", idLabel:"Ekspor konfigurasi", enLabel:"Export configuration", section:"data", group:"konfigurasi", target:"#exportBtn", keys:"cadangan pindah laptop backup transfer ekspor export impor import pulihkan restore", help:"PIN dan sesi login tidak ikut PIN and login sessions are not included" },
   { id:"import", idLabel:"Impor konfigurasi", enLabel:"Import configuration", section:"data", group:"konfigurasi", target:"#importBtn", keys:"cadangan pindah laptop backup transfer impor import", help:"Autostart dan pengaturan kunci tidak diimpor" },
@@ -5271,20 +5267,20 @@ el("newYearStickersToggle").addEventListener("change", () => {
 // tetap, impor file lokal, pratinjau, satu tema aktif.
 const THEME_GALLERY_URL = "https://aindranto.github.io/sodium-website/tema/";
 el("themeGalleryBtn").addEventListener("click", () => {
-  invoke("open_external", { url: THEME_GALLERY_URL }).catch(() => showToast("Galeri tema tidak bisa dibuka. Periksa koneksi internet."));
+  invoke("open_external", { url: THEME_GALLERY_URL }).catch(() => showToast(t("theme.galleryFailed")));
 });
 el("themeImportBtn").addEventListener("click", async () => {
   let text;
   try { text = await invoke("import_theme_file"); }
-  catch (e) { showToast(String(e || "File tema tidak bisa dibaca.")); return; }
+  catch (e) { showToast(String(e || t("theme.fileUnreadable"))); return; }
   if (!text) return;
   if (new Blob([text]).size > CUSTOM_THEME_MAX_BYTES) { showToast(t("theme.packageTooLarge")); return; }
   let parsed;
   try { parsed = validateCustomTheme(JSON.parse(text)); }
-  catch (e) { showToast(e && e.message ? e.message : "File tema tidak valid."); return; }
+  catch (e) { showToast(e && e.message ? e.message : t("theme.fileInvalid")); return; }
   previewCustomTheme = parsed;
   applyTheme();
-  el("themePreviewTitle").textContent = "Pratinjau tema " + parsed.name + (parsed.version ? " v" + parsed.version : "") + " (basis " + parsed.baseTheme + (parsed.stickers ? ", dengan stiker" : "") + ")" + (customTheme ? ". Memakai tema ini menggantikan tema custom " + customTheme.name + "." : "");
+  el("themePreviewTitle").textContent = t("theme.previewTitle") + " " + parsed.name + (parsed.version ? " v" + parsed.version : "") + " (" + t("theme.baseWord") + " " + parsed.baseTheme + (parsed.stickers ? ", " + t("theme.withStickers") : "") + ")" + (customTheme ? ". " + t("theme.previewReplaces", { name: customTheme.name }) : "");
   el("themePreviewName").value = parsed.name;
   const warn = el("themePreviewWarn");
   warn.innerHTML = "";
@@ -5305,7 +5301,7 @@ el("themePreviewCancel").addEventListener("click", () => {
 el("themePreviewUse").addEventListener("click", () => {
   if (!previewCustomTheme) return;
   const name = el("themePreviewName").value.trim();
-  if (!name || name.length > 60) { showToast("Nama tema wajib diisi, maksimal 60 karakter."); return; }
+  if (!name || name.length > 60) { showToast(t("theme.nameRequired")); return; }
   const { warnings, ...saved } = previewCustomTheme;
   saved.name = name;
   customTheme = saved;
@@ -5316,7 +5312,7 @@ el("themePreviewUse").addEventListener("click", () => {
   scheduleConfigSave();
   el("themePreviewBox").hidden = true;
   applyTheme();
-  showToast("Tema custom " + name + " dipakai.");
+  showToast(t("pattern.customThemeUsed", { name }));
   el("themeSel").focus({ preventScroll: true });
 });
 el("themeExportBtn").addEventListener("click", async () => {
@@ -5324,15 +5320,15 @@ el("themeExportBtn").addEventListener("click", async () => {
   const slug = customTheme.name.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "custom";
   try {
     const done = await invoke("export_theme_file", { data: JSON.stringify(customTheme, null, 2), fileName: slug + ".sodium-theme.json" });
-    if (done) showToast("Tema custom diekspor.");
-  } catch { showToast("Gagal mengekspor tema custom."); }
+    if (done) showToast(t("theme.exported"));
+  } catch { showToast(t("theme.exportFailed")); }
 });
 el("themeDeleteBtn").addEventListener("click", () => {
   if (!customTheme) return;
   openConfirm({
     title: t("theme.deleteCustom"),
-    body: "Tema custom " + customTheme.name + " dihapus dan tampilan kembali ke tema dasarnya. File tema di website atau folder unduhan tidak berubah.",
-    okLabel: "Hapus",
+    body: t("pattern.deleteCustomThemeConfirm", { name: customTheme.name }),
+    okLabel: t("common.delete"),
     returnTo: settingsPanel,
     onOk: () => {
       const base = customTheme.baseTheme;
@@ -5344,7 +5340,7 @@ el("themeDeleteBtn").addEventListener("click", () => {
       scheduleConfigSave();
       el("themePreviewBox").hidden = true;
       applyTheme();
-      showToast("Tema custom dihapus.");
+      showToast(t("theme.deleted"));
     },
   });
 });
@@ -5690,12 +5686,12 @@ function renderManage() {
     slot.className = "mgStatusSlot";
     if (pinned.has(s.id)) {
       const p = document.createElement("span");
-      p.className = "mgPill pin"; p.textContent = "Dipin";
+      p.className = "mgPill pin"; p.textContent = t("pin.pinned");
       slot.appendChild(p);
     }
     if (disabled.has(s.id)) {
       const p = document.createElement("span");
-      p.className = "mgPill"; p.textContent = "Nonaktif";
+      p.className = "mgPill"; p.textContent = t("common.inactive");
       slot.appendChild(p);
     }
     const acts = document.createElement("div");
@@ -5744,7 +5740,7 @@ function askDeleteService(s) {
   openConfirm({
     title: "Hapus layanan",
     body: "Hapus \"" + s.name + "\" dari Sodium? Webview-nya akan ditutup dan layanan hilang dari daftar.",
-    okLabel: "Hapus",
+    okLabel: t("common.delete"),
     fromManage: true,
     onOk: async () => { await deleteService(s.id); renderManage(); },
   });
@@ -5832,7 +5828,7 @@ el("groupMenuDelete").addEventListener("click", () => {
   openConfirm({
     title: "Hapus kelompok",
     body: "Hapus kelompok \"" + name + "\"? Kelompok ini kosong, jadi tidak ada layanan yang berubah.",
-    okLabel: "Hapus",
+    okLabel: t("common.delete"),
     fromManage: true,
     onOk: async () => {
       // Deleting an empty group only drops its name from the list —
@@ -8594,7 +8590,7 @@ async function checkUpdate(manual) {
 // while Sodium keeps running — a release dropped mid-day is noticed
 // without waiting for a restart or the next day.
 function scheduleAutoUpdateChecks() {
-  // Sodium Dev base v0.19.9: update channel off. The standard
+  // Sodium Dev: update channel off. The standard
   // installer must never overwrite this Dev build, and no
   // update toast may disturb the base field test.
 }
@@ -8708,15 +8704,15 @@ async function checkYtAdblock(manual) {
       info.source = "Unduhan";
       saveYtAdblockInfo(info);
       try { await invoke("set_adblock_script", { script: text }); } catch { /* older Rust */ }
-      if (manual) showToast("Adblock YouTube diperbarui ke v" + latest + ".");
+      if (manual) showToast(t("pattern.adblockUpdated", { version: latest }));
     } else {
       saveYtAdblockInfo(info);
-      if (manual) showToast("Adblock YouTube sudah versi terbaru (v" + ytAdblockVersion() + ").");
+      if (manual) showToast(t("pattern.adblockUpToDate", { version: ytAdblockVersion() }));
     }
   } catch (err) {
     if (manual) showToast(String(err && err.message) === "bad hash"
-      ? "Adblock YouTube gagal diperbarui — skrip tidak cocok (hash salah)."
-      : "Gagal memeriksa update adblock — periksa koneksi internet.");
+      ? t("adblock.updateHashFailed")
+      : t("adblock.checkFailed"));
   }
   if (!settingsPanel.hidden && settingsSectionName === "adblock") paintAdblockPanel();
 }
@@ -8734,10 +8730,10 @@ function paintAdblockPanel() {
   const info = ytAdblockInfo();
   el("adblockToggle").checked = ytAdblockEnabled;
   el("adblockVersion").textContent = "v" + ytAdblockVersion() + " (" + (info.source === "Unduhan"
-    ? (window.SodiumI18n.active === "en" ? "Downloaded" : "Unduhan") : t("adblock.bundled")) + ")";
+    ? t("adblock.downloaded") : t("adblock.bundled")) + ")";
   el("adblockChecked").textContent = info.lastCheck
     ? window.SodiumI18n.formatDateTime(info.lastCheck)
-    : (window.SodiumI18n.active === "en" ? "Never" : "Belum pernah");
+    : t("adblock.neverChecked");
 }
 el("adblockToggle").addEventListener("change", async () => {
   const wanted = el("adblockToggle").checked;
@@ -8745,14 +8741,12 @@ el("adblockToggle").addEventListener("change", async () => {
     await invoke("set_adblock_enabled", { enabled: wanted });
   } catch {
     el("adblockToggle").checked = ytAdblockEnabled;
-    showToast("Adblock YouTube gagal diubah.");
+    showToast(t("adblock.toggleFailed"));
     return;
   }
   ytAdblockEnabled = wanted;
   localStorage.setItem("sodium.ytAdblock", ytAdblockEnabled ? "1" : "0"); scheduleConfigSave();
-  showToast(ytAdblockEnabled
-    ? "Adblock YouTube aktif untuk layanan YouTube yang dibuka setelah ini."
-    : "Adblock YouTube mati untuk layanan YouTube yang dibuka setelah ini.");
+  showToast(t(ytAdblockEnabled ? "adblock.activeOn" : "adblock.activeOff"));
 });
 el("adblockCheckBtn").addEventListener("click", () => checkYtAdblock(true));
 
@@ -9352,13 +9346,13 @@ async function runQuickAction(entry, key) {
   } else if (key === "r") {
     invoke("reload_service").catch(() => {});
   } else if (key === "s") {
-    // The right-click "Buka di panel kanan" path, verbatim.
+    // The right-click "Buka di Split view" path, verbatim.
     await closePanels();
     if (!activeId) { switchTo(s); return; }
     if (!splitOn) await enterSplit(false);
     // R36: same as the menu path — the gate can fail between
     // render and keypress; say so instead of doing nothing.
-    if (!splitOn) { showToast("Tampilan split tidak tersedia di ukuran jendela ini."); return; } // the gate failed between render and keypress
+    if (!splitOn) { showToast(t("toast.splitUnavailable")); return; } // the gate failed between render and keypress
     if (companionId !== s.id) await setCompanion(s);
   } else if (key === "e") {
     await closePanels();
@@ -10219,7 +10213,7 @@ async function init() {
           await enterSplit();
           if (companionId) setServiceStatus(companionId, "ready");
         } else {
-          el("ramNote").textContent += " Tampilan split tidak dipulihkan karena layanan terakhir tidak bisa dibuka.";
+          el("ramNote").textContent += " " + t("toast.splitNotRestored");
         }
       }
     }
@@ -10344,11 +10338,10 @@ el("infoBtn").addEventListener("click", () => openSettings("data"));
   function paintMaximized(maximized) {
     // Satu ikon saja: maximized = diagonal restore, jendela
     // biasa = kotak maximize. Tidak pernah tampil bersamaan.
-    el("winMaxIcon").hidden = !!maximized;
-    el("winMaxIcon").style.display = maximized ? "none" : "";
-    el("winRestoreIcon").hidden = !maximized;
-    el("winRestoreIcon").style.display = maximized ? "" : "none";
-    const label = maximized ? "Pulihkan jendela" : "Perbesar jendela";
+    const maxIcon = el("winMaxIcon"), restoreIcon = el("winRestoreIcon");
+    if (maximized) { maxIcon.setAttribute("hidden", ""); restoreIcon.removeAttribute("hidden"); }
+    else { restoreIcon.setAttribute("hidden", ""); maxIcon.removeAttribute("hidden"); }
+    const label = t(maximized ? "topbar.restoreWindow" : "topbar.maximizeWindow");
     maxBtn.title = label; maxBtn.setAttribute("aria-label", label);
   }
   let controlBusyUntil = 0;

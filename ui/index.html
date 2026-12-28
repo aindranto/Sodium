@@ -20,11 +20,11 @@
     <button id="parkedBtn" title="Layanan nonaktif" aria-label="Buka layanan nonaktif" aria-haspopup="dialog" hidden data-i18n-title="sidebar.inactiveServices" data-i18n-aria-label="sidebar.openInactiveServices"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 8v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8"/><path d="M3 3h18v5H3z"/><path d="M10 12h4"/></svg><span id="parkedCount" class="parkedCount" aria-hidden="true"></span></button>
     <div class="nySticker nySidebar" id="stickerSidebar" aria-hidden="true"></div>
   </aside>
-  <aside id="rightRail" aria-label="Panel kanan" data-i18n-aria-label="rightRail.aria">
+  <aside id="rightRail" aria-label="Rel kanan" data-i18n-aria-label="rightRail.aria">
     <button id="inboxBtn" class="toolBtn rightRailBtn" title="Notifikasi semua layanan" aria-label="Buka panel notifikasi semua layanan" data-i18n-title="topbar.allNotifications" data-i18n-aria-label="topbar.openNotifPanel"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg><span id="inboxBadge" class="inboxBadge" hidden></span></button>
     <button id="dlBtn" class="toolBtn rightRailBtn" title="Unduhan" aria-label="Buka panel unduhan" data-i18n-title="common.downloads" data-i18n-aria-label="topbar.openDownloadsPanel"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11"/><path d="m6.5 10.5 5.5 5.5 5.5-5.5"/><path d="M4.5 20h15"/></svg><svg id="dlRing" class="dlRing" viewBox="0 0 36 36" width="30" height="30" hidden aria-hidden="true"><circle class="dlRingTrack" cx="18" cy="18" r="16"/><circle id="dlRingFill" class="dlRingFill" cx="18" cy="18" r="16"/></svg><span id="dlCount" class="inboxBadge" hidden></span></button>
     <button id="muteBtn" class="toolBtn rightRailBtn" title="Mode Senyap" aria-label="Mode Senyap" aria-haspopup="menu" data-i18n-title="quiet.title" data-i18n-aria-label="quiet.title"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg></button>
-      <button id="splitBtn" class="toolBtn rightRailBtn" title="Tampilan split" aria-label="Aktifkan atau matikan tampilan split" aria-pressed="false" hidden data-i18n-title="topbar.splitView" data-i18n-aria-label="topbar.splitToggleAria"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M12 5v14"/></svg></button>
+      <button id="splitBtn" class="toolBtn rightRailBtn" title="Split view" aria-label="Aktifkan atau matikan Split view" aria-pressed="false" hidden data-i18n-title="topbar.splitView" data-i18n-aria-label="topbar.splitToggleAria"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M12 5v14"/></svg></button>
     <div class="railSpacer" aria-hidden="true"></div>
     <button id="settingsBtn" class="toolBtn rightRailBtn" title="Pengaturan" aria-label="Pengaturan" data-i18n-title="common.settings" data-i18n-aria-label="common.settings"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
     <button id="lockBtn" class="toolBtn rightRailBtn" title="Kunci aplikasi" aria-label="Kunci aplikasi"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></button>
@@ -49,9 +49,9 @@
       <span id="dlPill" role="status" aria-live="polite" hidden></span>
           </div>
     <div id="winControls" role="group" aria-label="Kontrol jendela" data-i18n-aria-label="topbar.windowControls">
-      <button id="winMin" class="winBtn" title="Perkecil jendela" aria-label="Perkecil jendela" data-i18n-title="topbar.minimizeWindow" data-i18n-aria-label="topbar.minimizeWindow"><svg viewBox="0 0 12 12" width="10" height="10" aria-hidden="true"><path d="M2 6h8" stroke="currentColor" stroke-width="1"/></svg></button>
-      <button id="winMax" class="winBtn" title="Perbesar jendela" aria-label="Perbesar jendela" data-i18n-title="topbar.maximizeWindow" data-i18n-aria-label="topbar.maximizeWindow"><svg id="winMaxIcon" viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1" aria-hidden="true"><rect x="2" y="2" width="8" height="8"/></svg><svg id="winRestoreIcon" viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden><path d="M2 10 10 2M10 4.5V2H7.5M2 7.5V10h2.5"/></svg></button>
-      <button id="winClose" class="winBtn winClose" title="Tutup jendela" aria-label="Tutup jendela" data-i18n-title="topbar.closeWindow" data-i18n-aria-label="topbar.closeWindow"><svg viewBox="0 0 12 12" width="10" height="10" aria-hidden="true"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7" stroke="currentColor" stroke-width="1"/></svg></button>
+      <button id="winMin" class="winBtn" title="Perkecil jendela" aria-label="Perkecil jendela" data-i18n-title="topbar.minimizeWindow" data-i18n-aria-label="topbar.minimizeWindow"><svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M2 6h8" stroke="currentColor" stroke-width="1.4"/></svg></button>
+      <button id="winMax" class="winBtn" title="Perbesar jendela" aria-label="Perbesar jendela" data-i18n-title="topbar.maximizeWindow" data-i18n-aria-label="topbar.maximizeWindow"><svg id="winMaxIcon" viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="2" y="2" width="8" height="8"/></svg><svg id="winRestoreIcon" viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden><path d="M2 10 10 2M10 4.5V2H7.5M2 7.5V10h2.5"/></svg></button>
+      <button id="winClose" class="winBtn winClose" title="Tutup jendela" aria-label="Tutup jendela" data-i18n-title="topbar.closeWindow" data-i18n-aria-label="topbar.closeWindow"><svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7" stroke="currentColor" stroke-width="1.4"/></svg></button>
     </div>
   </header>
   <div id="loadBarMain" class="loadBar" aria-hidden="true" hidden><div class="loadBarFill"></div></div>
@@ -66,21 +66,21 @@
   </div>
   <div id="loadBarPopup" class="loadBar" aria-hidden="true" hidden><div class="loadBarFill"></div></div>
 
-  <div id="splitDivider" role="separator" aria-orientation="vertical" aria-label="Pembatas panel split — seret, atau fokus lalu pakai tombol panah kiri/kanan untuk mengubah ukuran panel" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" tabindex="0" hidden data-i18n-aria-label="split.dividerAria"></div>
+  <div id="splitDivider" role="separator" aria-orientation="vertical" aria-label="Pembatas Split view — seret, atau fokus lalu pakai tombol panah kiri/kanan untuk mengubah ukuran Split view" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" tabindex="0" hidden data-i18n-aria-label="split.dividerAria"></div>
 
   <div id="companionBar" hidden>
     <span id="companionIcon"></span>
     <span id="companionName"></span>
     <div class="compBtns">
       <button id="compChange" class="compBtn" aria-label="Ganti layanan pendamping" data-i18n-aria-label="split.changeCompanionAria" data-i18n="split.change">Ganti</button>
-      <button id="compClose" class="compBtn" aria-label="Tutup tampilan split" data-i18n-aria-label="split.closeAria" data-i18n="common.close">Tutup</button>
+      <button id="compClose" class="compBtn" aria-label="Tutup Split view" data-i18n-aria-label="split.closeAria" data-i18n="common.close">Tutup</button>
     </div>
   </div>
   <div id="loadBarCompanion" class="loadBar" aria-hidden="true" hidden><div class="loadBarFill"></div></div>
 
   <div id="splitPicker" hidden>
     <h2>Pilih layanan pendamping</h2>
-    <p class="muted" id="splitPickerHint" data-i18n="split.pickerHint">Layanan ini tampil di panel kanan, berdampingan dengan layanan utama. Matikan tampilan split dari tombol split di rel kanan untuk menutup pemilih ini.</p>
+    <p class="muted" id="splitPickerHint" data-i18n="split.pickerHint">Layanan ini tampil di sisi kanan Split view, berdampingan dengan layanan utama. Matikan Split view dari tombol Split view di rel kanan untuk menutup pemilih ini.</p>
     <div id="splitGrid" class="pickerGrid"></div>
     <div id="splitPickerFoot" class="pickerFoot" hidden>
       <button id="splitPickCancel" class="btnGhost" data-i18n="common.cancel">Batal</button>
@@ -117,7 +117,7 @@
       <div class="fCard">
         <div class="fIcon"><svg viewBox="0 0 24 24" width="20" height="20" fill="#f5c518" aria-hidden="true"><path d="M13 2 4.5 13.5H11L9.8 22l8.7-11.5H12L13 2z"/></svg></div>
         <div class="fTitle" data-i18n="welcome.lightTitle">Ringan</div>
-        <p data-i18n="welcome.lightBody">Hanya layanan yang sedang dibuka yang berjalan. Layanan lain mati sepenuhnya, sehingga pemakaian RAM tetap rendah.</p>
+        <p data-i18n="welcome.lightBody">Layanan yang dibuka, dipin, masuk batas hidup, atau jadi pendamping Split view tetap berjalan. Layanan lain berhenti, sehingga pemakaian RAM tetap rendah.</p>
       </div>
       <div class="fCard">
         <div class="fIcon"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#f5c518" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="9" cy="8" r="3.2"/><path d="M3.5 19c.6-3 2.8-4.5 5.5-4.5s4.9 1.5 5.5 4.5"/><circle cx="17" cy="9" r="2.4"/><path d="M16.2 14.6c2.2.3 3.7 1.7 4.2 4.1"/></svg></div>
@@ -179,11 +179,11 @@
     <h2 id="ctxTitle">Layanan</h2>
     <div class="panelBtns col">
       <button id="ctxPin" class="btnPrimary" data-i18n="ctx.pin">Pin (tetap hidup buat notif)</button>
-      <button id="ctxSplit" class="btnGhost" data-i18n="ctx.openRightPanel">Buka di panel kanan</button>
+      <button id="ctxSplit" class="btnGhost" data-i18n="ctx.openRightPanel">Buka di Split view</button>
       <button id="ctxSwap" class="btnGhost" hidden data-i18n="split.swapAction">Tukar peran</button>
       <button id="ctxDisable" class="btnGhost" data-i18n="ctx.disableService">Nonaktifkan layanan</button>
       <button id="ctxManage" class="btnGhost" data-i18n="ctx.manageService">Kelola layanan</button>
-      <button id="ctxAdblock" class="btnGhost" hidden data-i18n="adblock.youtubeTitle">Pemblokir iklan YouTube</button>
+      <button id="ctxAdblock" class="btnGhost" hidden data-i18n="adblock.youtubeTitle">Skrip YouTube</button>
     </div>
   </div>
 
@@ -223,7 +223,7 @@
         <button type="button" class="setNavItem" role="tab" id="setTab-performa" data-section="performa" aria-controls="secPerforma" aria-selected="false" tabindex="-1"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20a8 8 0 1 1 8-8"/><path d="M12 12l4-4"/><circle cx="12" cy="12" r="1"/></svg><span data-i18n="settings.sectionPerformance">Performa</span></button>
         <button type="button" class="setNavItem" role="tab" id="setTab-tampilan" data-section="tampilan" aria-controls="secTampilan" aria-selected="false" tabindex="-1"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg><span data-i18n="settings.sectionAppearance">Tampilan</span></button>
         <button type="button" class="setNavItem" role="tab" id="setTab-keamanan" data-section="keamanan" aria-controls="secKeamanan" aria-selected="false" tabindex="-1"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg><span data-i18n="settings.sectionSecurity">Keamanan</span></button>
-        <button type="button" class="setNavItem" role="tab" id="setTab-adblock" data-section="adblock" aria-controls="secAdblock" aria-selected="false" tabindex="-1"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg><span data-i18n="settings.sectionAdblock">Pemblokir iklan</span></button>
+        <button type="button" class="setNavItem" role="tab" id="setTab-adblock" data-section="adblock" aria-controls="secAdblock" aria-selected="false" tabindex="-1"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg><span data-i18n="settings.sectionAdblock">Skrip YouTube</span></button>
         <button type="button" class="setNavItem" role="tab" id="setTab-data" data-section="data" aria-controls="secData" aria-selected="false" tabindex="-1"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg><span data-i18n="settings.sectionData">Data dan Tentang</span></button>
       </div>
       <div class="settingsSectionPick"><label class="srOnly" for="settingsSectionSel" data-i18n="settings.sectionsAria">Seksi pengaturan</label><select id="settingsSectionSel" aria-label="Seksi pengaturan" data-i18n-aria-label="settings.sectionsAria"></select></div>
@@ -423,9 +423,9 @@
             </div>
             <div class="customThemeBox">
               <div class="setRow"><span data-i18n="theme.customActive">Tema custom aktif</span><strong id="customThemeName">Belum ada</strong></div>
-              <p class="setHelp" data-i18n="theme.customHelp">Galeri tema ada di website Sodium. Unduh file tema di sana, lalu impor di sini. Impor baru menggantikan satu tema custom aktif sesudah pratinjau disetujui.</p>
+              <p class="setHelp" data-i18n="theme.customHelp">Tema custom diimpor dari file tema .json. Impor baru menggantikan satu tema custom aktif sesudah pratinjau disetujui.</p>
               <div class="setBtnRow customThemeBtns">
-                <button id="themeGalleryBtn" class="btnGhost" type="button" data-i18n="theme.viewGallery">Galeri tema di website</button>
+                <button id="themeGalleryBtn" class="btnGhost" type="button" disabled aria-disabled="true" data-i18n="theme.viewGallery">Galeri tema di website (belum terbit)</button>
                 <button id="themeImportBtn" class="btnGhost" type="button" data-i18n="theme.import">Impor tema</button>
                 <button id="themeExportBtn" class="btnGhost" type="button" disabled data-i18n="theme.exportActive">Ekspor tema</button>
                 <button id="themeDeleteBtn" class="btnGhost" type="button" disabled data-i18n="theme.deleteCustom">Hapus tema</button>
@@ -528,7 +528,7 @@
           </div>
         </section>
         <section id="secAdblock" class="setSection" data-section="adblock" role="tabpanel" aria-labelledby="setTab-adblock" hidden>
-          <h3 data-i18n="settings.sectionAdblock">Pemblokir iklan</h3>
+          <h3 data-i18n="settings.sectionAdblock">Skrip YouTube</h3>
           <div class="setScroll">
             <div class="setCard">
             <label class="mgSetItem adblockToggleRow"><input type="checkbox" id="adblockToggle"/><span data-i18n="adblock.activeYoutube">Skrip ekstra YouTube</span><span class="switchVisual" aria-hidden="true"></span></label>
@@ -730,7 +730,7 @@
           </select>
         </label>
       </div>
-      <button id="editAdblockBtn" class="btnGhost" hidden data-i18n="adblock.youtubeTitle">Pemblokir iklan YouTube</button>
+      <button id="editAdblockBtn" class="btnGhost" hidden data-i18n="adblock.youtubeTitle">Skrip YouTube</button>
     </div>
     <div class="pickerFoot">
       <button id="editDuplicate" class="btnGhost footLeft" data-i18n="edit.duplicate">Duplikat</button>

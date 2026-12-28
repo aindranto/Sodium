@@ -2783,34 +2783,77 @@ fn compute_split_gate(window: &tauri::Window) -> bool {
     }
 }
 
+/// Pure split-gate decision. A degenerate window (minimized,
+/// or reporting a transient tiny size during a taskbar
+/// minimize/restore) must never change gate state: the size it
+/// reports is not the size the user chose, and judging the
+/// gate there used to collapse Split view permanently on
+/// every taskbar minimize. Only a healthy window may move
+/// the gate, and only a healthy pass-to-fail transition while
+/// split is on collapses it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SplitGateDecision {
+    Keep,
+    Update(bool),
+    Collapse,
+}
+fn split_gate_decision(
+    degenerate: bool,
+    previous_ok: bool,
+    computed_ok: bool,
+    split_mode: bool,
+) -> SplitGateDecision {
+    if degenerate || previous_ok == computed_ok {
+        return SplitGateDecision::Keep;
+    }
+    if !computed_ok && split_mode {
+        SplitGateDecision::Collapse
+    } else {
+        SplitGateDecision::Update(computed_ok)
+    }
+}
+
 /// Recompute the gate (called debounced after resize / move /
-/// scale changes). On a pass-to-fail transition while split is
-/// on, split collapses safely: split mode turns off and the
-/// layout pass parks the companion — the choice itself is kept,
-/// in Rust's companion slot and in the UI's stored preference,
-/// for the next entry. The UI is told through "split-gate".
+/// scale changes and on focus regain). On a healthy
+/// pass-to-fail transition while split is on, split collapses
+/// safely: split mode turns off and the layout pass parks the
+/// companion — the choice itself is kept, in Rust's companion
+/// slot and in the UI's stored preference, for the next entry.
+/// The UI is told through "split-gate". While the window is
+/// degenerate (minimized / transient tiny size) nothing
+/// changes at all: no gate flip, no split_mode change, no
+/// event, so a taskbar minimize/restore keeps Split view.
 fn refresh_split_gate(app: &tauri::AppHandle) {
     let state = app.state::<AppState>();
     let window = match state.main_window.lock().unwrap().clone() {
         Some(w) => w,
         None => return,
     };
-    let ok = compute_split_gate(&window);
-    let changed = {
-        let mut g = state.gate_ok.lock().unwrap();
-        let changed = *g != ok;
-        *g = ok;
-        changed
-    };
-    if !changed {
+    if layout_is_degenerate(&window) {
         return;
     }
-    if !ok && *state.split_mode.lock().unwrap() {
-        *state.split_mode.lock().unwrap() = false;
-        *state.companion_picking.lock().unwrap() = false;
-        layout_services(app, &state, &window);
+    let ok = compute_split_gate(&window);
+    let split_mode = *state.split_mode.lock().unwrap();
+    let decision = {
+        let mut g = state.gate_ok.lock().unwrap();
+        let decision = split_gate_decision(false, *g, ok, split_mode);
+        if decision != SplitGateDecision::Keep {
+            *g = ok;
+        }
+        decision
+    };
+    match decision {
+        SplitGateDecision::Keep => {}
+        SplitGateDecision::Update(ok) => {
+            let _ = app.emit_to(UI_LABEL, "split-gate", ok);
+        }
+        SplitGateDecision::Collapse => {
+            *state.split_mode.lock().unwrap() = false;
+            *state.companion_picking.lock().unwrap() = false;
+            layout_services(app, &state, &window);
+            let _ = app.emit_to(UI_LABEL, "split-gate", false);
+        }
     }
-    let _ = app.emit_to(UI_LABEL, "split-gate", ok);
 }
 
 /// Debounced gate recheck (~150ms): dragging the window between
@@ -7195,7 +7238,7 @@ fn register_update_installer(
     version: String,
 ) -> Result<(), String> {
     let _ = (&sha256, size, &version);
-    return Err("Pembaruan dimatikan pada Sodium Dev base v0.19.9.".to_string());
+    return Err("Pembaruan dimatikan pada Sodium Dev.".to_string());
     #[allow(unreachable_code)]
     validate_installer_registration(&sha256, size, &version, env!("CARGO_PKG_VERSION"))?;
     *state.pending_installer.lock().unwrap() = Some(PendingInstaller {
@@ -7296,7 +7339,7 @@ fn clear_pending_installer_if(state: &AppState, snapshot: &PendingInstaller) {
 #[tauri::command]
 fn run_installer(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let _ = (&app, &state);
-    return Err("Pembaruan dimatikan pada Sodium Dev base v0.19.9.".to_string());
+    return Err("Pembaruan dimatikan pada Sodium Dev.".to_string());
     #[allow(unreachable_code)]
     let pending = state.pending_installer.lock().unwrap().clone();
     let Some(pending) = pending else {
@@ -9879,6 +9922,14 @@ pub fn run() {
                         // size is healthy again. Layout is
                         // idempotent, so the extra call is cheap.
                         schedule_window_layout(&window.app_handle());
+                        // Focus regain is also when a restore
+                        // from minimize settles at its real
+                        // size: recheck the split gate then.
+                        // The check itself skips degenerate
+                        // sizes, so Split view survives the
+                        // minimize and is only judged at the
+                        // healthy restored size.
+                        schedule_gate_check(&window.app_handle());
                     }
                     WindowEvent::Focused(false) => {
                         schedule_focus_shortcuts(&window.app_handle(), false);
@@ -9950,7 +10001,8 @@ mod tests {
         clamp_drawer_width, data_guard_allows, delete_one_notification, delete_service_notifications,
         download_guard_decision, download_guard_should_arm, drawer_drag_next_width, media_permission_response, record_notification, record_session_download, split_swap_allowed, NotifRecord,
         merge_preserving_foreign_config, read_config_file, serialize_config_capped, stable_path_hash, session_download_allowed,
-        startup_log_line, write_atomic, PageNotification, split_pane_widths,
+        startup_log_line, write_atomic, PageNotification, split_gate_decision, split_pane_widths,
+        SplitGateDecision,
         unresponsive_should_mark, valid_id, valid_url, validate_installer_registration,
         CrashAction, InstallerGate, LoadEvent, LoadPhase, LoadState, LockAttempts,
         LogicalPosition, LogicalSize, PaneRect, INSTALLER_MAX_BYTES, INSTALLER_MIN_BYTES,
@@ -9965,6 +10017,68 @@ mod tests {
     fn stable_path_hash_is_fixed() {
         assert_eq!(stable_path_hash(""), 0xcbf29ce484222325);
         assert_eq!(stable_path_hash("a"), 0xaf63dc4c8601ec8c);
+    }
+
+    #[test]
+    fn split_gate_minimized_keeps_state() {
+        // Taskbar minimize: degenerate size must not flip the
+        // gate, collapse split, or emit a failure.
+        assert_eq!(
+            split_gate_decision(true, true, false, true),
+            SplitGateDecision::Keep
+        );
+        assert_eq!(
+            split_gate_decision(true, false, true, false),
+            SplitGateDecision::Keep
+        );
+    }
+
+    #[test]
+    fn split_gate_healthy_fail_collapses() {
+        // A window really shrunk below the gate still
+        // collapses Split view, as before.
+        assert_eq!(
+            split_gate_decision(false, true, false, true),
+            SplitGateDecision::Collapse
+        );
+        // Gate failing with split already off only hides the
+        // button.
+        assert_eq!(
+            split_gate_decision(false, true, false, false),
+            SplitGateDecision::Update(false)
+        );
+    }
+
+    #[test]
+    fn split_gate_healthy_pass_shows_button() {
+        assert_eq!(
+            split_gate_decision(false, false, true, false),
+            SplitGateDecision::Update(true)
+        );
+        assert_eq!(
+            split_gate_decision(false, true, true, true),
+            SplitGateDecision::Keep
+        );
+    }
+
+    #[test]
+    fn split_gate_restore_after_minimize_keeps_split() {
+        // Minimize (degenerate, computed fail) then restore at
+        // the healthy size (computed pass): split stays on.
+        let mut gate_ok = true;
+        let mut split_mode = true;
+        for (degenerate, computed) in [(true, false), (false, true)] {
+            match split_gate_decision(degenerate, gate_ok, computed, split_mode) {
+                SplitGateDecision::Keep => {}
+                SplitGateDecision::Update(ok) => gate_ok = ok,
+                SplitGateDecision::Collapse => {
+                    gate_ok = false;
+                    split_mode = false;
+                }
+            }
+        }
+        assert!(gate_ok);
+        assert!(split_mode);
     }
 
     #[test]

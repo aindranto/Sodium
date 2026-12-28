@@ -224,7 +224,7 @@ body.drawerOccupied #welcome{margin-right:min(var(--drawer-w,360px),calc(100vw -
 .inboxBadge.pop{transform:scale(1.25)}
 .inboxBadge[hidden]{display:none}
 /* Notification drawer (v0.11.1): a right-side drawer under
-   the top bar, NOT a centred modal. Rust shrinks the active
+   the topbar, NOT a centred modal. Rust shrinks the active
    service by the same width (the drawer pushes it); in split
    mode both panes share the remaining width (v0.19.0), so a
    pinned drawer never parks the companion. The width formula
@@ -378,7 +378,7 @@ body.drawerOccupied #welcome{margin-right:min(var(--drawer-w,360px),calc(100vw -
 .pickerFoot button{padding:8px 14px;border-radius:8px;border:0;font-weight:600;cursor:pointer}
 
 #maxAlive,#defaultZoomSel{background:var(--raised);color:var(--text);border:1px solid var(--border-strong);border-radius:8px;padding:4px 6px;font-size:12px}
-/* Mode Senyap (v0.13.0): moon toggle in the top bar lights
+/* Mode Senyap (v0.13.0): moon toggle in the right rail lights
    up with the accent while silence is effective; the Umum
    controls reuse the settings selects/buttons and add only
    the row layout, the schedule block and the day chips. */
@@ -754,7 +754,7 @@ body.drawerOccupied #welcome{margin-right:calc(var(--right-rail-w) + min(var(--d
 @media (max-width:900px){.brandName,.brandDev{display:none}#brand{width:36px;left:10px}#topbar{left:56px}}
 @media (forced-colors:active){.railSep{border-top-color:CanvasText}#rightRail .rightRailBtn[aria-expanded="true"]::before{background:Highlight}}
 
-/* Panel kanan geser rata, peek notifikasi, label pendamping,
+/* Drawer kanan geser rata, peek notifikasi, label pendamping,
    tukar peran, resize ringan. */
 #services{align-items:center}
 .svcCompanionLabel{flex:none;margin-top:2px;padding-top:8px;border-top:1px dashed var(--border-dash);width:60px;max-width:100%;text-align:center;font-size:8px;font-weight:700;letter-spacing:.02em;text-transform:uppercase;color:var(--muted);white-space:nowrap;overflow:hidden}
@@ -933,3 +933,19 @@ body:not(.shellReady) #welcome .featureCards{opacity:.72}
 .svcStatus.ready{background:#3fb96f}
 .svcStatus.failed{background:#e05252}
 .svcStatus.waiting{background:#8a8f98}
+
+/* Dev 0.25.0: satu garis chrome kontinu ujung ke ujung.
+   Strip chrome di belakang brand/topbar/caption, garis bawah
+   tunggal di y=43 menembus brand, topbar, rel kanan, caption.
+   Caption transparan supaya garis terlihat; hover tetap per
+   tombol. Padding kanan topbar 98px: topbar berhenti 52px
+   sebelum tepi kanan, jadi isi berakhir 150px dari kanan,
+   napas 12px sebelum cluster caption 138px. */
+body::before{content:"";position:fixed;left:0;right:0;top:0;height:44px;background:var(--chrome);z-index:0;pointer-events:none}
+body::after{content:"";position:fixed;left:0;right:0;top:43px;height:1px;background:var(--border);z-index:12;pointer-events:none}
+#brand{background:var(--chrome)}
+#winControls{background:transparent}
+#winControls .winBtn{color:var(--text);opacity:1}
+#winControls .winBtn svg{opacity:1}
+#topbar{padding-right:98px;border-bottom:0}
+.loadBar{z-index:13}

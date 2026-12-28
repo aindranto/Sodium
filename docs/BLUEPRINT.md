@@ -1,6 +1,8 @@
 # Sodium — Blueprint Rebuild Ringan (basis: Ferdium)
 Dibedah dari: github.com/ferdium/ferdium-app (branch develop, v7.2.4-nightly.4, Electron 44.2.0) — 21 Nov 2026
 
+> Catatan status Dev 0.25.0 (29 Des 2026): dokumen ini catatan desain dan riwayat. Janji lama di bawah tidak semua berlaku. Yang tidak berlaku pada Dev 0.25.0: adblock engine umum, DNS atau Cloudflare DoH, tema Graphite atau Glass, blur chrome, panel melayang, caption pill, clear cache bawaan, dan build macOS atau Linux. Yang berlaku: Obsidian rata Gelap dan Terang, tema custom, skrip YouTube khusus, Split view, rel kanan, shell ready dengan antrean layanan, dan kanal pembaruan Dev mati. Versi publik ada di main dan halaman Releases, bukan cabang Dev ini.
+
 ## 1. Kenapa Ferdium berat (hasil bedah repo asli)
 
 1. **Electron = bawa Chromium sendiri.** Installer ~150-200 MB, shell kosong aja ~200 MB RAM sebelum ada layanan apa pun.

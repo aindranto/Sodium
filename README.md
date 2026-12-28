@@ -5,12 +5,12 @@
 Suka ide Ferdium, tapi capek sama RAM-nya? Sodium adalah pembangunan ulang ide itu dari nol: WhatsApp, Telegram, email, marketplace, sampai AI Studio tinggal dalam satu aplikasi Windows yang kecil — installernya cuma sekitar 2 MB — dan pemakaian RAM-nya dijaga tetap rendah dengan satu aturan sederhana: **kamu yang menentukan berapa layanan boleh hidup bersamaan.**
 
 ### [⬇ Unduh versi terbaru](https://github.com/aindranto/Sodium/releases/latest)
-Versi terbaru: **0.19.9** — lihat [catatan rilis](https://github.com/aindranto/Sodium/releases/latest).
+Lihat [catatan rilis](https://github.com/aindranto/Sodium/releases/latest) untuk versi publik terbaru. Cabang ini adalah Sodium Dev 0.25.0, bukan rilis publik.
 Website resmi: https://aindranto.github.io/sodium-website/
 
 Logo baru sejak 0.19.9: spiral obat nyamuk dengan titik kuning di ujung luar. Satu garis untuk semua layanan, satu titik kuning untuk yang sedang hidup. Gulungannya adalah layanan lain yang ditidurkan di dalam untuk menghemat RAM, titik kuningnya satu layanan yang hidup sekaligus satu elektron terluar sodium.
 
-Untuk Windows 10/11 (memakai WebView2 yang sudah terpasang di Windows). Sodium Windows-first: Windows adalah target utama; Linux dan Mac menyusul lewat jalur porting per fase.
+Untuk Windows 10/11 (memakai WebView2 yang sudah terpasang di Windows). Sodium Windows-first: Windows adalah target utama. Porting Linux dan macOS sedang parkir, belum ada build yang dijanjikan.
 
 ## Kenapa bisa ringan?
 
@@ -47,7 +47,7 @@ Uji lapangan 12 Desember 2026 pada Sodium 0.18.1 di PC Intel Core i5-8300H, RAM 
 ### Kerja cepat
 - **Split view**: dua layanan berdampingan dalam satu jendela (untuk layar lebar).
 - **Quick Switcher** — tekan **Alt+Space**, ketik nama layanan, Enter. Atau pindah langsung dengan **Ctrl+1..9**, atau ke layanan sebelum/berikutnya sesuai urutan sidebar dengan **Ctrl+Tab** / **Ctrl+Shift+Tab**.
-- **Tombol kembali, maju, dan salin alamat** di bar atas, seperti browser biasa, untuk layanan yang halamannya berpindah-pindah seperti marketplace. Keadaan tombolnya mengikuti riwayat halaman yang sebenarnya.
+- **Tombol kembali, maju, dan salin alamat** di topbar, seperti browser biasa, untuk layanan yang halamannya berpindah-pindah seperti marketplace. Keadaan tombolnya mengikuti riwayat halaman yang sebenarnya.
 - Tarik & letakkan file langsung ke halaman layanan, sama seperti di browser.
 - Sodium bersembunyi di system tray saat jendela ditutup — layanan dan notifikasi tetap berjalan.
 
@@ -55,14 +55,14 @@ Uji lapangan 12 Desember 2026 pada Sodium 0.18.1 di PC Intel Core i5-8300H, RAM 
 - **Pemulihan crash**: bila proses sebuah layanan berhenti, Sodium memulihkannya otomatis satu kali dan menampilkan panel pemulihan bila terulang, bukan layar kosong tanpa penjelasan. Sesi login tetap tersimpan karena folder profil layanannya tidak berubah.
 
 ### Rapi, dan bisa diatur sesukamu
-- **Panel Pengaturan terpadu** (gir di bawah sidebar, atau **Ctrl+,**): layanan, kelompok, tampilan, adblock, sampai ekspor/impor — semua dalam satu panel. Grup Pengaturan bisa dilipat (bawaan tertutup, statusnya diingat), pengaturannya memakai saklar, dan daftar layanannya bisa disaring menurut nama, alamat, atau kelompok.
-- **Dua tema**: Obsidian Na bawaan, atau Glass dengan chrome blur — pilih di Pengaturan > Tampilan.
+- **Panel Pengaturan terpadu** (gir di bawah sidebar, atau **Ctrl+,**): layanan, kelompok, tampilan, skrip YouTube, sampai ekspor/impor — semua dalam satu panel. Grup Pengaturan bisa dilipat (bawaan tertutup, statusnya diingat), pengaturannya memakai saklar, dan daftar layanannya bisa disaring menurut nama, alamat, atau kelompok.
+- **Tema Obsidian rata**: Gelap atau Terang, plus tema custom yang bisa diimpor — pilih di Pengaturan > Tampilan.
 - **Kunci aplikasi** dengan PIN dan Windows Hello — tombol gembok di sidebar, dan pilihan kapan kunci aktif (saat aplikasi dibuka lagi atau setelah tidak aktif).
 - Ikon layanan memakai logo brand asli atau glyph bersih **tanpa emoji**, dan bisa kamu atur sendiri: unggah gambar, pilih warna tile, sampai geser **slider hue** untuk mewarnai ulang ikon.
 - **Zoom per layanan** 50%–200%, tersimpan permanen.
-- **Adblock khusus YouTube** untuk menyembunyikan dan melewati iklan.
+- **Skrip YouTube** untuk menyembunyikan dan melewati iklan di layanan YouTube. Ini skrip khusus YouTube, bukan pemblokir iklan umum.
 - **Ekspor & impor konfigurasi** dalam satu file JSON untuk pindah PC (sesi login tidak ikut berpindah — di PC baru cukup login ulang per layanan). Impor yang gagal tidak merusak konfigurasi yang ada, dan cadangan sebelum impor bisa dipulihkan dari Data & Tentang.
-- **Update dari dalam aplikasi**: Sodium memeriksa versi baru secara berkala dan bisa mengunduh serta memasang installernya sendiri, tanpa membuka browser.
+- **Update dari dalam aplikasi** (rilis publik): Sodium memeriksa versi baru secara berkala dan bisa mengunduh serta memasang installernya sendiri, tanpa membuka browser. Pada Sodium Dev kanal pembaruan dimatikan.
 
 ## Tampilan
 
