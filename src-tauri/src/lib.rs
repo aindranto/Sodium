@@ -8296,11 +8296,15 @@ async fn set_services_visible(app: tauri::AppHandle, state: State<'_, AppState>,
         // sebelum tiap show, dan trailing layout di sini
         // wajib menyusul dengan keadaan terbaru. Tunggu
         // trailing itu sebelum menjawab UI.
-        if let Some(window) = lock_recover(&state.main_window).clone() {
-            let layout_gen = layout_services(&app, &state, &window);
-            if !wait_layout_applied(&state, layout_gen) {
-                return Err("layout-timeout".to_string());
-            }
+        // Tanpa window utama tidak ada layout yang bisa
+        // dibuktikan mendarat: Err fail-closed, bukan Ok
+        // kosong yang diklaim UI sebagai hide terbukti.
+        let Some(window) = lock_recover(&state.main_window).clone() else {
+            return Err("layout-unavailable".to_string());
+        };
+        let layout_gen = layout_services(&app, &state, &window);
+        if !wait_layout_applied(&state, layout_gen) {
+            return Err("layout-timeout".to_string());
         }
         // Fokus dibuktikan terakhir, sesudah layout hide
         // mendarat: set_focus sebelum pass tidak membuktikan
@@ -8310,7 +8314,20 @@ async fn set_services_visible(app: tauri::AppHandle, state: State<'_, AppState>,
         }
         return Ok(());
     }
-    if let Some(window) = lock_recover(&state.main_window).clone() {
+    let Some(window) = lock_recover(&state.main_window).clone() else {
+        // Show tanpa window tidak terbukti: sembunyikan
+        // lagi dan Err, UI tetap terkunci.
+        transition_focus_gate(&state, || {
+            *lock_recover(&state.services_hidden) = true;
+        });
+        for wv in app.webviews().values() {
+            if wv.label().starts_with("service-") || wv.label() == POPUP_LABEL {
+                let _ = wv.hide();
+            }
+        }
+        return Err("layout-unavailable".to_string());
+    };
+    {
         let layout_gen = layout_services(&app, &state, &window);
         if !wait_layout_applied(&state, layout_gen) {
             // Show belum terbukti = belum unlock. Sembunyikan
@@ -11311,11 +11328,12 @@ async fn set_app_locked(app: tauri::AppHandle, state: State<'_, AppState>, locke
         if !focus_ok {
             return Err("focus-failed".to_string());
         }
-        if let Some(window) = lock_recover(&state.main_window).clone() {
-            let layout_gen = layout_services(&app, &state, &window);
-            if !wait_layout_applied(&state, layout_gen) {
-                return Err("layout-timeout".to_string());
-            }
+        let Some(window) = lock_recover(&state.main_window).clone() else {
+            return Err("layout-unavailable".to_string());
+        };
+        let layout_gen = layout_services(&app, &state, &window);
+        if !wait_layout_applied(&state, layout_gen) {
+            return Err("layout-timeout".to_string());
         }
         // Fokus OS ke UI dibuktikan sesudah layout
         // trailing, bukan hanya sebelum hide. Ok berarti

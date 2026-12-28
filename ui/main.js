@@ -8009,8 +8009,11 @@ async function runLockTransition(fn) {
   lockBusy = true;
   lockFocusAfter = null;
   paintLockControls();
+  let result, fnErr = null;
   try {
-    const result = await fn();
+    result = await fn();
+  } catch (err) { fnErr = err; }
+  try {
     // Drain intent kunci yang datang selama transisi ini,
     // masih di dalam flight yang sama: tidak ada jeda
     // shell bebas yang bisa diklik antara unlock selesai
@@ -8019,8 +8022,13 @@ async function runLockTransition(fn) {
     // selesai. Intent baru selama drain ikut putaran ini.
     while (pendingLockIntent && !bootGatePending) {
       pendingLockIntent = false;
+      // PIN tidak terkonfigurasi: intent tidak punya
+      // layar kunci untuk dijalankan, selesai di sini
+      // dan shell tidak ditahan inert selamanya.
+      if (!lockConfigured) break;
       await lockAppInner();
     }
+    if (fnErr) throw fnErr;
     return result;
   } finally {
     lockBusy = false;
@@ -8171,6 +8179,20 @@ function lockApp() {
   // lockAppInner yang memeriksa sesudah boot selesai.
   if (lockBusy || bootGatePending) {
     pendingLockIntent = true;
+    // Tutup gerbang Rust sekarang juga bila PIN sudah
+    // diketahui terkonfigurasi dan shell belum terkunci
+    // (jalur bebas boot idle, deferred restore sesudah
+    // unlock): pane native sembunyi dan fokus OS ke UI
+    // tanpa menunggu transisi berjalan selesai, jadi
+    // jeda drain bukan celah klik layanan. Gagal invoke
+    // tidak membuang intent: pending tetap, keputusan
+    // sesudah await dan drain mengulang kunci terbukti.
+    // PIN belum diketahui/tidak terkonfigurasi tidak
+    // ditutup di sini: tidak ada layar kunci untuk
+    // membukanya lagi, keputusan boot yang memeriksa.
+    if (lockConfigured && !appLocked) {
+      invoke("set_app_locked", { locked: true }).catch(() => {});
+    }
     return Promise.resolve(false);
   }
   return runLockTransition(lockAppInner);
@@ -8238,8 +8260,14 @@ async function unlockAppInner() {
   document.body.classList.remove("locked");
   document.title = "Sodium Dev";
   el("lockScreen").hidden = true;
-  setShellInert(false);
   el("lockPin").value = "";
+  // Shell tetap inert selama deferred restore dan strip
+  // drawer ditunggu: intent kunci yang datang di jeda
+  // itu tidak menemukan shell bebas yang bisa diklik
+  // sebelum drain mengunci. Overlay boot tetap sembunyi,
+  // ini bukan gerbang boot lagi.
+  setShellInert(true);
+  el("bootGate").hidden = true;
   if (deferredRestore) {
     const f = deferredRestore;
     deferredRestore = null;
@@ -8251,6 +8279,17 @@ async function unlockAppInner() {
   paintDrawer();
   const stripOk = await syncDrawerStrip();
   if (!stripOk) layoutTimeoutToast();
+  // Intent kunci selama restore/strip menang sebelum
+  // shell bebas: kunci lagi di dalam flight ini, bukan
+  // bebas dulu baru drain. Pemanggil (PIN/Hello/Lupa)
+  // menerima false dan tidak membuka Pengaturan.
+  if (pendingLockIntent && lockConfigured) {
+    pendingLockIntent = false;
+    await lockAppInner();
+    return false;
+  }
+  pendingLockIntent = false;
+  setShellInert(false);
   paintLoadBars();
   inboxBecameVisible();
   return true;
@@ -8285,22 +8324,52 @@ async function initLockGateInner() {
     // switch Rust menolak selama boot gate belum dilaporkan.
     // Laporan gagal = shell tetap inert dengan coba lagi,
     // bukan bebas klik sementara Rust masih menolak switch.
+    // Intent yang datang selama await ini (tray,
+    // Alt+Shift+L, idle) membuat keputusan bebas basi:
+    // jangan buang pending dan jangan bebaskan shell,
+    // jatuh ke jalur terkunci di bawah. PIN tidak
+    // terkonfigurasi tidak punya layar kunci, intent
+    // selesai dan shell bebas seperti biasa.
+    let reportOk = true;
     try {
       await invoke("set_app_locked", { locked: false });
-    } catch (err) {
+    } catch (err) { reportOk = false; }
+    if (!reportOk) {
       el("bootGateText").textContent = t("lock.checkFailed");
       el("bootGateRetry").hidden = false;
       focusLockControl("bootRetry");
       return;
     }
-    bootGatePending = false;
-    pendingLockIntent = false;
-    setShellInert(false);
-    return;
+    if (!(pendingLockIntent && lockConfigured)) {
+      bootGatePending = false;
+      pendingLockIntent = false;
+      // Retry sesudah gerbang boot gagal: deferred
+      // restore yang ditahan init jalan di sini, shell
+      // tetap inert selama restore ditunggu dan intent
+      // baru di jeda itu mengunci sebelum shell bebas.
+      if (deferredRestore) {
+        const f = deferredRestore;
+        deferredRestore = null;
+        setShellInert(true);
+        el("bootGate").hidden = true;
+        await f();
+        if (pendingLockIntent && lockConfigured) {
+          pendingLockIntent = false;
+          await lockAppInner();
+          return;
+        }
+        pendingLockIntent = false;
+      }
+      setShellInert(false);
+      return;
+    }
   }
-  // Intent kunci selama boot dengan mode idle: jalur
-  // terkunci di bawah yang menjalankannya, intent selesai.
-  pendingLockIntent = false;
+  // Intent kunci selama boot dengan mode idle, atau
+  // intent yang datang selama laporan bebas di atas:
+  // jalur terkunci di bawah yang menjalankannya. Pending
+  // baru selesai sesudah layar kunci tercapai, supaya
+  // invoke terkunci yang gagal dan overlay coba lagi
+  // tidak membuang intent pada retry berikutnya.
   appLocked = true;
   drawerLocked = true; // a pinned panel waits behind the lock
   lockMuteHold = true;
@@ -8328,6 +8397,7 @@ async function initLockGateInner() {
     return;
   }
   const hideOk = await proveLockedHide();
+  pendingLockIntent = false;
   bootGatePending = false;
   el("bootGate").hidden = true;
   el("lockScreen").hidden = false;
@@ -8437,6 +8507,10 @@ el("lockForgot").addEventListener("click", () => {
     if (!ok) { lockMsg(t("lock.helloFailed")); focusLockControl("forgot"); return; }
     if (!(await unlockAppInner())) return;
     await openSettings("keamanan");
+    // Intent kunci selama Pengaturan dibuka: drain
+    // mengunci sesudah flight ini, form PIN baru tidak
+    // dibuka di shell yang akan terkunci.
+    if (pendingLockIntent) return;
     openLockForm("forgot");
   });
 });
@@ -11076,6 +11150,15 @@ async function init() {
     try { await restoreSession(); } finally { startupLog("restore_done"); }
   };
   if (appLocked) { deferredRestore = restoreSessionLogged; enqueuePinnedHidden(); }
+  else if (bootGatePending) {
+    // Gerbang boot gagal dan overlay coba lagi tampil:
+    // status PIN belum terbukti, restore dan pinned
+    // hidden tidak jalan di belakang overlay. Keduanya
+    // ditahan sebagai deferred restore: retry bebas
+    // menjalankannya sebelum shell bebas, retry
+    // terkunci menjalankannya pada unlock pertama.
+    deferredRestore = async () => { await restoreSessionLogged(); enqueuePinnedHidden(); };
+  }
   else {
     // Jangan tunggu antrean selesai: shell, sidebar, panel, dan
     // title bar harus responsif sementara layanan memuat.
