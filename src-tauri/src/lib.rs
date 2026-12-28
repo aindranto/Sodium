@@ -2436,8 +2436,7 @@ fn layout_order(
 /// 100vw is the inner width). The layout pass shrinks the
 /// active service by exactly this much while a drawer is
 /// open, so the HTML drawer and the native service never
-/// overlap. Graphite/Glass draw the panel inside the strip
-/// with floating gaps; the strip itself is this width.
+/// overlap. The flat Obsidian drawer fills the strip.
 const DRAWER_W_MIN: f64 = 280.0;
 const DRAWER_W_MAX: f64 = 360.0;
 fn clamp_drawer_width(w: f64) -> f64 {

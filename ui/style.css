@@ -24,35 +24,12 @@
   --danger-bg:rgba(229,72,77,.14); --danger-bg-hover:rgba(229,72,77,.2);
   --danger-text:#f09399; --badge:#d63a40;
   /* elevation */
-  --shadow:0 12px 40px rgba(0,0,0,.5);
+  --shadow:0 2px 8px rgba(0,0,0,.35);
   /* motion */
   --ease-out:cubic-bezier(0.23,1,0.32,1);
   --ease-in-out:cubic-bezier(0.77,0,0.175,1);
   /* geometry: service tile / small tile */
   --svc:48px; --svc-sm:28px}
-/* Tema Glass (v0.18.1, Level 1 — CSS saja, tanpa ubah Rust,
-   tanpa jendela transparan, tanpa restart): menimpa permukaan
-   opak Obsidian dengan rgba semi transparan dan memberi blur
-   pada chrome + panel mengambang. Tanpa atribut data-theme,
-   atau data-theme="obsidian", CSS di atas berlaku persis
-   seperti sebelumnya. Aksen, badge, dan token lain tidak
-   disentuh. Konten layanan tidak ikut berubah. */
-:root[data-theme="glass"]{
-  --bg:rgba(14,15,18,.88); --chrome:rgba(21,23,28,.72);
-  --panel:rgba(23,25,31,.78); --raised:rgba(31,33,39,.62);
-  --hover:rgba(38,40,47,.72); --pressed:rgba(26,28,33,.8);
-  --border:rgba(255,255,255,.09); --border-strong:rgba(255,255,255,.16);
-  --border-dash:rgba(255,255,255,.22)}
-:root[data-theme="glass"] #sidebar,
-:root[data-theme="glass"] #topbar,
-:root[data-theme="glass"] #linkBar,
-:root[data-theme="glass"] #companionBar,
-:root[data-theme="glass"] #splitPicker,
-:root[data-theme="glass"] #crashPanel,
-:root[data-theme="glass"] .picker,
-:root[data-theme="glass"] .drawer,
-:root[data-theme="glass"] .popMenu,
-:root[data-theme="glass"] #toast{backdrop-filter:blur(20px) saturate(1.4);-webkit-backdrop-filter:blur(20px) saturate(1.4)}
 *{box-sizing:border-box}
 /* Text selection is off across the app UI (5 Des 2026): Sodium is a
    desktop app, not a web page, so labels, buttons and panel text must
@@ -356,7 +333,7 @@ body.drawerOccupied #welcome{margin-right:min(var(--drawer-w,360px),calc(100vw -
    its name, an "Aktifkan" pill that fills on hover/focus,
    and a corner button for the same context menu as
    right-click. Colours come from the theme tokens, so
-   Obsidian Na and Glass share the layout. No unread badge
+   Obsidian flat layout. No unread badge
    is ever drawn for a service that is not running. */
 #parkedPanel{width:min(480px,calc(100vw - 108px));padding:28px 16px 16px}
 .parkedHead{align-items:flex-start;padding:0 12px}
@@ -732,16 +709,11 @@ body.drawerOccupied #welcome{margin-right:min(var(--drawer-w,360px),calc(100vw -
   #lockPin.shake{animation:none}
 }
 
-/* Tahap 1 fondasi shell dan geometri (port Dev lama ke base
-   v0.19.9): tema Basic Obsidian Gelap/Terang, Medium Graphite,
-   High Glass; brand Sodium DEV; sidebar ikon saja; rel kanan;
-   caption pill Graphite/Glass, Obsidian menyatu topbar. */
-:root{--rail-w:76px;--right-rail-w:52px;--topbar-h:44px;--float-gap:10px;--radius-s:8px;--radius-m:12px;--radius-l:16px;--radius-xl:18px;--accent-text:var(--accent);--focus-ring:var(--accent)}
-:root[data-theme="obsidian-light"]{color-scheme:light;--bg:#f4f2ec;--chrome:#ebe8df;--panel:#fbfaf6;--raised:#efede6;--hover:#e3e0d5;--pressed:#d8d4c7;--border:#d8d4c8;--border-strong:#b9b4a5;--border-dash:#8f8a7a;--text:#1d1f24;--text-2:#33363d;--muted:#4d5158;--faint:#5d6169;--accent-dim:rgba(245,197,24,.28);--accent-text:#6e5200;--focus-ring:#6e5200;--danger-bg:rgba(214,58,64,.12);--danger-bg-hover:rgba(214,58,64,.2);--danger-text:#a61e26;--shadow:0 12px 40px rgba(40,36,20,.22)}
-:root[data-theme="graphite"]{--bg:#0d0e11;--chrome:#17191e;--panel:#1b1d23;--raised:#23262e;--hover:#2b2f38;--pressed:#121317;--border:#2e323b;--border-strong:#414653;--border-dash:#555b68;--text:#f2f3f5;--text-2:#d4d7de;--muted:#a8adb8;--faint:#8d939f;--shadow:0 14px 44px rgba(0,0,0,.55)}
-:root[data-theme="glass"]{--bg:#101116;--chrome:rgba(23,25,33,.68);--panel:rgba(25,27,35,.9);--raised:rgba(40,43,54,.86);--hover:rgba(54,58,70,.9);--pressed:rgba(20,22,29,.88);--border:rgba(255,255,255,.28);--border-strong:rgba(255,255,255,.4);--border-dash:rgba(255,255,255,.48);--text:#f5f6f8;--text-2:#dde0e7;--muted:#c0c5cf;--faint:#aeb5c1;--shadow:0 18px 52px rgba(8,12,28,.6)}
-:root[data-theme="glass"] body{background:radial-gradient(720px 420px at 18% 0%,rgba(245,197,24,.16),transparent 62%),radial-gradient(820px 520px at 92% 12%,rgba(90,120,180,.22),transparent 64%),linear-gradient(150deg,#171923,#0e0f13 58%,#14161c)}
-:root[data-theme="glass"] #sidebar,:root[data-theme="glass"] #topbar,:root[data-theme="glass"] #rightRail{background-image:linear-gradient(160deg,rgba(255,255,255,.13),rgba(255,255,255,.02) 42%,rgba(90,120,180,.16) 78%,rgba(245,197,24,.09))}
+/* Shell Obsidian rata: Gelap/Terang, brand Sodium DEV,
+   sidebar ikon saja, rel kanan, caption menyatu topbar.
+   UI berlapis Graphite/Glass dimatikan 28 Des 2026. */
+:root{--rail-w:76px;--right-rail-w:52px;--topbar-h:44px;--radius-s:8px;--radius-m:12px;--radius-l:16px;--radius-xl:18px;--accent-text:var(--accent);--focus-ring:var(--accent)}
+:root[data-theme="obsidian-light"]{color-scheme:light;--bg:#f4f2ec;--chrome:#ebe8df;--panel:#fbfaf6;--raised:#efede6;--hover:#e3e0d5;--pressed:#d8d4c7;--border:#d8d4c8;--border-strong:#b9b4a5;--border-dash:#8f8a7a;--text:#1d1f24;--text-2:#33363d;--muted:#4d5158;--faint:#5d6169;--accent-dim:rgba(245,197,24,.28);--accent-text:#6e5200;--focus-ring:#6e5200;--danger-bg:rgba(214,58,64,.12);--danger-bg-hover:rgba(214,58,64,.2);--danger-text:#a61e26;--shadow:0 2px 8px rgba(40,36,20,.18)}
 :focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
 #brand{position:fixed;left:14px;top:0;width:136px;height:44px;display:flex;align-items:center;gap:8px;z-index:12;color:var(--text);cursor:default}
 #brand svg{flex:none;display:block}
@@ -749,7 +721,6 @@ body.drawerOccupied #welcome{margin-right:min(var(--drawer-w,360px),calc(100vw -
 .brandDev{font-size:10px;font-weight:700;letter-spacing:1px;color:var(--accent);line-height:1}
 :root[data-theme="obsidian-light"] #brand{color:#1c1a14}
 :root[data-theme="obsidian-light"] .brandDev{color:#8a6400}
-:root[data-theme="glass"] #brand{color:#fff;text-shadow:0 1px 8px rgba(0,0,0,.55)}
 #sidebar{top:44px}
 #topbar{left:160px;right:var(--right-rail-w)}
 .svcName{display:none!important}
@@ -779,24 +750,12 @@ body.drawerOccupied #welcome{margin-right:calc(var(--right-rail-w) + min(var(--d
 .topLeft{flex:1 1 auto;overflow:hidden}
 .topTools{flex:0 1 auto;overflow:hidden;justify-content:flex-end}
 #activeName{flex:1 1 auto}
-:root[data-theme="graphite"] #sidebar,:root[data-theme="glass"] #sidebar{top:calc(var(--topbar-h) + var(--float-gap));bottom:var(--float-gap);left:var(--float-gap);width:calc(var(--rail-w) - var(--float-gap));border:1px solid var(--border);border-radius:var(--radius-xl);box-shadow:var(--shadow)}
-:root[data-theme="graphite"] #topbar,:root[data-theme="glass"] #topbar{top:var(--float-gap);left:160px;right:calc(var(--float-gap) * 2 + 138px);height:calc(var(--topbar-h) - var(--float-gap));border:1px solid var(--border);border-radius:var(--radius-l);box-shadow:var(--shadow);padding-right:10px;overflow:hidden}
-:root[data-theme="graphite"] #brand,:root[data-theme="glass"] #brand{top:var(--float-gap);height:calc(var(--topbar-h) - var(--float-gap))}
-:root[data-theme="graphite"] #rightRail,:root[data-theme="glass"] #rightRail{top:calc(var(--topbar-h) + var(--float-gap));bottom:var(--float-gap);right:var(--float-gap);width:calc(var(--right-rail-w) - var(--float-gap));border:1px solid var(--border);border-radius:var(--radius-xl);box-shadow:var(--shadow);padding-top:10px}
-:root[data-theme="graphite"] #winControls,:root[data-theme="glass"] #winControls{position:fixed;top:var(--float-gap);right:var(--float-gap);width:138px;height:calc(var(--topbar-h) - var(--float-gap));margin-left:0;overflow:hidden;z-index:40;background:var(--chrome);border:1px solid var(--border);border-radius:99px;box-shadow:var(--shadow)}
-:root[data-theme="glass"] #winControls{border-color:rgba(255,255,255,.22);background-image:linear-gradient(160deg,rgba(255,255,255,.13),rgba(255,255,255,.02) 42%,rgba(90,120,180,.16) 78%,rgba(245,197,24,.09))}
-:root[data-theme="graphite"] #winControls .winBtn,:root[data-theme="glass"] #winControls .winBtn{width:46px;height:100%}
-:root[data-theme="graphite"] #winControls .winBtn:first-child,:root[data-theme="glass"] #winControls .winBtn:first-child{border-radius:99px 0 0 99px}
-:root[data-theme="graphite"] #winControls .winClose,:root[data-theme="glass"] #winControls .winClose{border-radius:0 99px 99px 0}
-@media (max-width:1100px){.brandDev{display:none}#brand{width:112px}#topbar{left:136px}:root[data-theme="graphite"] #topbar,:root[data-theme="glass"] #topbar{left:136px}}
-@media (max-width:900px){.brandName,.brandDev{display:none}#brand{width:36px;left:10px}#topbar{left:56px}:root[data-theme="graphite"] #topbar,:root[data-theme="glass"] #topbar{left:56px}:root{--float-gap:5px}}
-@media (prefers-reduced-transparency:reduce){:root[data-theme="glass"] #brand{text-shadow:none}:root[data-theme="glass"] #winControls{background-image:none}}
+@media (max-width:1100px){.brandDev{display:none}#brand{width:112px}#topbar{left:136px}}
+@media (max-width:900px){.brandName,.brandDev{display:none}#brand{width:36px;left:10px}#topbar{left:56px}}
 @media (forced-colors:active){.railSep{border-top-color:CanvasText}#rightRail .rightRailBtn[aria-expanded="true"]::before{background:Highlight}}
 
-/* Tahap 2-4: panel kanan geser, peek notifikasi, label
-   pendamping, tukar peran, resize ringan. Token tema tahap 1
-   tidak diubah; Graphite/Glass panel melayang di dalam strip
-   --drawer-w (celah float-gap kiri-kanan), Obsidian rata. */
+/* Panel kanan geser rata, peek notifikasi, label pendamping,
+   tukar peran, resize ringan. */
 #services{align-items:center}
 .svcCompanionLabel{flex:none;margin-top:2px;padding-top:8px;border-top:1px dashed var(--border-dash);width:60px;max-width:100%;text-align:center;font-size:8px;font-weight:700;letter-spacing:.02em;text-transform:uppercase;color:var(--muted);white-space:nowrap;overflow:hidden}
 .svc.companionTile{border-color:var(--border-dash);border-style:dashed;overflow:visible}
@@ -812,7 +771,6 @@ body.drawerOccupied #welcome{margin-right:calc(var(--right-rail-w) + min(var(--d
 .drawerResize:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
 body.drawerResizing{cursor:ew-resize}
 body.drawerResizing *{cursor:ew-resize!important}
-:root[data-theme="graphite"] .drawer,:root[data-theme="glass"] .drawer{top:calc(var(--topbar-h) + var(--float-gap));bottom:var(--float-gap);right:calc(var(--right-rail-w) + var(--float-gap));width:calc(min(var(--drawer-w,360px),calc(100vw - 160px)) - var(--float-gap) * 2);border:1px solid var(--border);border-radius:var(--radius-xl)}
 .inboxSvcBtn{background:transparent;border:0;padding:0;font:inherit;text-align:left;cursor:pointer}
 .inboxSvcBtn:hover{color:var(--text);text-decoration:underline;text-underline-offset:2px}
 .inboxReadBtn{margin-top:6px;padding:4px 10px;border-radius:99px;border:1px solid var(--border-strong);background:transparent;color:var(--text-2);font:inherit;font-size:11.5px;cursor:pointer}
@@ -851,7 +809,6 @@ body.splitResizing *,body.splitResizing *::before,body.splitResizing *::after{
 .picker{left:calc(var(--rail-w) + (100vw - var(--rail-w))/2)}
 .splitSwapPanel{left:calc(var(--rail-w) + 204px)}
 .drawer{width:min(var(--drawer-w,360px),calc(100vw - var(--rail-w) - 84px))}
-:root[data-theme="graphite"] .drawer,:root[data-theme="glass"] .drawer{width:calc(min(var(--drawer-w,360px),calc(100vw - var(--rail-w) - 84px)) - var(--float-gap) * 2)}
 body.drawerOccupied #linkBar{right:calc(var(--right-rail-w) + min(var(--drawer-w,360px),calc(100vw - var(--rail-w) - 84px)))}
 body.drawerOccupied #welcome{margin-right:calc(var(--right-rail-w) + min(var(--drawer-w,360px),calc(100vw - var(--rail-w) - 84px)))}
 .settingsSearch{display:flex;align-items:center;gap:8px;flex:1;min-width:0;margin:0 12px}
@@ -909,12 +866,6 @@ body[data-ny-stickers="1"] .nySticker{display:block}
 @media (max-width:640px){.nySettings{width:44px;height:44px}.nySettings svg{width:44px;height:44px}}
 @media (max-width:420px){body[data-ny-stickers="1"] .nySettings{display:none}}
 @media (prefers-reduced-motion:reduce){.nySticker{animation:none}}
-.glassMigrateNote{
-  display:flex;justify-content:space-between;gap:12px;align-items:center;
-  margin-top:10px;padding:10px 12px;border:1px solid var(--border-strong);
-  border-radius:var(--radius-m);color:var(--text-2);font-size:var(--text-m);
-}
-.glassMigrateNote[hidden]{display:none}
 /* Scrollbar melayang: bawaan disembunyikan, thumb kustom
    tipis di kanan rel, muncul hover, scroll, fokus di
    sidebar. Lebar target seret 12px, batang terlihat 4px. */
@@ -950,10 +901,6 @@ body[data-ny-stickers="1"] .nySticker{display:block}
 .themePreviewBox .mgSetItem{margin-top:10px}
 .themePreviewWarn{margin:10px 0;padding-left:18px;color:var(--danger-text);font-size:var(--text-s);line-height:1.5}
 .themePreviewWarn:empty{display:none}
-body[data-custom-theme="1"] .drawer,body[data-custom-theme="1"] .picker,body[data-custom-theme="1"] .popMenu,body[data-custom-theme="1"] #toast{backdrop-filter:blur(var(--custom-blur,0px)) saturate(1.3);-webkit-backdrop-filter:blur(var(--custom-blur,0px)) saturate(1.3)}
-@media (forced-colors:active){body[data-custom-theme="1"] .drawer,body[data-custom-theme="1"] .picker,body[data-custom-theme="1"] .popMenu,body[data-custom-theme="1"] #toast{backdrop-filter:none;-webkit-backdrop-filter:none}}
-body[data-custom-theme="1"] #rightRail{backdrop-filter:blur(var(--custom-blur,0px)) saturate(1.3);-webkit-backdrop-filter:blur(var(--custom-blur,0px)) saturate(1.3)}
-@media (forced-colors:active){body[data-custom-theme="1"] #rightRail{backdrop-filter:none;-webkit-backdrop-filter:none}.rightRailBtn[aria-expanded="true"]::before{background:Highlight}}
 .themeCards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));grid-auto-rows:min-content;align-items:start;gap:8px;margin:6px 0 14px}
 .themeCard{display:flex;flex-direction:row;align-items:center;gap:10px;min-height:52px;height:100%;padding:8px 10px;border-radius:10px;border:1px solid var(--border-strong);background:var(--raised);color:var(--text);font:inherit;text-align:left;cursor:pointer}
 .themeCard strong{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}
@@ -965,19 +912,13 @@ body[data-custom-theme="1"] #rightRail{backdrop-filter:blur(var(--custom-blur,0p
 .themeSwatch{width:34px;height:34px;flex:none;border-radius:8px;border:1px solid var(--border-strong)}
 .swObsidian{background:linear-gradient(135deg,#14161a,#262a33)}
 .swLight{background:linear-gradient(135deg,#fbfaf6,#e7e3d8)}
-.swGraphite{background:linear-gradient(135deg,#17191e,#2b2f38)}
-.swGlass{background:linear-gradient(135deg,rgba(245,197,24,.45),rgba(90,120,180,.55))}
 .swCustom{background:linear-gradient(135deg,var(--accent-dim),var(--raised))}
 @media (max-width:640px){.themeCards{grid-template-columns:1fr}}
-@media (prefers-reduced-transparency:reduce){:root[data-theme="glass"] #sidebar,:root[data-theme="glass"] #topbar{background-image:none}:root[data-theme="glass"]{--chrome:#171923;--panel:#1a1c24;--raised:#262a36;--hover:#313644}}
 
 /* Caption fix: controls fixed on body (moved out of topbar),
    above every panel, full hit area, icons never eat clicks.
-   Obsidian sits in the topbar strip left of the right rail;
-   Graphite/Glass keep their floating pill. */
+   Caption rata di strip topbar kiri rel kanan, tanpa pill. */
 #winControls{position:fixed;top:0;right:var(--right-rail-w);width:138px;height:44px;margin-left:0;z-index:80;pointer-events:auto}
 #winControls .winBtn{pointer-events:auto}
 #winControls .winBtn svg{pointer-events:none}
 #topbar{padding-right:152px}
-:root[data-theme="graphite"] #topbar,:root[data-theme="glass"] #topbar{padding-right:10px}
-:root[data-theme="graphite"] #winControls,:root[data-theme="glass"] #winControls{z-index:80}

@@ -362,11 +362,22 @@ function applyIconSize() {
 function svcGlyphPx() { return Math.round(iconSize * 26 / 48); }
 applyIconSize();
 
-// Tema tiga tingkat (v0.20.0): Basic Obsidian Gelap/Terang,
-// Medium Graphite, High Glass Berlapis. Legacy glass migrates to
-// the layered Glass; legacy obsidian stays Obsidian Gelap.
-const BASE_THEMES = ["obsidian", "obsidian-light", "graphite", "glass"];
+// Obsidian rata saja (28 Des 2026): UI berlapis Graphite/Glass
+// dimatikan karena berat saat resize. Sisa Obsidian Gelap dan
+// Terang, geometri rata tetap. Tema custom tetap: token warna,
+// aksen, dan stiker dipakai; blur, bayangan besar, dan radius
+// paket tidak diterapkan. Config lama graphite/glass jatuh ke
+// Obsidian Gelap, custom lama basis graphite/glass jadi custom
+// rata tanpa kehilangan warna atau stiker.
+const BASE_THEMES = ["obsidian", "obsidian-light"];
+const LEGACY_LAYERED_THEMES = ["graphite", "glass"];
 const THEMES = [...BASE_THEMES];
+function flatBaseTheme(v) { return v === "obsidian-light" ? "obsidian-light" : "obsidian"; }
+function normalizeThemeValue(v, hasCustom) {
+  if (THEMES.includes(v)) return v;
+  if (v === "custom" && hasCustom) return "custom";
+  return "obsidian";
+}
 // Stiker add-on tema: hanya dari paket custom yang aktif
 // atau sedang pratinjau. Saklar tersimpan, mati = bersih.
 let themeStickers = localStorage.getItem("sodium.newYearStickers") !== "0";
@@ -398,8 +409,8 @@ function themeEmptySticker(slot) {
   d.innerHTML = svg;
   return d;
 }
-let theme = localStorage.getItem("sodium.theme") || "obsidian";
-if (!THEMES.includes(theme) && theme !== "custom") theme = "obsidian";
+let theme = normalizeThemeValue(localStorage.getItem("sodium.theme") || "obsidian", true);
+if (localStorage.getItem("sodium.theme") !== theme) localStorage.setItem("sodium.theme", theme);
 // Custom theme (v0.22.0): satu tema aktif, file JSON token
 // saja dari galeri website. Tema adalah data bukan program:
 // daftar kunci diizinkan, nilai warna divalidasi, token
@@ -553,7 +564,7 @@ function validateCustomTheme(obj) {
   if (![1,2].includes(obj.schemaVersion)) fail(obj.schemaVersion > 2
     ? "File tema ini dari versi skema yang lebih baru. Perbarui Sodium dulu."
     : "schemaVersion tema harus 1 atau 2.");
-  if (!BASE_THEMES.includes(obj.baseTheme)) fail("baseTheme harus obsidian, obsidian-light, graphite, atau glass.");
+  if (!BASE_THEMES.includes(obj.baseTheme) && !LEGACY_LAYERED_THEMES.includes(obj.baseTheme)) fail("baseTheme harus obsidian atau obsidian-light.");
   const name = typeof obj.name === "string" ? obj.name.trim() : "";
   if (!name || name.length > 60) fail("Nama tema wajib diisi, maksimal 60 karakter.");
   const author = obj.author === undefined ? "" : (typeof obj.author === "string" ? obj.author.trim() : null);
@@ -633,7 +644,7 @@ function validateCustomTheme(obj) {
   if (dist < 30) fail("Tema ditolak: teks bahaya tidak beda dari teks biasa.");
   const tokens = {};
   for (const k of Object.keys(tok)) tokens[k] = k === "shadow" ? shadow : tok[k];
-  return { schemaVersion: obj.schemaVersion, name, author, ...(version ? { version } : {}), ...(license ? { license } : {}), baseTheme: obj.baseTheme, tokens, ...(stickers ? { stickers } : {}), warnings };
+  return { schemaVersion: obj.schemaVersion, name, author, ...(version ? { version } : {}), ...(license ? { license } : {}), baseTheme: flatBaseTheme(obj.baseTheme), tokens, ...(stickers ? { stickers } : {}), warnings };
 }
 function loadStoredCustomTheme() {
   try {
@@ -668,12 +679,10 @@ function applyCustomThemeVars(ct) {
     const black = { r:20,g:22,b:26,a:1 }, white = { r:255,g:255,b:255,a:1 };
     root.style.setProperty("--on-accent", contrastRatio(black, accent) >= contrastRatio(white, accent) ? "#14161a" : "#ffffff");
   }
-  for (const [k, cssVar] of Object.entries(CUSTOM_THEME_RADIUS)) root.style.setProperty(cssVar, ct.tokens[k] + "px");
-  root.style.setProperty("--custom-blur", ct.tokens.blur + "px");
-  if (ct.tokens.shadow) {
-    const sh = ct.tokens.shadow;
-    root.style.setProperty("--shadow", sh.x + "px " + sh.y + "px " + sh.blur + "px " + sh.color);
-  }
+  // Geometri Obsidian rata tetap: radius, blur, dan bayangan
+  // paket diterima untuk kompatibilitas file lama, tetapi
+  // tidak diterapkan. Warna, aksen, stiker tetap dipakai.
+  root.style.setProperty("--custom-blur", "0px");
   if (document.body) document.body.dataset.customTheme = "1";
 }
 function paintCustomThemeUi() {
@@ -713,15 +722,13 @@ if (theme === "custom" && !customTheme) theme = "obsidian";
 function applyTheme() {
   const ct = previewCustomTheme || (theme === "custom" ? customTheme : null);
   if (ct) {
-    document.documentElement.setAttribute("data-theme", ct.baseTheme);
+    document.documentElement.setAttribute("data-theme", flatBaseTheme(ct.baseTheme));
     applyCustomThemeVars(ct);
   } else {
     if (theme === "custom") theme = "obsidian";
     document.documentElement.setAttribute("data-theme", theme);
     clearCustomThemeVars();
   }
-  const note = document.getElementById("glassMigrateNote");
-  if (note) note.hidden = document.documentElement.getAttribute("data-theme") !== "glass" || !!ct;
   paintCustomThemeUi();
   paintThemeStickers();
 }
@@ -1962,7 +1969,7 @@ function drawerStripOccupied() {
 }
 // Lebar strip panel kanan bersama notifikasi dan unduhan
 // (280-360, bawaan 360), tersimpan sodium.drawerWidth.
-// Graphite/Glass panel terlihat strip dikurangi celah
+// Panel rata terlihat strip dikurangi celah
 // melayang kiri-kanan; geometri strip tetap lebar ini,
 // sama seperti Rust drawer_width.
 const DRAWER_W_MIN = 280;
@@ -4747,7 +4754,7 @@ const SETTINGS_INDEX = [
   { id:"quiet-hours", idLabel:"Jadwal Tenang", enLabel:"Quiet hours", section:"notifikasi", group:"senyap", target:"#muteSchedOn", keys:"jam tenang malam quiet hours schedule jadwal tenang", help:"Jam mulai Start time Jam selesai End time Hari Days" },
   { id:"limit", idLabel:"Batas layanan hidup", enLabel:"Running service limit", section:"performa", group:"hidup", target:"#maxAliveSeg", keys:"hidup bareng lemot memori limit memory slow batas keep awake", help:"Hanya menghitung layanan non-pin Counts non-pinned services only" },
   { id:"free-ram", idLabel:"Bebaskan RAM", enLabel:"Free up RAM", section:"performa", group:"ram", target:"#freeRamBtn", keys:"bersihkan memori tutup layanan free memory close services ram", help:"Menutup layanan yang tidak sedang dipakai Closes services you are not using" },
-  { id:"theme", idLabel:"Tema", enLabel:"Theme", section:"tampilan", group:null, target:"#themeCards", keys:"warna gelap terang kaca theme dark light glass obsidian graphite custom galeri gallery tengah malam midnight musiman seasonal tahun baru new year", help:"Tema custom Custom theme Impor tema Import theme Stiker tema Theme stickers" },
+  { id:"theme", idLabel:"Tema", enLabel:"Theme", section:"tampilan", group:null, target:"#themeCards", keys:"warna gelap terang theme dark light obsidian custom galeri gallery tengah malam midnight musiman seasonal tahun baru new year", help:"Tema custom Custom theme Impor tema Import theme Stiker tema Theme stickers" },
   { id:"theme-stickers", idLabel:"Stiker tema", enLabel:"Theme stickers", section:"tampilan", group:null, target:"#newYearStickersToggle", keys:"stiker sticker tahun baru new year tengah malam midnight musiman seasonal balon balloon kembang api fireworks", help:"Stiker tampil hanya saat add-on tema aktif Stickers show only while a theme add-on is active" },
   { id:"icon-size", idLabel:"Ukuran ikon sidebar", enLabel:"Sidebar icon size", section:"tampilan", group:null, target:"#iconSizeSel", keys:"ikon kecil ikon besar icon size sidebar", help:"Sangat kecil Kecil Sedang Besar Extra small Small Medium Large" },
   { id:"zoom", idLabel:"Zoom bawaan", enLabel:"Default zoom", section:"tampilan", group:"zoom", target:"#defaultZoomSel", keys:"perbesar ukuran teks scale text size zoom default bawaan", help:"Layanan dengan zoom sendiri tidak berubah Services with their own zoom do not change" },
@@ -5169,13 +5176,6 @@ el("newYearStickersToggle").addEventListener("change", () => {
   paintThemeStickers();
   renderDownloads();
   renderInbox();
-});
-el("glassBackBtn").addEventListener("click", () => {
-  theme = "obsidian";
-  el("themeSel").value = theme;
-  localStorage.setItem("sodium.theme", theme); scheduleConfigSave();
-  applyTheme();
-  el("themeSel").focus({ preventScroll: true });
 });
 // Custom theme UI (v0.22.0): galeri di website resmi alamat
 // tetap, impor file lokal, pratinjau, satu tema aktif.
@@ -9572,7 +9572,7 @@ function validateImport(snap) {
   }
   if (snap.data["sodium.theme"] !== undefined) {
     const tv = snap.data["sodium.theme"];
-    if (!THEMES.includes(tv) && !(tv === "custom" && snap.data["sodium.customTheme"])) delete snap.data["sodium.theme"];
+    snap.data["sodium.theme"] = normalizeThemeValue(tv, !!snap.data["sodium.customTheme"]);
   }
   if (snap.data["sodium.drawerWidth"] !== undefined) {
     const dw = parseFloat(snap.data["sodium.drawerWidth"]);
@@ -9813,8 +9813,8 @@ async function reloadImportedState(oldUrls, oldPinned) {
   applyIconSize();
   customTheme = loadStoredCustomTheme();
   previewCustomTheme = null;
-  theme = localStorage.getItem("sodium.theme") || "obsidian";
-  if (!THEMES.includes(theme) && !(theme === "custom" && customTheme)) theme = "obsidian";
+  theme = normalizeThemeValue(localStorage.getItem("sodium.theme") || "obsidian", !!customTheme);
+  if (localStorage.getItem("sodium.theme") !== theme) localStorage.setItem("sodium.theme", theme);
   themeStickers = localStorage.getItem("sodium.newYearStickers") !== "0";
   applyTheme();
   applyDrawerWidthPref();
@@ -10207,8 +10207,8 @@ async function applyConfigFromRust() {
     applyIconSize();
     customTheme = loadStoredCustomTheme();
     previewCustomTheme = null;
-    theme = localStorage.getItem("sodium.theme") || "obsidian";
-    if (!THEMES.includes(theme) && !(theme === "custom" && customTheme)) theme = "obsidian";
+    theme = normalizeThemeValue(localStorage.getItem("sodium.theme") || "obsidian", !!customTheme);
+    if (localStorage.getItem("sodium.theme") !== theme) localStorage.setItem("sodium.theme", theme);
     themeStickers = localStorage.getItem("sodium.newYearStickers") !== "0";
     applyTheme();
     applyDrawerWidthPref();
