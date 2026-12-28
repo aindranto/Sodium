@@ -156,7 +156,7 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .topLeft{display:flex;align-items:center;gap:8px;min-width:0}
 .topLeft #backBtn,.topLeft #fwdBtn,.topLeft #reloadBtn,.topLeft #copyUrlBtn{flex:none}
 #activeName{font-weight:600;font-size:14px;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.naTile{width:56px;height:56px;border-radius:14px;background:var(--accent);color:var(--on-accent);font-size:26px;font-weight:800;display:flex;align-items:center;justify-content:center;margin:0 0 16px}
+.naTile{width:56px;height:56px;margin:0 0 16px}.naTile svg{display:block}
 ::-webkit-scrollbar{width:10px;height:10px}
 ::-webkit-scrollbar-thumb{background:var(--border-strong);border-radius:5px;border:2px solid var(--bg)}
 ::-webkit-scrollbar-track{background:transparent}

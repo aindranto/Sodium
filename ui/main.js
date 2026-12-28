@@ -158,6 +158,9 @@ function healDuplicateIds(list) {
 // in CFG_KEYS as ordinary settings.
 const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.showNames", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.inboxPinned", "sodium.mute", "sodium.lockAuto", "sodium.lockTrigger", "sodium.theme"];
 let cfgRev = parseInt(localStorage.getItem("sodium.cfgRev") || "0", 10) || 0;
+function startupLog(stage) {
+  try { invoke("startup_log_stage", { stage }).catch(() => {}); } catch {}
+}
 let cfgTimer = null;
 let applyingConfig = false;
 function scheduleConfigSave() {
@@ -2308,7 +2311,7 @@ async function setServiceDisabled(s, off) {
     if (activeId === id) {
       activeId = null;
       if (localStorage.getItem("sodium.lastActive") === id) localStorage.removeItem("sodium.lastActive"); scheduleConfigSave();
-      el("activeName").textContent = "Sodium";
+      el("activeName").textContent = "Sodium Dev";
       el("welcome").style.display = "";
       showZoom();
     }
@@ -2360,7 +2363,7 @@ async function deleteService(id) {
   crashedServices.delete(id);
   if (activeId === id) {
     activeId = null;
-    el("activeName").textContent = "Sodium";
+    el("activeName").textContent = "Sodium Dev";
     el("welcome").style.display = "";
   }
   if (localStorage.getItem("sodium.lastActive") === id) localStorage.removeItem("sodium.lastActive"); scheduleConfigSave();
@@ -2947,7 +2950,7 @@ function paintSettings() {
     dz = ZOOM_STEPS.reduce((a, b) => Math.abs(b - dz) < Math.abs(a - dz) ? b : a, 1);
   }
   el("defaultZoomSel").value = String(dz);
-  el("settingsVersion").textContent = appVer ? "Sodium v" + appVer : "Sodium";
+  el("settingsVersion").textContent = appVer ? "Sodium Dev v" + appVer : "Sodium Dev";
   paintSettingsSection();
   paintSetGroups();
   paintRestoreBackupBtn();
@@ -4092,7 +4095,7 @@ window.__TAURI__.event.listen("service-evicted", async (e) => {
     activeId = null;
     if (localStorage.getItem("sodium.lastActive") === id) localStorage.removeItem("sodium.lastActive");
     scheduleConfigSave();
-    el("activeName").textContent = "Sodium";
+    el("activeName").textContent = "Sodium Dev";
     el("welcome").style.display = "";
     showZoom();
   }
@@ -6223,7 +6226,7 @@ el("adblockCheckBtn").addEventListener("click", () => checkYtAdblock(true));
 
 // Read the version from the app so it cannot go stale.
 window.__TAURI__.app.getVersion()
-  .then(v => { appVer = v; el("appVersion").textContent = "Sodium v" + v; el("settingsVersion").textContent = "Sodium v" + v; })
+  .then(v => { appVer = v; el("appVersion").textContent = "Sodium Dev v" + v; el("settingsVersion").textContent = "Sodium Dev v" + v; })
   .catch(() => {});
 
 // Unread badge counts from Rust (page-title watcher in each service
@@ -7343,7 +7346,7 @@ async function reloadImportedState(oldUrls, oldPinned) {
   if (activeId && !services.some(s => s.id === activeId)) activeGone = true;
   if (activeGone) {
     activeId = null;
-    el("activeName").textContent = "Sodium";
+    el("activeName").textContent = "Sodium Dev";
     el("welcome").style.display = "";
     showZoom();
   }
@@ -7367,7 +7370,7 @@ async function reloadImportedState(oldUrls, oldPinned) {
     await invoke("close_webview", { id: s.id }).catch(() => {});
     if (activeId === s.id) {
       activeId = null;
-      el("activeName").textContent = "Sodium";
+      el("activeName").textContent = "Sodium Dev";
       el("welcome").style.display = "";
       showZoom();
       if (splitOn) await exitSplit();
@@ -7494,7 +7497,9 @@ function bootRestoreNote(last, isDisabled) {
 }
 
 async function init() {
+  startupLog("ui_init");
   await applyConfigFromRust();
+  startupLog("ui_config_done");
 
   // Split gate, asked once up front; Rust recomputes it on
   // resize / move / scale changes and reports flips as
@@ -7532,6 +7537,7 @@ async function init() {
   // push the effective bool before any webview exists.
   resyncMute();
   render();
+  requestAnimationFrame(() => startupLog("ui_render"));
   renderDlBtn();
 
   // App lock gate (v0.15.0): if a PIN credential exists, the
@@ -7539,6 +7545,7 @@ async function init() {
   // BEFORE anything below can show content. The session
   // restore further down is deferred until the first unlock.
   await initLockGate();
+  startupLog("ui_lock_done");
 
   // One-time favicon fetch for services that still have no icon image
   // (new custom services fetch theirs when they are added).
@@ -7599,6 +7606,7 @@ async function init() {
   // returns when they close.
   drawerBootReady = true;
   await applyInboxPinnedPref();
+  startupLog("ui_restore_done");
   scheduleAutoUpdateChecks();
   scheduleYtAdblockCheck();
 }
@@ -7630,7 +7638,16 @@ async function applyConfigFromRust() {
     }
     if (!text) { scheduleConfigSave(); return; }
     const snap = JSON.parse(text);
-    if (!snap || !snap.data || !(snap.rev > cfgRev)) return;
+    if (!snap || typeof snap !== "object" || !snap.data || typeof snap.data !== "object" || Array.isArray(snap.data)) return;
+    if (snap.schemaVersion !== undefined && snap.schemaVersion !== 1) return;
+    if (typeof snap.rev !== "number" || !Number.isFinite(snap.rev) || !(snap.rev > cfgRev)) return;
+    for (const k of CFG_KEYS) {
+      if (k in snap.data && typeof snap.data[k] !== "string") return;
+    }
+    if ("sodium.services" in snap.data) {
+      const parsedServices = JSON.parse(snap.data["sodium.services"]);
+      if (!Array.isArray(parsedServices)) return;
+    }
     applyingConfig = true;
     for (const k of CFG_KEYS) {
       if (k in snap.data) localStorage.setItem(k, snap.data[k]);

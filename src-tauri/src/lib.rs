@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::webview::{
     DownloadEvent, NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse,
@@ -41,6 +43,342 @@ const MIN_PANE_W: f64 = 400.0;
 /// by the same amount, so the strip (companion name + Ganti /
 /// Tutup buttons) is never covered by the native webview.
 const COMPANION_STRIP_H: f64 = 32.0;
+
+/// Startup log (base v0.19.9 Dev stage 1): callers only enqueue
+/// an allowlisted stage name. One writer thread owns all file
+/// IO, so setup, window events, and UI invokes never wait on
+/// disk. Lines carry timestamps and stage names only: no
+/// config, PIN, token, cookie, service name, or URL.
+enum StartupLogMsg {
+    Init(PathBuf),
+    Line(String),
+}
+
+static STARTUP_LOG_TX: OnceLock<mpsc::SyncSender<StartupLogMsg>> = OnceLock::new();
+static PROCESS_START: OnceLock<Instant> = OnceLock::new();
+static MAIN_HEARTBEAT_MS: AtomicU64 = AtomicU64::new(0);
+static HEARTBEAT_STALE: AtomicBool = AtomicBool::new(false);
+static FIRST_FOCUSED_LOGGED: AtomicBool = AtomicBool::new(false);
+static FIRST_RESIZED_LOGGED: AtomicBool = AtomicBool::new(false);
+
+fn process_start() -> Instant {
+    *PROCESS_START.get_or_init(Instant::now)
+}
+
+fn elapsed_ms() -> u64 {
+    process_start().elapsed().as_millis() as u64
+}
+
+fn startup_log_line(stage: &str, detail_ms: Option<u64>) -> String {
+    match detail_ms {
+        Some(ms) => format!(
+            "t_ms={} mono_ms={} stage={} detail_ms={}\n",
+            unix_ms(),
+            elapsed_ms(),
+            stage,
+            ms
+        ),
+        None => format!(
+            "t_ms={} mono_ms={} stage={}\n",
+            unix_ms(),
+            elapsed_ms(),
+            stage
+        ),
+    }
+}
+
+fn startup_log(stage: &'static str) {
+    startup_log_detail(stage, None);
+}
+
+fn startup_log_detail(stage: &'static str, detail_ms: Option<u64>) {
+    let tx = STARTUP_LOG_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<StartupLogMsg>(512);
+        let _ = std::thread::Builder::new()
+            .name("sodium-startup-log".to_string())
+            .spawn(move || startup_log_writer(rx));
+        tx
+    });
+    let _ = tx.try_send(StartupLogMsg::Line(startup_log_line(stage, detail_ms)));
+}
+
+fn startup_log_init(dir: PathBuf) {
+    startup_log("startup_log_init");
+    if let Some(tx) = STARTUP_LOG_TX.get() {
+        let _ = tx.try_send(StartupLogMsg::Init(dir));
+    }
+}
+
+fn path_is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+fn open_startup_log(dir: &Path) -> Option<std::fs::File> {
+    if std::fs::create_dir_all(dir).is_err() {
+        return None;
+    }
+    let path = dir.join("startup.log");
+    let old = dir.join("startup.log.old");
+    if path_is_symlink(&path) {
+        return None;
+    }
+    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    if size > 256 * 1024 {
+        if path_is_symlink(&old) {
+            // Never follow a planted link. Bound the live log
+            // by truncating the regular file itself.
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&path);
+        } else {
+            let _ = std::fs::remove_file(&old);
+            let _ = std::fs::rename(&path, &old);
+        }
+    }
+    if path_is_symlink(&path) {
+        return None;
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()
+}
+
+fn startup_log_writer(rx: mpsc::Receiver<StartupLogMsg>) {
+    let mut pending: VecDeque<String> = VecDeque::new();
+    let mut file: Option<std::fs::File> = None;
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            StartupLogMsg::Init(dir) => {
+                if file.is_none() {
+                    file = open_startup_log(&dir);
+                    if file.is_some() {
+                        pending.push_back(startup_log_line("startup_log_ready", None));
+                    }
+                }
+            }
+            StartupLogMsg::Line(line) => {
+                if pending.len() < 512 {
+                    pending.push_back(line);
+                }
+            }
+        }
+        // Drain what is already queued so one flush covers a
+        // burst. The writer is the only thread doing IO.
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                StartupLogMsg::Init(dir) => {
+                    if file.is_none() {
+                        file = open_startup_log(&dir);
+                        if file.is_some() {
+                            pending.push_back(startup_log_line("startup_log_ready", None));
+                        }
+                    }
+                }
+                StartupLogMsg::Line(line) => {
+                    if pending.len() < 512 {
+                        pending.push_back(line);
+                    }
+                }
+            }
+        }
+        if let Some(f) = file.as_mut() {
+            let mut ok = true;
+            while let Some(line) = pending.pop_front() {
+                if f.write_all(line.as_bytes()).is_err() {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let _ = f.flush();
+                let _ = f.sync_data();
+            } else {
+                file = None;
+                pending.clear();
+            }
+        } else if pending.len() > 512 {
+            pending.clear();
+        }
+    }
+}
+
+fn touch_main_heartbeat() {
+    MAIN_HEARTBEAT_MS.store(elapsed_ms(), Ordering::Relaxed);
+}
+
+fn spawn_heartbeat_watchdog() {
+    let _ = std::thread::Builder::new()
+        .name("sodium-heartbeat".to_string())
+        .spawn(|| loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let last = MAIN_HEARTBEAT_MS.load(Ordering::Relaxed);
+            let stale_ms = elapsed_ms().saturating_sub(last);
+            if stale_ms > 5_000 {
+                if !HEARTBEAT_STALE.swap(true, Ordering::Relaxed) {
+                    startup_log_detail("main_heartbeat_stale", Some(stale_ms));
+                }
+            } else if HEARTBEAT_STALE.swap(false, Ordering::Relaxed) {
+                startup_log_detail("main_heartbeat_recovered", Some(stale_ms));
+            }
+        });
+}
+
+#[tauri::command]
+fn startup_log_stage(stage: String) {
+    match stage.as_str() {
+        "ui_init" => startup_log("ui_init"),
+        "ui_render" => startup_log("ui_render"),
+        "ui_config_done" => startup_log("ui_config_done"),
+        "ui_lock_done" => startup_log("ui_lock_done"),
+        "ui_restore_done" => startup_log("ui_restore_done"),
+        _ => {}
+    }
+    touch_main_heartbeat();
+}
+
+/// Refuse symlink or reparse-point files for durable app data.
+/// The app data directory itself may be the user's junction
+/// between Dev and standard data; files inside it may not be
+/// links planted to redirect a write elsewhere.
+fn refuse_symlink(path: &Path) -> Result<(), String> {
+    if path_is_symlink(path) {
+        Err("berkas data adalah tautan dan ditolak".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+fn write_atomic(path: &Path, bytes: &[u8], backup: bool) -> Result<(), String> {
+    let dir = path.parent().ok_or("folder data tidak valid")?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    refuse_symlink(path)?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("nama berkas data tidak valid")?;
+    let tmp = dir.join(format!("{file_name}.tmp"));
+    refuse_symlink(&tmp)?;
+    if backup && path.exists() {
+        let bak = dir.join(format!("{file_name}.bak"));
+        let bak_tmp = dir.join(format!("{file_name}.bak.tmp"));
+        refuse_symlink(&bak)?;
+        refuse_symlink(&bak_tmp)?;
+        let previous = std::fs::read(path).map_err(|e| e.to_string())?;
+        {
+            let mut f = std::fs::File::create(&bak_tmp).map_err(|e| e.to_string())?;
+            f.write_all(&previous).map_err(|e| e.to_string())?;
+            f.flush().map_err(|e| e.to_string())?;
+            f.sync_data().map_err(|e| e.to_string())?;
+        }
+        std::fs::rename(&bak_tmp, &bak).map_err(|e| e.to_string())?;
+    }
+    {
+        let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        f.write_all(bytes).map_err(|e| e.to_string())?;
+        f.flush().map_err(|e| e.to_string())?;
+        f.sync_data().map_err(|e| e.to_string())?;
+    }
+    refuse_symlink(path)?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+const CONFIG_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const KNOWN_CFG_KEYS: &[&str] = &[
+    "sodium.services",
+    "sodium.pinned",
+    "sodium.disabled",
+    "sodium.groups",
+    "sodium.showNames",
+    "sodium.lastActive",
+    "sodium.onboarded",
+    "sodium.zoom",
+    "sodium.zoomByService",
+    "sodium.maxAlive",
+    "sodium.downloads",
+    "sodium.dlSeenAt",
+    "sodium.lastUpdateCheck",
+    "sodium.iconSize",
+    "sodium.ytAdblock",
+    "sodium.ytAdblockInfo",
+    "sodium.splitRatio",
+    "sodium.splitCompanion",
+    "sodium.splitOn",
+    "sodium.notifSeenAt",
+    "sodium.inboxPinned",
+    "sodium.mute",
+    "sodium.lockAuto",
+    "sodium.lockTrigger",
+    "sodium.theme",
+];
+
+fn read_config_file(path: &Path) -> Result<Option<serde_json::Value>, String> {
+    refuse_symlink(path)?;
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    if !meta.is_file() || meta.len() > CONFIG_MAX_BYTES {
+        return Err("config.json tidak valid atau terlalu besar".to_string());
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let value: serde_json::Value =
+        serde_json::from_str(&text).map_err(|_| "config.json rusak".to_string())?;
+    if !value.is_object() {
+        return Err("config.json rusak".to_string());
+    }
+    Ok(Some(value))
+}
+
+/// Preserve settings written by a newer Sodium build. Known
+/// v0.19.9 keys follow the incoming snapshot, including
+/// deletion. Unknown top-level and data keys are carried
+/// verbatim. A lock key in an incoming UI snapshot is never
+/// trusted; only the on-disk credential survives.
+fn merge_preserving_foreign_config(
+    existing: Option<&serde_json::Value>,
+    incoming: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let mut incoming = incoming;
+    let obj = incoming.as_object_mut().ok_or("config tidak valid")?;
+    obj.remove("sodium.lock");
+    if let Some(data) = obj.get_mut("data").and_then(|v| v.as_object_mut()) {
+        data.remove("sodium.lock");
+    }
+    if let Some(existing_obj) = existing.and_then(|v| v.as_object()) {
+        for (key, value) in existing_obj {
+            if key == "sodium.lock" {
+                obj.insert(key.clone(), value.clone());
+            } else if !matches!(key.as_str(), "schemaVersion" | "rev" | "data")
+                && !obj.contains_key(key)
+            {
+                obj.insert(key.clone(), value.clone());
+            }
+        }
+        if let Some(existing_data) = existing_obj.get("data").and_then(|v| v.as_object()) {
+            let data = obj
+                .entry("data".to_string())
+                .or_insert_with(|| serde_json::json!({}));
+            if let Some(data_obj) = data.as_object_mut() {
+                for (key, value) in existing_data {
+                    if key != "sodium.lock"
+                        && !KNOWN_CFG_KEYS.contains(&key.as_str())
+                        && !data_obj.contains_key(key)
+                    {
+                        data_obj.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+        }
+    }
+    Ok(incoming)
+}
 
 #[derive(Default)]
 struct AppState {
@@ -2359,9 +2697,8 @@ fn save_window_state(app: &tauri::AppHandle, window: &tauri::Window) {
         y: Some(pos.y as f64 / scale),
     };
     if let Ok(dir) = app.path().app_data_dir() {
-        let _ = std::fs::create_dir_all(&dir);
         if let Ok(text) = serde_json::to_string(&saved) {
-            let _ = std::fs::write(dir.join("window-state.json"), text);
+            let _ = write_atomic(&dir.join("window-state.json"), text.as_bytes(), false);
         }
     }
 }
@@ -4459,7 +4796,7 @@ fn data_guard_refused_message() {
         MessageBoxW(
             None,
             w!("Sodium lain sedang berjalan dan memakai folder data yang sama. Tutup dulu aplikasi itu, lalu buka lagi."),
-            w!("Sodium"),
+            w!("Sodium Dev"),
             MB_OK | MB_ICONINFORMATION,
         );
     }
@@ -4574,6 +4911,16 @@ fn load_notifications(app: &tauri::AppHandle) -> Vec<PageNotification> {
     let Some(path) = notifications_path(app) else {
         return Vec::new();
     };
+    if path_is_symlink(&path)
+        || std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > CONFIG_MAX_BYTES
+    {
+        return Vec::new();
+    }
+    if path_is_symlink(&path)
+        || std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > CONFIG_MAX_BYTES
+    {
+        return Vec::new();
+    }
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
@@ -4610,11 +4957,8 @@ fn persist_notifications(app: &tauri::AppHandle) {
         let list = state.page_notifications.lock().unwrap();
         serde_json::to_string(&*list).unwrap_or_else(|_| "[]".to_string())
     };
-    let _ = std::fs::create_dir_all(dir);
-    let tmp = dir.join("notifications.json.tmp");
-    if std::fs::write(&tmp, text).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
-    }
+    let _ = dir;
+    let _ = write_atomic(&path, text.as_bytes(), false);
 }
 
 /// Debounced persist (v0.11.0): notifications can arrive in
@@ -4806,7 +5150,7 @@ fn make_tray_menu(
     lock_configured: bool,
 ) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
     use tauri::menu::{CheckMenuItem, MenuBuilder, MenuItem};
-    let open_item = MenuItem::with_id(app, "tray-open", "Buka Sodium", true, None::<&str>)?;
+    let open_item = MenuItem::with_id(app, "tray-open", "Buka Sodium Dev", true, None::<&str>)?;
     let mute_item = CheckMenuItem::with_id(
         app,
         "tray-mute",
@@ -4822,7 +5166,7 @@ fn make_tray_menu(
     let lock_item = MenuItem::with_id(
         app,
         "tray-lock",
-        "Kunci Sodium",
+        "Kunci Sodium Dev",
         lock_configured,
         None::<&str>,
     )?;
@@ -4845,7 +5189,7 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
     let menu = make_tray_menu(app, false, false)?;
     let mut builder = TrayIconBuilder::with_id("main-tray")
-        .tooltip("Sodium")
+        .tooltip("Sodium Dev")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
@@ -6566,68 +6910,48 @@ fn set_adblock_enabled(state: State<'_, AppState>, enabled: bool) {
 }
 
 /// Read the durable settings file (config.json), if it exists.
-/// The UI keeps its working copy in localStorage, which dies with
-/// the webview profile data; this file survives that.
+/// Missing is None. Existing but unreadable, linked, oversize,
+/// or damaged config is an error so the UI does not overwrite
+/// it with a local snapshot.
 #[tauri::command]
-fn load_config(app: tauri::AppHandle) -> Option<String> {
-    let path = app.path().app_data_dir().ok()?.join("config.json");
-    std::fs::read_to_string(path).ok()
+fn load_config(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let path = dir.join("config.json");
+    match read_config_file(&path)? {
+        Some(_) => std::fs::read_to_string(path)
+            .map(Some)
+            .map_err(|e| e.to_string()),
+        None => Ok(None),
+    }
 }
 
-/// Write the settings file atomically (temp file + rename), so a
-/// crash mid-write cannot corrupt the only copy.
-///
-/// The app-lock credential (v0.15.0) lives in this same file
-/// under the top-level "sodium.lock" key but is managed ONLY by
-/// the lock commands — the UI's snapshot never contains it, so
-/// without preservation every UI save would wipe the PIN. The
-/// existing key is carried over verbatim; when the lock has
-/// been disabled the key is absent from disk and nothing is
-/// resurrected.
+/// Write settings atomically with a backup of the previous
+/// file. Unknown keys from a newer build and the on-disk lock
+/// credential are preserved. Damaged existing config fails
+/// closed and is left untouched.
 #[tauri::command]
 fn save_config(app: tauri::AppHandle, data: String) -> Result<(), String> {
-    // S27: serialize with write_lock_store — both write
-    // config.json through the same .tmp file.
-    // (E0716 fix: bind the state first so the guard's borrow
-    // outlives the temporary `app.state::<AppState>()`.)
+    if data.len() as u64 > CONFIG_MAX_BYTES {
+        return Err("config terlalu besar".to_string());
+    }
+    let incoming: serde_json::Value =
+        serde_json::from_str(&data).map_err(|_| "config tidak valid".to_string())?;
+    if !incoming.is_object()
+        || incoming
+            .get("data")
+            .map(|v| !v.is_object())
+            .unwrap_or(false)
+    {
+        return Err("config tidak valid".to_string());
+    }
     let state = app.state::<AppState>();
     let _config_guard = state.config_lock.lock().unwrap();
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let data = preserve_lock_key(&dir.join("config.json"), data);
-    let tmp = dir.join("config.json.tmp");
-    std::fs::write(&tmp, data).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, dir.join("config.json")).map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-/// Carry the top-level "sodium.lock" entry of the on-disk
-/// config over into an incoming UI snapshot that lacks it.
-/// Any parse failure along the way leaves the incoming data
-/// untouched (the pre-v0.15.0 behaviour).
-fn preserve_lock_key(path: &std::path::Path, data: String) -> String {
-    let Ok(mut incoming) = serde_json::from_str::<serde_json::Value>(&data) else {
-        return data;
-    };
-    let Some(obj) = incoming.as_object_mut() else {
-        return data;
-    };
-    if obj.contains_key("sodium.lock") {
-        return data;
-    }
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return data;
-    };
-    let Ok(existing) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return data;
-    };
-    if let Some(lock) = existing.get("sodium.lock") {
-        obj.insert("sodium.lock".to_string(), lock.clone());
-        if let Ok(out) = serde_json::to_string(&incoming) {
-            return out;
-        }
-    }
-    data
+    let path = dir.join("config.json");
+    let existing = read_config_file(&path)?;
+    let merged = merge_preserving_foreign_config(existing.as_ref(), incoming)?;
+    let text = serde_json::to_string(&merged).map_err(|e| e.to_string())?;
+    write_atomic(&path, text.as_bytes(), true)
 }
 
 // ------------------------------------------------------------------
@@ -6639,7 +6963,7 @@ fn preserve_lock_key(path: &std::path::Path, data: String) -> String {
 // file's top-level "sodium.lock" key, managed ONLY by the
 // commands below: the key never enters the UI's CFG_KEYS
 // mirror (so it is never exported), imports ignore it, and
-// save_config carries it over verbatim (see preserve_lock_key
+// save_config carries it over verbatim (see merge_preserving_foreign_config
 // above). Unlocking = a trial decryption: DPAPI integrity
 // makes a wrong PIN fail, a right one succeed. Windows Hello
 // is the alternative opener: a second blob of the SAME token,
@@ -6674,44 +6998,50 @@ fn config_file_path(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
     app.path().app_data_dir().ok().map(|d| d.join("config.json"))
 }
 
-fn read_config_value(app: &tauri::AppHandle) -> serde_json::Value {
-    let Some(path) = config_file_path(app) else {
-        return serde_json::Value::Null;
-    };
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return serde_json::Value::Null;
-    };
-    serde_json::from_str(&text).unwrap_or(serde_json::Value::Null)
+fn read_config_value(app: &tauri::AppHandle) -> Result<Option<serde_json::Value>, String> {
+    let path = config_file_path(app).ok_or("folder data tidak tersedia")?;
+    read_config_file(&path)
 }
 
 fn write_config_value(app: &tauri::AppHandle, value: &serde_json::Value) -> Result<(), String> {
-    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let tmp = dir.join("config.json.tmp");
+    let path = config_file_path(app).ok_or("folder data tidak tersedia")?;
     let text = serde_json::to_string(value).map_err(|e| e.to_string())?;
-    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, dir.join("config.json")).map_err(|e| e.to_string())?;
-    Ok(())
+    write_atomic(&path, text.as_bytes(), true)
+}
+
+enum LockState {
+    Missing,
+    Valid(LockStore),
+    Invalid,
+}
+
+fn read_lock_state(app: &tauri::AppHandle) -> LockState {
+    let cfg = match read_config_value(app) {
+        Ok(Some(cfg)) => cfg,
+        Ok(None) => return LockState::Missing,
+        Err(_) => return LockState::Invalid,
+    };
+    match cfg.get("sodium.lock") {
+        None => LockState::Missing,
+        Some(raw) => match serde_json::from_value::<LockStore>(raw.clone()) {
+            Ok(store) if store.v == 1 && !store.pin.is_empty() => LockState::Valid(store),
+            _ => LockState::Invalid,
+        },
+    }
 }
 
 fn read_lock_store(app: &tauri::AppHandle) -> Option<LockStore> {
-    let cfg = read_config_value(app);
-    serde_json::from_value(cfg.get("sodium.lock")?.clone()).ok()
+    match read_lock_state(app) {
+        LockState::Valid(store) => Some(store),
+        _ => None,
+    }
 }
 
 fn write_lock_store(app: &tauri::AppHandle, store: Option<&LockStore>) -> Result<(), String> {
-    // S27: serialize with save_config — both write config.json
-    // through the same .tmp file. Callers must not hold
-    // config_lock already (write_config_value does not take it).
-    // (E0716 fix: bind the state first so the guard's borrow
-    // outlives the temporary `app.state::<AppState>()`.)
     let state = app.state::<AppState>();
     let _config_guard = state.config_lock.lock().unwrap();
-    let mut cfg = read_config_value(app);
-    if !cfg.is_object() {
-        cfg = serde_json::json!({});
-    }
-    let obj = cfg.as_object_mut().expect("config object");
+    let mut cfg = read_config_value(app)?.unwrap_or_else(|| serde_json::json!({}));
+    let obj = cfg.as_object_mut().ok_or("config.json rusak")?;
     match store {
         Some(s) => {
             obj.insert(
@@ -6919,12 +7249,16 @@ struct LockStatus {
 /// gate) and whenever Settings → Umum is painted.
 #[tauri::command]
 fn lock_status(app: tauri::AppHandle) -> LockStatus {
-    match read_lock_store(&app) {
-        Some(s) => LockStatus {
+    match read_lock_state(&app) {
+        LockState::Valid(s) => LockStatus {
             configured: true,
             hello_on: s.hello_on && s.hello.is_some(),
         },
-        None => LockStatus {
+        LockState::Invalid => LockStatus {
+            configured: true,
+            hello_on: false,
+        },
+        LockState::Missing => LockStatus {
             configured: false,
             hello_on: false,
         },
@@ -6945,7 +7279,7 @@ fn lock_setup(
     }
     // R42: setup must not silently replace an existing PIN —
     // changing the PIN goes through lock_change (old PIN first).
-    if read_lock_store(&app).is_some() {
+    if !matches!(read_lock_state(&app), LockState::Missing) {
         return Err("PIN sudah diatur — pakai Ganti PIN.".to_string());
     }
     let token = random_token()?;
@@ -7307,6 +7641,10 @@ fn import_config() -> Result<Option<String>, String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let _ = process_start();
+    touch_main_heartbeat();
+    startup_log("process_start");
+    spawn_heartbeat_watchdog();
     tauri::Builder::default()
         // Single instance: a second launch must not fight the first one
         // over the same WebView2 profile folders (they are locked per
@@ -7378,21 +7716,28 @@ pub fn run() {
             ..Default::default()
         })
         .setup(|app| {
+            startup_log("setup_enter");
+            touch_main_heartbeat();
+            if let Ok(dir) = app.path().app_data_dir() {
+                startup_log_init(dir);
+            }
             // Shared data guard (v0.19.5): refuse to start
             // while the other Sodium build runs on the same
             // data folder. Runs after single-instance, so a
             // second launch of this same build never lands
             // here.
             if !claim_data_guard() {
+                startup_log("data_guard_refused");
                 data_guard_refused_message();
                 std::process::exit(0);
             }
+            startup_log("data_guard_done");
             // The main window is built here as a plain `tauri::Window`
             // (tauri.conf.json declares no windows) because only `Window`
             // supports `add_child`; a config-created window is a
             // WebviewWindow, which cannot host service webviews.
             let mut win_builder = tauri::window::WindowBuilder::new(app, "main")
-                .title("Sodium")
+                .title("Sodium Dev")
                 .inner_size(1280.0, 800.0)
                 .min_inner_size(900.0, 600.0);
             if let Some(saved) = load_window_state(app.handle()) {
@@ -7401,7 +7746,10 @@ pub fn run() {
                     win_builder = win_builder.position(x, y);
                 }
             }
+            startup_log("window_create_start");
             let window = win_builder.build()?;
+            startup_log("window_created");
+            touch_main_heartbeat();
             {
                 use tauri_plugin_global_shortcut::GlobalShortcutExt;
                 let _ = app
@@ -7409,6 +7757,7 @@ pub fn run() {
                     .global_shortcut()
                     .register_multiple(focus_shortcuts());
             }
+            startup_log("shortcuts_done");
             let size = window.inner_size()?;
             let state = app.state::<AppState>();
             // The split gate's initial value, so the very first
@@ -7418,6 +7767,7 @@ pub fn run() {
             // reload the persisted store so it survives the
             // restart. A missing or damaged file starts empty.
             let saved_notifs = load_notifications(app.handle());
+            startup_log("notifications_done");
             if !saved_notifs.is_empty() {
                 *state.page_notifications.lock().unwrap() = saved_notifs;
             }
@@ -7430,7 +7780,10 @@ pub fn run() {
                     state.download_dir.clone(),
                     "sodium-update".to_string(),
                 ));
+            startup_log("ui_webview_create_start");
             let ui_wv = window.add_child(ui_builder, LogicalPosition::new(0.0, 0.0), size)?;
+            startup_log("ui_webview_created");
+            touch_main_heartbeat();
             // Download observer (v0.14.0) for the UI webview
             // too — but its downloads are the app's own
             // update installers (source "sodium-update"),
@@ -7445,6 +7798,9 @@ pub fn run() {
                 state
                     .tray_ok
                     .store(true, std::sync::atomic::Ordering::Relaxed);
+                startup_log("tray_done");
+            } else {
+                startup_log("tray_failed");
             }
             // App lock (v0.15.0): seed the in-memory configured
             // flag from the credential store (the tray menu's
@@ -7452,11 +7808,23 @@ pub fn run() {
             // then start the auto-lock watcher. The tray menu
             // was built before this seeding, so rebuild it once
             // with the real lock state.
-            if read_lock_store(app.handle()).is_some() {
+            if !matches!(read_lock_state(app.handle()), LockState::Missing) {
                 *state.lock_configured.lock().unwrap() = true;
                 refresh_tray_menu(app.handle(), &state);
             }
+            startup_log("lock_seed_done");
             spawn_idle_watcher(app.handle().clone());
+            {
+                let handle = app.handle().clone();
+                let _ = std::thread::Builder::new()
+                    .name("sodium-heartbeat-ping".to_string())
+                    .spawn(move || loop {
+                        std::thread::sleep(Duration::from_secs(1));
+                        let _ = handle.run_on_main_thread(|| touch_main_heartbeat());
+                    });
+            }
+            startup_log("setup_done");
+            touch_main_heartbeat();
             Ok(())
         })
         // Allow notification requests (unanswered, WebView2 denies
@@ -7530,11 +7898,26 @@ pub fn run() {
             lock_hello_disable,
             lock_hello_verify,
             set_lock_idle,
-            set_app_locked
+            set_app_locked,
+            startup_log_stage
         ])
         .on_window_event(|window, event| {
             if window.label() != "main" {
                 return;
+            }
+            touch_main_heartbeat();
+            match event {
+                WindowEvent::Focused(true) => {
+                    if !FIRST_FOCUSED_LOGGED.swap(true, Ordering::Relaxed) {
+                        startup_log("window_first_focused");
+                    }
+                }
+                WindowEvent::Resized(_) => {
+                    if !FIRST_RESIZED_LOGGED.swap(true, Ordering::Relaxed) {
+                        startup_log("window_first_resized");
+                    }
+                }
+                _ => {}
             }
             {
                 use tauri_plugin_global_shortcut::GlobalShortcutExt;
@@ -7596,6 +7979,7 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Sodium")
         .run(|app, event| {
+            touch_main_heartbeat();
             // Intercept exit requests (Windows shutdown/logoff and
             // any app.exit land here): hold the exit until the
             // service webviews have been closed gracefully, so
@@ -7622,7 +8006,8 @@ mod tests {
         is_loopback_host, layout_order, load_tick, load_transition, lock_verify_decision,
         main_pane_size, modal_park_active, pane_rect_for, parse_unread,
         data_guard_allows, download_guard_decision, download_guard_should_arm, media_permission_response, record_notification, record_session_download, NotifRecord,
-        session_download_allowed, PageNotification, split_pane_widths,
+        merge_preserving_foreign_config, read_config_file, session_download_allowed,
+        startup_log_line, write_atomic, PageNotification, split_pane_widths,
         unresponsive_should_mark, valid_id, valid_url, validate_installer_registration,
         CrashAction, InstallerGate, LoadEvent, LoadPhase, LoadState, LockAttempts,
         LogicalPosition, LogicalSize, PaneRect, INSTALLER_MAX_BYTES, INSTALLER_MIN_BYTES,
@@ -7632,6 +8017,66 @@ mod tests {
     use std::collections::{HashMap, HashSet, VecDeque};
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn foreign_config_keys_survive_base_save() {
+        let existing = serde_json::json!({
+            "schemaVersion": 1,
+            "rev": 9,
+            "futureTop": {"keep": true},
+            "sodium.lock": {"v": 1, "pin": "disk"},
+            "data": {
+                "sodium.services": "[]",
+                "sodium.theme": "graphite",
+                "sodium.futureSetting": "keep",
+                "sodium.lock": {"pin": "foreign"}
+            }
+        });
+        let incoming = serde_json::json!({
+            "schemaVersion": 1,
+            "rev": 10,
+            "sodium.lock": {"pin": "incoming"},
+            "data": {
+                "sodium.services": "[{\"id\":\"wa\"}]",
+                "sodium.lock": {"pin": "incoming-data"}
+            }
+        });
+        let merged = merge_preserving_foreign_config(Some(&existing), incoming).unwrap();
+        assert_eq!(merged["futureTop"]["keep"], true);
+        assert_eq!(merged["sodium.lock"]["pin"], "disk");
+        assert_eq!(merged["data"]["sodium.futureSetting"], "keep");
+        assert!(merged["data"].get("sodium.lock").is_none());
+        assert!(merged["data"].get("sodium.theme").is_none());
+    }
+
+    #[test]
+    fn damaged_config_fails_closed_and_atomic_write_backs_up() {
+        let dir = std::env::temp_dir().join(format!(
+            "sodium-base-config-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(&path, "{rusak").unwrap();
+        assert!(read_config_file(&path).is_err());
+        std::fs::write(&path, "{\"rev\":1}").unwrap();
+        write_atomic(&path, b"{\"rev\":2}", true).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"rev\":2}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("config.json.bak")).unwrap(),
+            "{\"rev\":1}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_log_line_has_stage_only() {
+        let line = startup_log_line("setup_done", Some(12));
+        assert!(line.contains("stage=setup_done"));
+        assert!(line.contains("detail_ms=12"));
+        assert!(!line.contains("config"));
+    }
 
     #[test]
     fn unread_from_titles() {
