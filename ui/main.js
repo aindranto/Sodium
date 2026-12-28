@@ -10230,8 +10230,12 @@ el("infoBtn").addEventListener("click", () => openSettings("data"));
   document.body.appendChild(el("winControls"));
   const maxBtn = el("winMax");
   function paintMaximized(maximized) {
+    // Satu ikon saja: maximized = diagonal restore, jendela
+    // biasa = kotak maximize. Tidak pernah tampil bersamaan.
     el("winMaxIcon").hidden = !!maximized;
+    el("winMaxIcon").style.display = maximized ? "none" : "";
     el("winRestoreIcon").hidden = !maximized;
+    el("winRestoreIcon").style.display = maximized ? "" : "none";
     const label = maximized ? "Pulihkan jendela" : "Perbesar jendela";
     maxBtn.title = label; maxBtn.setAttribute("aria-label", label);
   }

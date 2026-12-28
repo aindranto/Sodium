@@ -917,8 +917,9 @@ body[data-ny-stickers="1"] .nySticker{display:block}
 
 /* Caption fix: controls fixed on body (moved out of topbar),
    above every panel, full hit area, icons never eat clicks.
-   Caption rata di strip topbar kiri rel kanan, tanpa pill. */
-#winControls{position:fixed;top:0;right:var(--right-rail-w);width:138px;height:44px;margin-left:0;z-index:80;pointer-events:auto}
+   Caption rata menempel tepi kanan atas, tanpa pill. */
+#winControls{position:fixed;top:0;right:0;width:138px;height:44px;margin-left:0;z-index:80;pointer-events:auto;background:var(--chrome)}
+#winControls svg[hidden]{display:none!important}
 #winControls .winBtn{pointer-events:auto}
 #winControls .winBtn svg{pointer-events:none}
 #topbar{padding-right:152px}
