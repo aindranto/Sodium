@@ -3970,7 +3970,7 @@ async function setServiceDisabled(s, off) {
     if (activeId === id) {
       activeId = null;
       if (localStorage.getItem("sodium.lastActive") === id) localStorage.removeItem("sodium.lastActive"); scheduleConfigSave();
-      el("activeName").textContent = "Sodium Dev";
+      el("activeName").textContent = "Sodium";
       el("welcome").style.display = "";
       showZoom();
     }
@@ -4022,7 +4022,7 @@ async function deleteService(id) {
   crashedServices.delete(id);
   if (activeId === id) {
     activeId = null;
-    el("activeName").textContent = "Sodium Dev";
+    el("activeName").textContent = "Sodium";
     el("welcome").style.display = "";
   }
   if (localStorage.getItem("sodium.lastActive") === id) localStorage.removeItem("sodium.lastActive"); scheduleConfigSave();
@@ -4731,7 +4731,7 @@ function paintSettings() {
     dz = ZOOM_STEPS.reduce((a, b) => Math.abs(b - dz) < Math.abs(a - dz) ? b : a, 1);
   }
   el("defaultZoomSel").value = String(dz);
-  el("settingsVersion").textContent = appVer ? "Sodium Dev v" + appVer : "Sodium Dev";
+  el("settingsVersion").textContent = appVer ? "Sodium v" + appVer : "Sodium";
   el("iconSizeSel").value = String(iconSize);
   el("themeSel").value = theme;
   paintCustomThemeUi();
@@ -6164,7 +6164,7 @@ function saveDownloads() {
 
 function sourceName(sourceId) {
   if (sourceId === "link-popup") return "Popup link";
-  if (sourceId === "sodium-update") return "Update Sodium Dev";
+  if (sourceId === "sodium-update") return "Update Sodium";
   const s = services.find(x => x.id === sourceId);
   return s ? s.name : sourceId;
 }
@@ -6270,7 +6270,7 @@ window.__TAURI__.event.listen("service-evicted", async (e) => {
     activeId = null;
     if (localStorage.getItem("sodium.lastActive") === id) localStorage.removeItem("sodium.lastActive");
     scheduleConfigSave();
-    el("activeName").textContent = "Sodium Dev";
+    el("activeName").textContent = "Sodium";
     el("welcome").style.display = "";
     showZoom();
   }
@@ -7908,8 +7908,8 @@ async function initLockGate(prefetched) {
 
 function lockInvalidText() {
   return window.SodiumI18n.active === "en"
-    ? "Lock data is damaged or unreadable. The PIN was not reset. Close Sodium Dev and check config.json in %APPDATA%\\id.sodium.dev, or remove the sodium.lock key from that file to set it up again."
-    : "Data kunci rusak atau tidak terbaca. PIN tidak direset. Tutup Sodium Dev dan periksa config.json di %APPDATA%\\id.sodium.dev, atau hapus kunci sodium.lock dari berkas itu untuk mengatur ulang.";
+    ? "Lock data is damaged or unreadable. The PIN was not reset. Close Sodium and check config.json in %APPDATA%\\id.sodium.desktop, or remove the sodium.lock key from that file to set it up again."
+    : "Data kunci rusak atau tidak terbaca. PIN tidak direset. Tutup Sodium dan periksa config.json di %APPDATA%\\id.sodium.desktop, atau hapus kunci sodium.lock dari berkas itu untuk mengatur ulang.";
 }
 function lockMsg(text) {
   const m = el("lockMsg");
@@ -8463,14 +8463,12 @@ async function verifyInstaller() {
 function paintUpdateStatus() {
   const status = el("updateStatus");
   if (!status) return;
-  // Kanal pembaruan Dev base tetap mati: status jujur, tombol
-  // nonaktif, tidak ada fetch GitHub yang dihidupkan diam-diam.
-  status.textContent = window.SodiumI18n.active === "en"
-    ? "Updates are off in this Dev base build."
-    : "Pembaruan dimatikan pada build Dev base ini.";
+  status.textContent = pendingLatest
+    ? t("update.statusAvailable", { version: pendingLatest })
+    : t("update.statusHint");
   status.hidden = false;
   const btn = el("settingsUpdateBtn");
-  if (btn) btn.disabled = true;
+  if (btn) btn.disabled = false;
 }
 let dataStatusText = "";
 function paintDataStatus(text) {
@@ -8501,9 +8499,6 @@ function versionNewer(latest, current) {
 }
 
 async function checkUpdate(manual) {
-  paintUpdateStatus();
-  if (manual) showToast(window.SodiumI18n.active === "en" ? "Updates are off in this Dev base build." : "Pembaruan dimatikan pada build Dev base ini.");
-  return;
   try {
     const res = await fetch("https://api.github.com/repos/aindranto/Sodium/releases/latest", {
       headers: { "Accept": "application/vnd.github+json" },
@@ -8524,6 +8519,7 @@ async function checkUpdate(manual) {
       try { await invoke("clear_update_installer", {}); } catch { /* slot sudah kosong */ }
       refreshUpdateDot();
       refreshUpdateButtons();
+      paintUpdateStatus();
       if (manual) showToast("Sodium sudah versi terbaru (v" + appVer + ").");
       return;
     }
@@ -8576,6 +8572,7 @@ async function checkUpdate(manual) {
     // The Download button is hidden, the browser link is the way.
     if (!asset) updateNote("Rilis ini tidak membawa installer setup.exe. Unduh dari halaman rilis lewat \"Buka di browser\".");
     refreshUpdateDot();
+    paintUpdateStatus();
     el("updateTitle").textContent = "Sodium v" + latest + " tersedia";
     el("updateBody").textContent = (rel.body || "").trim() || "Catatan rilis tidak tersedia.";
     // Automatic checks only light the dot; the panel opens from the
@@ -8590,9 +8587,8 @@ async function checkUpdate(manual) {
 // while Sodium keeps running — a release dropped mid-day is noticed
 // without waiting for a restart or the next day.
 function scheduleAutoUpdateChecks() {
-  // Sodium Dev: update channel off. The standard
-  // installer must never overwrite this Dev build, and no
-  // update toast may disturb the base field test.
+  setTimeout(() => checkUpdate(false), 5000);
+  setInterval(() => checkUpdate(false), 6 * 60 * 60 * 1000);
 }
 
 el("updateLater").addEventListener("click", closePanels);
@@ -8752,7 +8748,7 @@ el("adblockCheckBtn").addEventListener("click", () => checkYtAdblock(true));
 
 // Read the version from the app so it cannot go stale.
 window.__TAURI__.app.getVersion()
-  .then(v => { appVer = v; el("settingsVersion").textContent = "Sodium Dev v" + v; })
+  .then(v => { appVer = v; el("settingsVersion").textContent = "Sodium v" + v; })
   .catch(() => {});
 
 // Unread badge counts from Rust (page-title watcher in each service
@@ -9016,7 +9012,7 @@ function quickCommands() {
     run: async () => { await closePanels(); await openSettings(); },
   });
   if (lockConfigured) cmds.push({
-    id: "lock", label: "Kunci Sodium Dev", caption: "Perintah",
+    id: "lock", label: "Kunci Sodium", caption: "Perintah",
     keywords: "lock kunci pin gembok lock app",
     shortcut: "Alt+Shift+L", icon: QUICK_ICONS.lock,
     run: async () => { await closePanels(); await lockApp(); },
@@ -9435,7 +9431,7 @@ el("restoreBackupBtn").addEventListener("click", () => {
   try { validateImport(snap); }
   catch (err) {
     showToast(err && err.message === "schema-newer"
-      ? "Cadangan ini dari versi Sodium yang lebih baru. Perbarui Sodium Dev dulu, lalu pulihkan lagi. Konfigurasi saat ini tidak berubah."
+      ? "Cadangan ini dari versi Sodium yang lebih baru. Perbarui Sodium dulu, lalu pulihkan lagi. Konfigurasi saat ini tidak berubah."
       : "Cadangan sebelum impor tidak valid.");
     return;
   }
@@ -9785,7 +9781,7 @@ async function importConfig() {
     // sebelum cadangan pra-impor ditulis, jadi tidak ada yang
     // berubah.
     showToast(err && err.message === "schema-newer"
-      ? "File ini dari versi Sodium yang lebih baru. Perbarui Sodium Dev dulu, lalu impor lagi. Konfigurasi saat ini tidak berubah."
+      ? "File ini dari versi Sodium yang lebih baru. Perbarui Sodium dulu, lalu impor lagi. Konfigurasi saat ini tidak berubah."
       : "File konfigurasi tidak valid.");
     return;
   }
@@ -9961,7 +9957,7 @@ async function reloadImportedState(oldUrls, oldPinned) {
   if (activeId && !services.some(s => s.id === activeId)) activeGone = true;
   if (activeGone) {
     activeId = null;
-    el("activeName").textContent = "Sodium Dev";
+    el("activeName").textContent = "Sodium";
     el("welcome").style.display = "";
     showZoom();
   }
@@ -9985,7 +9981,7 @@ async function reloadImportedState(oldUrls, oldPinned) {
     await invoke("close_webview", { id: s.id }).catch(() => {});
     if (activeId === s.id) {
       activeId = null;
-      el("activeName").textContent = "Sodium Dev";
+      el("activeName").textContent = "Sodium";
       el("welcome").style.display = "";
       showZoom();
       if (splitOn) await exitSplit();

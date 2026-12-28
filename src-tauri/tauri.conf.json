@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Sodium Dev",
+  "productName": "Sodium",
   "version": "0.25.0",
-  "identifier": "id.sodium.dev",
+  "identifier": "id.sodium.desktop",
   "build": {
     "frontendDist": "../ui",
     "beforeBuildCommand": "node scripts/pasang-ikon.js"

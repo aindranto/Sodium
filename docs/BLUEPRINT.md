@@ -1,7 +1,7 @@
 # Sodium — Blueprint Rebuild Ringan (basis: Ferdium)
 Dibedah dari: github.com/ferdium/ferdium-app (branch develop, v7.2.4-nightly.4, Electron 44.2.0) — 21 Nov 2026
 
-> Catatan status Dev 0.25.0 (29 Des 2026): dokumen ini catatan desain dan riwayat. Janji lama di bawah tidak semua berlaku. Yang tidak berlaku pada Dev 0.25.0: adblock engine umum, DNS atau Cloudflare DoH, tema Graphite atau Glass, blur chrome, panel melayang, caption pill, clear cache bawaan, dan build macOS atau Linux. Yang berlaku: Obsidian rata Gelap dan Terang, tema custom, skrip YouTube khusus, Split view, rel kanan, shell ready dengan antrean layanan, dan kanal pembaruan Dev mati. Versi publik ada di main dan halaman Releases, bukan cabang Dev ini.
+> Catatan status final 0.25.0 (29 Des 2026): dokumen ini catatan desain dan riwayat. Janji lama di bawah tidak semua berlaku. Yang tidak berlaku pada Sodium 0.25.0: adblock engine umum, DNS atau Cloudflare DoH, tema Graphite atau Glass, blur chrome, panel melayang, caption pill, clear cache bawaan, galeri tema website yang belum terbit, dan build macOS atau Linux. Yang berlaku: identitas final Sodium `id.sodium.desktop`, Obsidian rata Gelap dan Terang, tema custom rata, skrip YouTube khusus, Split view yang tetap hidup sesudah minimize taskbar, rel kanan, shell ready dengan antrean layanan, garis topbar kontinu, restore terlihat, dan kanal pembaruan final hidup.
 
 ## 1. Kenapa Ferdium berat (hasil bedah repo asli)
 
@@ -2267,3 +2267,13 @@ Perbaikan bug dari laporan pengguna di Threads (diteruskan Agung 3 Des 2026): pi
 - **Ikon build**: workflow CI masih menggambar ikon Na lama setiap build dan file workflow hanya bisa diubah lewat web UI GitHub, jadi `scripts/pasang-ikon.js` berjalan sebagai beforeBuildCommand dan menimpa `src-tauri/icons` dengan logo baru sebelum bundling, tanpa dependensi. Varian Dev terdeteksi dari productName dan memakai titik cincin. Bila workflow diperbarui Agung lewat web UI untuk memakai logo baru langsung, script ini boleh dihapus.
 - **UI**: tile Na di layar sambutan dan layar kunci diganti SVG spiral versi margin.
 - **Versi**: naik ke `0.19.9` di empat tempat, README Versi terbaru 0.19.9 dan paragraf logo baru.
+
+## 63. v0.25.0 — Shell ready, Obsidian rata, Split view persisten (rilis)
+
+- **Basis dan vonis**: dibangun dari basis final v0.19.9 lewat tahap Dev, bukan meneruskan adblock engine atau DNS dari jalur Dev lama. Agung menguji Dev 0.25.0 di laptopnya dan menyatakan semua lulus 29 Des 2026, termasuk split sesudah klik taskbar, garis topbar, restore, caption, shell responsif, dan sesi layanan.
+- **Startup**: kerangka shell tampil dan bisa dipakai lebih dulu, config dibaca satu kali, layanan aktif dibuka dulu, pendamping dan layanan ter-pin antre satu per satu dengan status Menunggu, Memuat, Siap, Gagal. Responsivitas didahulukan, installer tetap di bawah 10 MB.
+- **UI**: Obsidian rata Gelap dan Terang menggantikan Graphite dan Glass. Tema custom tetap mengubah warna, aksen, dan stiker dengan geometri rata. Rel kanan berisi Notifikasi, Unduhan, Senyap, Split, Pengaturan, Kunci, Info. Caption mentok kanan, restore satu diagonal terlihat, garis topbar kontinu ujung ke ujung.
+- **Split view**: label menu Buka di Split view dan Open in Split view. Gate ukuran tidak lagi mematikan split pada keadaan jendela degenerate saat minimize, jadi split pulih sesudah restore dari taskbar. Jendela sehat yang benar-benar terlalu sempit tetap menutup split.
+- **Identitas final**: product Sodium, identifier `id.sodium.desktop`, folder data final, judul tray menu Windows Hello Sodium, Pengaturan Sodium v0.25.0, autostart memakai kunci identifier final, kanal pembaruan hidup dengan verifikasi hash installer di Rust.
+- **Janji jujur**: skrip YouTube bukan adblock umum. Tidak ada DNS khusus, Graphite, Glass, blur chrome, panel melayang, caption pill, atau clear cache bawaan. Galeri tema website belum terbit dan tombolnya nonaktif. Linux dan macOS parkir, Windows target utama.
+- **Migrasi**: config schema tetap, kunci asing dipertahankan. Tema Graphite atau Glass lama jatuh ke Obsidian Gelap, tema custom lama menjadi rata tanpa kehilangan warna dan stiker. Cadangkan config sebelum naik versi.
