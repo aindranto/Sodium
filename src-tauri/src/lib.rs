@@ -295,6 +295,58 @@ fn refuse_symlink(path: &Path) -> Result<(), String> {
     }
 }
 
+fn sync_dir(dir: &Path) {
+    // Best effort: flush the directory entry after rename so a
+    // power loss does not resurrect the old name. Windows needs
+    // FILE_FLAG_BACKUP_SEMANTICS to open a directory handle.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        if let Ok(f) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0x0200_0000)
+            .open(dir)
+        {
+            let _ = f.sync_all();
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(f) = std::fs::File::open(dir) {
+            let _ = f.sync_all();
+        }
+    }
+}
+
+const DATA_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Read a durable data file with a hard cap from the handle
+/// itself, refusing links. Missing is None. A file that grows
+/// past the cap between metadata and read is still refused:
+/// the take limit, not the metadata, is the bound.
+fn read_capped_file(path: &Path, cap: u64) -> Result<Option<Vec<u8>>, String> {
+    use std::io::Read;
+    refuse_symlink(path)?;
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.len() > cap {
+        return Err("berkas data tidak valid atau terlalu besar".to_string());
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::by_ref(&mut file)
+        .take(cap + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > cap {
+        return Err("berkas data tidak valid atau terlalu besar".to_string());
+    }
+    Ok(Some(bytes))
+}
+
 fn write_atomic(path: &Path, bytes: &[u8], backup: bool) -> Result<(), String> {
     let dir = path.parent().ok_or("folder data tidak valid")?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -327,13 +379,15 @@ fn write_atomic(path: &Path, bytes: &[u8], backup: bool) -> Result<(), String> {
         let bak = dir.join(format!("{file_name}.bak"));
         let bak_tmp = dir.join(format!("{file_name}.{unique}.bak.tmp"));
         refuse_symlink(&bak)?;
-        let previous = std::fs::read(path).map_err(|e| e.to_string())?;
+        let previous = read_capped_file(path, DATA_MAX_BYTES)?
+            .ok_or("berkas data hilang saat dicadangkan")?;
         if let Err(e) = write_new(&bak_tmp, &previous) {
             let _ = std::fs::remove_file(&bak_tmp);
             return Err(e);
         }
         refuse_symlink(&bak)?;
         std::fs::rename(&bak_tmp, &bak).map_err(|e| e.to_string())?;
+        sync_dir(dir);
     }
     if let Err(e) = write_new(&tmp, bytes) {
         let _ = std::fs::remove_file(&tmp);
@@ -341,6 +395,7 @@ fn write_atomic(path: &Path, bytes: &[u8], backup: bool) -> Result<(), String> {
     }
     refuse_symlink(path)?;
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    sync_dir(dir);
     Ok(())
 }
 
@@ -374,25 +429,11 @@ const KNOWN_CFG_KEYS: &[&str] = &[
 ];
 
 fn read_config_file(path: &Path) -> Result<Option<serde_json::Value>, String> {
-    use std::io::Read;
-    refuse_symlink(path)?;
-    let mut file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.to_string()),
+    let Some(bytes) = read_capped_file(path, CONFIG_MAX_BYTES)
+        .map_err(|_| "config.json tidak valid atau terlalu besar".to_string())?
+    else {
+        return Ok(None);
     };
-    let meta = file.metadata().map_err(|e| e.to_string())?;
-    if !meta.is_file() || meta.len() > CONFIG_MAX_BYTES {
-        return Err("config.json tidak valid atau terlalu besar".to_string());
-    }
-    let mut bytes = Vec::new();
-    std::io::Read::by_ref(&mut file)
-        .take(CONFIG_MAX_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > CONFIG_MAX_BYTES {
-        return Err("config.json tidak valid atau terlalu besar".to_string());
-    }
     let text = String::from_utf8(bytes).map_err(|_| "config.json rusak".to_string())?;
     let value: serde_json::Value =
         serde_json::from_str(&text).map_err(|_| "config.json rusak".to_string())?;
@@ -420,18 +461,34 @@ fn merge_preserving_foreign_config(
     if let Some(existing_obj) = existing.and_then(|v| v.as_object()) {
         // Never downgrade the on-disk schema or revision: a
         // stale UI snapshot must not rewind a newer config.
+        // A non-numeric schema/rev on disk belongs to a build
+        // this one does not understand: carry it verbatim
+        // instead of letting a stale snapshot delete or
+        // overwrite it. Numeric disk values win when higher;
+        // a non-numeric incoming value never wins.
         if let Some(existing_schema) = existing_obj.get("schemaVersion") {
-            let incoming_schema = obj
-                .get("schemaVersion")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            if existing_schema.as_u64().unwrap_or(0) > incoming_schema {
+            let incoming_schema = obj.get("schemaVersion").and_then(|v| v.as_u64());
+            let keep_disk = match (existing_schema.as_u64(), incoming_schema) {
+                (Some(disk), Some(incoming)) => disk > incoming,
+                (Some(_), None) => true,
+                (None, _) => true,
+            };
+            if keep_disk {
                 obj.insert("schemaVersion".to_string(), existing_schema.clone());
             }
         }
         if let Some(existing_rev) = existing_obj.get("rev") {
-            let incoming_rev = obj.get("rev").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            if existing_rev.as_f64().unwrap_or(0.0) > incoming_rev {
+            let incoming_rev = obj
+                .get("rev")
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite());
+            let disk_rev = existing_rev.as_f64().filter(|v| v.is_finite());
+            let keep_disk = match (disk_rev, incoming_rev) {
+                (Some(disk), Some(incoming)) => disk > incoming,
+                (Some(_), None) => true,
+                (None, _) => true,
+            };
+            if keep_disk {
                 obj.insert("rev".to_string(), existing_rev.clone());
             }
         }
@@ -2751,15 +2808,23 @@ struct WindowStateFile {
 }
 
 fn load_window_state(app: &tauri::AppHandle) -> Option<WindowStateFile> {
-    let path = app.path().app_data_dir().ok()?.join("window-state.json");
-    let text = std::fs::read_to_string(path).ok()?;
-    let saved: WindowStateFile = serde_json::from_str(&text).ok()?;
-    if saved.width < 900.0 || saved.height < 600.0 || saved.width > 10000.0 || saved.height > 10000.0
+    let dir = app.path().app_data_dir().ok()?;
+    let read = |name: &str| -> Option<WindowStateFile> {
+        let bytes = read_capped_file(&dir.join(name), DATA_MAX_BYTES).ok()??;
+        serde_json::from_slice(&bytes).ok()
+    };
+    let saved = read("window-state.json").or_else(|| read("window-state.json.bak"))?;
+    if !saved.width.is_finite()
+        || !saved.height.is_finite()
+        || saved.width < 900.0
+        || saved.height < 600.0
+        || saved.width > 10000.0
+        || saved.height > 10000.0
     {
         return None;
     }
     if let (Some(x), Some(y)) = (saved.x, saved.y) {
-        if x < -10000.0 || x > 10000.0 || y < -10000.0 || y > 10000.0 {
+        if !x.is_finite() || !y.is_finite() || x < -10000.0 || x > 10000.0 || y < -10000.0 || y > 10000.0 {
             return None;
         }
     }
@@ -2779,7 +2844,7 @@ fn save_window_state(app: &tauri::AppHandle, window: &tauri::Window) {
     };
     if let Ok(dir) = app.path().app_data_dir() {
         if let Ok(text) = serde_json::to_string(&saved) {
-            let _ = write_atomic(&dir.join("window-state.json"), text.as_bytes(), false);
+            let _ = write_atomic(&dir.join("window-state.json"), text.as_bytes(), true);
         }
     }
 }
@@ -4859,9 +4924,23 @@ fn claim_data_guard(app: &tauri::AppHandle) -> bool {
         .path()
         .app_data_dir()
         .unwrap_or_else(|_| PathBuf::from("sodium-dev"));
+    // Create the folder first: canonicalize on a missing
+    // folder fails and the junction spelling would hash
+    // differently from the real target, letting two builds
+    // share one folder unnoticed on first run.
+    let _ = std::fs::create_dir_all(&dir);
     let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
+    let mut key = canonical.to_string_lossy().to_lowercase();
+    if let Some(rest) = key.strip_prefix(r"\\?\unc\") {
+        key = format!(r"\\{}", rest);
+    } else if let Some(rest) = key.strip_prefix(r"\\?\") {
+        key = rest.to_string();
+    }
+    while key.len() > 3 && key.ends_with('\\') {
+        key.pop();
+    }
     let mut hasher = DefaultHasher::new();
-    canonical.to_string_lossy().to_lowercase().hash(&mut hasher);
+    key.hash(&mut hasher);
     let name = HSTRING::from(format!("Local\\SodiumDataGuard-{:016x}", hasher.finish()));
     let handle = unsafe { CreateMutexW(None, false, &name) };
     match handle {
@@ -5006,20 +5085,12 @@ fn load_notifications(app: &tauri::AppHandle) -> Vec<PageNotification> {
     let Some(path) = notifications_path(app) else {
         return Vec::new();
     };
-    if path_is_symlink(&path)
-        || std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > CONFIG_MAX_BYTES
-    {
-        return Vec::new();
-    }
-    if path_is_symlink(&path)
-        || std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > CONFIG_MAX_BYTES
-    {
-        return Vec::new();
-    }
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
+    let read = |p: &Path| -> Option<Vec<PageNotification>> {
+        let bytes = read_capped_file(p, DATA_MAX_BYTES).ok()??;
+        serde_json::from_slice(&bytes).ok()
     };
-    let Ok(raw) = serde_json::from_str::<Vec<PageNotification>>(&text) else {
+    let bak = path.with_file_name("notifications.json.bak");
+    let Some(raw) = read(&path).or_else(|| read(&bak)) else {
         return Vec::new();
     };
     // v0.14.1: stores written by older versions can hold
@@ -5053,7 +5124,7 @@ fn persist_notifications(app: &tauri::AppHandle) {
         serde_json::to_string(&*list).unwrap_or_else(|_| "[]".to_string())
     };
     let _ = dir;
-    let _ = write_atomic(&path, text.as_bytes(), false);
+    let _ = write_atomic(&path, text.as_bytes(), true);
 }
 
 /// Debounced persist (v0.11.0): notifications can arrive in
@@ -7019,7 +7090,9 @@ fn load_config(app: tauri::AppHandle) -> Result<Option<String>, String> {
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let path = dir.join("config.json");
     match read_config_file(&path)? {
-        Some(_) => std::fs::read_to_string(path)
+        // Serialize the value already read under the cap; a
+        // second uncapped read could race a growing file.
+        Some(value) => serde_json::to_string(&value)
             .map(Some)
             .map_err(|e| e.to_string()),
         None => Ok(None),
@@ -7041,6 +7114,18 @@ fn save_config(app: tauri::AppHandle, data: String) -> Result<(), String> {
         || incoming
             .get("data")
             .map(|v| !v.is_object())
+            .unwrap_or(false)
+        || incoming
+            .get("schemaVersion")
+            .map(|v| v.as_u64().map(|n| n < 1).unwrap_or(true))
+            .unwrap_or(false)
+        || incoming
+            .get("rev")
+            .map(|v| {
+                v.as_f64()
+                    .map(|n| !n.is_finite() || n < 0.0)
+                    .unwrap_or(true)
+            })
             .unwrap_or(false)
     {
         return Err("config tidak valid".to_string());
@@ -7601,20 +7686,31 @@ fn lock_hello_setup(app: tauri::AppHandle, state: State<'_, AppState>, pin: Stri
 /// flagged off, so nothing recoverable without the PIN stays
 /// behind.
 #[tauri::command]
-fn lock_hello_disable(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+fn lock_hello_disable(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    pin: String,
+) -> Result<bool, String> {
+    // Disarming Hello destroys the recovery opener, so it
+    // asks for the PIN like setup and disable do. An open
+    // but unattended app must not lose its Hello path to a
+    // stray click.
     let _config_guard = state.config_lock.lock().unwrap();
     match read_lock_state(&app) {
         LockState::Valid(mut store) => {
+            if unlock_token(&store, &pin).is_none() {
+                return Ok(false);
+            }
             store.hello = None;
             store.hello_on = false;
             write_lock_store_locked(&app, Some(&store))?;
+            Ok(true)
         }
         LockState::Invalid => {
-            return Err("Data kunci rusak atau tidak terbaca. PIN tidak direset.".to_string());
+            Err("Data kunci rusak atau tidak terbaca. PIN tidak direset.".to_string())
         }
-        LockState::Missing => {}
+        LockState::Missing => Ok(false),
     }
-    Ok(())
 }
 
 /// Open via Windows Hello: the system verification must
@@ -7745,7 +7841,24 @@ fn spawn_idle_watcher(app: tauri::AppHandle) {
 /// Returns false when the dialog was cancelled.
 #[tauri::command]
 fn export_config(data: String) -> Result<bool, String> {
-    if data.len() as u64 > CONFIG_MAX_BYTES || data.contains("\"sodium.lock\"") {
+    if data.len() as u64 > CONFIG_MAX_BYTES {
+        return Err("Data ekspor tidak valid.".to_string());
+    }
+    // Parse instead of substring search: a unicode-escaped
+    // "sodium.lock" key must not slip past, and the words
+    // inside a service name must not block a clean export.
+    let value: serde_json::Value =
+        serde_json::from_str(&data).map_err(|_| "Data ekspor tidak valid.".to_string())?;
+    fn has_lock_key(v: &serde_json::Value) -> bool {
+        match v {
+            serde_json::Value::Object(map) => {
+                map.contains_key("sodium.lock") || map.values().any(has_lock_key)
+            }
+            serde_json::Value::Array(items) => items.iter().any(has_lock_key),
+            _ => false,
+        }
+    }
+    if !value.is_object() || has_lock_key(&value) {
         return Err("Data ekspor tidak valid.".to_string());
     }
     let Some(path) = rfd::FileDialog::new()
@@ -7755,7 +7868,7 @@ fn export_config(data: String) -> Result<bool, String> {
     else {
         return Ok(false);
     };
-    std::fs::write(&path, data).map_err(|e| e.to_string())?;
+    write_atomic(&path, data.as_bytes(), false)?;
     Ok(true)
 }
 
@@ -7772,21 +7885,40 @@ fn import_config() -> Result<Option<String>, String> {
     else {
         return Ok(None);
     };
-    use std::io::Read;
-    let mut file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
-    let meta = file.metadata().map_err(|e| e.to_string())?;
-    if !meta.is_file() || meta.len() > CONFIG_MAX_BYTES {
-        return Err("Berkas terlalu besar (maks 16 MB).".to_string());
-    }
-    let mut bytes = Vec::new();
-    std::io::Read::by_ref(&mut file)
-        .take(CONFIG_MAX_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > CONFIG_MAX_BYTES {
-        return Err("Berkas terlalu besar (maks 16 MB).".to_string());
-    }
+    let bytes = read_capped_file(&path, CONFIG_MAX_BYTES)
+        .map_err(|_| "Berkas terlalu besar (maks 16 MB).".to_string())?
+        .ok_or("Berkas konfigurasi tidak valid.")?;
     let text = String::from_utf8(bytes).map_err(|_| "Berkas konfigurasi tidak valid.".to_string())?;
+    // Shape gate in Rust too: JSON.parse in the UI turns
+    // 1e999 into Infinity, so a non-finite rev must die
+    // here, and a lock credential never rides an import,
+    // escaped key or not.
+    let value: serde_json::Value =
+        serde_json::from_str(&text).map_err(|_| "Berkas konfigurasi tidak valid.".to_string())?;
+    let obj = value
+        .as_object()
+        .ok_or("Berkas konfigurasi tidak valid.")?;
+    if obj.contains_key("sodium.lock")
+        || obj
+            .get("data")
+            .and_then(|d| d.as_object())
+            .map(|d| d.contains_key("sodium.lock"))
+            .unwrap_or(false)
+        || obj
+            .get("schemaVersion")
+            .map(|v| v.as_u64().map(|n| n < 1).unwrap_or(true))
+            .unwrap_or(false)
+        || obj
+            .get("rev")
+            .map(|v| {
+                v.as_f64()
+                    .map(|n| !n.is_finite() || n < 0.0)
+                    .unwrap_or(true)
+            })
+            .unwrap_or(false)
+    {
+        return Err("Berkas konfigurasi tidak valid.".to_string());
+    }
     Ok(Some(text))
 }
 
@@ -8232,6 +8364,28 @@ mod tests {
             "{\"rev\":1}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_numeric_disk_schema_rev_survive_merge() {
+        let existing = serde_json::json!({
+            "schemaVersion": "future", "rev": "future",
+            "data": {"sodium.futureSetting": "disk"}
+        });
+        let incoming = serde_json::json!({
+            "schemaVersion": 1, "rev": 99,
+            "data": {"sodium.services": "[]"}
+        });
+        let merged = merge_preserving_foreign_config(Some(&existing), incoming).unwrap();
+        assert_eq!(merged["schemaVersion"], "future");
+        assert_eq!(merged["rev"], "future");
+        assert_eq!(merged["data"]["sodium.futureSetting"], "disk");
+        // Incoming non-numeric never overwrites numeric disk.
+        let existing = serde_json::json!({"schemaVersion": 2, "rev": 50, "data": {}});
+        let incoming = serde_json::json!({"schemaVersion": "x", "rev": null, "data": {}});
+        let merged = merge_preserving_foreign_config(Some(&existing), incoming).unwrap();
+        assert_eq!(merged["schemaVersion"], 2);
+        assert_eq!(merged["rev"], 50);
     }
 
     #[test]

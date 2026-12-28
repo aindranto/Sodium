@@ -3087,6 +3087,15 @@ function trapCandidates(root) {
 }
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Tab") return;
+  if (appLocked) {
+    const f = trapCandidates(el("lockScreen"));
+    if (!f.length) { e.preventDefault(); return; }
+    const first = f[0], last = f[f.length - 1];
+    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    else if (!el("lockScreen").contains(document.activeElement)) { e.preventDefault(); first.focus(); }
+    return;
+  }
   // S21: a floating menu open means the tab cycle belongs to it.
   const menu = [groupMenu, inboxMenu, dlMenu, notifMenu, muteMenu].find(m => !m.hidden);
   if (menu) {
@@ -5376,7 +5385,24 @@ let lockInvalid = false;
 let lockWaitUntil = 0;
 let lockWaitTimer = null;
 let deferredRestore = null; // boot restore, run on first unlock
-let lockFormMode = null; // "setup" | "change" | "disable" | "hello"
+let lockReturnFocus = null;
+// Shell inert while locked: every body child except the lock
+// screen leaves the tab order, the click path, and the
+// accessibility tree. The overlay alone only blocked clicks;
+// Tab and screen readers still reached the controls behind it.
+function setShellInert(locked) {
+  for (const node of document.body.children) {
+    if (node.id === "lockScreen" || node.tagName === "SCRIPT") continue;
+    if (locked) {
+      node.inert = true;
+      node.setAttribute("aria-hidden", "true");
+    } else {
+      node.inert = false;
+      node.removeAttribute("aria-hidden");
+    }
+  }
+}
+let lockFormMode = null; // "setup" | "change" | "disable" | "hello" | "helloDisable"
 
 function lockAutoMinutes() {
   const v = parseInt(localStorage.getItem("sodium.lockAuto") || "15", 10);
@@ -5419,6 +5445,7 @@ function paintLockNote() {
 
 async function lockApp() {
   if (!lockConfigured || appLocked) return;
+  lockReturnFocus = document.activeElement;
   appLocked = true;
   // The drawer hides for the lock (v0.19.0): a temporary
   // drawer ends, downloads over the pin collapse back to it,
@@ -5445,10 +5472,12 @@ async function lockApp() {
   el("lockForgotText").hidden = true;
   el("lockHelloBtn").hidden = !lockHelloOn || lockInvalid;
   el("lockScreen").hidden = false;
-  if (lockInvalid) lockMsg("Data kunci rusak atau tidak terbaca. PIN tidak direset.");
+  setShellInert(true);
+  if (lockInvalid) lockMsg("Data kunci rusak atau tidak terbaca. PIN tidak direset. Tutup Sodium Dev dan periksa config.json di %APPDATA%\\id.sodium.dev, atau hapus kunci sodium.lock dari berkas itu untuk mengatur ulang.");
   paintLoadBars();
   await invoke("set_services_visible", { visible: false }).catch(() => {});
-  if (!lockInvalid) el("lockPin").focus();
+  if (lockInvalid) el("lockForgot").focus();
+  else el("lockPin").focus();
 }
 
 async function unlockApp() {
@@ -5459,6 +5488,7 @@ async function unlockApp() {
   lockWaitUntil = 0;
   lockMuteHold = false;
   evaluateMute();
+  setShellInert(false);
   el("lockScreen").hidden = true;
   el("lockPin").value = "";
   await invoke("set_services_visible", { visible: true }).catch(() => {});
@@ -5474,6 +5504,11 @@ async function unlockApp() {
   await syncDrawerStrip();
   paintLoadBars();
   inboxBecameVisible();
+  scheduleYtAdblockCheck();
+  if (lockReturnFocus && document.contains(lockReturnFocus) && !lockReturnFocus.disabled) {
+    lockReturnFocus.focus();
+  }
+  lockReturnFocus = null;
 }
 
 // The boot gate: asked BEFORE the pinned services start and
@@ -5502,9 +5537,11 @@ async function initLockGate() {
   el("lockPin").disabled = lockInvalid;
   el("lockUnlockBtn").disabled = lockInvalid;
   el("lockScreen").hidden = false;
-  if (lockInvalid) lockMsg("Data kunci rusak atau tidak terbaca. PIN tidak direset. Tutup Sodium Dev dan periksa config.json, atau hapus kunci sodium.lock dari berkas itu untuk mengatur ulang.");
+  setShellInert(true);
+  if (lockInvalid) lockMsg("Data kunci rusak atau tidak terbaca. PIN tidak direset. Tutup Sodium Dev dan periksa config.json di %APPDATA%\\id.sodium.dev, atau hapus kunci sodium.lock dari berkas itu untuk mengatur ulang.");
   await invoke("set_services_visible", { visible: false }).catch(() => {});
-  if (!lockInvalid) el("lockPin").focus();
+  if (lockInvalid) el("lockForgot").focus();
+  else el("lockPin").focus();
 }
 
 function lockMsg(text) {
@@ -5658,7 +5695,7 @@ function openLockForm(mode) {
   const old = el("lockOldPin"), nw = el("lockNewPin"), nw2 = el("lockNewPin2");
   old.value = ""; nw.value = ""; nw2.value = "";
   old.hidden = mode === "setup";
-  nw.hidden = nw2.hidden = mode === "disable" || mode === "hello";
+  nw.hidden = nw2.hidden = mode === "disable" || mode === "hello" || mode === "helloDisable";
   (mode === "setup" ? nw : old).focus();
 }
 function closeLockForm() {
@@ -5703,6 +5740,11 @@ async function saveLockForm() {
       if (!ok) return lockFormError("PIN salah.");
       lockHelloOn = true;
       showToast("Windows Hello aktif untuk membuka kunci.");
+    } else if (lockFormMode === "helloDisable") {
+      const ok = await invoke("lock_hello_disable", { pin: old });
+      if (!ok) return lockFormError("PIN salah.");
+      lockHelloOn = false;
+      showToast("Windows Hello dimatikan.");
     } else {
       return;
     }
@@ -5761,14 +5803,10 @@ el("lockTriggerSel").addEventListener("change", () => {
   pushLockIdle();
   paintLockNote();
 });
-el("lockHelloToggle").addEventListener("change", async () => {
-  if (el("lockHelloToggle").checked) {
-    openLockForm("hello");
-  } else {
-    try { await invoke("lock_hello_disable"); } catch {}
-    lockHelloOn = false;
-    paintLockSettings();
-  }
+el("lockHelloToggle").addEventListener("change", () => {
+  // Both directions ask for the PIN: arming Hello creates
+  // the recovery opener, disarming destroys it.
+  openLockForm(el("lockHelloToggle").checked ? "hello" : "helloDisable");
 });
 el("lockFormSave").addEventListener("click", saveLockForm);
 el("lockFormCancel").addEventListener("click", closeLockForm);
@@ -6191,6 +6229,7 @@ async function pushAdblockToRust() {
   try { await invoke("set_adblock_script", { script }); } catch { /* older Rust */ }
 }
 async function checkYtAdblock(manual) {
+  if (appLocked) return;
   try {
     const res = await fetch(ADBLOCK_MANIFEST_URL);
     if (!res.ok) throw new Error("http " + res.status);
@@ -6227,6 +6266,7 @@ async function checkYtAdblock(manual) {
   if (!settingsPanel.hidden && settingsSectionName === "adblock") paintAdblockPanel();
 }
 function scheduleYtAdblockCheck() {
+  if (appLocked) return;
   const last = ytAdblockInfo().lastCheck || 0;
   if (Date.now() - last < 24 * 60 * 60 * 1000) return;
   setTimeout(() => checkYtAdblock(false), 7000);
@@ -6242,9 +6282,19 @@ function paintAdblockPanel() {
   el("adblockChecked").textContent = info.lastCheck ? new Date(info.lastCheck).toLocaleString("id-ID") : "Belum pernah";
 }
 el("adblockToggle").addEventListener("change", async () => {
-  ytAdblockEnabled = el("adblockToggle").checked;
+  const wanted = el("adblockToggle").checked;
+  try {
+    await invoke("set_adblock_enabled", { enabled: wanted });
+  } catch {
+    el("adblockToggle").checked = ytAdblockEnabled;
+    showToast("Adblock YouTube gagal diubah.");
+    return;
+  }
+  ytAdblockEnabled = wanted;
   localStorage.setItem("sodium.ytAdblock", ytAdblockEnabled ? "1" : "0"); scheduleConfigSave();
-  try { await invoke("set_adblock_enabled", { enabled: ytAdblockEnabled }); } catch { /* older Rust */ }
+  showToast(ytAdblockEnabled
+    ? "Adblock YouTube aktif untuk layanan YouTube yang dibuka setelah ini."
+    : "Adblock YouTube mati untuk layanan YouTube yang dibuka setelah ini.");
 });
 el("adblockCheckBtn").addEventListener("click", () => checkYtAdblock(true));
 
@@ -6986,7 +7036,11 @@ function validateImport(snap) {
     if (snap.schemaVersion > 1) throw new Error("schema-newer");
   }
   if (!snap.data || typeof snap.data !== "object" || Array.isArray(snap.data)) throw new Error("data");
-  if (snap.rev !== undefined && typeof snap.rev !== "number") throw new Error("rev");
+  if (snap.rev !== undefined && (typeof snap.rev !== "number" || !Number.isFinite(snap.rev) || snap.rev < 0)) throw new Error("rev");
+  // A lock credential never rides an import, top level or
+  // inside data, whatever spelling the file used.
+  delete snap["sodium.lock"];
+  delete snap.data["sodium.lock"];
   const raw = snap.data["sodium.services"];
   if (typeof raw !== "string") throw new Error("services");
   const list = JSON.parse(raw);
@@ -7155,7 +7209,7 @@ function validateImport(snap) {
         const cleanDl = parsedDl.filter(d => {
           if (!d || typeof d !== "object" || Array.isArray(d)) return false;
           if (typeof d.name !== "string" || typeof d.path !== "string") return false;
-          if (typeof d.time !== "number") return false;
+          if (typeof d.time !== "number" || !Number.isFinite(d.time)) return false;
           if (d.status !== undefined && !DL_STATUSES.includes(d.status)) return false;
           if (d.source !== undefined && !knownSources.has(String(d.source))) return false;
           return true;
@@ -7177,7 +7231,7 @@ function validateImport(snap) {
       const verOk = info && typeof info.version === "string"
         && /^\d+\.\d+\.\d+$/.test(info.version)
         && !versionNewer(info.version, ADBLOCK_BUNDLED_VERSION);
-      const checkOk = !info || typeof info.lastCheck !== "number" || info.lastCheck <= Date.now();
+      const checkOk = !info || typeof info.lastCheck !== "number" || (Number.isFinite(info.lastCheck) && info.lastCheck <= Date.now());
       if (!verOk || !checkOk) delete snap.data["sodium.ytAdblockInfo"];
     } catch { delete snap.data["sodium.ytAdblockInfo"]; }
   }
