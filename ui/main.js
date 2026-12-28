@@ -7948,6 +7948,72 @@ let lockFormMode = null;
 // nonaktif, ketikan tidak diklaim masuk PIN, tombol Buka
 // menjadi coba lagi membuktikan hide. Fail-closed.
 let lockHidePending = false;
+// Single-flight transisi kunci: lock, unlock (PIN/Hello/
+// Lupa), boot gate, dan retry bukti hide berbagi satu
+// gerbang. Klik + Enter + digit keenam, Hello bersamaan
+// PIN, atau lock event di tengah unlock tidak pernah
+// menjalankan dua invoke transisi paralel. Pemanggil yang
+// datang saat sibuk ditolak (false), bukan diantrekan:
+// hasil transisi pertama tetap koheren dan pengguna
+// mengulang sesudah kontrol aktif lagi.
+let lockBusy = false;
+let lockFocusAfter = null;
+function lockWaitActive() { return lockWaitUntil > Date.now(); }
+function paintLockControls() {
+  const waiting = lockWaitActive();
+  const pin = el("lockPin"), unlock = el("lockUnlockBtn");
+  const hello = el("lockHelloBtn"), forgot = el("lockForgot");
+  pin.disabled = lockBusy || lockHidePending || waiting;
+  pin.setAttribute("aria-label", t("lock.pinAria"));
+  if (lockHidePending) pin.removeAttribute("aria-invalid");
+  // Buka hanya aktif sebagai coba lagi bukti hide selama
+  // hide belum terbukti; selama transisi atau jeda PIN
+  // tombol ini nonaktif seperti kontrol lain.
+  unlock.disabled = lockBusy || waiting;
+  unlock.textContent = lockBusy ? t("lock.processing")
+    : lockHidePending ? t("common.retry") : t("lock.unlock");
+  unlock.setAttribute("aria-label", lockBusy ? t("lock.processingAria")
+    : lockHidePending ? t("lock.retryHideAria") : t("lock.unlock"));
+  hello.disabled = lockBusy || lockHidePending || waiting;
+  forgot.disabled = lockBusy || lockHidePending || waiting;
+  el("bootGateRetry").disabled = lockBusy;
+  el("lockBtn").disabled = lockBusy;
+  el("lockNowBtn").disabled = lockBusy;
+  el("lockScreen").setAttribute("aria-busy", String(lockBusy));
+  el("bootGate").setAttribute("aria-busy", String(lockBusy));
+}
+// Fokus tidak pernah diarahkan ke kontrol nonaktif di
+// tengah transisi: niat fokus disimpan dan diterapkan
+// sesudah busy lepas dan kontrol dilukis ulang.
+function focusLockControl(which) {
+  if (lockBusy) { lockFocusAfter = which; return; }
+  const target = which === "pin" ? el("lockPin")
+    : which === "unlock" ? el("lockUnlockBtn")
+    : which === "hello" ? el("lockHelloBtn")
+    : which === "forgot" ? el("lockForgot")
+    : which === "screen" ? el("lockScreen")
+    : el("bootGateRetry");
+  if (!target || target.disabled || target.hidden) return;
+  if ((which === "pin" || which === "unlock" || which === "hello" || which === "forgot" || which === "screen")
+      && (!appLocked || el("lockScreen").hidden)) return;
+  if (which === "bootRetry" && el("bootGate").hidden) return;
+  target.focus();
+}
+async function runLockTransition(fn) {
+  if (lockBusy) return false;
+  lockBusy = true;
+  lockFocusAfter = null;
+  paintLockControls();
+  try {
+    return await fn();
+  } finally {
+    lockBusy = false;
+    paintLockControls();
+    const which = lockFocusAfter;
+    lockFocusAfter = null;
+    if (which) focusLockControl(which);
+  }
+}
 async function proveLockedHide() {
   // Bukti dua lapis: gerbang Rust tertutup + hide langsung
   // + fokus OS ke UI (set_app_locked), lalu layout hide
@@ -7961,9 +8027,7 @@ async function proveLockedHide() {
 }
 function paintLockHidePending(pending) {
   lockHidePending = pending;
-  el("lockPin").disabled = pending;
-  el("lockHelloBtn").disabled = pending;
-  el("lockUnlockBtn").disabled = false;
+  paintLockControls();
   if (pending) lockMsg(t("layout.timeout"));
 } // "setup" | "change" | "disable" | "hello" | "forgot"
 
@@ -8006,9 +8070,14 @@ function paintLockNote() {
   n.hidden = !text;
 }
 
-async function lockApp() {
-  if (!lockConfigured || appLocked) return;
+async function lockAppInner() {
+  if (!lockConfigured || appLocked) return false;
   appLocked = true;
+  // Timer jeda siklus sebelumnya mati sebelum paint apa
+  // pun: callback lama tidak boleh mengaktifkan PIN,
+  // mencuri fokus, atau menimpa pesan hide-pending.
+  if (lockWaitTimer) { clearInterval(lockWaitTimer); lockWaitTimer = null; }
+  lockWaitUntil = 0;
   // Shell inert dan layar kunci tampil sejak transisi
   // mulai, bukan sesudah hide terbukti: klik selama jeda
   // layout tidak menyentuh layanan atau Pengaturan, dan
@@ -8040,11 +8109,8 @@ async function lockApp() {
   // selama belum terbukti.
   let gateOk = true;
   try { await invoke("set_app_locked", { locked: true }); } catch { gateOk = false; }
-  // The countdown painting from a previous lock cycle ends
-  // here. The Rust counter itself survives relocking: the
-  // next attempt is answered with the remaining wait.
-  if (lockWaitTimer) { clearInterval(lockWaitTimer); lockWaitTimer = null; }
-  lockWaitUntil = 0;
+  // The Rust counter itself survives relocking: the next
+  // attempt is answered with the remaining wait.
   await closePanels();
   // Kunci mengambil alih modal: scrim dan klaim modal
   // tidak boleh tertinggal di atas layar kunci.
@@ -8077,11 +8143,16 @@ async function lockApp() {
   el("bootGate").hidden = true;
   el("lockScreen").hidden = false;
   paintLockHidePending(!hideOk);
-  if (hideOk) { el("lockMsg").hidden = true; el("lockPin").focus(); }
-  else el("lockUnlockBtn").focus();
+  if (hideOk) { el("lockMsg").hidden = true; focusLockControl("pin"); }
+  else focusLockControl("unlock");
+  return true;
 }
+function lockApp() { return runLockTransition(lockAppInner); }
 
-async function unlockApp() {
+// unlockAppInner hanya dipanggil dari dalam transisi
+// single-flight tryUnlock/Hello/Lupa yang sudah memegang
+// gerbang busy; jangan panggil langsung dari handler lain.
+async function unlockAppInner() {
   if (!appLocked) return false;
   // PIN sudah benar, tetapi shell belum bebas sebelum
   // layout layanan terbukti mendarat. Urutan fail-closed:
@@ -8115,8 +8186,8 @@ async function unlockApp() {
     el("lockScreen").hidden = false;
     el("lockPin").value = "";
     paintLockHidePending(!relockOk);
-    if (relockOk) { lockMsg(t("layout.timeout")); el("lockPin").focus(); }
-    else el("lockUnlockBtn").focus();
+    if (relockOk) { lockMsg(t("layout.timeout")); focusLockControl("pin"); }
+    else focusLockControl("unlock");
     return false;
   }
   appLocked = false;
@@ -8149,7 +8220,7 @@ async function unlockApp() {
 // before the session restore, so a locked startup never shows
 // a frame of chat content — the restore is deferred whole and
 // runs on the first unlock instead.
-async function initLockGate() {
+async function initLockGateInner() {
   pushLockIdle();
   // Shell inert sejak paint; status pemeriksaan terbaca di
   // overlay boot. Kegagalan membaca status = tetap inert
@@ -8162,7 +8233,7 @@ async function initLockGate() {
   if (!st) {
     el("bootGateText").textContent = t("lock.checkFailed");
     el("bootGateRetry").hidden = false;
-    el("bootGateRetry").focus();
+    focusLockControl("bootRetry");
     return;
   }
   lockConfigured = !!st.configured;
@@ -8179,7 +8250,7 @@ async function initLockGate() {
     } catch (err) {
       el("bootGateText").textContent = t("lock.checkFailed");
       el("bootGateRetry").hidden = false;
-      el("bootGateRetry").focus();
+      focusLockControl("bootRetry");
       return;
     }
     bootGatePending = false;
@@ -8209,7 +8280,7 @@ async function initLockGate() {
   } catch (err) {
     el("bootGateText").textContent = t("lock.checkFailed");
     el("bootGateRetry").hidden = false;
-    el("bootGateRetry").focus();
+    focusLockControl("bootRetry");
     return;
   }
   const hideOk = await proveLockedHide();
@@ -8217,74 +8288,86 @@ async function initLockGate() {
   el("bootGate").hidden = true;
   el("lockScreen").hidden = false;
   paintLockHidePending(!hideOk);
-  if (hideOk) el("lockPin").focus();
-  else el("lockUnlockBtn").focus();
+  if (hideOk) focusLockControl("pin");
+  else focusLockControl("unlock");
 }
+function initLockGate() { return runLockTransition(initLockGateInner); }
 
-function lockMsg(text) {
+function lockMsg(text, pinInvalid) {
   const m = el("lockMsg");
   m.textContent = text;
   m.hidden = false;
-  el("lockPin").setAttribute("aria-invalid", "true");
+  // aria-invalid hanya untuk PIN yang benar-benar salah,
+  // bukan pesan layout, jeda, atau Hello gagal.
+  if (pinInvalid) el("lockPin").setAttribute("aria-invalid", "true");
+  else el("lockPin").removeAttribute("aria-invalid");
 }
 function shakePin() {
   const p = el("lockPin");
   p.classList.remove("shake");
   void p.offsetWidth;
   p.classList.add("shake");
-  p.focus();
+  focusLockControl("pin");
 }
 function paintLockWait() {
   const left = Math.ceil((lockWaitUntil - Date.now()) / 1000);
   if (left <= 0) {
     if (lockWaitTimer) { clearInterval(lockWaitTimer); lockWaitTimer = null; }
+    lockWaitUntil = 0;
+    paintLockControls();
+    // Pesan dan fokus hide-pending tidak ditimpa timer:
+    // PIN tetap nonaktif dan Buka tetap coba lagi bukti.
+    if (lockHidePending) { lockMsg(t("layout.timeout")); focusLockControl("unlock"); return; }
     el("lockMsg").hidden = true;
-    el("lockPin").disabled = false;
-    el("lockUnlockBtn").disabled = false;
-    el("lockPin").focus();
+    focusLockControl("pin");
     return;
   }
-  el("lockPin").disabled = true;
-  el("lockUnlockBtn").disabled = true;
-  lockMsg("Terlalu banyak percobaan, tunggu " + left + " detik lagi.");
+  paintLockControls();
+  if (!lockHidePending) lockMsg(t("lock.wait", { seconds: left }), true);
 }
 
-async function tryUnlock() {
-  if (!appLocked) return;
+async function tryUnlockInner() {
+  if (!appLocked || lockWaitActive()) return;
   if (lockHidePending) {
     // Tombol Buka = coba lagi membuktikan hide pane.
     const ok = await proveLockedHide();
     paintLockHidePending(!ok);
-    if (ok) { el("lockMsg").hidden = true; el("lockPin").focus(); }
+    if (ok) { el("lockMsg").hidden = true; focusLockControl("pin"); }
+    else focusLockControl("unlock");
     return;
   }
   const pin = el("lockPin").value.trim();
-  if (!/^\d{4,6}$/.test(pin)) { lockMsg("PIN salah"); shakePin(); return; }
+  if (!/^\d{4,6}$/.test(pin)) { lockMsg(t("lock.pinWrong"), true); shakePin(); return; }
   let res = null;
   try { res = await invoke("lock_verify", { pin }); } catch { res = null; }
-  if (res && res.ok) { await unlockApp(); return; }
+  if (res && res.ok) { await unlockAppInner(); return; }
   el("lockPin").value = "";
   const waitSecs = res && typeof res.waitSecs === "number" ? res.waitSecs : 0;
   if (waitSecs > 0) {
     // Rust owns the escalating pause. The UI only paints the
     // countdown from the seconds Rust reported.
     lockWaitUntil = Date.now() + waitSecs * 1000;
+    lockMsg(t("lock.pinWrong"), true);
     paintLockWait();
     if (lockWaitTimer) clearInterval(lockWaitTimer);
     lockWaitTimer = setInterval(paintLockWait, 500);
+    focusLockControl("screen");
   } else {
-    lockMsg("PIN salah");
+    lockMsg(t("lock.pinWrong"), true);
     shakePin();
   }
 }
+function tryUnlock() { return runLockTransition(tryUnlockInner); }
 
-async function tryHelloUnlock() {
-  if (!appLocked || lockHidePending) return;
+async function tryHelloUnlockInner() {
+  if (!appLocked || lockHidePending || lockWaitActive()) return;
   let ok = false;
   try { ok = await invoke("lock_hello_verify"); } catch { ok = false; }
-  if (ok) { await unlockApp(); return; }
-  lockMsg("Windows Hello tidak berhasil — coba lagi atau pakai PIN.");
+  if (ok) { await unlockAppInner(); return; }
+  lockMsg(t("lock.helloFailed"));
+  focusLockControl("hello");
 }
+function tryHelloUnlock() { return runLockTransition(tryHelloUnlockInner); }
 
 el("lockUnlockBtn").addEventListener("click", tryUnlock);
 el("lockHelloBtn").addEventListener("click", tryHelloUnlock);
@@ -8294,21 +8377,25 @@ el("lockPin").addEventListener("keydown", (e) => {
 el("lockPin").addEventListener("input", () => {
   const p = el("lockPin");
   p.value = p.value.replace(/\D/g, "").slice(0, 6);
+  p.removeAttribute("aria-invalid");
   // A 6-digit PIN submits itself on the last digit; shorter
   // PINs use Enter / the Buka button.
   if (p.value.length === 6) tryUnlock();
 });
-el("lockForgot").addEventListener("click", async () => {
-  if (lockHidePending) return;
-  el("lockForgotText").hidden = false;
-  if (!lockHelloOn) return;
-  let ok = false;
-  try { ok = await invoke("lock_forgot_hello_verify"); } catch { ok = false; }
-  if (!ok) { lockMsg(t("lock.helloFailed")); return; }
-  if (!(await unlockApp())) return;
-  await openSettings("keamanan");
-  openLockForm("forgot");
+el("lockForgot").addEventListener("click", () => {
+  runLockTransition(async () => {
+    if (!appLocked || lockHidePending || lockWaitActive()) return;
+    el("lockForgotText").hidden = false;
+    if (!lockHelloOn) { focusLockControl("forgot"); return; }
+    let ok = false;
+    try { ok = await invoke("lock_forgot_hello_verify"); } catch { ok = false; }
+    if (!ok) { lockMsg(t("lock.helloFailed")); focusLockControl("forgot"); return; }
+    if (!(await unlockAppInner())) return;
+    await openSettings("keamanan");
+    openLockForm("forgot");
+  });
 });
+paintLockControls();
 // Tray "Kunci Sodium", Alt+Shift+L and the Rust idle watcher
 // all arrive as this one event; lockApp no-ops when no PIN is
 // configured or the app is already locked.
