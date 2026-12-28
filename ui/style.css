@@ -923,3 +923,13 @@ body[data-ny-stickers="1"] .nySticker{display:block}
 #winControls .winBtn{pointer-events:auto}
 #winControls .winBtn svg{pointer-events:none}
 #topbar{padding-right:152px}
+
+/* Patch 1/5 shell ready + status layanan */
+#shellStatus{margin-top:14px;font-size:13px}
+body:not(.shellReady) #welcome .featureCards{opacity:.72}
+.svc{position:relative}
+.svcStatus{position:absolute;right:5px;bottom:5px;width:8px;height:8px;border-radius:50%;background:#8a8f98;box-shadow:0 0 0 2px var(--bg,#14161a);pointer-events:none}
+.svcStatus.loading{background:#f5c518}
+.svcStatus.ready{background:#3fb96f}
+.svcStatus.failed{background:#e05252}
+.svcStatus.waiting{background:#8a8f98}

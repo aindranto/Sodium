@@ -309,6 +309,82 @@ const navState = new Map();
 // and, for the active service or split companion, the recovery
 // panel. Cleared by "service-recovered" or a manual reload.
 const crashedServices = new Map();
+// Patch 1/5: status startup jujur per layanan dan satu
+// antrean restore. Shell ready mendahului semua webview
+// layanan; aktif dulu, companion berikutnya, pinned antre.
+const serviceStatus = new Map();
+let startupBatchDone = false;
+let shellReadyDone = false;
+let startupQueueGen = 0;
+const startupQueue = [];
+let startupQueueRunning = false;
+function serviceStatusLabel(status) {
+  const en = window.SodiumI18n && window.SodiumI18n.active === "en";
+  return { waiting: en ? "Waiting" : "Menunggu", loading: en ? "Loading" : "Memuat", ready: en ? "Ready" : "Siap", failed: en ? "Failed" : "Gagal" }[status] || "";
+}
+function setServiceStatus(id, status) {
+  if (!id) return;
+  if (serviceStatus.get(id) === status) return;
+  serviceStatus.set(id, status);
+  const tile = document.querySelector('.svc[data-svc="' + CSS.escape(id) + '"]');
+  if (tile) {
+    tile.dataset.status = status;
+    let dot = tile.querySelector(".svcStatus");
+    if (!dot) { dot = document.createElement("span"); dot.className = "svcStatus"; dot.setAttribute("aria-hidden", "true"); tile.appendChild(dot); }
+    dot.className = "svcStatus " + status;
+  }
+}
+function cancelQueuedStartup(id) {
+  for (let i = startupQueue.length - 1; i >= 0; i--) {
+    if (startupQueue[i].id === id) startupQueue.splice(i, 1);
+  }
+}
+function enqueueStartup(item) {
+  cancelQueuedStartup(item.id);
+  startupQueue.push(item);
+  startupQueue.sort((a, b) => a.priority - b.priority);
+}
+async function runStartupQueue(gen) {
+  if (startupQueueRunning) return;
+  startupQueueRunning = true;
+  startupLog("service_queue_start");
+  try {
+    while (startupQueue.length && gen === startupQueueGen && !appLocked) {
+      const item = startupQueue.shift();
+      setServiceStatus(item.id, "loading");
+      let ok = false;
+      for (let attempt = 0; attempt < 2 && !ok; attempt++) {
+        try {
+          ok = await Promise.race([
+            item.run(),
+            new Promise((_, reject) => setTimeout(() => reject(new Error("startup-timeout")), 20000)),
+          ]);
+        } catch { ok = false; }
+        if (!ok && attempt === 0 && gen === startupQueueGen && !appLocked) {
+          await new Promise(r => setTimeout(r, 600));
+        }
+      }
+      setServiceStatus(item.id, ok ? "ready" : "failed");
+      if (ok) startupLog("service_first_ready");
+      // Jeda adaptif: beri frame shell bernapas antar webview.
+      await new Promise(r => requestAnimationFrame(() => setTimeout(r, 120)));
+    }
+  } finally {
+    startupQueueRunning = false;
+    if (!startupQueue.length) startupLog("service_queue_done");
+  }
+}
+async function waitShellReady() {
+  if (shellReadyDone) return;
+  await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+  shellReadyDone = true;
+  document.body.classList.add("shellReady");
+  const note = el("shellStatus");
+  if (note) note.hidden = true;
+  startupLog("shell_first_frame");
+  startupLog("shell_ready");
+  startupLog("phase_render");
+}
 // Loading-bar state per service id (and "link-popup"), as
 // last reported by Rust's WebView2 navigation watchers
 // (event "load-state", v0.19.1). Rust is the source of
@@ -351,7 +427,7 @@ function applyIconSize() {
   document.documentElement.style.setProperty("--svc", iconSize + "px");
   document.documentElement.style.setProperty("--svc-sm", Math.round(iconSize * 28 / 48) + "px");
   document.documentElement.style.setProperty("--rail-w", railWidth() + "px");
-  if (window.__TAURI__ && window.__TAURI__.core) {
+  if (startupBatchDone && window.__TAURI__ && window.__TAURI__.core) {
     window.__TAURI__.core.invoke("set_sidebar_width", { width: railWidth() }).catch(() => {});
   }
   // Panggilan pertama saat script dimuat: keadaan split/load
@@ -3082,9 +3158,12 @@ function render() {
     const b = document.createElement("button");
     b.className = "svc" + (s.id === activeId ? " active" : "") + (isCompanion ? " companionTile" : "");
     b.dataset.svc = s.id;
-    b.title = isCompanion
+    const status = serviceStatus.get(s.id);
+    b.dataset.status = status || "";
+    b.title = (isCompanion
       ? s.name + " (pendamping split, panel kanan). Klik untuk pilihan tukar peran."
-      : s.name + (pinned.has(s.id) ? " (pinned - tetap hidup)" : "") + (crashedServices.has(s.id) ? " (berhenti, klik untuk memulihkan)" : "");
+      : s.name + (pinned.has(s.id) ? " (pinned - tetap hidup)" : "") + (crashedServices.has(s.id) ? " (berhenti, klik untuk memulihkan)" : ""))
+      + (status ? " — " + serviceStatusLabel(status) : "");
     b.setAttribute("aria-label", b.title);
     if (s.img) {
       const im = document.createElement("img");
@@ -3103,6 +3182,12 @@ function render() {
     }
     if (pinned.has(s.id)) {
       const p = document.createElement("span"); p.className = "pin"; b.appendChild(p);
+    }
+    if (status) {
+      const dot = document.createElement("span");
+      dot.className = "svcStatus " + status;
+      dot.setAttribute("aria-hidden", "true");
+      b.appendChild(dot);
     }
     if (isCompanion) {
       const m = document.createElement("span");
@@ -3494,6 +3579,8 @@ async function swapSplitRoles(s) {
 
 async function switchTo(s) {
   if (appLocked) return;
+  cancelQueuedStartup(s.id);
+  setServiceStatus(s.id, "loading");
   const mySwitch = ++switchSeq;
   if (disabled.has(s.id)) return;
   if (linkPopupOpen) await closeLinkPopup();
@@ -3537,7 +3624,10 @@ async function switchTo(s) {
     el("ramNote").classList.remove("error");
     console.log("Sodium alive webviews:", alive);
     openedOk = true;
+    setServiceStatus(s.id, "ready");
+    startupLog("service_first_ready");
   } catch (err) {
+    setServiceStatus(s.id, "failed");
     if (mySwitch === switchSeq) {
       el("welcome").style.display = "";
       el("ramNote").textContent = "Gagal membuka " + s.name + ": " + err;
@@ -7124,18 +7214,22 @@ window.__TAURI__.event.listen("page-pointer", () => {
   drawerOutsidePress();
 });
 
-invoke("notifications_list").then((list) => {
-  inboxItems = Array.isArray(list) ? list : [];
-  renderInboxBadge(false);
-  // A pinned panel may already be up before the list lands.
-  if (!inboxPanel.hidden) inboxBecameVisible();
-}).catch(() => {});
+let notificationsLoadStarted = false;
+function loadNotificationsDeferred() {
+  if (notificationsLoadStarted) return;
+  notificationsLoadStarted = true;
+  invoke("notifications_list").then((list) => {
+    inboxItems = Array.isArray(list) ? list : [];
+    renderInboxBadge(false);
+    if (!inboxPanel.hidden) inboxBecameVisible();
+  }).catch(() => {});
+}
 // A fresh UI always starts with the drawer strip free: reset
 // the Rust flag so a UI reload mid-drawer cannot strand the
 // active service in its shrunken rect (v0.11.1). A pinned
 // panel reopens from the preference once boot restore
 // finishes (applyInboxPinnedPref), not from here.
-invoke("set_drawer_open", { open: false }).catch(() => {});
+// Drawer reset ikut startup_apply batch, bukan invoke top-level.
 el("reloadBtn").addEventListener("click", () => { invoke("reload_service").catch(() => {}); });
 
 // Back / forward / copy-address (v0.18.3). The buttons paint
@@ -7712,6 +7806,8 @@ async function lockApp() {
   if (!lockConfigured || appLocked) return;
   lockReturnFocus = document.activeElement;
   appLocked = true;
+  startupQueueGen++;
+  startupQueue.length = 0;
   // The drawer hides for the lock (v0.19.0): a temporary
   // drawer ends, downloads over the pin collapse back to it,
   // and the pinned panel itself waits behind the lock screen
@@ -7785,10 +7881,10 @@ async function unlockApp() {
 // before the session restore, so a locked startup never shows
 // a frame of chat content — the restore is deferred whole and
 // runs on the first unlock instead.
-async function initLockGate() {
+async function initLockGate(prefetched) {
   pushLockIdle();
-  let st = null;
-  try { st = await invoke("lock_status"); } catch { st = null; }
+  let st = prefetched || null;
+  if (!st) { try { st = await invoke("lock_status"); } catch { st = null; } }
   lockConfigured = !!(st && st.configured);
   lockHelloOn = !!(st && st.hello_on);
   lockInvalid = !st || !!(st && st.invalid);
@@ -10028,53 +10124,29 @@ function bootRestoreNote(last, isDisabled) {
 
 async function init() {
   startupLog("ui_init");
-  await applyConfigFromRust();
-  applyDrawerWidthPref();
-  // Bahasa sesudah config terbaca, sebelum restore layanan:
-  // pengguna lama tanpa pilihan tetap Indonesia, instalasi
-  // baru ikut sistem. Tray mengikuti lewat set_app_language.
+  startupLog("phase_shell");
+  // Patch 3/4: satu startup_state dari config satu baca.
+  let boot = null;
+  try { boot = await invoke("startup_state"); } catch { boot = null; }
+  await applyConfigFromRust(boot ? { config: boot.config, configError: boot.config_error } : null);
+  // Drawer width lokal saja dulu; push Rust ikut batch.
+  applyDrawerWidth(localStorage.getItem("sodium.drawerWidth"), { push: false });
   resyncLanguage(window.SodiumI18n.hadExistingData || services.length > 0);
   repaintLanguageChrome();
   startupLog("ui_config_done");
+  startupLog("phase_config_lock");
 
-  // Mode Senyap first, then the lock gate, before split,
-  // adblock, policies, or render touch the shell. Service
-  // names must not flash and no service work starts before
-  // lock status is known.
   resyncMute();
-  await initLockGate();
+  await initLockGate(boot ? boot.lock : null);
   startupLog("ui_lock_done");
-  // Combo didaftarkan hanya sesudah UI init dan config
-  // terbaca, tanpa boot gate. Invalid/reserved mengirim
-  // off ke Rust supaya tidak ada combo lama yang hidup.
-  quickShortcut = storedQuickShortcut();
-  paintQuickShortcut();
-  if (quickShortcutConfigInvalid) {
-    applyQuickShortcut(quickShortcut, { fromConfig: true, invalid: true });
-  } else {
-    applyQuickShortcut(quickShortcut, { fromConfig: true });
-  }
-  refreshAliveMarkers();
-
-  // Split gate, asked once up front; Rust recomputes it on
-  // resize / move / scale changes and reports flips as
-  // "split-gate" events.
-  try { splitGateOk = await invoke("split_gate"); } catch { splitGateOk = false; }
+  splitGateOk = boot ? !!boot.split_gate : false;
   refreshSplitBtn();
 
-  // Adblock state goes to Rust before any service webview is
-  // created below: the script and the switch only apply at
-  // webview-creation time.
   ytAdblockEnabled = localStorage.getItem("sodium.ytAdblock") !== "0";
-  await pushAdblockToRust();
-
-  // "Hidup bareng" setting: how many non-pinned services may stay
-  // alive. Stored locally, pushed to Rust on startup and on change.
   const maxAliveSel = el("maxAlive");
   const savedMax = localStorage.getItem("sodium.maxAlive") || "1";
   maxAliveSel.value = savedMax;
   const savedMaxParsed = parseInt(savedMax, 10);
-  invoke("set_max_alive", { max: Number.isNaN(savedMaxParsed) ? 1 : savedMaxParsed });
   maxAliveSel.addEventListener("change", () => {
     localStorage.setItem("sodium.maxAlive", maxAliveSel.value); scheduleConfigSave();
     invoke("set_max_alive", { max: Number(maxAliveSel.value) });
@@ -10082,67 +10154,106 @@ async function init() {
     refreshAliveMarkers();
   });
 
-  // Restore pinned flags into the Rust side on startup
-  for (const id of pinned) invoke("set_pinned", { id, pinned: true });
-
-  // Notification and media policies go to Rust too, before any
-  // service webview is created below: the permission handler on
-  // each webview reads them on every request.
-  for (const s of services) { pushNotifPolicy(s); pushMediaPolicy(s); }
+  for (const s of services) {
+    if (!disabled.has(s.id)) setServiceStatus(s.id, "waiting");
+  }
   render();
-  requestAnimationFrame(() => startupLog("ui_render"));
   renderDlBtn();
 
-  // First run: show the service picker once. Otherwise reopen the
-  // service that was active when Sodium was closed, like Ferdium
-  // does, instead of landing on the welcome screen. When the
-  // boot gate locked the app, the whole restore is deferred and
-  // runs on unlock. Pinned services and favicon fetches wait
-  // with it: no service shell lives behind the lock screen.
+  // Patch 4: satu batch policy sebelum webview layanan.
+  try {
+    await invoke("startup_apply", {
+      maxAlive: Number.isNaN(savedMaxParsed) ? 1 : savedMaxParsed,
+      pinnedIds: [...pinned],
+      policies: services.map(s => ({ id: s.id, notif: notifModeOf(s), media: mediaModeOf(s) })),
+      muted: muteOnNow(),
+      drawerWidth: drawerWidthPref,
+      sidebarWidth: railWidth(),
+      ytEnabled: ytAdblockEnabled,
+    });
+    mutePushed = muteOnNow();
+  } catch {
+    // Fallback lama bila batch gagal: policy tetap sampai.
+    invoke("set_max_alive", { max: Number.isNaN(savedMaxParsed) ? 1 : savedMaxParsed }).catch(() => {});
+    for (const id of pinned) invoke("set_pinned", { id, pinned: true }).catch(() => {});
+    for (const s of services) { pushNotifPolicy(s); pushMediaPolicy(s); }
+    await pushAdblockToRust();
+  }
+  startupBatchDone = true;
+
+  // Patch 1: shell dinyatakan ready sesudah dua frame.
+  // Caption, rel kanan, sidebar, drag, resize hidup dulu.
+  await waitShellReady();
+  startupLog("ui_render");
+
+  // Pekerjaan latar fase 6, tidak menahan layanan aktif.
+  setTimeout(() => {
+    loadNotificationsDeferred();
+    refreshAliveMarkers();
+    quickShortcut = storedQuickShortcut();
+    paintQuickShortcut();
+    applyQuickShortcut(quickShortcut, { fromConfig: true, invalid: quickShortcutConfigInvalid });
+  }, 0);
+
   const restoreSession = async () => {
-    for (const s of services) fetchFaviconFor(s);
-    for (const id of pinned) {
-      const s = services.find(x => x.id === id);
-      if (s && !disabled.has(id)) {
-        try { await invokeServiceOpen("start_service_hidden", s); } catch {}
-      }
-    }
+    const gen = ++startupQueueGen;
+    startupLog("phase_active");
+    let mainRestored = false;
     if (!localStorage.getItem("sodium.onboarded")) {
       openPicker();
     } else {
       const lastId = localStorage.getItem("sodium.lastActive");
       const last = services.find(s => s.id === lastId);
-      let mainRestored = false;
-      if (last && !disabled.has(last.id)) { await switchTo(last); mainRestored = true; }
-      else if (lastId) {
-        // S18 (v0.17.2): say why the welcome screen is showing
-        // instead of the last service.
+      if (last && !disabled.has(last.id)) {
+        // Skrip YouTube tersimpan diverifikasi sebelum
+        // webview aktif dibuat; hash lokal, bukan jaringan.
+        await pushAdblockToRust();
+        await switchTo(last);
+        mainRestored = serviceStatus.get(last.id) === "ready";
+      } else if (lastId) {
         el("ramNote").textContent = bootRestoreNote(last, last ? disabled.has(last.id) : false);
       }
-      // Split view restore: the mode only comes back when it
-      // was still ON when Sodium was closed — the
-      // persisted sodium.splitOn flag (v0.15.1) decides, not
-      // the mere existence of a stored companion (the choice
-      // is kept across exits on purpose, so re-entering split
-      // restores the same companion). enterSplit additionally
-      // checks the gate right now and that the stored
-      // companion is still usable next to the restored main.
-      // R37: split can only come back with a main service — if
-      // the main restore failed, say so instead of silently
-      // leaving the flag set for next boot.
       if (localStorage.getItem("sodium.splitOn") === "1") {
-        if (mainRestored) await enterSplit();
-        else el("ramNote").textContent += " Tampilan split tidak dipulihkan karena layanan terakhir tidak bisa dibuka.";
+        if (mainRestored) {
+          if (companionId) setServiceStatus(companionId, "loading");
+          await enterSplit();
+          if (companionId) setServiceStatus(companionId, "ready");
+        } else {
+          el("ramNote").textContent += " Tampilan split tidak dipulihkan karena layanan terakhir tidak bisa dibuka.";
+        }
       }
     }
+    // Patch 5: pinned antre satu per satu sesudah aktif
+    // dan companion. Klik tile mempromosikan lewat switchTo
+    // yang membatalkan item antreannya.
+    startupLog("phase_pinned");
+    for (const id of pinned) {
+      const s = services.find(x => x.id === id);
+      if (!s || disabled.has(id) || id === activeId || id === companionId) continue;
+      enqueueStartup({
+        id,
+        priority: 30,
+        run: async () => {
+          if (appLocked) return false;
+          return invokeServiceOpen("start_service_hidden", s);
+        },
+      });
+    }
+    await runStartupQueue(gen);
+    startupLog("phase_background");
+    // Favicon belakangan, konkurensi kecil dua.
+    const favQueue = services.filter(s => !s.img && !s.brand);
+    let favIdx = 0;
+    const favWorker = async () => {
+      while (favIdx < favQueue.length && !appLocked) {
+        const s = favQueue[favIdx++];
+        try { await fetchFaviconFor(s); } catch {}
+      }
+    };
+    favWorker(); favWorker();
   };
   if (appLocked) deferredRestore = restoreSession;
   else await restoreSession();
-  // A pinned notification panel reopens now (v0.19.0): config
-  // is loaded and the last session restored, so it never
-  // flashes over the welcome screen or steals focus. Behind
-  // the lock or the first-run picker it stays suspended and
-  // returns when they close.
   drawerBootReady = true;
   await applyInboxPinnedPref();
   startupLog("ui_restore_done");
@@ -10150,7 +10261,7 @@ async function init() {
   scheduleYtAdblockCheck();
 }
 
-async function applyConfigFromRust() {
+async function applyConfigFromRust(prefetched) {
   try {
     // load_config settles fast with null when config.json does
     // not exist yet (first run: the local snapshot then seeds
@@ -10162,8 +10273,9 @@ async function applyConfigFromRust() {
     // back. A settled flag tells the two nulls apart; a slow
     // load gets one longer chance, and if it still has not
     // answered, this cycle applies nothing and saves nothing.
+    if (prefetched && prefetched.configError) return;
     let loadSettled = false;
-    const loadP = invoke("load_config").then(v => { loadSettled = true; return v; });
+    const loadP = (prefetched ? Promise.resolve(prefetched.config) : invoke("load_config")).then(v => { loadSettled = true; return v; });
     let text = await Promise.race([
       loadP,
       new Promise(r => setTimeout(() => r(null), 800)),

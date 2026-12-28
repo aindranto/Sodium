@@ -123,6 +123,9 @@ fn startup_log(stage: &'static str) {
     startup_log_detail(stage, None);
 }
 
+fn startup_log_metric(stage: &'static str, value: u64) {
+    startup_log_detail(stage, Some(value));
+}
 fn startup_log_detail(stage: &'static str, detail_ms: Option<u64>) {
     let tx = STARTUP_LOG_TX.get_or_init(|| {
         let (tx, rx) = mpsc::sync_channel::<StartupLogMsg>(512);
@@ -329,6 +332,17 @@ fn startup_log_stage(stage: String) {
         "ui_config_done" => startup_log("ui_config_done"),
         "ui_lock_done" => startup_log("ui_lock_done"),
         "ui_restore_done" => startup_log("ui_restore_done"),
+        "shell_first_frame" => startup_log("shell_first_frame"),
+        "shell_ready" => startup_log("shell_ready"),
+        "service_queue_start" => startup_log("service_queue_start"),
+        "service_first_ready" => startup_log("service_first_ready"),
+        "service_queue_done" => startup_log("service_queue_done"),
+        "phase_shell" => startup_log("phase_shell"),
+        "phase_config_lock" => startup_log("phase_config_lock"),
+        "phase_render" => startup_log("phase_render"),
+        "phase_active" => startup_log("phase_active"),
+        "phase_pinned" => startup_log("phase_pinned"),
+        "phase_background" => startup_log("phase_background"),
         _ => {}
     }
     touch_main_heartbeat();
@@ -1007,6 +1021,11 @@ struct AppState {
     /// berhasil (tahap 7). Hanya memori, TTL 10 menit,
     /// habis pada percobaan reset pertama.
     lock_reset_permit: Mutex<Option<Instant>>,
+    focus_shortcuts_registered: std::sync::atomic::AtomicBool,
+    focus_shortcut_ops: Mutex<()>,
+    tray_menu_key: Mutex<Option<(bool, bool, bool)>>,
+    startup_config: Mutex<Option<Result<Option<serde_json::Value>, String>>>,
+    notifications_loaded: std::sync::atomic::AtomicBool,
 }
 
 /// The YouTube adblock script bundled with the app: the fallback
@@ -2525,6 +2544,7 @@ fn schedule_window_layout(app: &tauri::AppHandle) {
     });
 }
 fn apply_window_layout(app: &tauri::AppHandle, window: &tauri::Window) {
+    let layout_started = Instant::now();
     if layout_is_degenerate(window) {
         return;
     }
@@ -2545,6 +2565,10 @@ fn apply_window_layout(app: &tauri::AppHandle, window: &tauri::Window) {
     let state = app.state::<AppState>();
     layout_services(app, &state, window);
     schedule_gate_check(app);
+    let layout_ms = layout_started.elapsed().as_millis() as u64;
+    if layout_ms >= 16 {
+        startup_log_metric("layout_slow_ms", layout_ms);
+    }
 }
 
 /// The one layout pass for service webviews: who sits where.
@@ -3233,6 +3257,34 @@ async fn set_quick_shortcut(
 /// their keys): keydown events inside a service webview never reach
 /// Sodium's own UI, so without this the shortcuts would be dead
 /// exactly while the user is chatting.
+/// Patch 2: register/unregister shortcut fokus hanya saat
+/// keadaan berubah, di worker sendiri. Event jendela tidak
+/// menunggu plugin global shortcut.
+fn schedule_focus_shortcuts(app: &tauri::AppHandle, focused: bool) {
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        use tauri_plugin_global_shortcut::GlobalShortcutExt;
+        let state = handle.state::<AppState>();
+        let _ops = state.focus_shortcut_ops.lock().unwrap();
+        let registered = state.focus_shortcuts_registered.load(Ordering::SeqCst);
+        if registered == focused {
+            return;
+        }
+        let started = Instant::now();
+        let result = if focused {
+            handle.global_shortcut().register_multiple(focus_shortcuts())
+        } else {
+            handle.global_shortcut().unregister_multiple(focus_shortcuts())
+        };
+        if result.is_ok() {
+            state.focus_shortcuts_registered.store(focused, Ordering::SeqCst);
+        }
+        startup_log_metric(
+            if focused { "shortcut_register_ms" } else { "shortcut_unregister_ms" },
+            started.elapsed().as_millis() as u64,
+        );
+    });
+}
 fn focus_shortcuts() -> Vec<tauri_plugin_global_shortcut::Shortcut> {
     use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut};
     let mut list: Vec<Shortcut> = [
@@ -3586,6 +3638,12 @@ fn saved_window_open_mode(
     has_saved_state: bool,
 ) -> (WindowOpenMode, WindowOpenMode) {
     let config = read_config_value_opt(app);
+    saved_window_open_mode_from(config.as_ref(), has_saved_state)
+}
+fn saved_window_open_mode_from(
+    config: Option<&serde_json::Value>,
+    has_saved_state: bool,
+) -> (WindowOpenMode, WindowOpenMode) {
     let explicit = config.as_ref().and_then(|value| {
         WindowOpenMode::parse(value.get("data")?.get("sodium.windowOpenMode")?.as_str())
     });
@@ -3877,6 +3935,7 @@ fn create_service_webview(
     // so the first frame the user sees already has final
     // bounds; the caller applies zoom while it is still
     // parked, then layout only moves it into place.
+    let create_started = Instant::now();
     let incarnation = begin_load_state(app, state, id, url);
     load_incarnation_slot.store(incarnation, std::sync::atomic::Ordering::SeqCst);
     let size = initial_service_size(state, window, role);
@@ -3914,6 +3973,14 @@ fn create_service_webview(
     // channel as the bridge — see attach_download_observer
     // for the observe-only discipline.
     attach_download_observer(app, &wv, id, Some(incarnation));
+    startup_log_metric(
+        match role {
+            InitialRole::Main => "webview_create_active_ms",
+            InitialRole::Companion => "webview_create_companion_ms",
+            InitialRole::Parked => "webview_create_hidden_ms",
+        },
+        create_started.elapsed().as_millis() as u64,
+    );
     Ok(())
 }
 
@@ -6036,7 +6103,23 @@ fn schedule_persist_notifications(app: &tauri::AppHandle) {
 /// The notification panel's snapshot (v0.11.0): newest first,
 /// the order the panel renders.
 #[tauri::command]
-fn notifications_list(state: State<'_, AppState>) -> Vec<PageNotification> {
+async fn notifications_list(app: tauri::AppHandle, state: State<'_, AppState>) -> Vec<PageNotification> {
+    if !state.notifications_loaded.swap(true, Ordering::SeqCst) {
+        let started = Instant::now();
+        let saved = load_notifications(&app);
+        startup_log_metric("notifications_load_ms", started.elapsed().as_millis() as u64);
+        startup_log_metric("notifications_count", saved.len() as u64);
+        if !saved.is_empty() {
+            let mut list = state.page_notifications.lock().unwrap();
+            if list.is_empty() {
+                *list = saved;
+            } else {
+                let live = std::mem::take(&mut *list);
+                *list = saved;
+                for note in live { record_notification(&mut list, note); }
+            }
+        }
+    }
     let list = state.page_notifications.lock().unwrap();
     list.iter().rev().cloned().collect()
 }
@@ -6369,7 +6452,12 @@ fn make_tray_menu(
 
 fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-    let menu = make_tray_menu(app, false, false, false)?;
+    let state = app.state::<AppState>();
+    let muted = *state.global_mute.lock().unwrap();
+    let lock_on = *state.lock_configured.lock().unwrap();
+    let english = state.language.lock().unwrap().as_str() == "en";
+    let menu = make_tray_menu(app, muted, lock_on, english)?;
+    *state.tray_menu_key.lock().unwrap() = Some((muted, lock_on, english));
     let mut builder = TrayIconBuilder::with_id("main-tray")
         .tooltip("Sodium Dev")
         .menu(&menu)
@@ -6703,9 +6791,16 @@ fn set_services_parked(app: tauri::AppHandle, state: State<'_, AppState>, parked
 /// flag can never outlive a drawer.
 #[tauri::command]
 fn set_drawer_open(app: tauri::AppHandle, state: State<'_, AppState>, open: bool) {
-    *state.drawer_open.lock().unwrap() = open;
-    if let Some(window) = state.main_window.lock().unwrap().clone() {
-        layout_services(&app, &state, &window);
+    let changed = {
+        let mut slot = state.drawer_open.lock().unwrap();
+        let changed = *slot != open;
+        *slot = open;
+        changed
+    };
+    if changed {
+        if let Some(window) = state.main_window.lock().unwrap().clone() {
+            layout_services(&app, &state, &window);
+        }
     }
 }
 
@@ -7599,12 +7694,18 @@ fn set_global_mute(app: tauri::AppHandle, state: State<'_, AppState>, muted: boo
 /// Rebuild the tray menu from the current mute + lock state
 /// (its two stateful items). Called whenever either flips.
 fn refresh_tray_menu(app: &tauri::AppHandle, state: &AppState) {
+    let muted = *state.global_mute.lock().unwrap();
+    let lock_on = *state.lock_configured.lock().unwrap();
+    let english = state.language.lock().unwrap().as_str() == "en";
+    let key = (muted, lock_on, english);
+    if *state.tray_menu_key.lock().unwrap() == Some(key) {
+        return;
+    }
     if let Some(tray) = app.tray_by_id("main-tray") {
-        let muted = *state.global_mute.lock().unwrap();
-        let lock_on = *state.lock_configured.lock().unwrap();
-        let english = state.language.lock().unwrap().as_str() == "en";
         if let Ok(menu) = make_tray_menu(app, muted, lock_on, english) {
-            let _ = tray.set_menu(Some(menu));
+            if tray.set_menu(Some(menu)).is_ok() {
+                *state.tray_menu_key.lock().unwrap() = Some(key);
+            }
         }
     }
 }
@@ -8254,15 +8355,122 @@ fn set_adblock_enabled(state: State<'_, AppState>, enabled: bool) {
     *state.adblock_enabled.lock().unwrap() = enabled;
 }
 
+#[derive(serde::Serialize)]
+struct StartupState {
+    config: Option<String>,
+    config_error: bool,
+    lock: LockStatus,
+    split_gate: bool,
+    maximized: bool,
+}
+/// Patch 4: satu invoke startup mengganti load_config,
+/// lock_status, split_gate, dan window_is_maximized awal.
+/// Config berasal dari satu baca setup; snapshot dikonsumsi
+/// sekali supaya save/import sesudahnya membaca disk segar.
+#[tauri::command]
+async fn startup_state(app: tauri::AppHandle, state: State<'_, AppState>) -> StartupState {
+    let started = Instant::now();
+    let snapshot = state.startup_config.lock().unwrap().take();
+    let (config, config_error, lock) = match snapshot {
+        Some(result) => {
+            let lock = lock_status_from_state(lock_state_from_config(&result));
+            match result {
+                Ok(Some(value)) => (serde_json::to_string(&value).ok(), false, lock),
+                Ok(None) => (None, false, lock),
+                Err(_) => (None, true, lock),
+            }
+        }
+        None => {
+            let result = read_config_value(&app);
+            let lock = lock_status_from_state(lock_state_from_config(&result));
+            match result {
+                Ok(Some(value)) => (serde_json::to_string(&value).ok(), false, lock),
+                Ok(None) => (None, false, lock),
+                Err(_) => (None, true, lock),
+            }
+        }
+    };
+    if let Some(text) = &config {
+        startup_log_metric("config_bytes", text.len() as u64);
+    }
+    startup_log_metric("startup_state_ms", started.elapsed().as_millis() as u64);
+    let window = state.main_window.lock().unwrap().clone();
+    StartupState {
+        config,
+        config_error,
+        lock,
+        split_gate: *state.gate_ok.lock().unwrap(),
+        maximized: window.as_ref().map(|w| w.is_maximized().unwrap_or(false)).unwrap_or(false),
+    }
+}
+#[derive(serde::Deserialize)]
+struct StartupPolicy {
+    id: String,
+    notif: String,
+    media: String,
+}
+/// Patch 4: batch pinned, policy, max alive, mute, drawer,
+/// sidebar, dan saklar YouTube dalam satu invoke. Policy
+/// siap sebelum webview layanan pertama dibuat.
+#[tauri::command]
+async fn startup_apply(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    max_alive: usize,
+    pinned_ids: Vec<String>,
+    policies: Vec<StartupPolicy>,
+    muted: bool,
+    drawer_width: f64,
+    sidebar_width: f64,
+    yt_enabled: bool,
+) -> Result<(), String> {
+    let started = Instant::now();
+    let _lifecycle = state.lifecycle.lock().unwrap();
+    *state.max_alive.lock().unwrap() = max_alive;
+    *state.pinned.lock().unwrap() = pinned_ids.iter().cloned().collect();
+    {
+        let mut notif = state.notif_policy.lock().unwrap();
+        let mut media = state.media_policy.lock().unwrap();
+        for policy in &policies {
+            notif.insert(policy.id.clone(), match policy.notif.as_str() { "default" | "deny" => policy.notif.clone(), _ => "allow".to_string() });
+            media.insert(policy.id.clone(), match policy.media.as_str() { "default" | "deny" => policy.media.clone(), _ => "allow".to_string() });
+        }
+    }
+    *state.adblock_enabled.lock().unwrap() = yt_enabled;
+    *state.drawer_w.lock().unwrap() = clamp_drawer_width(drawer_width).round();
+    *state.sidebar_w.lock().unwrap() = if (sidebar_width - SIDEBAR_W_SMALL).abs() < 0.5 { SIDEBAR_W_SMALL } else { SIDEBAR_W };
+    let mute_flipped = {
+        let mut flag = state.global_mute.lock().unwrap();
+        let flipped = *flag != muted;
+        *flag = muted;
+        flipped
+    };
+    if mute_flipped { refresh_tray_menu(&app, &state); }
+    startup_log_metric("startup_apply_policies", policies.len() as u64);
+    startup_log_metric("startup_apply_pinned", pinned_ids.len() as u64);
+    startup_log_metric("startup_apply_ms", started.elapsed().as_millis() as u64);
+    Ok(())
+}
 /// Read the durable settings file (config.json), if it exists.
 /// Missing is None. Existing but unreadable, linked, oversize,
 /// or damaged config is an error so the UI does not overwrite
 /// it with a local snapshot.
 #[tauri::command]
-fn load_config(app: tauri::AppHandle) -> Result<Option<String>, String> {
-    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let path = dir.join("config.json");
-    match read_config_file(&path)? {
+async fn load_config(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let started = Instant::now();
+    let snapshot = {
+        let state = app.state::<AppState>();
+        state.startup_config.lock().unwrap().take()
+    };
+    let value = match snapshot {
+        Some(result) => result?,
+        None => {
+            let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+            read_config_file(&dir.join("config.json"))?
+        }
+    };
+    startup_log_metric("config_load_ms", started.elapsed().as_millis() as u64);
+    match value {
         // Serialize the value already read under the cap; a
         // second uncapped read could race a growing file.
         Some(value) => serde_json::to_string(&value)
@@ -8277,7 +8485,7 @@ fn load_config(app: tauri::AppHandle) -> Result<Option<String>, String> {
 /// credential are preserved. Damaged existing config fails
 /// closed and is left untouched.
 #[tauri::command]
-fn save_config(app: tauri::AppHandle, data: String) -> Result<(), String> {
+async fn save_config(app: tauri::AppHandle, data: String) -> Result<(), String> {
     if data.len() as u64 > CONFIG_MAX_BYTES {
         return Err("config terlalu besar".to_string());
     }
@@ -8417,6 +8625,29 @@ fn read_lock_state(app: &tauri::AppHandle) -> LockState {
     }
 }
 
+fn lock_state_from_config(
+    cfg: &Result<Option<serde_json::Value>, String>,
+) -> LockState {
+    let cfg = match cfg {
+        Ok(Some(cfg)) => cfg,
+        Ok(None) => return LockState::Missing,
+        Err(_) => return LockState::Invalid,
+    };
+    match cfg.get("sodium.lock") {
+        None => LockState::Missing,
+        Some(raw) => match serde_json::from_value::<LockStore>(raw.clone()) {
+            Ok(store) if store.v == 1 && !store.pin.is_empty() => LockState::Valid(store),
+            _ => LockState::Invalid,
+        },
+    }
+}
+fn lock_status_from_state(state: LockState) -> LockStatus {
+    match state {
+        LockState::Valid(s) => LockStatus { configured: true, hello_on: s.hello_on && s.hello.is_some(), invalid: false },
+        LockState::Invalid => LockStatus { configured: true, hello_on: false, invalid: true },
+        LockState::Missing => LockStatus { configured: false, hello_on: false, invalid: false },
+    }
+}
 fn read_lock_store(app: &tauri::AppHandle) -> Option<LockStore> {
     match read_lock_state(app) {
         LockState::Valid(store) => Some(store),
@@ -8629,7 +8860,7 @@ fn unlock_token(store: &LockStore, pin: &str) -> Option<Vec<u8>> {
     }
 }
 
-#[derive(serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 struct LockStatus {
     configured: bool,
     hello_on: bool,
@@ -8640,24 +8871,8 @@ struct LockStatus {
 /// Hello opener is armed. The UI asks at boot (the startup
 /// gate) and whenever Settings → Umum is painted.
 #[tauri::command]
-fn lock_status(app: tauri::AppHandle) -> LockStatus {
-    match read_lock_state(&app) {
-        LockState::Valid(s) => LockStatus {
-            configured: true,
-            hello_on: s.hello_on && s.hello.is_some(),
-            invalid: false,
-        },
-        LockState::Invalid => LockStatus {
-            configured: true,
-            hello_on: false,
-            invalid: true,
-        },
-        LockState::Missing => LockStatus {
-            configured: false,
-            hello_on: false,
-            invalid: false,
-        },
-    }
+async fn lock_status(app: tauri::AppHandle) -> LockStatus {
+    lock_status_from_state(read_lock_state(&app))
 }
 
 /// Create the credential: mint the token, encrypt it with the
@@ -9401,15 +9616,20 @@ pub fn run() {
             // 50% area kerja utama, atau Full area kerja
             // (maximized normal, bukan fullscreen).
             let saved = load_window_state(app.handle());
+            // Patch 3: config dibaca satu kali di setup.
+            // Hasil yang sama dipakai mode buka, bahasa,
+            // lock seed, dan startup_state UI.
+            let config_started = Instant::now();
+            let startup_config = read_config_value(app.handle());
+            startup_log_metric("config_read_ms", config_started.elapsed().as_millis() as u64);
+            let config_ref = startup_config.as_ref().ok().and_then(|v| v.as_ref());
             let (open_mode, open_default) =
-                saved_window_open_mode(app.handle(), saved.is_some());
+                saved_window_open_mode_from(config_ref, saved.is_some());
             {
                 let state = app.state::<AppState>();
                 *state.open_mode_default.lock().unwrap() =
                     open_default.as_str().to_string();
-                // Tray awal mengikuti bahasa eksplisit config;
-                // Ikut sistem diputuskan UI sesudah init.
-                if let Some(lang) = read_config_value_opt(app.handle()).and_then(|v| {
+                if let Some(lang) = config_ref.and_then(|v| {
                     v.get("data")?
                         .get("sodium.language")?
                         .as_str()
@@ -9419,7 +9639,12 @@ pub fn run() {
                         *state.language.lock().unwrap() = lang;
                     }
                 }
+                if !matches!(lock_state_from_config(&startup_config), LockState::Missing) {
+                    *state.lock_configured.lock().unwrap() = true;
+                }
+                *state.startup_config.lock().unwrap() = Some(startup_config);
             }
+            startup_log("phase_config_lock");
             let (areas, primary) = monitor_work_areas(app.handle());
             let (gx, gy, gw, gh, gmax) =
                 open_geometry(open_mode, saved.as_ref(), &areas, primary);
@@ -9434,17 +9659,15 @@ pub fn run() {
             startup_log("window_create_start");
             let window = win_builder.build()?;
             startup_log("window_created");
+            startup_log_metric("window_maximized", if gmax { 1 } else { 0 });
+            startup_log_metric("start_tray", if start_tray { 1 } else { 0 });
             touch_main_heartbeat();
             // Shortcut fokus hanya bila jendela tampil;
             // mulai diam di tray tidak mencuri tombol
             // aplikasi lain. Combo ganti cepat tidak pernah
             // didaftarkan di setup: UI init yang meminta.
             if !start_tray {
-                use tauri_plugin_global_shortcut::GlobalShortcutExt;
-                let _ = app
-                    .handle()
-                    .global_shortcut()
-                    .register_multiple(focus_shortcuts());
+                schedule_focus_shortcuts(app.handle(), true);
             }
             startup_log("shortcuts_done");
             let size = window.inner_size()?;
@@ -9455,11 +9678,9 @@ pub fn run() {
             // The notification panel's history (v0.11.0):
             // reload the persisted store so it survives the
             // restart. A missing or damaged file starts empty.
-            let saved_notifs = load_notifications(app.handle());
-            startup_log("notifications_done");
-            if !saved_notifs.is_empty() {
-                *state.page_notifications.lock().unwrap() = saved_notifs;
-            }
+            // Patch 3: riwayat notifikasi dimuat malas saat
+            // panel/list pertama sesudah shell ready.
+            startup_log("notifications_deferred");
             // The UI webview gets the download handler too (source
             // "sodium-update") so update installers download inside
             // Sodium instead of opening the system browser.
@@ -9472,6 +9693,7 @@ pub fn run() {
             startup_log("ui_webview_create_start");
             let ui_wv = window.add_child(ui_builder, LogicalPosition::new(0.0, 0.0), size)?;
             startup_log("ui_webview_created");
+            startup_log("phase_shell");
             touch_main_heartbeat();
             // Download observer (v0.14.0) for the UI webview
             // too — but its downloads are the app's own
@@ -9505,10 +9727,6 @@ pub fn run() {
             // then start the auto-lock watcher. The tray menu
             // was built before this seeding, so rebuild it once
             // with the real lock state.
-            if !matches!(read_lock_state(app.handle()), LockState::Missing) {
-                *state.lock_configured.lock().unwrap() = true;
-                refresh_tray_menu(app.handle(), &state);
-            }
             startup_log("lock_seed_done");
             spawn_idle_watcher(app.handle().clone());
             {
@@ -9580,6 +9798,8 @@ pub fn run() {
             download_resume,
             download_live_ids,
             files_exist,
+            startup_state,
+            startup_apply,
             load_config,
             save_config,
             export_config,
@@ -9642,10 +9862,7 @@ pub fn run() {
                     // while its window is focused; release them when
                     // it blurs.
                     WindowEvent::Focused(true) => {
-                        let _ = window
-                            .app_handle()
-                            .global_shortcut()
-                            .register_multiple(focus_shortcuts());
+                        schedule_focus_shortcuts(&window.app_handle(), true);
                         {
                             let handle = window.app_handle();
                             let state = handle.state::<AppState>();
@@ -9661,13 +9878,10 @@ pub fn run() {
                         // pass restores the full bounds once the
                         // size is healthy again. Layout is
                         // idempotent, so the extra call is cheap.
-                        apply_window_layout(&window.app_handle(), window);
+                        schedule_window_layout(&window.app_handle());
                     }
                     WindowEvent::Focused(false) => {
-                        let _ = window
-                            .app_handle()
-                            .global_shortcut()
-                            .unregister_multiple(focus_shortcuts());
+                        schedule_focus_shortcuts(&window.app_handle(), false);
                         {
                             let handle = window.app_handle();
                             let state = handle.state::<AppState>();
