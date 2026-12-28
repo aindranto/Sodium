@@ -61,7 +61,6 @@ struct StartupLogFile {
 static STARTUP_LOG: Mutex<Option<StartupLogFile>> = Mutex::new(None);
 static STARTUP_LOG_PENDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static STARTUP_LOG_ONCE: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
-static STARTUP_LOG_INIT: Mutex<()> = Mutex::new(());
 static STARTUP_LOG_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static STARTUP_LOG_RETRY_MS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(u64::MAX);
@@ -267,63 +266,6 @@ fn startup_log_push_pending(line: String) {
     pending.push(line);
 }
 
-/// Jadwalkan retry init di thread sendiri, ter-throttle
-/// monotonik. Pemanggil log (thread utama handler event,
-/// pemegang ops shortcut, setup Tauri) tidak pernah
-/// menjalankan init/reopen/drain pending secara sinkron:
-/// init yang lambat atau gagal tidak menahan pemanggil
-/// dan tidak rekursi ke mutex init yang sedang dipegang.
-fn schedule_startup_log_retry() {
-    let now = startup_log_monotonic_ms();
-    let last = STARTUP_LOG_RETRY_MS.load(std::sync::atomic::Ordering::SeqCst);
-    if !startup_log_retry_due(last, now)
-        || STARTUP_LOG_RETRY_MS
-            .compare_exchange(
-                last,
-                now,
-                std::sync::atomic::Ordering::SeqCst,
-                std::sync::atomic::Ordering::SeqCst,
-            )
-            .is_err()
-    {
-        return;
-    }
-    let Some(dir) = lock_recover(&STARTUP_LOG_DIR).clone() else {
-        return;
-    };
-    let _ = std::thread::Builder::new()
-        .name("sodium-startup-log-retry".to_string())
-        .spawn(move || startup_log_init(&dir));
-}
-
-/// Drain pending ke slot yang sudah terbukti terbuka
-/// tidak perlu throttle reopen: satu thread drain saja,
-/// flag dibersihkan sebelum init supaya baris yang
-/// masuk selama drain dapat menjadwalkan drain berikut.
-fn schedule_startup_log_drain() {
-    if !STARTUP_LOG_READY.load(std::sync::atomic::Ordering::SeqCst) {
-        schedule_startup_log_retry();
-        return;
-    }
-    if STARTUP_LOG_DRAIN_SCHEDULED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        return;
-    }
-    let Some(dir) = lock_recover(&STARTUP_LOG_DIR).clone() else {
-        STARTUP_LOG_DRAIN_SCHEDULED.store(false, std::sync::atomic::Ordering::SeqCst);
-        return;
-    };
-    if std::thread::Builder::new()
-        .name("sodium-startup-log-drain".to_string())
-        .spawn(move || {
-            STARTUP_LOG_DRAIN_SCHEDULED.store(false, std::sync::atomic::Ordering::SeqCst);
-            startup_log_init(&dir);
-        })
-        .is_err()
-    {
-        STARTUP_LOG_DRAIN_SCHEDULED.store(false, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
 fn startup_log_requeue_front(lines: Vec<String>) {
     if lines.is_empty() {
         return;
@@ -337,191 +279,164 @@ fn startup_log_requeue_front(lines: Vec<String>) {
     }
 }
 
-fn startup_log_write(line: String) {
-    eprintln!("{line}");
-    use std::io::Write;
-    // Urutan dijaga: bila pending lama belum terdrain,
-    // baris baru ikut antre di belakangnya dan thread
-    // retry yang mendrain, bukan menyalip ke berkas.
-    if !lock_recover(&STARTUP_LOG_PENDING).is_empty() {
-        startup_log_push_pending(line);
-        schedule_startup_log_drain();
+/// Satu thread penulis log saja. Pemanggil startup_log
+/// (thread utama handler event, pemegang ops shortcut,
+/// setup Tauri, worker plugin yang mungkin hang sesudah
+/// log enter) hanya mengantre baris bertimestamp enqueue
+/// dan menjadwalkan penulis: tidak ada open/rotate/
+/// write/flush/fsync sinkron di pemanggil, tidak ada
+/// try-lock slot yang menyerah, urutan baris persis
+/// urutan antre, dan baris tidak tercampur penulis lain.
+/// Kegagalan open/write (junction, izin, disk) di-retry
+/// penulis yang sama ter-throttle monotonik 5 detik
+/// selama pending belum kosong; pending tidak hilang
+/// menunggu baris log berikutnya untuk memicu retry.
+fn schedule_startup_log_flush() {
+    if lock_recover(&STARTUP_LOG_DIR).is_none() {
         return;
     }
-    // Try-lock slot: pemanggil tidak menunggu mutex log
-    // yang dipegang thread init/rotasi/reopen. Baris
-    // masuk pending dan didrain thread retry.
-    let mut slot = match STARTUP_LOG.try_lock() {
-        Ok(slot) => slot,
-        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            startup_log_push_pending(line);
-            schedule_startup_log_drain();
-            return;
-        }
-    };
-    if slot.is_none() {
-        drop(slot);
-        startup_log_push_pending(line);
-        schedule_startup_log_retry();
+    if STARTUP_LOG_DRAIN_SCHEDULED.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
-    // Rotasi saat berjalan: log proses panjang tetap
-    // terikat 256 KB + satu baris, bukan hanya saat init.
-    let needs_rotate = slot
-        .as_ref()
-        .map(|log| log.bytes > 0 && log.bytes + line.len() as u64 + 1 > STARTUP_LOG_MAX_BYTES)
-        .unwrap_or(false);
-    if needs_rotate {
-        if let Some(log) = slot.take() {
-            let dir = log.dir.clone();
-            drop(log.file);
-            let _ = rotate_startup_log_file(&dir);
-            *slot = open_startup_log_file(&dir);
-        }
-    }
-    // Tulis + flush di bawah mutex supaya baris tidak
-    // tercampur, sync_data di luar mutex: fsync disk
-    // lambat tidak menahan penulis tahap lain.
-    let mut sync_handle = None;
-    let mut written = false;
-    if let Some(log) = slot.as_mut() {
-        if writeln!(log.file, "{line}").is_ok() {
-            log.bytes += line.len() as u64 + 1;
-            let _ = log.file.flush();
-            sync_handle = log.file.try_clone().ok();
-            written = true;
-        }
-    }
-    if !written && slot.is_some() {
-        // Tulis gagal: buka ulang sekali lewat jalur
-        // no-follow dan coba lagi. Reopen/tulis kedua
-        // gagal mengosongkan slot supaya retry init
-        // benar-benar membuka ulang, bukan early-return
-        // slot Some dengan pending tertahan selamanya.
-        let dir = slot.as_ref().map(|log| log.dir.clone());
-        *slot = dir.as_deref().and_then(open_startup_log_file);
-        if let Some(log) = slot.as_mut() {
-            if writeln!(log.file, "{line}").is_ok() {
-                log.bytes += line.len() as u64 + 1;
-                let _ = log.file.flush();
-                sync_handle = log.file.try_clone().ok();
-                written = true;
-            } else {
-                *slot = None;
-                STARTUP_LOG_READY.store(false, std::sync::atomic::Ordering::SeqCst);
+    if std::thread::Builder::new()
+        .name("sodium-startup-log-writer".to_string())
+        .spawn(move || loop {
+            let retry = !startup_log_flush_once();
+            if lock_recover(&STARTUP_LOG_PENDING).is_empty() {
+                STARTUP_LOG_DRAIN_SCHEDULED
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                // Baris masuk tepat sesudah cek kosong:
+                // klaim lagi dan lanjut, atau penjadwal
+                // baru sudah mengklaim dan thread ini berhenti.
+                if lock_recover(&STARTUP_LOG_PENDING).is_empty()
+                    || STARTUP_LOG_DRAIN_SCHEDULED
+                        .swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    return;
+                }
+                continue;
             }
-        }
-    }
-    drop(slot);
-    if let Some(file) = sync_handle {
-        let _ = file.sync_data();
-    }
-    if !written {
-        startup_log_push_pending(line);
-        schedule_startup_log_retry();
+            if retry {
+                // Throttle monotonik antar percobaan gagal.
+                while !startup_log_retry_due(
+                    STARTUP_LOG_RETRY_MS.load(std::sync::atomic::Ordering::SeqCst),
+                    startup_log_monotonic_ms(),
+                ) {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+            }
+        })
+        .is_err()
+    {
+        STARTUP_LOG_DRAIN_SCHEDULED.store(false, std::sync::atomic::Ordering::SeqCst);
+        STARTUP_LOG_RETRY_MS.store(u64::MAX, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
-fn startup_log_init(dir: &Path) {
-    *lock_recover(&STARTUP_LOG_DIR) = Some(dir.to_path_buf());
-    // Catat percobaan pada basis monotonik sebelum kerja
-    // apa pun: kegagalan di bawah (termasuk baris ready)
-    // ter-throttle 5 detik, bukan retry seketika.
+/// Tulis satu batch pending di thread penulis. True bila
+/// pending terdrain; false bila open/write gagal dan
+/// sisa baris kembali ke depan pending urut untuk retry
+/// ter-throttle. Baris ready hanya sekali pada transisi
+/// belum-ready ke ready, sesudah baris pra-init batch ini
+/// dan sebelum baris yang masuk selama batch ditulis.
+fn startup_log_flush_once() -> bool {
+    use std::io::Write;
+    let Some(dir) = lock_recover(&STARTUP_LOG_DIR).clone() else {
+        return true;
+    };
     STARTUP_LOG_RETRY_MS.store(
         startup_log_monotonic_ms(),
         std::sync::atomic::Ordering::SeqCst,
     );
-    // Try-lock init: init kedua bersamaan atau rekursif
-    // dari jalur ready/write menyerah, tidak deadlock
-    // mutex non-reentrant di thread setup/pemanggil.
-    let _init_guard = match STARTUP_LOG_INIT.try_lock() {
-        Ok(guard) => guard,
-        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => return,
-    };
-    use std::io::Write;
     let mut slot = lock_recover(&STARTUP_LOG);
+    let mut announce_ready = false;
     if slot.is_none() {
-        match open_startup_log_file(dir) {
-            Some(log) => *slot = Some(log),
+        match open_startup_log_file(&dir) {
+            Some(log) => {
+                *slot = Some(log);
+                announce_ready =
+                    !STARTUP_LOG_READY.load(std::sync::atomic::Ordering::SeqCst);
+            }
             None => {
                 STARTUP_LOG_READY.store(false, std::sync::atomic::Ordering::SeqCst);
-                // Gagal buka (symlink/junction, direktori,
-                // izin): pending dipertahankan, tidak
-                // diklaim ready. Retry terjadwal dari
-                // baris log berikutnya sesudah throttle.
                 eprintln!("sodium startup stage=startup_log_file_failed");
-                return;
+                return false;
             }
         }
     }
-    // Drain pending juga bila slot sudah ada (reopen
-    // gagal sebelumnya, try-lock write menyerah): baris
-    // ready ditulis langsung di bawah slot yang sama,
-    // tidak lewat startup_log() yang bisa rekursi ke
-    // init saat ready gagal ditulis.
     let mut lines: Vec<String> = lock_recover(&STARTUP_LOG_PENDING).drain(..).collect();
-    lines.push(startup_log_line("startup_log_file_ready"));
-    let mut failed: Vec<String> = Vec::new();
-    let mut sync_handle = None;
-    if let Some(log) = slot.as_mut() {
-        for (idx, line) in lines.iter().enumerate() {
-            if writeln!(log.file, "{line}").is_ok() {
-                log.bytes += line.len() as u64 + 1;
-            } else {
-                failed = lines[idx..].to_vec();
-                break;
+    if announce_ready {
+        lines.push(startup_log_line("startup_log_file_ready"));
+    }
+    for (idx, line) in lines.iter().enumerate() {
+        // Rotasi saat berjalan di thread penulis: log
+        // proses panjang terikat 256 KB + satu baris.
+        let needs_rotate = slot
+            .as_ref()
+            .map(|log| log.bytes > 0 && log.bytes + line.len() as u64 + 1 > STARTUP_LOG_MAX_BYTES)
+            .unwrap_or(false);
+        if needs_rotate {
+            if let Some(log) = slot.take() {
+                let log_dir = log.dir.clone();
+                drop(log.file);
+                let _ = rotate_startup_log_file(&log_dir);
+                *slot = open_startup_log_file(&log_dir);
+            }
+            if slot.is_none() {
+                STARTUP_LOG_READY.store(false, std::sync::atomic::Ordering::SeqCst);
+                drop(slot);
+                startup_log_requeue_front(lines[idx..].to_vec());
+                return false;
             }
         }
-        if failed.is_empty() {
-            let _ = log.file.flush();
-            sync_handle = log.file.try_clone().ok();
+        let mut written = false;
+        for attempt in 0..2 {
+            if let Some(log) = slot.as_mut() {
+                if writeln!(log.file, "{line}").is_ok() {
+                    log.bytes += line.len() as u64 + 1;
+                    written = true;
+                    break;
+                }
+            }
+            if attempt == 0 {
+                // Tulis gagal: buka ulang sekali no-follow.
+                *slot = open_startup_log_file(&dir);
+                if slot.is_none() {
+                    break;
+                }
+            }
         }
-    } else {
-        failed = lines;
+        if !written {
+            *slot = None;
+            STARTUP_LOG_READY.store(false, std::sync::atomic::Ordering::SeqCst);
+            drop(slot);
+            startup_log_requeue_front(lines[idx..].to_vec());
+            return false;
+        }
     }
-    if !failed.is_empty() {
-        // Handle rusak tidak dipertahankan: slot kosong
-        // memaksa reopen pada retry berikutnya, baris
-        // gagal kembali ke depan pending urut.
-        *slot = None;
-        STARTUP_LOG_READY.store(false, std::sync::atomic::Ordering::SeqCst);
-        drop(slot);
-        startup_log_requeue_front(failed);
-        return;
+    if let Some(log) = slot.as_mut() {
+        let _ = log.file.flush();
+        // fsync di thread penulis saja: disk lambat tidak
+        // menahan pemanggil log atau pemegang ops guard.
+        let _ = log.file.sync_data();
     }
     STARTUP_LOG_READY.store(true, std::sync::atomic::Ordering::SeqCst);
-    drop(slot);
-    if let Some(file) = sync_handle {
-        let _ = file.sync_data();
-    }
-    // Lepas guard init sebelum menjadwalkan drain:
-    // thread drain try-lock init tidak boleh menyerah
-    // karena guard fungsi ini masih hidup.
-    drop(_init_guard);
-    // Baris yang masuk pending selama drain di atas
-    // (try-lock write menyerah) didrain sekarang juga.
-    if !lock_recover(&STARTUP_LOG_PENDING).is_empty() {
-        schedule_startup_log_drain();
-    }
+    true
 }
 
-/// Init log dari setup Tauri di thread sendiri: buka
-/// berkas, rotasi, drain pending, dan fsync tidak
-/// menahan setup/jendela bila disk lambat. Urutan baris
-/// dijaga antre pending selama init belum selesai.
+fn startup_log_write(line: String) {
+    eprintln!("{line}");
+    startup_log_push_pending(line);
+    schedule_startup_log_flush();
+}
+
+/// Init log dari setup Tauri: catat folder data lalu
+/// jadwalkan thread penulis. Buka berkas, rotasi, drain
+/// pending pra-init, dan fsync tidak menahan setup/
+/// jendela bila disk lambat.
 fn startup_log_init_async(dir: PathBuf) {
-    *lock_recover(&STARTUP_LOG_DIR) = Some(dir.clone());
-    if std::thread::Builder::new()
-        .name("sodium-startup-log-init".to_string())
-        .spawn(move || startup_log_init(&dir))
-        .is_err()
-    {
-        // Spawn gagal: pending tetap antre, baris log
-        // berikutnya menjadwalkan retry ter-throttle.
-        STARTUP_LOG_RETRY_MS.store(u64::MAX, std::sync::atomic::Ordering::SeqCst);
-    }
+    *lock_recover(&STARTUP_LOG_DIR) = Some(dir);
+    schedule_startup_log_flush();
 }
 
 /// Tahap sekali per proses untuk event yang berulang

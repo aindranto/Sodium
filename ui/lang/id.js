@@ -230,6 +230,7 @@ window.SODIUM_LANG_ID = {
   "hotkey.statusActive": "Pintasan {combo} aktif saat jendela Sodium fokus.",
   "hotkey.statusStored": "Pintasan {combo} tersimpan dan aktif saat jendela Sodium fokus.",
   "hotkey.statusPending": "Pintasan {combo} sedang didaftarkan. Hasil akhir tampil di sini.",
+  "hotkey.statusPendingOff": "Pintasan ganti cepat sedang dimatikan. Hasil akhir tampil di sini.",
   "hotkey.statusFailed": "Pintasan {combo} belum bisa didaftarkan. Lihat pesan di bawah.",
   "hotkey.statusOff": "Pintasan ganti cepat nonaktif.",
   "hotkey.swapFailedUnrestored": "Pintasan {combo} tidak bisa didaftarkan dan kombinasi lama belum bisa dipulihkan. Sodium mencoba lagi; ganti kombinasi bila tetap gagal.",

@@ -230,6 +230,7 @@ window.SODIUM_LANG_EN = {
   "hotkey.statusActive": "The {combo} shortcut is active while the Sodium window is focused.",
   "hotkey.statusStored": "The {combo} shortcut is saved and becomes active while the Sodium window is focused.",
   "hotkey.statusPending": "The {combo} shortcut is being registered. The final result appears here.",
+  "hotkey.statusPendingOff": "The quick-switch shortcut is being turned off. The final result will show here.",
   "hotkey.statusFailed": "The {combo} shortcut could not be registered yet. See the message below.",
   "hotkey.statusOff": "The quick-switch shortcut is off.",
   "hotkey.swapFailedUnrestored": "The {combo} shortcut could not be registered and the old combination could not be restored yet. Sodium will retry; change the combination if it keeps failing.",
