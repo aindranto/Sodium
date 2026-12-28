@@ -174,8 +174,8 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .crashBtns button{padding:9px 16px;border-radius:8px;border:0;font-weight:600;cursor:pointer;font-size:13px}
 #linkBar{position:fixed;left:76px;right:0;top:44px;height:40px;background:var(--panel);border-bottom:1px solid var(--border-strong);display:flex;align-items:center;gap:12px;padding:0 12px;z-index:9}
 #linkBar[hidden]{display:none}
-body.drawerOccupied #linkBar{right:min(380px,calc(100vw - 108px))}
-body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
+body.drawerOccupied #linkBar{right:min(var(--drawer-w,360px),calc(100vw - 108px))}
+body.drawerOccupied #welcome{margin-right:min(var(--drawer-w,360px),calc(100vw - 108px))}
 #linkUrlText{flex:1;font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .linkBtns{display:flex;gap:6px}
 .linkBtns button{background:var(--raised);color:var(--text);border:1px solid var(--border-strong);border-radius:8px;padding:5px 10px;font-size:12px;font-weight:600;cursor:pointer}
@@ -254,7 +254,7 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
    is mirrored in Rust (drawer_width, shared with the
    downloads drawer since v0.14.0) — keep the two in step.
    The header stays fixed; only the list scrolls. */
-.drawer{position:fixed;top:44px;right:0;bottom:0;width:min(380px,calc(100vw - 108px));background:var(--panel);color:var(--text);border-left:1px solid var(--border-strong);z-index:30;display:flex;flex-direction:column;box-shadow:var(--shadow)}
+.drawer{position:fixed;top:44px;right:0;bottom:0;width:min(var(--drawer-w,360px),calc(100vw - 108px));background:var(--panel);color:var(--text);border-left:1px solid var(--border-strong);z-index:30;display:flex;flex-direction:column;box-shadow:var(--shadow)}
 .drawer[hidden]{display:none}
 .drawer:not([hidden]){animation:drawerIn .18s var(--ease-out)}
 .drawer.noDrawerAnim:not([hidden]){animation:none}
@@ -768,9 +768,9 @@ body.showNames .svc{height:var(--svc)}
 body.locked #updateDot{display:none!important}
 #crashPanel,#linkBar,#scrim{right:var(--right-rail-w)}
 #welcome{margin-right:var(--right-rail-w)}
-.drawer{right:var(--right-rail-w);width:min(380px,calc(100vw - 160px))}
-body.drawerOccupied #linkBar{right:calc(var(--right-rail-w) + min(380px,calc(100vw - 160px)))}
-body.drawerOccupied #welcome{margin-right:calc(var(--right-rail-w) + min(380px,calc(100vw - 160px)))}
+.drawer{right:var(--right-rail-w);width:min(var(--drawer-w,360px),calc(100vw - 160px))}
+body.drawerOccupied #linkBar{right:calc(var(--right-rail-w) + min(var(--drawer-w,360px),calc(100vw - 160px)))}
+body.drawerOccupied #welcome{margin-right:calc(var(--right-rail-w) + min(var(--drawer-w,360px),calc(100vw - 160px)))}
 #winControls{flex:0 0 138px;display:flex;height:44px;margin-left:8px;position:relative;z-index:2}
 .winBtn{width:46px;height:44px;flex:none;display:flex;align-items:center;justify-content:center;background:transparent;border:0;color:var(--text);cursor:pointer;padding:0}
 .winBtn:hover{background:var(--hover)}
@@ -792,3 +792,49 @@ body.drawerOccupied #welcome{margin-right:calc(var(--right-rail-w) + min(380px,c
 @media (max-width:900px){.brandName,.brandDev{display:none}#brand{width:36px;left:10px}#topbar{left:56px}:root[data-theme="graphite"] #topbar,:root[data-theme="glass"] #topbar{left:56px}:root{--float-gap:5px}}
 @media (prefers-reduced-transparency:reduce){:root[data-theme="glass"] #brand{text-shadow:none}:root[data-theme="glass"] #winControls{background-image:none}}
 @media (forced-colors:active){.railSep{border-top-color:CanvasText}#rightRail .rightRailBtn[aria-expanded="true"]::before{background:Highlight}}
+
+/* Tahap 2-4: panel kanan geser, peek notifikasi, label
+   pendamping, tukar peran, resize ringan. Token tema tahap 1
+   tidak diubah; Graphite/Glass panel melayang di dalam strip
+   --drawer-w (celah float-gap kiri-kanan), Obsidian rata. */
+#services{align-items:center}
+.svcCompanionLabel{flex:none;margin-top:2px;padding-top:8px;border-top:1px dashed var(--border-dash);width:60px;max-width:100%;text-align:center;font-size:8px;font-weight:700;letter-spacing:.02em;text-transform:uppercase;color:var(--muted);white-space:nowrap;overflow:hidden}
+.svc.companionTile{border-color:var(--border-dash);border-style:dashed;overflow:visible}
+.svc.companionTile .svcImg{border-radius:12px}
+.svc .companionMark{position:absolute;bottom:-5px;left:-5px;min-width:17px;height:17px;border-radius:9px;background:var(--accent-dim);color:var(--accent-text);border:1px solid var(--accent-text);font-size:10px;font-weight:800;display:flex;align-items:center;justify-content:center;padding:0 4px;z-index:2}
+.splitSwapPanel{width:min(360px,calc(100vw - 108px));left:calc(76px + 204px)}
+.splitSwapPanel h2{margin:0;font-size:17px;font-weight:650}
+.splitSwapBody{margin:10px 0 0;line-height:1.55;font-size:13.5px}
+@media (max-width:640px){.splitSwapPanel{left:calc(76px + (100vw - 76px)/2)}}
+.drawerResize{position:absolute;left:0;top:0;bottom:0;width:12px;cursor:ew-resize;touch-action:none;z-index:6}
+.drawerResize::after{content:"";position:absolute;left:3px;top:50%;width:3px;height:44px;transform:translateY(-50%);border-radius:2px;background:var(--border-strong);opacity:0;transition:opacity .15s}
+.drawerResize:hover::after,.drawerResize:focus-visible::after,.drawerResize.dragging::after{opacity:1;background:var(--accent)}
+.drawerResize:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+body.drawerResizing{cursor:ew-resize}
+body.drawerResizing *{cursor:ew-resize!important}
+:root[data-theme="graphite"] .drawer,:root[data-theme="glass"] .drawer{top:calc(var(--topbar-h) + var(--float-gap));bottom:var(--float-gap);right:calc(var(--right-rail-w) + var(--float-gap));width:calc(min(var(--drawer-w,360px),calc(100vw - 160px)) - var(--float-gap) * 2);border:1px solid var(--border);border-radius:var(--radius-xl)}
+.inboxSvcBtn{background:transparent;border:0;padding:0;font:inherit;text-align:left;cursor:pointer}
+.inboxSvcBtn:hover{color:var(--text);text-decoration:underline;text-underline-offset:2px}
+.inboxReadBtn{margin-top:6px;padding:4px 10px;border-radius:99px;border:1px solid var(--border-strong);background:transparent;color:var(--text-2);font:inherit;font-size:11.5px;cursor:pointer}
+.inboxReadBtn:hover{border-color:var(--muted);color:var(--text)}
+.inboxBodyHidden{font-style:italic;color:var(--muted)}
+#peekScrim{position:fixed;left:76px;top:44px;right:var(--right-rail-w);bottom:0;background:rgba(0,0,0,.45);z-index:24}
+#peekScrim[hidden]{display:none}
+.inboxPeek{position:absolute;inset:0;z-index:7;background:var(--panel);color:var(--text);display:flex;flex-direction:column;padding:14px 16px;gap:10px;border-radius:inherit}
+.inboxPeek[hidden]{display:none}
+.inboxPeekHead{display:flex;align-items:center;gap:8px}
+.inboxPeekMeta{flex:1;min-width:0;display:flex;gap:8px;font-size:11px;color:var(--muted);font-weight:600}
+.inboxPeekMeta span:first-child{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.inboxPeek h3{margin:0;font-size:15px;line-height:1.4;overflow-wrap:anywhere}
+.inboxPeekBody{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13.5px;line-height:1.6;color:var(--text-2);-webkit-user-select:text;user-select:text;padding-right:2px}
+.inboxPeekNote{margin:0;font-size:11.5px;line-height:1.5;color:var(--muted)}
+.inboxPeekBtns{display:flex;justify-content:space-between;gap:8px}
+.inboxPeekBtns button{padding:8px 14px;border-radius:8px;border:1px solid var(--border-strong);font:inherit;font-size:13px;cursor:pointer}
+/* Resize jendela dan drag panel/pembatas: blur, bayangan,
+   transisi, animasi berat berhenti selama drag. */
+body.windowResizing *,body.windowResizing *::before,body.windowResizing *::after,
+body.drawerResizing *,body.drawerResizing *::before,body.drawerResizing *::after,
+body.splitResizing *,body.splitResizing *::before,body.splitResizing *::after{
+  backdrop-filter:none!important;-webkit-backdrop-filter:none!important;
+  box-shadow:none!important;transition:none!important;animation-play-state:paused!important}
+@media (forced-colors:active){.drawerResize:hover::after,.drawerResize:focus-visible::after{background:Highlight}.svc .companionMark{border-color:CanvasText}}

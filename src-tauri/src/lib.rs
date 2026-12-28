@@ -445,6 +445,7 @@ const KNOWN_CFG_KEYS: &[&str] = &[
     "sodium.splitOn",
     "sodium.notifSeenAt",
     "sodium.inboxPinned",
+    "sodium.drawerWidth",
     "sodium.mute",
     "sodium.lockAuto",
     "sodium.lockTrigger",
@@ -630,6 +631,11 @@ struct AppState {
     /// a burst of notifications arms one worker thread, not one
     /// thread per entry. Same pattern as gate_check_worker.
     notif_save_worker: std::sync::atomic::AtomicBool,
+    /// Serializes notification-store file writes: snapshot and
+    /// atomic rename happen under this lock, so a debounced
+    /// writer can never land an older snapshot after a delete
+    /// or clear already persisted the newer store.
+    notif_persist_lock: Mutex<()>,
     /// Bridge liveness per service id (v0.10.1): how many RAW
     /// WebMessageReceived callbacks the service's webview has
     /// produced, and when the last one arrived. The counter is
@@ -745,6 +751,17 @@ struct AppState {
     /// drawer — a UI reload resets it. One flag for both
     /// drawers: the UI never shows two at once.
     drawer_open: Mutex<bool>,
+    /// Shared drawer strip width preference (280-360), pushed
+    /// by the UI from sodium.drawerWidth and owned by the
+    /// drawer drag session while it runs.
+    drawer_w: Mutex<f64>,
+    /// True while a drawer resize drag session is polling.
+    drawer_dragging: std::sync::atomic::AtomicBool,
+    /// Width at drawer drag start, restored on cancel.
+    drawer_drag_start_w: Mutex<f64>,
+    /// Set by drawer_drag_stop(cancel=true); the polling
+    /// thread restores drawer_drag_start_w before ending.
+    drawer_drag_cancel: std::sync::atomic::AtomicBool,
     /// True while a divider drag session is polling the cursor.
     split_dragging: std::sync::atomic::AtomicBool,
     /// Folder the Save As dialog starts in: the user's Downloads folder
@@ -2266,7 +2283,7 @@ fn initial_service_size(
     let (cpos, csize) = service_bounds(window);
     let split = *state.split_mode.lock().unwrap() && *state.gate_ok.lock().unwrap();
     let drawer_w = if *state.drawer_open.lock().unwrap() {
-        drawer_width(window)
+        drawer_width(window, *state.drawer_w.lock().unwrap())
     } else {
         0.0
     };
@@ -2348,17 +2365,31 @@ fn layout_order(
     (parked_first, panes, parked_last)
 }
 
-/// Width of a right-side drawer (v0.11.1 for the
+/// Width of a right-side drawer strip (v0.11.1 for the
 /// notification drawer; shared with the downloads drawer
-/// since v0.14.0): mirrors the CSS `min(380px, 100vw -
-/// 108px)` on .drawer, computed from the window's logical
-/// inner width (the UI webview spans the whole window, so
-/// its 100vw is the inner width). The layout pass shrinks
-/// the active service by exactly this much while a drawer
-/// is open, so the HTML drawer and the native service never
-/// overlap.
-fn drawer_width(window: &tauri::Window) -> f64 {
-    (380.0f64)
+/// since v0.14.0): the user's stored preference clamped to
+/// 280-360, mirroring the CSS `min(var(--drawer-w), 100vw -
+/// 160px)` strip, computed from the window's logical inner
+/// width (the UI webview spans the whole window, so its
+/// 100vw is the inner width). The layout pass shrinks the
+/// active service by exactly this much while a drawer is
+/// open, so the HTML drawer and the native service never
+/// overlap. Graphite/Glass draw the panel inside the strip
+/// with floating gaps; the strip itself is this width.
+const DRAWER_W_MIN: f64 = 280.0;
+const DRAWER_W_MAX: f64 = 360.0;
+fn clamp_drawer_width(w: f64) -> f64 {
+    if w.is_finite() { w.clamp(DRAWER_W_MIN, DRAWER_W_MAX) } else { DRAWER_W_MAX }
+}
+/// Next drag width from the cursor position, rounded to a
+/// whole logical pixel; None when unchanged, so polling a
+/// still cursor never triggers a layout.
+fn drawer_drag_next_width(current: f64, window_w: f64, cursor_x: f64, grab: f64) -> Option<f64> {
+    let w = clamp_drawer_width(window_w - RIGHT_RAIL_W - cursor_x + grab).round();
+    if (w - current).abs() > 0.5 { Some(w) } else { None }
+}
+fn drawer_width(window: &tauri::Window, pref_w: f64) -> f64 {
+    clamp_drawer_width(pref_w)
         .min(logical_inner_size(window).width - 160.0)
         .max(0.0)
 }
@@ -2469,14 +2500,14 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
     // whatever slot they hold: the UI's recovery panel owns
     // their pane until a reload succeeds.
     let crashed = state.crashed.lock().unwrap().clone();
-    let drawer_w = if drawer { drawer_width(window) } else { 0.0 };
+    let drawer_w = if drawer { drawer_width(window, *state.drawer_w.lock().unwrap()) } else { 0.0 };
     let ratio = *state.split_ratio.lock().unwrap();
     // The link popup is sized here, in the same pass the
     // drawer toggle reaches through set_drawer_open
     // (v0.18.2): bounds only, never hidden or shown, and
     // one set_bounds so it cannot flash at a half size.
     if let Some(wv) = app.get_webview(POPUP_LABEL) {
-        let (ppos, psize) = popup_bounds(window, drawer);
+        let (ppos, psize) = popup_bounds(window, drawer, *state.drawer_w.lock().unwrap());
         set_bounds_logical(&wv, ppos, psize);
     }
     // Final rects for the visible panes. A drawer pushes
@@ -2937,13 +2968,13 @@ fn window_drag_start(state: State<'_, AppState>) {
 /// the drawer's width, like the active service (v0.11.1): the popup
 /// is a native webview above the UI webview, so at full width it
 /// would cover the drawer. Position, height, and margins unchanged.
-fn popup_bounds(window: &tauri::Window, drawer_open: bool) -> (LogicalPosition<f64>, LogicalSize<f64>) {
+fn popup_bounds(window: &tauri::Window, drawer_open: bool, drawer_pref_w: f64) -> (LogicalPosition<f64>, LogicalSize<f64>) {
     let size = logical_inner_size(window);
     let x = SIDEBAR_W + 24.0;
     let y = TOPBAR_H + LINKBAR_H + 16.0;
     let mut w = (size.width - x - 24.0 - RIGHT_RAIL_W).max(200.0);
     if drawer_open {
-        w = (w - drawer_width(window)).max(200.0);
+        w = (w - drawer_width(window, drawer_pref_w)).max(200.0);
     }
     let h = (size.height - y - 24.0).max(200.0);
     (LogicalPosition::new(x, y), LogicalSize::new(w, h))
@@ -5208,15 +5239,20 @@ fn persist_notifications(app: &tauri::AppHandle) {
     let Some(path) = notifications_path(app) else {
         return;
     };
-    let Some(dir) = path.parent() else {
-        return;
-    };
     let state = app.state::<AppState>();
+    // Snapshot and atomic rename under one lock: whichever
+    // writer runs second snapshots the newer store, so a
+    // debounced write can never resurrect entries a delete
+    // or clear already removed.
+    let _guard = state.notif_persist_lock.lock().unwrap();
     let text = {
         let list = state.page_notifications.lock().unwrap();
-        serde_json::to_string(&*list).unwrap_or_else(|_| "[]".to_string())
+        // The store is capped at 200 on record and load;
+        // cap the snapshot too so the file stays bounded
+        // however the in-memory list got there.
+        let start = list.len().saturating_sub(200);
+        serde_json::to_string(&list[start..]).unwrap_or_else(|_| "[]".to_string())
     };
-    let _ = dir;
     let _ = write_atomic(&path, text.as_bytes(), true);
 }
 
@@ -5287,6 +5323,101 @@ fn notifications_clear(app: tauri::AppHandle, state: State<'_, AppState>) {
         .notif_save_gen
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     persist_notifications(&app);
+}
+
+/// Remove the newest entry exactly matching the identity
+/// the peek showed. Pure, so the delete rules are testable
+/// without a window.
+fn delete_one_notification(
+    list: &mut Vec<PageNotification>,
+    service_id: &str,
+    at_ms: u64,
+    tag: &str,
+    title: &str,
+    body: &str,
+) -> bool {
+    let pos = list.iter().rposition(|n| {
+        n.service_id == service_id
+            && n.at_ms == at_ms
+            && n.tag == tag
+            && n.title == title
+            && n.body == body
+    });
+    match pos {
+        Some(i) => {
+            list.remove(i);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Remove every entry of one service; returns how many.
+fn delete_service_notifications(list: &mut Vec<PageNotification>, service_id: &str) -> usize {
+    let before = list.len();
+    list.retain(|n| n.service_id != service_id);
+    before - list.len()
+}
+
+/// Delete one stored notification (peek Hapus). Identity
+/// fields are capped at the sizes the recorder itself
+/// stores (title 300, body 1000, tag 200 chars); anything
+/// larger cannot match a stored entry and is refused
+/// without touching the store. Persists immediately and
+/// atomically like clear, so a restart cannot resurrect it.
+#[tauri::command]
+fn notifications_delete(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    service_id: String,
+    at_ms: u64,
+    tag: String,
+    title: String,
+    body: String,
+) -> bool {
+    if !valid_id(&service_id)
+        || tag.chars().count() > 200
+        || title.chars().count() > 300
+        || body.chars().count() > 1000
+    {
+        return false;
+    }
+    let removed = {
+        let mut list = state.page_notifications.lock().unwrap();
+        delete_one_notification(&mut list, &service_id, at_ms, &tag, &title, &body)
+    };
+    if removed {
+        state
+            .notif_save_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        persist_notifications(&app);
+    }
+    removed
+}
+
+/// Delete every stored notification of one service (the
+/// service was deleted in the UI; privacy). Persists
+/// immediately and atomically like clear.
+#[tauri::command]
+fn notifications_delete_service(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    service_id: String,
+) -> usize {
+    if !valid_id(&service_id) {
+        return 0;
+    }
+    let removed = {
+        let mut list = state.page_notifications.lock().unwrap();
+        delete_service_notifications(&mut list, &service_id)
+    };
+    if removed > 0 {
+        state
+            .notif_save_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        persist_notifications(&app);
+    }
+    removed
 }
 
 /// Forget a service's per-webview bridge state (its webview
@@ -5786,6 +5917,126 @@ fn set_drawer_open(app: tauri::AppHandle, state: State<'_, AppState>, open: bool
     }
 }
 
+/// Set the shared drawer strip width. The UI persists the
+/// preference (sodium.drawerWidth); Rust only clamps and
+/// relayouts so the active service widens as the panel
+/// narrows. During a drag the polling thread owns the width
+/// and this command stands aside, so two drivers never queue
+/// full layouts against each other.
+#[tauri::command]
+fn set_drawer_width(app: tauri::AppHandle, state: State<'_, AppState>, width: f64) {
+    if state.drawer_dragging.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let w = clamp_drawer_width(width).round();
+    let changed = {
+        let mut cur = state.drawer_w.lock().unwrap();
+        let changed = (*cur - w).abs() > 0.5;
+        *cur = w;
+        changed
+    };
+    if changed {
+        if let Some(window) = state.main_window.lock().unwrap().clone() {
+            layout_services(&app, &state, &window);
+        }
+    }
+}
+
+/// Begin a drawer resize drag. Rust is the single drag
+/// owner: the thread polls the cursor about once per frame
+/// (a UI pointermove drag would die the moment the cursor
+/// crossed a native service webview), reads only the latest
+/// position, ignores unchanged widths, relayouts, and
+/// reports the width to the UI as "drawer-width". The
+/// session ends when the left button comes up, the drawer
+/// closes, or drawer_drag_stop lands; the final width goes
+/// out as "drawer-drag-end" for the UI to persist. Cancel
+/// restores the start width. A heartbeat event keeps the
+/// UI watchdog from killing a long still hold.
+#[tauri::command]
+fn drawer_drag_start(app: tauri::AppHandle, state: State<'_, AppState>, grab_offset: f64) {
+    if state
+        .drawer_dragging
+        .swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        return;
+    }
+    state
+        .drawer_drag_cancel
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    *state.drawer_drag_start_w.lock().unwrap() = *state.drawer_w.lock().unwrap();
+    let grab = if grab_offset.is_finite() {
+        grab_offset.clamp(0.0, 24.0)
+    } else {
+        0.0
+    };
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let mut last_alive = std::time::Instant::now();
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(16));
+            let state = app.state::<AppState>();
+            let stop = !state.drawer_dragging.load(std::sync::atomic::Ordering::SeqCst)
+                || !left_button_down()
+                || !*state.drawer_open.lock().unwrap()
+                || std::time::Instant::now() > deadline;
+            if stop {
+                state
+                    .drawer_dragging
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                if state
+                    .drawer_drag_cancel
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    *state.drawer_w.lock().unwrap() =
+                        clamp_drawer_width(*state.drawer_drag_start_w.lock().unwrap());
+                }
+                let w = *state.drawer_w.lock().unwrap();
+                if let Some(window) = state.main_window.lock().unwrap().clone() {
+                    layout_services(&app, &state, &window);
+                }
+                let _ = app.emit_to(UI_LABEL, "drawer-drag-end", w);
+                return;
+            }
+            let window = match state.main_window.lock().unwrap().clone() {
+                Some(w) => w,
+                None => continue,
+            };
+            let Ok(pos) = window.cursor_position() else {
+                continue;
+            };
+            let scale = window.scale_factor().unwrap_or(1.0);
+            if scale <= 0.0 {
+                continue;
+            }
+            let size = logical_inner_size(&window);
+            let x = pos.x / scale;
+            let current = *state.drawer_w.lock().unwrap();
+            if let Some(w) = drawer_drag_next_width(current, size.width, x, grab) {
+                *state.drawer_w.lock().unwrap() = w;
+                layout_services(&app, &state, &window);
+                let _ = app.emit_to(UI_LABEL, "drawer-width", w);
+                last_alive = std::time::Instant::now();
+            } else if last_alive.elapsed() >= std::time::Duration::from_secs(5) {
+                let _ = app.emit_to(UI_LABEL, "drawer-drag-alive", current);
+                last_alive = std::time::Instant::now();
+            }
+        }
+    });
+}
+
+#[tauri::command]
+fn drawer_drag_stop(state: State<'_, AppState>, cancel: bool) {
+    if cancel {
+        state
+            .drawer_drag_cancel
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    state
+        .drawer_dragging
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Open the link popup over the active service, or navigate it if it is
 /// already open. The active service webview is hidden while the popup is
 /// open: the UI's link bar sits in the strip above the popup and would
@@ -5858,7 +6109,7 @@ async fn open_link_popup(
         let incarnation = restart_load_state(&app, &state, POPUP_LABEL, &url);
         attach_popup_watchers(&app, &wv, incarnation);
         let _ = wv.navigate(parsed);
-        let (pos, size) = popup_bounds(&window, *state.drawer_open.lock().unwrap());
+        let (pos, size) = popup_bounds(&window, *state.drawer_open.lock().unwrap(), *state.drawer_w.lock().unwrap());
         set_bounds_logical(&wv, pos, size);
         let _ = wv.show();
     } else {
@@ -5949,7 +6200,7 @@ async fn open_link_popup(
                     _ => PermissionResponse::Default,
                 }
             });
-        let (pos, size) = popup_bounds(&window, *state.drawer_open.lock().unwrap());
+        let (pos, size) = popup_bounds(&window, *state.drawer_open.lock().unwrap(), *state.drawer_w.lock().unwrap());
         // Initial load state before add_child (v0.19.1),
         // like services: the first NavigationStarting may
         // fire before the watchers attach.
@@ -6676,13 +6927,47 @@ fn split_set_picking(app: tauri::AppHandle, state: State<'_, AppState>, picking:
     }
 }
 
+/// Whether a split role swap may run: split is on and the
+/// gate passes, nothing owns the screen over the panes
+/// (lock, hidden services, modal park, link popup), and the
+/// two panes are distinct live choices. Pure for tests.
+fn split_swap_allowed(
+    split_on: bool,
+    gate_ok: bool,
+    blocked: bool,
+    active: &Option<String>,
+    companion: &Option<String>,
+) -> bool {
+    split_on
+        && gate_ok
+        && !blocked
+        && matches!((active, companion), (Some(a), Some(c)) if a != c)
+}
+
 /// Swap the two split panes: the companion becomes the main
 /// service (Rust's active) and the main becomes the companion.
 /// Both webviews already exist, so this is a pure relayout.
+/// Only the explicit "Tukar peran" choice reaches this
+/// command; Rust re-validates the state, and a refusal
+/// leaves both roles exactly as they were.
 #[tauri::command]
-fn split_swap(app: tauri::AppHandle, state: State<'_, AppState>) {
+fn split_swap(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let active = state.active.lock().unwrap().clone();
     let companion = state.companion.lock().unwrap().clone();
+    let blocked = *state.app_locked.lock().unwrap()
+        || *state.services_hidden.lock().unwrap()
+        || *state.services_parked.lock().unwrap()
+        || *state.link_open.lock().unwrap();
+    let allowed = split_swap_allowed(
+        *state.split_mode.lock().unwrap(),
+        *state.gate_ok.lock().unwrap(),
+        blocked,
+        &active,
+        &companion,
+    );
+    if !allowed {
+        return Err("split-swap-blocked".into());
+    }
     if let (Some(a), Some(c)) = (active, companion) {
         *state.active.lock().unwrap() = Some(c);
         *state.companion.lock().unwrap() = Some(a);
@@ -6691,6 +6976,7 @@ fn split_swap(app: tauri::AppHandle, state: State<'_, AppState>) {
     if let Some(window) = state.main_window.lock().unwrap().clone() {
         layout_services(&app, &state, &window);
     }
+    Ok(())
 }
 
 /// Set the split ratio (divider keyboard control, double-click
@@ -6789,7 +7075,7 @@ fn split_drag_start(app: tauri::AppHandle, state: State<'_, AppState>) {
             // against the full width and the panes would jump
             // when the drawer closed.
             let drawer_w = if *state.drawer_open.lock().unwrap() {
-                drawer_width(&window)
+                drawer_width(&window, *state.drawer_w.lock().unwrap())
             } else {
                 0.0
             };
@@ -8134,6 +8420,8 @@ pub fn run() {
             profile_gen: Mutex::new(HashMap::new()),
             gate_check_worker: std::sync::atomic::AtomicBool::new(false),
             notif_save_worker: std::sync::atomic::AtomicBool::new(false),
+            drawer_w: Mutex::new(DRAWER_W_MAX),
+            drawer_drag_start_w: Mutex::new(DRAWER_W_MAX),
             ..Default::default()
         })
         .setup(|app| {
@@ -8263,6 +8551,9 @@ pub fn run() {
             set_services_visible,
             set_services_parked,
             set_drawer_open,
+            set_drawer_width,
+            drawer_drag_start,
+            drawer_drag_stop,
             close_service,
             close_webview,
             free_ram,
@@ -8310,6 +8601,8 @@ pub fn run() {
             set_adblock_enabled,
             notifications_list,
             notifications_clear,
+            notifications_delete,
+            notifications_delete_service,
             lock_status,
             lock_setup,
             lock_verify,
@@ -8430,7 +8723,8 @@ mod tests {
         check_service_url, clamp_split_ratio, companion_rect, crash_action, installer_gate,
         is_loopback_host, layout_order, load_tick, load_transition, lock_verify_decision,
         main_pane_size, modal_park_active, pane_rect_for, parse_unread,
-        data_guard_allows, download_guard_decision, download_guard_should_arm, media_permission_response, record_notification, record_session_download, NotifRecord,
+        clamp_drawer_width, data_guard_allows, delete_one_notification, delete_service_notifications,
+        download_guard_decision, download_guard_should_arm, drawer_drag_next_width, media_permission_response, record_notification, record_session_download, split_swap_allowed, NotifRecord,
         merge_preserving_foreign_config, read_config_file, serialize_config_capped, stable_path_hash, session_download_allowed,
         startup_log_line, write_atomic, PageNotification, split_pane_widths,
         unresponsive_should_mark, valid_id, valid_url, validate_installer_registration,
@@ -9156,6 +9450,56 @@ mod tests {
             NotifRecord::Added
         ));
         assert_eq!(list.len(), 3);
+    }
+
+    #[test]
+    fn drawer_width_clamps_and_drag_coalesces() {
+        assert_eq!(clamp_drawer_width(360.0), 360.0);
+        assert_eq!(clamp_drawer_width(999.0), 360.0);
+        assert_eq!(clamp_drawer_width(280.0), 280.0);
+        assert_eq!(clamp_drawer_width(100.0), 280.0);
+        assert_eq!(clamp_drawer_width(f64::NAN), 360.0);
+        assert_eq!(clamp_drawer_width(f64::INFINITY), 360.0);
+        assert_eq!(drawer_drag_next_width(360.0, 1600.0, 1248.0, 0.0), Some(300.0));
+        assert_eq!(drawer_drag_next_width(300.0, 1600.0, 1248.0, 0.0), None);
+        assert_eq!(drawer_drag_next_width(300.0, 1600.0, 1248.4, 0.0), None);
+        assert_eq!(drawer_drag_next_width(300.0, 1600.0, 1240.0, 4.0), Some(312.0));
+        assert_eq!(drawer_drag_next_width(300.0, 1600.0, 100.0, 0.0), Some(360.0));
+        assert_eq!(drawer_drag_next_width(300.0, 1600.0, 1500.0, 0.0), Some(280.0));
+    }
+
+    #[test]
+    fn notification_delete_one_and_service() {
+        let note = |svc: &str, at: u64, body: &str| PageNotification {
+            service_id: svc.to_string(),
+            title: "Judul".to_string(),
+            body: body.to_string(),
+            at_ms: at,
+            tag: String::new(),
+            source: "native".to_string(),
+        };
+        let mut list = vec![note("wa", 1000, "a"), note("tg", 2000, "b"), note("wa", 3000, "c")];
+        assert!(!delete_one_notification(&mut list, "wa", 1000, "", "Judul", "x"));
+        assert_eq!(list.len(), 3);
+        assert!(delete_one_notification(&mut list, "wa", 1000, "", "Judul", "a"));
+        assert_eq!(list.len(), 2);
+        assert_eq!(delete_service_notifications(&mut list, "wa"), 1);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].service_id, "tg");
+        assert_eq!(delete_service_notifications(&mut list, "wa"), 0);
+    }
+
+    #[test]
+    fn split_swap_guard() {
+        let a = Some("service-a".to_string());
+        let c = Some("service-c".to_string());
+        assert!(split_swap_allowed(true, true, false, &a, &c));
+        assert!(!split_swap_allowed(false, true, false, &a, &c));
+        assert!(!split_swap_allowed(true, false, false, &a, &c));
+        assert!(!split_swap_allowed(true, true, true, &a, &c));
+        assert!(!split_swap_allowed(true, true, false, &a, &a));
+        assert!(!split_swap_allowed(true, true, false, &a, &None));
+        assert!(!split_swap_allowed(true, true, false, &None, &c));
     }
 
     #[test]

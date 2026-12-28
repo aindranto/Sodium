@@ -156,7 +156,7 @@ function healDuplicateIds(list) {
 // checkYtAdblock(); the on/off switch (sodium.ytAdblock) and its
 // version metadata (sodium.ytAdblockInfo, no script content) stay
 // in CFG_KEYS as ordinary settings.
-const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.showNames", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.inboxPinned", "sodium.mute", "sodium.lockAuto", "sodium.lockTrigger", "sodium.theme"];
+const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.showNames", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.inboxPinned", "sodium.drawerWidth", "sodium.mute", "sodium.lockAuto", "sodium.lockTrigger", "sodium.theme"];
 let cfgRev = parseInt(localStorage.getItem("sodium.cfgRev") || "0", 10) || 0;
 function startupLog(stage) {
   try { invoke("startup_log_stage", { stage }).catch(() => {}); } catch {}
@@ -533,6 +533,12 @@ function paintMuteChrome(stateFlipped) {
     // badge repaints itself, the sidebar tiles need a render.
     renderInboxBadge(false);
     render();
+    // Senyap menyembunyikan judul/isi notifikasi: peek yang
+    // sedang terbuka ikut tutup, daftar dicat ulang tanpa
+    // judul, isi, dan tombol Baca.
+    if (muteEff.on && typeof inboxPeekItem !== "undefined" && inboxPeekItem) closeInboxPeek(false);
+    const ip = el("inboxPanel");
+    if (ip && !ip.hidden) renderInbox();
   }
 }
 // After config.json or an import replaced the stored
@@ -712,6 +718,8 @@ let drawerHiddenByModal = false;
 let drawerClosing = false; // exit beat running, strip still taken
 let drawerLocked = false; // mirrors appLocked for the strip test
 let drawerBootReady = false;
+let inboxPeekItem = null; // peek notifikasi yang terbuka
+let inboxPeekReturn = null; // tombol Baca asal, untuk fokus kembali
 // Whether the drawer strip is physically taken right now.
 // This is the GEOMETRY question the split chrome, the crash
 // panel, the load bars and the Rust drawer flag all ask, so
@@ -726,11 +734,49 @@ function drawerStripOccupied() {
     !drawerLocked &&
     !(inboxPinnedPref && window.innerWidth < INBOX_PIN_MIN_W);
 }
+// Lebar strip panel kanan bersama notifikasi dan unduhan
+// (280-360, bawaan 360), tersimpan sodium.drawerWidth.
+// Graphite/Glass panel terlihat strip dikurangi celah
+// melayang kiri-kanan; geometri strip tetap lebar ini,
+// sama seperti Rust drawer_width.
+const DRAWER_W_MIN = 280;
+const DRAWER_W_MAX = 360;
+function normalizeDrawerWidth(raw) {
+  const w = parseFloat(raw);
+  if (!Number.isFinite(w)) return DRAWER_W_MAX;
+  return Math.min(DRAWER_W_MAX, Math.max(DRAWER_W_MIN, Math.round(w)));
+}
+let drawerWidthPref = normalizeDrawerWidth(localStorage.getItem("sodium.drawerWidth"));
 function drawerWidthPx() {
   return drawerStripOccupied()
-    ? Math.min(380, Math.max(0, window.innerWidth - 160))
+    ? Math.min(drawerWidthPref, Math.max(0, window.innerWidth - 160))
     : 0;
 }
+function paintDrawerWidth() {
+  document.documentElement.style.setProperty("--drawer-w", drawerWidthPref + "px");
+  for (const h of document.querySelectorAll(".drawerResize")) {
+    h.setAttribute("aria-valuenow", String(drawerWidthPref));
+  }
+}
+function applyDrawerWidth(w, opts) {
+  const o = opts || {};
+  drawerWidthPref = normalizeDrawerWidth(w);
+  paintDrawerWidth();
+  if (o.push !== false) invoke("set_drawer_width", { width: drawerWidthPref }).catch(() => {});
+  if (o.persist) {
+    localStorage.setItem("sodium.drawerWidth", String(drawerWidthPref));
+    scheduleConfigSave();
+  }
+  layoutSplitChrome();
+  paintCrashPanel();
+  paintLoadBars();
+}
+// Sesudah config.json atau impor mengganti localStorage:
+// baca ulang lebar tersimpan dan dorong ke Rust.
+function applyDrawerWidthPref() {
+  applyDrawerWidth(localStorage.getItem("sodium.drawerWidth"), {});
+}
+paintDrawerWidth();
 function reloadSplitPrefs() {
   const r = parseFloat(localStorage.getItem("sodium.splitRatio") || "0.5");
   splitRatio = Number.isFinite(r) && r > 0 && r < 1 ? r : 0.5;
@@ -822,7 +868,7 @@ function renderCompanionBar() {
   const ic = el("companionIcon");
   ic.innerHTML = "";
   ic.style.background = "";
-  el("companionName").textContent = s ? s.name : "";
+  el("companionName").textContent = s ? s.name + " \u00b7 Pendamping 2" : "";
   if (!s) return;
   if (s.img) {
     const im = document.createElement("img");
@@ -893,6 +939,7 @@ async function enterSplit(restoreCompanion = true) {
   }
   layoutSplitChrome();
   if (!companionId) renderSplitPicker();
+  render();
 }
 async function exitSplit() {
   if (!splitOn) return;
@@ -901,6 +948,7 @@ async function exitSplit() {
   saveSplitPrefs();
   refreshSplitBtn();
   layoutSplitChrome();
+  render();
   try { await invoke("split_exit"); } catch { /* nothing to undo */ }
 }
 // Pick a companion: its webview is created through the same
@@ -922,6 +970,7 @@ async function setCompanion(s) {
     if (!opened) showToast("Layanan \"" + s.name + "\" tidak dibuka karena koneksi http belum disetujui. Layanan tetap tersimpan.");
   } catch { /* pane stays empty; the picker remains available */ }
   layoutSplitChrome();
+  render();
   if (opened && !s.permAsked) openPermDialog(s);
 }
 async function clearCompanion() {
@@ -931,6 +980,7 @@ async function clearCompanion() {
   try { await invoke("split_set_companion", { id: null, url: null, httpAck: false }); } catch { /* already gone */ }
   layoutSplitChrome();
   if (splitOn) renderSplitPicker();
+  render();
 }
 // "Ganti" on the companion header strip (v0.9.1): re-open the
 // picker in the right pane to choose a different companion.
@@ -1029,13 +1079,14 @@ const groupNamePanel = el("groupNamePanel");
 // never tears Kelola down underneath it.
 const groupMenu = el("groupMenu");
 const parkedPanel = el("parkedPanel");
+const splitSwapPanel = el("splitSwapPanel");
 // Modal panels only (v0.19.0): the two drawers left this list
 // when the notification panel learned to pin — a pinned panel
 // coexists with the services and is suspended under modals
 // instead of being closed by them. The drawer state machine
 // below owns dlPanel / inboxPanel; openPanel / closePanels
 // own everything in this list.
-const allPanels = [pickerPanel, ctxPanel, editPanel, confirmPanel, settingsPanel, updatePanel, quickPanel, groupPanel, notifMenu, muteMenu, permPanel, groupNamePanel, parkedPanel];
+const allPanels = [pickerPanel, ctxPanel, editPanel, confirmPanel, settingsPanel, updatePanel, quickPanel, groupPanel, notifMenu, muteMenu, permPanel, groupNamePanel, parkedPanel, splitSwapPanel];
 let ctxService = null;
 
 let lastFocus = null;
@@ -1198,7 +1249,7 @@ function paintDrawer() {
   const vis = drawerVisible();
   const showInbox = vis && (drawerState === "inbox" || drawerState === "inboxPinned");
   const showDl = vis && (drawerState === "downloads" || drawerState === "downloadsOverPin");
-  if (!showInbox) hideInboxMenu();
+  if (!showInbox) { hideInboxMenu(); if (inboxPeekItem) closeInboxPeek(false); }
   if (!showDl) hideDlMenu();
   inboxPanel.hidden = !showInbox;
   dlPanel.hidden = !showDl;
@@ -1248,6 +1299,7 @@ async function showDrawer(state, opts) {
   // locked and paintDrawer keeps it behind the lock screen;
   // the user-facing openers are unreachable while locked.
   const prevState = drawerState;
+  if (state === "downloads" || state === "downloadsOverPin") closeInboxPeek(false);
   drawerSeq++;
   drawerClosing = false;
   inboxPanel.classList.remove("closing");
@@ -1288,6 +1340,7 @@ function clearInboxSearch() {
 // the expanding service cannot cover it mid-slide — the same
 // order the old panel machinery used.
 async function closeDrawer() {
+  closeInboxPeek(false);
   hideInboxMenu();
   hideDlMenu();
   if (drawerState === "closed" && !drawerClosing) { paintDrawer(); return; }
@@ -1353,12 +1406,132 @@ async function applyInboxPinnedPref() {
 // it. Sidebar presses are judged by the caller: they are
 // switch commands, but they still collapse downloads-over-pin.
 function drawerOutsidePress() {
+  if (inboxPeekItem) { closeInboxPeek(true); return; }
   if (drawerState === "downloadsOverPin") {
     showDrawer("inboxPinned", { noAnim: true });
   } else if (drawerState === "inbox" || drawerState === "downloads") {
     closeDrawer();
   }
 }
+
+// Pegangan geser panel kanan: ada di kedua panel, satu lebar
+// bersama. Rust pemilik drag (polling kursor native tetap
+// jalan saat kursor menyeberangi webview layanan), lebar
+// terbaru balik sebagai event drawer-width dan digabung per
+// frame di sini. UI tidak invoke layout dari pointermove.
+// Panah kiri melebar, kanan menyempit, Home tersempit, End
+// terlebar, klik dua kali bawaan 360, Esc batal ke awal.
+let drawerDrag = null;
+let drawerPaintPending = null;
+let drawerPaintFrame = 0;
+function scheduleDrawerPaint(w) {
+  drawerPaintPending = w;
+  if (drawerPaintFrame) return;
+  drawerPaintFrame = requestAnimationFrame(() => {
+    drawerPaintFrame = 0;
+    const latest = drawerPaintPending;
+    drawerPaintPending = null;
+    if (latest !== null && Number.isFinite(latest)) applyDrawerWidth(latest, { push: false });
+  });
+}
+function cancelDrawerPaint() {
+  drawerPaintPending = null;
+  if (drawerPaintFrame) cancelAnimationFrame(drawerPaintFrame);
+  drawerPaintFrame = 0;
+}
+function clearDrawerDragChrome() {
+  document.body.classList.remove("drawerResizing");
+  for (const h of document.querySelectorAll(".drawerResize")) h.classList.remove("dragging");
+}
+function armDrawerDragWatchdog() {
+  if (!drawerDrag) return;
+  clearTimeout(drawerDrag.watchdog);
+  drawerDrag.watchdog = setTimeout(() => {
+    if (!drawerDrag) return;
+    const stuck = drawerDrag;
+    drawerDrag = null;
+    clearDrawerDragChrome();
+    cancelDrawerPaint();
+    invoke("drawer_drag_stop", { cancel: false }).catch(() => {}).then(() => {
+      applyDrawerWidth(stuck.resetOnEnd ? DRAWER_W_MAX : drawerWidthPref, {
+        push: !!stuck.resetOnEnd, persist: true,
+      });
+    });
+    try { stuck.handle.releasePointerCapture(stuck.pointerId); } catch {}
+  }, 15000);
+}
+function finishDrawerDrag(cancel) {
+  if (!drawerDrag) return;
+  const drag = drawerDrag;
+  if (cancel) drag.resetOnEnd = false;
+  invoke("drawer_drag_stop", { cancel: !!cancel }).catch(() => {
+    if (drawerDrag === drag) {
+      drawerDrag = null;
+      clearTimeout(drag.watchdog);
+      clearDrawerDragChrome();
+      cancelDrawerPaint();
+      applyDrawerWidth(drag.resetOnEnd && !cancel ? DRAWER_W_MAX : cancel ? drag.startW : drawerWidthPref, {
+        push: true, persist: true,
+      });
+    }
+  });
+}
+for (const handle of document.querySelectorAll(".drawerResize")) {
+  handle.addEventListener("pointerdown", (e) => {
+    if (drawerDrag) return;
+    if (e.button !== 0 && e.pointerType === "mouse") return;
+    e.preventDefault();
+    drawerDrag = { handle, pointerId: e.pointerId, startW: drawerWidthPref, watchdog: 0, resetOnEnd: false };
+    handle.classList.add("dragging");
+    document.body.classList.add("drawerResizing");
+    try { handle.setPointerCapture(e.pointerId); } catch {}
+    const grab = drawerWidthPref - (window.innerWidth - 52 - e.clientX);
+    armDrawerDragWatchdog();
+    invoke("drawer_drag_start", { grabOffset: grab }).catch(() => finishDrawerDrag(true));
+  });
+  handle.addEventListener("pointerup", () => finishDrawerDrag(false));
+  handle.addEventListener("pointercancel", () => finishDrawerDrag(true));
+  handle.addEventListener("dblclick", () => {
+    if (drawerDrag) drawerDrag.resetOnEnd = true;
+    else applyDrawerWidth(DRAWER_W_MAX, { persist: true });
+  });
+  handle.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && drawerDrag) {
+      e.preventDefault(); e.stopPropagation(); finishDrawerDrag(true); return;
+    }
+    const step = e.shiftKey ? 1 : 10;
+    let w = null;
+    if (e.key === "ArrowLeft") w = drawerWidthPref + step;
+    else if (e.key === "ArrowRight") w = drawerWidthPref - step;
+    else if (e.key === "Home") w = DRAWER_W_MIN;
+    else if (e.key === "End") w = DRAWER_W_MAX;
+    if (w === null) return;
+    e.preventDefault();
+    applyDrawerWidth(w, { persist: true });
+  });
+}
+window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && drawerDrag) {
+    e.preventDefault(); e.stopPropagation(); finishDrawerDrag(true);
+  }
+}, true);
+window.__TAURI__.event.listen("drawer-width", (e) => {
+  const w = Number(e.payload);
+  if (!Number.isFinite(w)) return;
+  armDrawerDragWatchdog();
+  scheduleDrawerPaint(w);
+});
+window.__TAURI__.event.listen("drawer-drag-alive", () => armDrawerDragWatchdog());
+window.__TAURI__.event.listen("drawer-drag-end", (e) => {
+  const w = Number(e.payload);
+  const reset = !!(drawerDrag && drawerDrag.resetOnEnd);
+  if (drawerDrag) clearTimeout(drawerDrag.watchdog);
+  drawerDrag = null;
+  clearDrawerDragChrome();
+  cancelDrawerPaint();
+  if (reset) applyDrawerWidth(DRAWER_W_MAX, { persist: true });
+  else if (Number.isFinite(w)) applyDrawerWidth(w, { push: false, persist: true });
+});
 
 // Dismissing the quick switcher WITHOUT choosing (Escape /
 // outside click) hands keyboard focus back to the active
@@ -1383,6 +1556,19 @@ async function dismissQuickSwitch() {
 // Two implicit-dismiss guards: a dirty edit draft asks before it is
 // thrown away, and clicking outside the discard confirmation itself
 // counts as cancelling it (back to the edit dialog).
+// Peek terbuka: klik di luar peek hanya menutup peek, tidak
+// ikut menjalankan klik sidebar/rel/topbar di bawahnya.
+// Capture, supaya handler target belum jalan. Pegangan
+// resize panel tetap hidup selama peek.
+document.addEventListener("click", (e) => {
+  if (!inboxPeekItem) return;
+  const pth = e.composedPath ? e.composedPath() : [e.target];
+  if (pth.some(n => n && n.id === "inboxPeek")) return;
+  if (pth.some(n => n && n.classList && n.classList.contains("drawerResize"))) return;
+  e.preventDefault();
+  e.stopPropagation();
+  closeInboxPeek(true);
+}, true);
 document.addEventListener("click", (e) => {
   // The Kelola group menu floats over the Kelola panel: a click
   // anywhere else closes the menu first, and a click that stays
@@ -1537,6 +1723,7 @@ async function openCtx(s, fromParked) {
   // through setCompanion, which swaps the right pane without
   // closing the old companion's webview.
   el("ctxSplit").hidden = !splitGateOk || disabled.has(s.id) || s.id === activeId || (splitOn && s.id === companionId);
+  el("ctxSwap").hidden = !isSplitCompanion(s);
   el("ctxAdblock").hidden = !isYouTubeService(s);
   await openPanel(ctxPanel);
   el("ctxPin").focus();
@@ -1561,6 +1748,16 @@ function popBadge(bd) {
 // Ctrl+1..9 follow the rail list.
 function railServices() {
   return services.filter(s => !disabled.has(s.id));
+}
+// Pendamping split menempati seksi berlabel sendiri di bawah
+// daftar utama selama split hidup, jadi daftar utama (dan
+// nomor Ctrl+1..9 yang mengikutinya) tidak memuatnya.
+// Urutan tersimpan tidak berubah; hanya tampilan yang pisah.
+function isSplitCompanion(s) {
+  return !!(splitOn && companionId && activeId && s && s.id === companionId && s.id !== activeId && !disabled.has(s.id));
+}
+function mainRailServices() {
+  return railServices().filter(s => !isSplitCompanion(s));
 }
 function parkedServices() {
   return services.filter(s => disabled.has(s.id));
@@ -1606,7 +1803,18 @@ function render() {
   // ones park behind the foot button. Separators are computed
   // from the visible neighbours, so a group whose members all
   // parked leaves no orphan hairline behind.
-  for (const s of railServices()) {
+  const companionSvc = railServices().find(s => isSplitCompanion(s)) || null;
+  const railOrder = companionSvc ? [...mainRailServices(), companionSvc] : railServices();
+  for (const s of railOrder) {
+    const isCompanion = isSplitCompanion(s);
+    if (isCompanion) {
+      const lab = document.createElement("div");
+      lab.className = "svcCompanionLabel";
+      lab.textContent = "Pendamping";
+      lab.setAttribute("aria-hidden", "true");
+      nav.appendChild(lab);
+      prevGroup = null;
+    }
     // Group separator: a hairline between two neighbours whose
     // groups differ (when at least one of them is grouped). The
     // divider that introduces a named group carries the group:
@@ -1639,9 +1847,11 @@ function render() {
     }
     prevGroup = g;
     const b = document.createElement("button");
-    b.className = "svc" + (s.id === activeId ? " active" : "");
+    b.className = "svc" + (s.id === activeId ? " active" : "") + (isCompanion ? " companionTile" : "");
     b.dataset.svc = s.id;
-    b.title = s.name + (pinned.has(s.id) ? " (pinned - tetap hidup)" : "") + (crashedServices.has(s.id) ? " (berhenti, klik untuk memulihkan)" : "");
+    b.title = isCompanion
+      ? s.name + " (pendamping split, panel kanan). Klik untuk pilihan tukar peran."
+      : s.name + (pinned.has(s.id) ? " (pinned - tetap hidup)" : "") + (crashedServices.has(s.id) ? " (berhenti, klik untuk memulihkan)" : "");
     b.setAttribute("aria-label", b.title);
     if (s.img) {
       const im = document.createElement("img");
@@ -1660,6 +1870,12 @@ function render() {
     }
     if (pinned.has(s.id)) {
       const p = document.createElement("span"); p.className = "pin"; b.appendChild(p);
+    }
+    if (isCompanion) {
+      const m = document.createElement("span");
+      m.className = "companionMark"; m.textContent = "2";
+      m.setAttribute("aria-hidden", "true");
+      b.appendChild(m);
     }
     if (showNames) {
       const nm = document.createElement("span");
@@ -1903,6 +2119,77 @@ function scrollActiveTileIntoView() {
   if (active) active.scrollIntoView({ block: "nearest", behavior: "auto" });
 }
 
+// Pendamping tidak pernah jadi layanan utama lewat switch
+// biasa, dari pintu mana pun: ikon sidebar, Ctrl+1..9,
+// palet, notifikasi, kelompok. Semua pintu lewat switchTo,
+// jadi penjaganya di sini: panel Tukar peran muncul dekat
+// ikon, dan tidak ada yang berubah kecuali "Tukar peran"
+// dipilih.
+let splitSwapService = null;
+async function openSplitSwapWarning(s) {
+  if (appLocked || !isSplitCompanion(s)) return false;
+  const main = services.find(x => x.id === activeId);
+  if (!main) return false;
+  closeInboxPeek(false);
+  splitSwapService = s;
+  el("splitSwapTitle").textContent = s.name + " sedang jadi pendamping";
+  el("splitSwapBody").textContent = s.name + " sedang dipakai di panel kanan split, jadi klik ikonnya tidak menjadikannya layanan utama. Tukar peran menukar " + main.name + " ke panel kanan dan " + s.name + " ke panel utama, tanpa memuat ulang. Tutup split dulu bila " + s.name + " ingin dibuka sebagai layanan tunggal.";
+  const tile = nav.querySelector('.svc[data-svc="' + s.id + '"]');
+  if (tile) {
+    const r = tile.getBoundingClientRect();
+    const top = Math.min(Math.max(r.top + r.height / 2, 170), Math.max(170, window.innerHeight - 170));
+    splitSwapPanel.style.top = top + "px";
+  } else {
+    splitSwapPanel.style.top = "";
+  }
+  await openPanel(splitSwapPanel);
+  if (!splitSwapPanel.hidden) el("splitSwapCancel").focus();
+  return true;
+}
+el("splitSwapCancel").addEventListener("click", async () => {
+  splitSwapService = null;
+  await closePanels();
+});
+el("splitSwapGo").addEventListener("click", async () => {
+  const s = splitSwapService;
+  splitSwapService = null;
+  await closePanels();
+  if (s && isSplitCompanion(s)) {
+    const ok = await swapSplitRoles(s);
+    if (!ok) showToast("Peran tidak ditukar. Split atau panel lain sedang menghalangi.");
+  }
+});
+el("ctxSwap").addEventListener("click", async () => {
+  if (ctxService) await openSplitSwapWarning(ctxService);
+});
+// Tukar peran eksplisit: kedua webview sudah hidup, jadi ini
+// murni relayout lewat split_swap, tanpa switch_service
+// (yang akan memarkir utama lama dan meruntuhkan pasangan
+// jadi satu layanan).
+async function swapSplitRoles(s) {
+  if (appLocked || linkPopupOpen || !isSplitCompanion(s)) return false;
+  if (editIsDirty()) { confirmDiscardEdit(() => swapSplitRoles(s)); return true; }
+  if (allPanels.some(p => !p.hidden)) await closePanels();
+  if (!isSplitCompanion(s)) return false;
+  if (drawerState === "inbox" || drawerState === "downloads") await closeDrawer();
+  else if (drawerState === "downloadsOverPin") await showDrawer("inboxPinned", { noAnim: true });
+  if (!isSplitCompanion(s)) return false;
+  const prevMainId = activeId;
+  try { await invoke("split_swap"); } catch { return false; }
+  splitPicking = false;
+  companionId = prevMainId;
+  saveSplitPrefs();
+  activeId = s.id;
+  localStorage.setItem("sodium.lastActive", s.id); scheduleConfigSave();
+  noteRecentUse(s.id);
+  el("activeName").textContent = s.name;
+  render();
+  scrollActiveTileIntoView(); positionPill(true);
+  showZoom();
+  invoke("service_nav_state", { id: s.id }).catch(() => {});
+  return true;
+}
+
 async function switchTo(s) {
   if (appLocked) return;
   const mySwitch = ++switchSeq;
@@ -1911,6 +2198,7 @@ async function switchTo(s) {
   // Switching away would close the panels: a dirty edit draft
   // asks first instead of being discarded silently.
   if (editIsDirty()) { confirmDiscardEdit(() => switchTo(s)); return; }
+  if (isSplitCompanion(s)) { await openSplitSwapWarning(s); return; }
   if (allPanels.some(p => !p.hidden)) await closePanels();
   // Drawer on a switch (v0.19.0): a temporary drawer closes
   // as it always did; downloads over the pin collapse back to
@@ -1918,28 +2206,6 @@ async function switchTo(s) {
   // put across switches, Ctrl+Tab included.
   if (drawerState === "inbox" || drawerState === "downloads") await closeDrawer();
   else if (drawerState === "downloadsOverPin") await showDrawer("inboxPinned", { noAnim: true });
-  // Split view: "switching" to the service that is currently
-  // the companion swaps the two panes instead of switching —
-  // the companion becomes the main service and the main becomes
-  // the companion. Both webviews already exist, so this goes
-  // through split_swap, never switch_service (which would park
-  // the old main and collapse the pair onto one service).
-  if (splitOn && companionId && activeId && s.id === companionId && s.id !== activeId) {
-    const prevMainId = activeId;
-    try { await invoke("split_swap"); } catch { return; }
-    splitPicking = false;
-    companionId = prevMainId;
-    saveSplitPrefs();
-    activeId = s.id;
-    localStorage.setItem("sodium.lastActive", s.id); scheduleConfigSave();
-    noteRecentUse(s.id);
-    el("activeName").textContent = s.name;
-    render();
-    scrollActiveTileIntoView(); positionPill(true);
-    showZoom();
-    invoke("service_nav_state", { id: s.id }).catch(() => {});
-    return;
-  }
   activeId = s.id; render();
   scrollActiveTileIntoView(); positionPill(true);
   localStorage.setItem("sodium.lastActive", s.id); scheduleConfigSave();
@@ -2373,6 +2639,14 @@ async function deleteService(id) {
   }
   if (localStorage.getItem("sodium.lastActive") === id) localStorage.removeItem("sodium.lastActive"); scheduleConfigSave();
   await invoke("close_webview", { id });
+  // Menghapus layanan juga menghapus riwayat notifikasinya,
+  // di memori dan notifications.json. Profil login tetap,
+  // seperti janji teks hapus.
+  if (inboxPeekItem && inboxPeekItem.service_id === id) closeInboxPeek(false);
+  await invoke("notifications_delete_service", { serviceId: id }).catch(() => {});
+  inboxItems = inboxItems.filter(x => x.service_id !== id);
+  renderInboxBadge(false);
+  if (!inboxPanel.hidden) renderInbox();
   render();
 }
 
@@ -4609,10 +4883,14 @@ function inboxDayLabel(ms) {
 // q arrives trimmed and lowercased; an empty q matches all.
 // The tag and the relative time are never searched: neither
 // is text the user reads as content.
-function inboxFilterMatch(n, svcName, q) {
+function inboxFilterMatch(n, svcName, q, hideContent) {
   if (!q) return true;
-  if ((n.title || "").toLowerCase().includes(q)) return true;
-  if ((n.body || "").toLowerCase().includes(q)) return true;
+  // Selama Senyap pencarian hanya nama layanan: cocok judul
+  // atau isi akan membocorkan isi lewat hasil dan hitungan.
+  if (!hideContent) {
+    if ((n.title || "").toLowerCase().includes(q)) return true;
+    if ((n.body || "").toLowerCase().includes(q)) return true;
+  }
   return (svcName || "").toLowerCase().includes(q);
 }
 
@@ -4630,6 +4908,94 @@ function refreshInboxTimes(now) {
 }
 setInterval(() => refreshInboxTimes(), 30000);
 
+
+// Peek notifikasi: bacaan isi di dalam panel, di atas daftar,
+// dengan scrim di area konten. Klik di luar (termasuk tekan
+// di halaman layanan lewat page-pointer), tombol tutup, dan
+// Esc menutup. Selama Senyap peek tidak bisa dibuka dan yang
+// terbuka ikut tutup (paintMuteChrome).
+function setInboxPeekInert(on) {
+  for (const node of inboxPanel.children) {
+    if (node.id !== "inboxPeek" && !node.classList.contains("drawerResize")) node.inert = on;
+  }
+}
+function closeInboxPeek(restoreFocus) {
+  const peek = el("inboxPeek");
+  if (!peek) { inboxPeekItem = null; return; }
+  const wasOpen = !peek.hidden || !!inboxPeekItem;
+  setInboxPeekInert(false);
+  el("peekScrim").hidden = true;
+  peek.hidden = true;
+  el("inboxPeekTitle").textContent = "";
+  el("inboxPeekBody").textContent = "";
+  el("inboxPeekSvc").textContent = "";
+  el("inboxPeekTime").textContent = "";
+  inboxPeekItem = null;
+  if (wasOpen && restoreFocus && inboxPeekReturn && document.contains(inboxPeekReturn)
+      && !inboxPeekReturn.closest("[hidden]")) {
+    inboxPeekReturn.focus();
+  }
+  inboxPeekReturn = null;
+}
+function openInboxPeek(n, svc, btn) {
+  if (!n || appLocked || muteOnNow() || modalOpen) return;
+  if (drawerState !== "inbox" && drawerState !== "inboxPinned") return;
+  hideInboxMenu();
+  inboxPeekItem = n;
+  inboxPeekReturn = btn || null;
+  el("inboxPeekSvc").textContent = svc ? svc.name : n.service_id;
+  el("inboxPeekTime").textContent = relTimeNotif(n.at_ms);
+  el("inboxPeekTitle").textContent = n.title || "(tanpa judul)";
+  el("inboxPeekBody").textContent = n.body || "";
+  el("inboxPeekOpen").hidden = !(svc && !disabled.has(svc.id));
+  el("peekScrim").hidden = false;
+  el("inboxPeek").hidden = false;
+  setInboxPeekInert(true);
+  el("inboxPeekBody").scrollTop = 0;
+  el("inboxPeekClose").focus();
+}
+el("inboxPeekClose").addEventListener("click", () => closeInboxPeek(true));
+el("peekScrim").addEventListener("click", () => closeInboxPeek(true));
+el("inboxPeek").addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    e.preventDefault(); e.stopPropagation(); closeInboxPeek(true); return;
+  }
+  if (e.key !== "Tab") return;
+  const items = [...el("inboxPeek").querySelectorAll("button:not([hidden]), [tabindex='0']")]
+    .filter(x => !x.disabled && x.offsetParent !== null);
+  if (!items.length) return;
+  const first = items[0], last = items[items.length - 1];
+  if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+});
+el("inboxPeekOpen").addEventListener("click", async () => {
+  const n = inboxPeekItem;
+  if (!n) return;
+  const svc = services.find(x => x.id === n.service_id);
+  closeInboxPeek(false);
+  if (svc && !disabled.has(svc.id)) switchTo(svc);
+});
+el("inboxPeekDelete").addEventListener("click", async () => {
+  const n = inboxPeekItem;
+  if (!n) return;
+  closeInboxPeek(false);
+  const ok = await invoke("notifications_delete", {
+    serviceId: n.service_id, atMs: n.at_ms, tag: n.tag || "",
+    title: n.title || "", body: n.body || "",
+  }).catch(() => false);
+  if (ok) {
+    inboxItems = inboxItems.filter(x => !(x.service_id === n.service_id && x.at_ms === n.at_ms
+      && (x.tag || "") === (n.tag || "") && (x.title || "") === (n.title || "")
+      && (x.body || "") === (n.body || "")));
+    renderInboxBadge(false);
+    renderInbox();
+    showToast("Notifikasi dihapus.");
+  } else {
+    showToast("Notifikasi gagal dihapus.");
+    refreshInboxFromStore();
+  }
+});
+
 function renderInbox() {
   const list = el("inboxList");
   const searchInput = el("inboxSearch");
@@ -4640,7 +5006,7 @@ function renderInbox() {
   const shownItems = filtering
     ? inboxItems.filter(n => {
         const s = services.find(x => x.id === n.service_id);
-        return inboxFilterMatch(n, s ? s.name : n.service_id, q);
+        return inboxFilterMatch(n, s ? s.name : n.service_id, q, muteOnNow());
       })
     : inboxItems;
   const count = el("inboxSearchCount");
@@ -4713,9 +5079,21 @@ function renderInbox() {
     main.className = "inboxMain";
     const head = document.createElement("div");
     head.className = "inboxHead";
-    const svc = document.createElement("span");
-    svc.className = "inboxSvc";
+    const canOpen = !!(s && !disabled.has(s.id));
+    const quiet = muteOnNow();
+    // Nama layanan tombol buka tersendiri, saudara tombol
+    // Baca: baris klik membuka peek, nama membuka layanan
+    // (lewat switchTo, jadi pendamping kena panel Tukar
+    // peran). Labelnya tidak pernah memuat judul notifikasi.
+    const svc = document.createElement(canOpen ? "button" : "span");
+    svc.className = "inboxSvc" + (canOpen ? " inboxSvcBtn" : "");
     svc.textContent = s ? s.name : n.service_id;
+    if (canOpen) {
+      svc.type = "button";
+      svc.title = "Buka " + s.name;
+      svc.setAttribute("aria-label", "Buka " + s.name);
+      svc.addEventListener("click", (e) => { e.stopPropagation(); switchTo(s); });
+    }
     const time = document.createElement("span");
     time.className = "inboxTime";
     time.dataset.atMs = String(n.at_ms);
@@ -4728,23 +5106,35 @@ function renderInbox() {
       head.appendChild(dot);
     }
     const title = document.createElement("div");
-    title.className = "inboxTitle";
-    title.textContent = n.title || "(tanpa judul)";
+    title.className = "inboxTitle" + (quiet ? " inboxBodyHidden" : "");
+    // Senyap menyembunyikan judul juga, bukan hanya isi:
+    // judul chat sering memuat pengirim dan pesannya.
+    title.textContent = quiet ? "Isi disembunyikan selama Mode Senyap." : (n.title || "(tanpa judul)");
     main.append(head, title);
-    if (n.body) {
-      const body = document.createElement("div");
-      body.className = "inboxBody";
-      body.textContent = n.body;
-      main.appendChild(body);
+    let readBtn = null;
+    if (!quiet) {
+      if (n.body) {
+        const body = document.createElement("div");
+        body.className = "inboxBody";
+        body.textContent = n.body;
+        main.appendChild(body);
+      }
+      readBtn = document.createElement("button");
+      readBtn.type = "button";
+      readBtn.className = "inboxReadBtn";
+      readBtn.textContent = "Baca";
+      readBtn.setAttribute("aria-label", "Baca notifikasi dari " + (s ? s.name : n.service_id));
+      readBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openInboxPeek(n, s, readBtn);
+      });
+      main.appendChild(readBtn);
     }
     row.append(ic, main);
-    if (s && !disabled.has(s.id)) {
+    if (!quiet) {
       row.classList.add("clickable");
-      row.title = "Buka " + s.name;
-      // The same path as a sidebar click: switchTo carries
-      // the split-swap semantics and closes the panels (which
-      // restores the service rect the drawer pushed).
-      row.addEventListener("click", () => switchTo(s));
+      row.title = "Baca notifikasi";
+      row.addEventListener("click", () => openInboxPeek(n, s, readBtn));
     }
     list.appendChild(row);
   }
@@ -4760,6 +5150,20 @@ async function refreshInboxFromStore() {
     const scroller = el("inboxList");
     const top = scroller ? scroller.scrollTop : 0;
     inboxItems = list;
+    if (inboxPeekItem) {
+      const cur = inboxPeekItem;
+      const fresh = list.find(x => x.service_id === cur.service_id
+        && ((cur.tag && x.tag === cur.tag)
+          || (x.at_ms === cur.at_ms && x.title === cur.title && x.body === cur.body)));
+      if (fresh) {
+        inboxPeekItem = fresh;
+        el("inboxPeekTime").textContent = relTimeNotif(fresh.at_ms);
+        el("inboxPeekTitle").textContent = fresh.title || "(tanpa judul)";
+        el("inboxPeekBody").textContent = fresh.body || "";
+      } else {
+        closeInboxPeek(false);
+      }
+    }
     if (!inboxPanel.hidden) {
       renderInbox();
       if (scroller) scroller.scrollTop = top;
@@ -5457,6 +5861,7 @@ async function lockApp() {
   // and the pinned panel itself waits behind the lock screen
   // with its preference untouched.
   drawerLocked = true;
+  closeInboxPeek(false);
   if (drawerState === "inbox" || drawerState === "downloads") drawerState = "closed";
   if (drawerState === "downloadsOverPin") drawerState = "inboxPinned";
   paintDrawer();
@@ -5848,11 +6253,18 @@ splitDivider.addEventListener("pointerdown", (e) => {
   if (e.button !== 0 || !splitOn) return;
   e.preventDefault();
   splitDivider.classList.add("dragging");
-  invoke("split_drag_start").catch(() => splitDivider.classList.remove("dragging"));
+  document.body.classList.add("splitResizing");
+  invoke("split_drag_start").catch(() => {
+    splitDivider.classList.remove("dragging");
+    document.body.classList.remove("splitResizing");
+  });
 });
 // Fallback cleanup if the pointer comes up over the UI itself;
 // the authoritative end is Rust's "split-drag-end" event.
-splitDivider.addEventListener("pointerup", () => splitDivider.classList.remove("dragging"));
+splitDivider.addEventListener("pointerup", () => {
+  splitDivider.classList.remove("dragging");
+  document.body.classList.remove("splitResizing");
+});
 splitDivider.addEventListener("dblclick", async () => {
   splitRatio = 0.5;
   saveSplitPrefs();
@@ -5880,6 +6292,7 @@ window.__TAURI__.event.listen("split-drag-end", (e) => {
   if (Number.isFinite(r) && r > 0 && r < 1) splitRatio = r;
   saveSplitPrefs();
   splitDivider.classList.remove("dragging");
+  document.body.classList.remove("splitResizing");
   layoutSplitChrome();
 });
 window.__TAURI__.event.listen("split-gate", (e) => {
@@ -5893,10 +6306,19 @@ window.__TAURI__.event.listen("split-gate", (e) => {
     splitOn = false;
     splitPicking = false;
     layoutSplitChrome();
+    render();
   }
   refreshSplitBtn();
 });
 window.addEventListener("resize", () => layoutSplitChrome());
+// Resize jendela: blur/bayangan/transisi mati selama drag
+// (event resize beruntun), pulih sesudah berhenti.
+let windowResizingTimer = null;
+window.addEventListener("resize", () => {
+  document.body.classList.add("windowResizing");
+  clearTimeout(windowResizingTimer);
+  windowResizingTimer = setTimeout(() => document.body.classList.remove("windowResizing"), 180);
+});
 
 // ------------------------------------------------------------------
 // First-open permission dialog (v0.8.8). WebView2 has no native
@@ -6341,7 +6763,7 @@ window.__TAURI__.event.listen("shortcut-switch", (e) => {
   // Ctrl+1..9 follows the main rail (v0.19.0), parked
   // disabled services hold no number — same list the JS
   // fallback shortcut uses.
-  const s = railServices()[Number(e.payload)];
+  const s = mainRailServices()[Number(e.payload)];
   if (s) switchOrOpenCtx(s);
 });
 
@@ -6360,7 +6782,7 @@ function cycleStep(n, cur, dir) {
 window.__TAURI__.event.listen("shortcut-cycle", (e) => {
   if (appLocked) return; // v0.15.0: all global shortcuts are dead while locked
   const dir = Number(e.payload) >= 0 ? 1 : -1;
-  const enabled = services.filter(s => !disabled.has(s.id));
+  const enabled = services.filter(s => !disabled.has(s.id) && !isSplitCompanion(s));
   if (enabled.length < 2) return;
   let idx = enabled.findIndex(s => s.id === activeId);
   if (idx < 0) idx = dir > 0 ? -1 : 0;
@@ -7195,6 +7617,11 @@ function validateImport(snap) {
   if (snap.data["sodium.theme"] !== undefined) {
     if (!["obsidian", "obsidian-light", "graphite", "glass"].includes(snap.data["sodium.theme"])) delete snap.data["sodium.theme"];
   }
+  if (snap.data["sodium.drawerWidth"] !== undefined) {
+    const dw = parseFloat(snap.data["sodium.drawerWidth"]);
+    if (Number.isFinite(dw)) snap.data["sodium.drawerWidth"] = String(normalizeDrawerWidth(dw));
+    else delete snap.data["sodium.drawerWidth"];
+  }
   // S5 (v0.17.2): lock settings never ride an import — the
   // user's own lock stays exactly as it is. Overwrite with
   // the current values (or drop the keys when no lock is set,
@@ -7409,6 +7836,7 @@ async function reloadImportedState(oldUrls, oldPinned) {
   theme = localStorage.getItem("sodium.theme") || "obsidian";
   if (!["obsidian","obsidian-light","graphite","glass"].includes(theme)) theme = "obsidian";
   applyTheme();
+  applyDrawerWidthPref();
   try { zoomByService = JSON.parse(localStorage.getItem("sodium.zoomByService") || "{}"); } catch { zoomByService = {}; }
   try { downloads = JSON.parse(localStorage.getItem("sodium.downloads") || "[]"); } catch { downloads = []; }
   renderDlBtn();
@@ -7502,6 +7930,7 @@ window.addEventListener("keydown", async (e) => {
     return;
   }
   if (e.key === "Escape") {
+    if (inboxPeekItem) { closeInboxPeek(true); return; }
     // Replace-picking has its own Esc: back to the companion
     // that is parked behind the picker (v0.9.1).
     if (splitPicking) { await cancelSplitPick(); return; }
@@ -7535,7 +7964,7 @@ window.addEventListener("keydown", async (e) => {
   if ((e.ctrlKey || e.metaKey) && /^[1-9]$/.test(e.key)) {
     // Ctrl+1..9 follows the main rail (v0.19.0): parked
     // disabled services are not on it, so they hold no number.
-    const s = railServices()[Number(e.key) - 1];
+    const s = mainRailServices()[Number(e.key) - 1];
     if (s) switchOrOpenCtx(s);
   }
   // Ctrl+, opens Settings (v0.12.0) — same fallback role as
@@ -7594,6 +8023,7 @@ function bootRestoreNote(last, isDisabled) {
 async function init() {
   startupLog("ui_init");
   await applyConfigFromRust();
+  applyDrawerWidthPref();
   startupLog("ui_config_done");
 
   // Mode Senyap first, then the lock gate, before split,
@@ -7753,6 +8183,7 @@ async function applyConfigFromRust() {
     theme = localStorage.getItem("sodium.theme") || "obsidian";
     if (!["obsidian","obsidian-light","graphite","glass"].includes(theme)) theme = "obsidian";
     applyTheme();
+    applyDrawerWidthPref();
     try { zoomByService = JSON.parse(localStorage.getItem("sodium.zoomByService") || "{}"); } catch { zoomByService = {}; }
     el("showNamesToggle").checked = showNames;
     el("themeSel").value = theme;

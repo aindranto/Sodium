@@ -84,6 +84,17 @@
     </div>
   </div>
 
+  <div id="splitSwapPanel" class="picker splitSwapPanel" role="alertdialog" aria-modal="true" aria-labelledby="splitSwapTitle" aria-describedby="splitSwapBody" hidden>
+    <h2 id="splitSwapTitle"></h2>
+    <p class="muted splitSwapBody" id="splitSwapBody"></p>
+    <div class="pickerFoot">
+      <button id="splitSwapCancel" class="btnGhost">Batal</button>
+      <button id="splitSwapGo" class="btnPrimary">Tukar peran</button>
+    </div>
+  </div>
+
+  <div id="peekScrim" hidden></div>
+
   <div id="crashPanel" hidden>
     <div class="crashCard">
       <h2 id="crashTitle">Layanan berhenti</h2>
@@ -165,6 +176,7 @@
     <div class="panelBtns col">
       <button id="ctxPin" class="btnPrimary">Pin (tetap hidup buat notif)</button>
       <button id="ctxSplit" class="btnGhost">Buka di panel kanan</button>
+      <button id="ctxSwap" class="btnGhost" hidden>Tukar peran split</button>
       <button id="ctxDisable" class="btnGhost">Nonaktifkan layanan</button>
       <button id="ctxManage" class="btnGhost">Kelola layanan</button>
       <button id="ctxAdblock" class="btnGhost" hidden>Adblock YouTube</button>
@@ -429,6 +441,7 @@
   </div>
 
   <div id="dlPanel" class="drawer" hidden>
+    <div class="drawerResize" role="separator" aria-orientation="vertical" tabindex="0" aria-valuemin="280" aria-valuemax="360" aria-valuenow="360" aria-label="Lebar panel — seret, atau fokus lalu pakai tombol panah kiri/kanan. Klik dua kali untuk ukuran bawaan"></div>
     <div class="drawerHead">
       <h2>Unduhan</h2>
       <button id="dlMenuBtn" class="toolBtn" title="Opsi unduhan" aria-label="Opsi unduhan" aria-haspopup="menu" aria-expanded="false"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg></button>
@@ -441,6 +454,7 @@
   </div>
 
   <div id="inboxPanel" class="drawer" hidden>
+    <div class="drawerResize" role="separator" aria-orientation="vertical" tabindex="0" aria-valuemin="280" aria-valuemax="360" aria-valuenow="360" aria-label="Lebar panel — seret, atau fokus lalu pakai tombol panah kiri/kanan. Klik dua kali untuk ukuran bawaan"></div>
     <div class="drawerHead">
       <h2>Notifikasi</h2>
       <button id="inboxPinBtn" class="toolBtn" title="Pin panel notifikasi" aria-label="Pin panel notifikasi" aria-pressed="false"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 17v5"/><path d="M9 3h6l1 7 3 3H5l3-3 1-7z"/></svg></button>
@@ -457,6 +471,19 @@
       <button id="inboxSearchClear" class="toolBtn" title="Bersihkan pencarian" aria-label="Bersihkan pencarian notifikasi" hidden><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
     </div>
     <div id="inboxList" class="drawerList"></div>
+    <div id="inboxPeek" class="inboxPeek" role="dialog" aria-modal="true" aria-labelledby="inboxPeekTitle" hidden>
+      <div class="inboxPeekHead">
+        <div class="inboxPeekMeta"><span id="inboxPeekSvc"></span><span id="inboxPeekTime"></span></div>
+        <button id="inboxPeekClose" class="toolBtn" title="Tutup" aria-label="Tutup bacaan notifikasi"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+      </div>
+      <h3 id="inboxPeekTitle"></h3>
+      <div id="inboxPeekBody" class="inboxPeekBody" tabindex="0"></div>
+      <p class="inboxPeekNote">Isi notifikasi yang tersimpan di Sodium, bukan seluruh chat. Membaca di sini tidak menandai chat terbaca. Klik di luar panel ini atau tekan Esc untuk tutup.</p>
+      <div class="inboxPeekBtns">
+        <button id="inboxPeekDelete" class="btnDanger">Hapus</button>
+        <button id="inboxPeekOpen" class="btnGhost">Buka layanan</button>
+      </div>
+    </div>
   </div>
 
   <div id="updatePanel" class="picker" role="dialog" aria-modal="true" aria-labelledby="updateTitle" hidden>
