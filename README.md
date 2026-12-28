@@ -67,6 +67,9 @@ Uji lapangan 12 Desember 2026 pada Sodium 0.18.1 di PC Intel Core i5-8300H, RAM 
 
 ## Tampilan
 
+![Layar sambutan Sodium](docs/images/sodium-0.25.0-welcome.svg)
+*Layar sambutan — ringan, multi-akun, notifikasi Windows.*
+
 ![Split view Sodium dengan isi layanan diburamkan](docs/images/sodium-0.25.0-split-view.svg)
 *Split view — layanan utama dan pendamping berdampingan, panel Notifikasi terbuka. Isi layanan dan notifikasi diburamkan untuk privasi.*
 
