@@ -76,11 +76,11 @@ laporkan("jamak one/other berpasangan", jamak);
 
 // 4. Glosarium terkunci.
 const glosarium = [
-  ["keepAwake.title", "Keep awake"],
+  ["keepAwake.title", "Running service limit"],
   ["freeRam.title", "Free up RAM"],
   ["quiet.title", "Quiet mode"],
   ["quiet.scheduleTitle", "Quiet schedule"],
-  ["settings.sectionAdblock", "Ad blocker"],
+  ["settings.sectionAdblock", "YouTube script"],
 ];
 laporkan(
   "glosarium Inggris",
