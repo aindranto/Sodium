@@ -55,6 +55,7 @@ struct StartupLogFile {
 static STARTUP_LOG: Mutex<Option<StartupLogFile>> = Mutex::new(None);
 static STARTUP_LOG_PENDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static STARTUP_LOG_ONCE: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
+static STARTUP_LOG_INIT: Mutex<()> = Mutex::new(());
 
 fn path_is_symlink_or_reparse(path: &Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
@@ -123,7 +124,15 @@ fn open_append_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 fn open_truncate_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
-    open_no_follow(path, std::fs::OpenOptions::new().write(true).truncate(true))
+    // Jangan truncate(true) di open: di Windows open dengan
+    // FILE_FLAG_OPEN_REPARSE_POINT + truncate memotong
+    // sebelum handle sempat diverifikasi bukan reparse,
+    // jadi verifikasi sesudah open terlambat. Buka tulis
+    // dulu, verifikasi handle di open_no_follow, baru
+    // kosongkan berkas yang terbukti biasa itu.
+    let file = open_no_follow(path, std::fs::OpenOptions::new().write(true))?;
+    file.set_len(0)?;
+    Ok(file)
 }
 
 /// Buat berkas baru saja: nama yang sudah ada (berkas,
@@ -233,22 +242,41 @@ fn startup_log_write(line: String) {
             *slot = open_startup_log_file(&dir);
         }
     }
+    // Tulis + flush di bawah mutex supaya baris tidak
+    // tercampur, tetapi sync_data di luar mutex: fsync
+    // disk lambat tidak boleh menahan penulis tahap lain
+    // (termasuk thread utama di handler event) di antrean
+    // mutex log. Handle kloning menunjuk berkas yang sama;
+    // rotasi sesudahnya tidak membatalkan sync baris ini.
+    let mut sync_handle = None;
+    let mut pending_line = None;
     match slot.as_mut() {
         Some(log) => {
             if writeln!(log.file, "{line}").is_ok() {
                 log.bytes += line.len() as u64 + 1;
                 let _ = log.file.flush();
-                // fsync per baris: bukti tahap hang tidak
-                // hilang di buffer OS bila proses dimatikan
-                // paksa atau daya putus sesudah baris ini.
-                let _ = log.file.sync_data();
+                sync_handle = log.file.try_clone().ok();
             }
         }
-        None => startup_log_push_pending(line),
+        None => pending_line = Some(line),
+    }
+    drop(slot);
+    if let Some(file) = sync_handle {
+        // fsync per baris: bukti tahap hang tidak hilang
+        // di buffer OS bila proses dimatikan paksa atau
+        // daya putus sesudah baris ini.
+        let _ = file.sync_data();
+    }
+    if let Some(line) = pending_line {
+        startup_log_push_pending(line);
     }
 }
 
 fn startup_log_init(dir: &Path) {
+    // Satu init saja: dua init bersamaan tidak boleh sama
+    // sama membuka/merotasi lalu saling menimpa slot dan
+    // membuang pending dua kali.
+    let _init_guard = lock_recover(&STARTUP_LOG_INIT);
     {
         let slot = lock_recover(&STARTUP_LOG);
         if slot.is_some() {
@@ -391,8 +419,21 @@ fn write_data_file_atomic(dir: &Path, file_name: &str, text: &str) -> std::io::R
 /// handle terbuka: metadata path lalu read terpisah dapat
 /// ditukar symlink same-user di antaranya dan melewati cap.
 fn read_text_capped(path: &Path, max_bytes: u64) -> Result<String, String> {
-    use std::io::Read;
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    read_text_capped_handle(file, max_bytes)
+}
+
+/// Sama, dari handle yang sudah dibuka no-follow: backup
+/// config tidak mengikuti symlink config.json ke berkas
+/// lain dan tidak membaca tanpa batas ke memori.
+fn read_text_capped_no_follow(path: &Path, max_bytes: u64) -> Result<String, String> {
+    let file = open_no_follow(path, std::fs::OpenOptions::new().read(true))
+        .map_err(|e| e.to_string())?;
+    read_text_capped_handle(file, max_bytes)
+}
+
+fn read_text_capped_handle(file: std::fs::File, max_bytes: u64) -> Result<String, String> {
+    use std::io::Read;
     let size = file.metadata().map_err(|e| e.to_string())?.len();
     if size > max_bytes {
         return Err("file-too-large".to_string());
@@ -829,6 +870,12 @@ struct AppState {
     /// gagal sesudah retry: Focused berikutnya tidak
     /// dilewati walau desired sama, ia mencoba lagi.
     focus_shortcut_applied: Mutex<Option<bool>>,
+    /// Serialisasi panggilan plugin register/unregister
+    /// antara worker fokus dan command set_quick_shortcut:
+    /// keduanya tidak boleh menyela di tengah swap combo,
+    /// dan keadaan applied selalu cocok dengan combo yang
+    /// benar benar terdaftar.
+    focus_shortcut_ops: Mutex<()>,
     /// True once a graceful shutdown has begun: further exit
     /// requests are no longer intercepted, so the exit scheduled by
     /// begin_graceful_shutdown can actually proceed.
@@ -7346,6 +7393,10 @@ fn schedule_focus_shortcuts(app: &tauri::AppHandle, focused: bool) {
                 }
             }
             use tauri_plugin_global_shortcut::GlobalShortcutExt;
+            // Ops lock per percobaan saja, tidak selama
+            // tidur backoff: command set_quick_shortcut
+            // menunggu percobaan ini selesai, bukan retry.
+            let _ops_guard = lock_recover(&state.focus_shortcut_ops);
             let quick = parse_quick_shortcut(
                 &lock_recover(&state.quick_shortcut),
             );
@@ -8402,39 +8453,154 @@ fn set_sidebar_width(app: tauri::AppHandle, state: State<'_, AppState>, width: f
     }
 }
 
+/// Rencana swap combo quick shortcut terhadap keadaan
+/// fokus worker. Combo sama yang sudah diterapkan tidak
+/// disentuh sama sekali: UI mendorong combo tersimpan
+/// tiap startup, unregister+register ulang di jalur boot
+/// hanya membuka celah hang/flash tanpa guna. Combo baru
+/// saat jendela tidak fokus hanya disimpan: mendaftarkan
+/// combo baru sementara shortcut lain dilepas karena blur
+/// membuat combo itu hidup di aplikasi lain. Worker
+/// mendaftarkannya pada Focused(true) berikutnya.
+#[derive(Debug, PartialEq, Eq)]
+enum QuickShortcutPlan {
+    Noop,
+    StoreOnly,
+    SwapRegistered,
+    RetryWorker,
+}
+
+fn quick_shortcut_plan(
+    same_combo: bool,
+    desired_focused: bool,
+    applied: Option<bool>,
+) -> QuickShortcutPlan {
+    if same_combo {
+        if applied == Some(desired_focused) {
+            QuickShortcutPlan::Noop
+        } else {
+            QuickShortcutPlan::RetryWorker
+        }
+    } else if desired_focused {
+        QuickShortcutPlan::SwapRegistered
+    } else {
+        QuickShortcutPlan::StoreOnly
+    }
+}
+
 /// Set the quick-switcher shortcut (v0.19.10 gabungan). The
 /// new combo is registered for real: if another app already
 /// owns it, registration fails, the old combo is restored,
 /// and the error reaches the UI instead of failing silently.
 /// "off" unregisters and stores the off state.
+/// Async + spawn_blocking: panggilan plugin mengantre ke
+/// thread utama dan memblokir pemanggil, command sinkron
+/// di thread utama menunggu dirinya sendiri. Swap
+/// diserialisasi dengan worker fokus lewat
+/// focus_shortcut_ops dan memperbarui applied, jadi
+/// keadaan worker tidak basi sesudah combo diganti.
 #[tauri::command]
-fn set_quick_shortcut(
+async fn set_quick_shortcut(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     combo: String,
 ) -> Result<(), String> {
-    use tauri_plugin_global_shortcut::GlobalShortcutExt;
-    let new_shortcut = if combo == "off" {
-        None
-    } else {
-        Some(parse_quick_shortcut(&combo).ok_or(pick(lang_is_en(&state), "kombinasi tidak valid", "invalid combination"))?)
-    };
-    let old_combo = state.quick_shortcut.lock().unwrap().clone();
-    let old_shortcut = parse_quick_shortcut(&old_combo);
-    let gs = app.global_shortcut();
-    if let Some(old) = old_shortcut {
-        let _ = gs.unregister(old);
+    let invalid = pick(lang_is_en(&state), "kombinasi tidak valid", "invalid combination").to_string();
+    if combo != "off" && parse_quick_shortcut(&combo).is_none() {
+        return Err(invalid);
     }
-    if let Some(new_s) = new_shortcut {
-        if let Err(e) = gs.register(new_s) {
-            if let Some(old) = old_shortcut {
-                let _ = gs.register(old);
+    let handle = app.clone();
+    let outcome = tauri::async_runtime::spawn_blocking(move || -> Result<bool, String> {
+        use tauri_plugin_global_shortcut::GlobalShortcutExt;
+        let state = handle.state::<AppState>();
+        let _ops_guard = lock_recover(&state.focus_shortcut_ops);
+        let old_combo = lock_recover(&state.quick_shortcut).clone();
+        let desired = *lock_recover(&state.focus_shortcut_desired);
+        let applied = *lock_recover(&state.focus_shortcut_applied);
+        match quick_shortcut_plan(old_combo == combo, desired, applied) {
+            QuickShortcutPlan::Noop => Ok(false),
+            QuickShortcutPlan::RetryWorker => Ok(true),
+            QuickShortcutPlan::StoreOnly => {
+                // Combo lama bisa masih terdaftar bila
+                // unregister blur belum jalan/gagal
+                // (applied bukan Some(false)): lepas combo
+                // lama sekarang, worker menyusul melepas
+                // sisa set dengan combo baru. Tanpa ini
+                // combo lama bocor hidup di aplikasi lain.
+                if applied != Some(false) {
+                    if let Some(old) = parse_quick_shortcut(&old_combo) {
+                        let _ = handle.global_shortcut().unregister(old);
+                    }
+                }
+                *lock_recover(&state.quick_shortcut) = combo;
+                startup_log("quick_shortcut_stored_unfocused");
+                Ok(applied != Some(false))
             }
-            return Err(e.to_string());
+            QuickShortcutPlan::SwapRegistered => {
+                let old_shortcut = parse_quick_shortcut(&old_combo);
+                let new_shortcut = if combo == "off" {
+                    None
+                } else {
+                    parse_quick_shortcut(&combo)
+                };
+                let gs = handle.global_shortcut();
+                if let Some(old) = old_shortcut {
+                    let _ = gs.unregister(old);
+                }
+                if let Some(new_s) = new_shortcut {
+                    if let Err(e) = gs.register(new_s) {
+                        // Combo lama dipulihkan; gagal pulih
+                        // berarti applied tidak diketahui,
+                        // worker retry yang menyusul, bukan
+                        // klaim terdaftar palsu.
+                        let restored = old_shortcut
+                            .map(|old| gs.register(old).is_ok())
+                            .unwrap_or(true);
+                        *lock_recover(&state.focus_shortcut_applied) =
+                            if restored { Some(true) } else { None };
+                        startup_log("quick_shortcut_swap_failed");
+                        return if restored {
+                            Err(e.to_string())
+                        } else {
+                            // Err tetap ke UI, retry worker
+                            // dijadwalkan pemanggil di bawah
+                            // lewat penanda khusus ini.
+                            Err(format!("retry-worker:{}", e))
+                        };
+                    }
+                }
+                *lock_recover(&state.quick_shortcut) = combo;
+                if applied == Some(true) {
+                    *lock_recover(&state.focus_shortcut_applied) = Some(true);
+                    Ok(false)
+                } else {
+                    // Set shortcut lain belum terbukti
+                    // terdaftar (applied None): combo baru
+                    // sudah terdaftar, worker mendaftarkan
+                    // set penuh dan yang menentukan applied.
+                    Ok(true)
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    match outcome {
+        Ok(true) => {
+            let desired = *lock_recover(&state.focus_shortcut_desired);
+            schedule_focus_shortcuts(&app, desired);
+            Ok(())
+        }
+        Ok(false) => Ok(()),
+        Err(err) => {
+            if let Some(rest) = err.strip_prefix("retry-worker:") {
+                schedule_focus_shortcuts(&app, true);
+                Err(rest.to_string())
+            } else {
+                Err(err)
+            }
         }
     }
-    *state.quick_shortcut.lock().unwrap() = combo;
-    Ok(())
 }
 
 /// Open the link popup over the active service, or navigate it if it is
@@ -10063,22 +10229,36 @@ static CONFIG_BACKED_UP: std::sync::atomic::AtomicBool =
 
 /// Salin config.json sekali per proses sebelum save
 /// pertama menimpanya. Isi config tidak masuk log.
+const CONFIG_BACKUP_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+fn backup_config_capped(dir: &Path, max_bytes: u64) -> Result<bool, String> {
+    let src = dir.join("config.json");
+    if std::fs::symlink_metadata(&src).is_err() {
+        return Ok(false);
+    }
+    // Baca no-follow dengan cap keras dari handle terbuka
+    // (config raksasa/rusak tidak dimuat tanpa batas ke
+    // memori, symlink config tidak diikuti), tulis lewat
+    // jalur atomik no-follow yang sama: tujuan .bak
+    // symlink tidak pernah ditembus, isi ter-fsync
+    // sebelum rename. Pemanggil memegang config_lock,
+    // jadi backup tidak balapan save config lain.
+    let text = read_text_capped_no_follow(&src, max_bytes)?;
+    write_data_file_atomic(dir, "config.json.bak", &text).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
 fn backup_config_once(dir: &Path) {
     if CONFIG_BACKED_UP.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
-    let src = dir.join("config.json");
-    if src.exists() {
-        // Backup lewat jalur atomik no-follow yang sama:
-        // tujuan .bak symlink tidak pernah ditembus copy,
-        // dan isi backup ter-fsync sebelum rename.
-        match std::fs::read_to_string(&src)
-            .map_err(|e| e)
-            .and_then(|text| write_data_file_atomic(dir, "config.json.bak", &text))
-        {
-            Ok(()) => startup_log("config_backup_done"),
-            Err(_) => startup_log("config_backup_failed"),
+    match backup_config_capped(dir, CONFIG_BACKUP_MAX_BYTES) {
+        Ok(true) => startup_log("config_backup_done"),
+        Ok(false) => {}
+        Err(err) if err == "file-too-large" => {
+            startup_log("config_backup_skipped_too_large")
         }
+        Err(_) => startup_log("config_backup_failed"),
     }
 }
 
@@ -11599,7 +11779,8 @@ mod tests {
         PARK_POS, open_startup_log_file, read_text_capped, rotate_startup_log_file,
         startup_log_path_safe, write_data_file_atomic, STARTUP_LOG_MAX_BYTES,
         claim_boot_gen, focus_shortcut_skip, create_new_no_follow,
-        open_append_no_follow,
+        open_append_no_follow, open_truncate_no_follow,
+        quick_shortcut_plan, QuickShortcutPlan, backup_config_capped,
     };
     use std::cell::Cell;
     use std::collections::{HashMap, HashSet, VecDeque};
@@ -13230,6 +13411,78 @@ mod tests {
         std::os::unix::fs::symlink(&target, &tmp).unwrap();
         assert!(create_new_no_follow(&tmp).is_err());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "jangan");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quick_shortcut_plan_matrix() {
+        use QuickShortcutPlan::*;
+        // Combo sama sudah diterapkan: boot push UI no-op,
+        // tidak unregister/register ulang di jalur startup.
+        assert_eq!(quick_shortcut_plan(true, true, Some(true)), Noop);
+        assert_eq!(quick_shortcut_plan(true, false, Some(false)), Noop);
+        // Combo sama belum terbukti: worker yang menyusul.
+        assert_eq!(quick_shortcut_plan(true, true, None), RetryWorker);
+        assert_eq!(quick_shortcut_plan(true, false, Some(true)), RetryWorker);
+        // Combo baru fokus: swap terdaftar + error kepemilikan.
+        assert_eq!(quick_shortcut_plan(false, true, Some(true)), SwapRegistered);
+        assert_eq!(quick_shortcut_plan(false, true, None), SwapRegistered);
+        // Combo baru blur: simpan saja, jangan hidupkan di
+        // aplikasi lain; Focused berikutnya mendaftarkan.
+        assert_eq!(quick_shortcut_plan(false, false, Some(false)), StoreOnly);
+        assert_eq!(quick_shortcut_plan(false, false, None), StoreOnly);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn truncate_no_follow_refuses_symlink_target_untouched() {
+        // Truncate wajib verifikasi handle dulu: symlink
+        // yang ditanam tidak boleh memotong targetnya.
+        let dir = temp_test_dir("truncate");
+        let target = dir.join("target.txt");
+        std::fs::write(&target, "jangan").unwrap();
+        let log = dir.join("startup.log");
+        std::os::unix::fs::symlink(&target, &log).unwrap();
+        assert!(open_truncate_no_follow(&log).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "jangan");
+        // Berkas biasa tetap dikosongkan.
+        std::fs::remove_file(&log).unwrap();
+        std::fs::write(&log, "old-content").unwrap();
+        drop(open_truncate_no_follow(&log).unwrap());
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_config_capped_refuses_oversized() {
+        let dir = temp_test_dir("backup-cap");
+        std::fs::write(dir.join("config.json"), "123456").unwrap();
+        // Di atas cap: tidak ada .bak, tidak dibaca penuh.
+        assert_eq!(backup_config_capped(&dir, 5).unwrap_err(), "file-too-large");
+        assert!(!dir.join("config.json.bak").exists());
+        // Di dalam cap: backup atomik seperti biasa.
+        assert!(backup_config_capped(&dir, 6).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("config.json.bak")).unwrap(),
+            "123456"
+        );
+        // Config belum ada: bukan galat.
+        let dir2 = temp_test_dir("backup-missing");
+        assert!(!backup_config_capped(&dir2, 6).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_config_symlink_not_followed() {
+        let dir = temp_test_dir("backup-symlink");
+        let target = dir.join("target.txt");
+        std::fs::write(&target, "rahasia").unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("config.json")).unwrap();
+        assert!(backup_config_capped(&dir, 1024).is_err());
+        assert!(!dir.join("config.json.bak").exists());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "rahasia");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
