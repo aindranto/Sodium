@@ -67,16 +67,16 @@ Uji lapangan 12 Desember 2026 pada Sodium 0.18.1 di PC Intel Core i5-8300H, RAM 
 
 ## Tampilan
 
-![Split view Sodium dengan isi layanan diburamkan](docs/images/sodium-0.25.0-split-view.png)
+![Split view Sodium dengan isi layanan diburamkan](docs/images/sodium-0.25.0-split-view.svg)
 *Split view — layanan utama dan pendamping berdampingan, panel Notifikasi terbuka. Isi layanan dan notifikasi diburamkan untuk privasi.*
 
-![Pengaturan tampilan Sodium dengan tema custom Laut Dalam](docs/images/sodium-0.25.0-settings-appearance.png)
+![Pengaturan tampilan Sodium dengan tema custom Laut Dalam](docs/images/sodium-0.25.0-settings-appearance.svg)
 *Pengaturan → Tampilan — tema custom Laut Dalam aktif, impor dan ekspor tema, zoom bawaan. Galeri tema di website belum terbit.*
 
-![Peek notifikasi Sodium dengan isi diburamkan](docs/images/sodium-0.25.0-notification-peek.png)
+![Peek notifikasi Sodium dengan isi diburamkan](docs/images/sodium-0.25.0-notification-peek.svg)
 *Peek notifikasi — nama dan isi notifikasi diburamkan untuk privasi.*
 
-![Pemilih layanan Sodium](docs/images/sodium-0.25.0-choose-service.png)
+![Pemilih layanan Sodium](docs/images/sodium-0.25.0-choose-service.svg)
 *Pemilih layanan — katalog populer sekali klik, plus custom URL dan unggah ikon.*
 
 ## Cara pasang
