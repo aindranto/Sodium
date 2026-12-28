@@ -348,8 +348,18 @@ function quickShortcutReserved(combo) {
   if (combo === "Alt+Shift+L") return "hotkey.reservedLock";
   return "";
 }
+let quickShortcutConfigInvalid = false;
 function storedQuickShortcut() {
-  return normalizeQuickShortcut(localStorage.getItem("sodium.quickShortcut")) || QUICK_SHORTCUT_DEFAULT;
+  const raw = localStorage.getItem("sodium.quickShortcut");
+  if (raw === null) { quickShortcutConfigInvalid = false; return QUICK_SHORTCUT_DEFAULT; }
+  const clean = normalizeQuickShortcut(raw);
+  if (clean) { quickShortcutConfigInvalid = false; return clean; }
+  // Combo tersimpan reserved/tidak sah bukan alasan
+  // mendaftarkan Alt+Space bawaan dan mencurinya dari
+  // aplikasi lain: tampilkan apa adanya (reserved) atau
+  // nonaktif (rusak), status gagal, tanpa invoke startup.
+  quickShortcutConfigInvalid = true;
+  return quickShortcutReserved(String(raw).trim()) ? String(raw).trim() : "off";
 }
 let quickShortcut = storedQuickShortcut();
 let quickShortcutCapturing = false;
@@ -365,6 +375,8 @@ let quickShortcutStatus = null;
 // (invoke sah sesudah reload ditolak stale selamanya).
 let quickShortcutSeq = Date.now();
 let quickShortcutPending = false;
+let quickShortcutPendingSeq = 0;
+let quickShortcutWorkerBuffer = null;
 let quickShortcutErrorState = null;
 let quickShortcutFailureToastKey = "";
 function quickShortcutLabel(combo) {
@@ -372,6 +384,7 @@ function quickShortcutLabel(combo) {
 }
 function quickShortcutStatusText() {
   if (quickShortcutPending) return t("hotkey.statusPending", { combo: quickShortcutLabel(quickShortcut) });
+  if (quickShortcutConfigInvalid) return t("hotkey.statusFailed", { combo: quickShortcutLabel(quickShortcut) });
   if (!quickShortcutStatus) return "";
   if (quickShortcut === "off" && quickShortcutStatus !== "failed") return t("hotkey.statusOff");
   const key = {
@@ -430,73 +443,117 @@ async function applyQuickShortcut(combo, opts) {
   const clean = normalizeQuickShortcut(combo);
   if (!clean) {
     const key = quickShortcutReserved(combo) || "hotkey.invalid";
+    quickShortcutStatus = "failed";
     quickShortcutError(key, { combo: quickShortcutLabel(String(combo || "")) });
     return false;
   }
+  if (quickShortcutPending && !(opts && opts.fromConfig)) return false;
   const prevCombo = quickShortcut;
+  const prevInvalid = quickShortcutConfigInvalid;
   const seq = ++quickShortcutSeq;
   quickShortcutPending = true;
+  quickShortcutPendingSeq = seq;
   paintQuickShortcut();
-  let settled = false;
   const invokePromise = invoke("set_quick_shortcut", { combo: clean, seq });
   const outcome = await Promise.race([
-    invokePromise.then(
-      value => ({ kind: "ok", value }),
-      err => ({ kind: "err", err })
-    ),
+    invokePromise.then(value => ({ kind: "ok", value }), err => ({ kind: "err", err })),
     new Promise(resolve => setTimeout(() => resolve({ kind: "timeout" }), 6000)),
   ]);
+  let settled = false;
   const finish = async (result) => {
     if (settled || seq !== quickShortcutSeq) return false;
-    settled = true;
-    quickShortcutPending = false;
     if (result.kind === "timeout") {
-      // Invoke belum tentu gagal: plugin mengantre ke
-      // thread utama. Status pending jujur, hasil
-      // terlambat di bawah yang menentukan, dan seq
-      // Rust menolaknya bila sudah ada permintaan baru.
+      // Pending tetap milik seq ini sampai hasil terlambat
+      // menentukan; tombol tidak bebas di tengah save/
+      // revert dan status tidak pending selamanya tanpa
+      // pemilik. Event worker yang datang lebih dulu
+      // dibuffer dan diterapkan sesudah hasil ini.
       quickShortcutStatus = "pending";
       quickShortcutError("hotkey.timeoutPending", { combo: quickShortcutLabel(clean) });
       invokePromise.then(
-        value => { settled = false; finish({ kind: "ok", value }); },
-        err => { settled = false; finish({ kind: "err", err }); }
+        value => { finish({ kind: "ok", value }); },
+        err => { finish({ kind: "err", err }); }
       );
+      paintQuickShortcut();
       return false;
     }
+    settled = true;
+    const releasePending = () => {
+      if (quickShortcutPendingSeq === seq) {
+        quickShortcutPending = false;
+        quickShortcutPendingSeq = 0;
+      }
+    };
     if (result.kind === "ok") {
       const status = result.value && result.value.status;
-      if (status === "stale") { paintQuickShortcut(); return false; }
+      if (status === "stale") { releasePending(); paintQuickShortcut(); return false; }
       quickShortcut = clean;
+      quickShortcutConfigInvalid = false;
       localStorage.setItem("sodium.quickShortcut", clean);
       quickShortcutStatus = status === "registered" || status === "stored" || status === "pending"
         ? status : "pending";
-      if (clean !== prevCombo) {
-        // Combo baru wajib terbukti tersimpan config:
-        // save gagal tidak boleh meninggalkan Rust/UI
-        // combo baru yang hilang diam-diam saat reload.
+      paintQuickShortcut();
+      if (clean !== prevCombo || prevInvalid) {
         try {
           await saveConfigNow();
         } catch {
+          // Save gagal: kembalikan lokal/variabel dulu,
+          // baru buktikan revert di Rust dengan timeout;
+          // status revert dari hasil Rust, bukan asumsi
+          // pending/registered.
+          quickShortcut = prevCombo;
+          quickShortcutConfigInvalid = prevInvalid;
+          if (prevInvalid) localStorage.removeItem("sodium.quickShortcut");
+          else localStorage.setItem("sodium.quickShortcut", prevCombo);
           const revertSeq = ++quickShortcutSeq;
-          try {
-            await invoke("set_quick_shortcut", { combo: prevCombo, seq: revertSeq });
-            quickShortcut = prevCombo;
-            localStorage.setItem("sodium.quickShortcut", prevCombo);
+          quickShortcutPendingSeq = revertSeq;
+          quickShortcutStatus = "pending";
+          paintQuickShortcut();
+          const revertPromise = invoke("set_quick_shortcut", { combo: normalizeQuickShortcut(prevCombo) || "off", seq: revertSeq });
+          const revertOutcome = await Promise.race([
+            revertPromise.then(value => ({ kind: "ok", value }), err => ({ kind: "err", err })),
+            new Promise(resolve => setTimeout(() => resolve({ kind: "timeout" }), 6000)),
+          ]);
+          if (revertOutcome.kind === "ok") {
+            const rs = revertOutcome.value && revertOutcome.value.status;
+            quickShortcutStatus = rs === "registered" || rs === "stored" || rs === "pending" ? rs : "pending";
+          } else if (revertOutcome.kind === "timeout") {
             quickShortcutStatus = "pending";
-          } catch {
+            revertPromise.then(value => {
+              if (revertSeq !== quickShortcutSeq) return;
+              const rs = value && value.status;
+              quickShortcutStatus = rs === "registered" || rs === "stored" ? rs : "pending";
+              if (quickShortcutPendingSeq === revertSeq) { quickShortcutPending = false; quickShortcutPendingSeq = 0; }
+              paintQuickShortcut();
+            }, () => {
+              if (revertSeq !== quickShortcutSeq) return;
+              quickShortcutStatus = "failed";
+              if (quickShortcutPendingSeq === revertSeq) { quickShortcutPending = false; quickShortcutPendingSeq = 0; }
+              paintQuickShortcut();
+            });
+            quickShortcutError("hotkey.saveFailed", { combo: quickShortcutLabel(clean) });
+            quickShortcutToastOnce("hotkey.saveFailed", { combo: quickShortcutLabel(clean) });
+            paintQuickShortcut();
+            return false;
+          } else {
             quickShortcutStatus = "failed";
           }
+          if (quickShortcutPendingSeq === revertSeq) { quickShortcutPending = false; quickShortcutPendingSeq = 0; }
           quickShortcutError("hotkey.saveFailed", { combo: quickShortcutLabel(clean) });
           quickShortcutToastOnce("hotkey.saveFailed", { combo: quickShortcutLabel(clean) });
           paintQuickShortcut();
           return false;
         }
       }
+      releasePending();
       quickShortcutFailureToastKey = "";
       quickShortcutError("");
+      applyBufferedQuickShortcutWorker();
+      paintQuickShortcut();
       return quickShortcutStatus !== "pending";
     }
     const code = String(result.err && result.err.message ? result.err.message : result.err || "");
+    releasePending();
     if (code.includes("quick-shortcut-swap-failed-unrestored")) {
       quickShortcutStatus = "pending";
       quickShortcutError("hotkey.swapFailedUnrestored", { combo: quickShortcutLabel(clean) });
@@ -508,36 +565,40 @@ async function applyQuickShortcut(combo, opts) {
     } else if (code.includes("quick-shortcut-swap-failed-restored-pending")) {
       quickShortcutStatus = "pending";
       quickShortcutError("pattern.hotkeyRegisterFailed", { combo: quickShortcutLabel(clean) });
-      if (!opts || !opts.quiet) {
-        quickShortcutToastOnce("pattern.hotkeyRegisterFailed", { combo: quickShortcutLabel(clean) });
-      }
+      if (!opts || !opts.quiet) quickShortcutToastOnce("pattern.hotkeyRegisterFailed", { combo: quickShortcutLabel(clean) });
     } else if (code.includes("quick-shortcut-swap-failed-restored")) {
-      // Combo lama terbukti pulih dan set fokus penuh:
-      // label lama aktif adalah klaim yang terbukti.
       quickShortcutStatus = "registered";
       quickShortcutError("pattern.hotkeyRegisterFailed", { combo: quickShortcutLabel(clean) });
-      if (!opts || !opts.quiet) {
-        quickShortcutToastOnce("pattern.hotkeyRegisterFailed", { combo: quickShortcutLabel(clean) });
-      }
+      if (!opts || !opts.quiet) quickShortcutToastOnce("pattern.hotkeyRegisterFailed", { combo: quickShortcutLabel(clean) });
     } else if (code.includes("quick-shortcut-invalid")) {
+      quickShortcutStatus = "failed";
       quickShortcutError("hotkey.invalid");
     } else {
-      // Galat lain tidak membuktikan combo lama aktif:
-      // status gagal, bukan registered dengan label
-      // combo tersimpan (kasus startup combo config
-      // gagal didaftarkan aplikasi lain).
       quickShortcutStatus = "failed";
-      const key = opts && opts.fromConfig
-        ? "hotkey.fromConfigFailed" : "pattern.hotkeyRegisterFailed";
+      const key = opts && opts.fromConfig ? "hotkey.fromConfigFailed" : "pattern.hotkeyRegisterFailed";
       quickShortcutError(key, { combo: quickShortcutLabel(clean) });
-      if (!opts || !opts.quiet) {
-        quickShortcutToastOnce(key, { combo: quickShortcutLabel(clean) });
-      }
+      if (!opts || !opts.quiet) quickShortcutToastOnce(key, { combo: quickShortcutLabel(clean) });
     }
     paintQuickShortcut();
     return false;
   };
   return finish(outcome);
+}
+function applyBufferedQuickShortcutWorker() {
+  const payload = quickShortcutWorkerBuffer;
+  if (!payload) return;
+  if (payload.combo !== quickShortcut || payload.seq < quickShortcutSeq) return;
+  quickShortcutWorkerBuffer = null;
+  if (payload.ok) {
+    quickShortcutStatus = payload.focused ? "registered" : "stored";
+    quickShortcutFailureToastKey = "";
+    if (quickShortcutErrorState && ["hotkey.workerFailed","hotkey.workerUnregisterFailed","hotkey.timeoutPending","hotkey.oldStillRegistered","hotkey.swapFailedUnrestored"].includes(quickShortcutErrorState.key)) quickShortcutErrorState = null;
+  } else {
+    quickShortcutStatus = "failed";
+    const key = payload.focused ? "hotkey.workerFailed" : "hotkey.workerUnregisterFailed";
+    quickShortcutErrorState = { key, params: { combo: quickShortcutLabel(quickShortcut) } };
+    quickShortcutToastOnce(key, { combo: quickShortcutLabel(quickShortcut) });
+  }
 }
 function comboFromKeyEvent(e) {
   if (!QUICK_SHORTCUT_KEYS.has(e.code)) return "";
@@ -9386,8 +9447,14 @@ window.__TAURI__.event.listen("quick-shortcut-worker", (e) => {
   // Event worker basi: combo sudah diganti atau seq
   // permintaan lebih baru sudah jalan. Hasil lama
   // tidak menimpa status, error, atau toast baru.
-  if (!payload.combo || payload.combo !== quickShortcut) return;
-  if (typeof payload.seq !== "number" || payload.seq < quickShortcutSeq) return;
+  if (!payload.combo || typeof payload.seq !== "number" || payload.seq < quickShortcutSeq) return;
+  if (payload.combo !== quickShortcut) {
+    // Hasil worker mendahului hasil invoke timeout:
+    // buffer, diterapkan finish() sesudah combo jadi
+    // current, supaya status tidak pending selamanya.
+    quickShortcutWorkerBuffer = payload;
+    return;
+  }
   if (payload.ok) {
     quickShortcutStatus = payload.focused ? "registered" : "stored";
     quickShortcutFailureToastKey = "";
@@ -10933,7 +11000,22 @@ async function init() {
   // supaya pendaftaran yang bentrok aplikasi lain dilaporkan,
   // bukan diam. Kegagalan tidak mengubah kombinasi tersimpan.
   paintQuickShortcut();
-  applyQuickShortcut(quickShortcut, { fromConfig: true });
+  // Rust sumber kebenaran combo startup (config B vs
+  // lokal A, off/reserved/unreadable): sinkronkan
+  // variabel+lokal+label dari Rust, baru buktikan apply.
+  invoke("quick_shortcut_state").then(state => {
+    if (state && typeof state.combo === "string") {
+      const clean = normalizeQuickShortcut(state.combo);
+      quickShortcut = clean || "off";
+      quickShortcutConfigInvalid = !clean && state.combo !== "off";
+      localStorage.setItem("sodium.quickShortcut", quickShortcut);
+      paintQuickShortcut();
+    }
+    if (!quickShortcutConfigInvalid) applyQuickShortcut(quickShortcut, { fromConfig: true });
+    else { quickShortcutStatus = "failed"; quickShortcutError("hotkey.fromConfigFailed", { combo: quickShortcutLabel(quickShortcut) }); }
+  }).catch(() => {
+    if (!quickShortcutConfigInvalid) applyQuickShortcut(quickShortcut, { fromConfig: true });
+  });
   el("quickShortcutChange").addEventListener("click", () => {
     quickShortcutCapturing = !quickShortcutCapturing;
     quickShortcutError(quickShortcutCapturing ? "hotkey.pressNewNow" : "");
@@ -11096,6 +11178,12 @@ async function applyConfigFromRust() {
     }
     cfgRev = snap.rev;
     localStorage.setItem("sodium.cfgRev", String(cfgRev));
+    // Config B menang atas variabel lokal A: variabel,
+    // label, dan apply startup wajib combo segar config,
+    // bukan mendorong A balik menimpa pendaftaran Rust B.
+    quickShortcut = storedQuickShortcut();
+    quickShortcutStatus = null;
+    paintQuickShortcut();
     applyingConfig = false;
     services = store.load();
     if (healDuplicateIds(services) > 0) store.save(services);

@@ -4066,15 +4066,19 @@ fn saved_quick_shortcut(app: &tauri::AppHandle) -> String {
     let Ok(value) = parse_config_object(&text) else {
         return "off".to_string();
     };
-    match value
-        .get("data")
-        .and_then(|d| d.get("sodium.quickShortcut"))
-        .and_then(|v| v.as_str())
-    {
-        Some("off") => "off".to_string(),
-        Some(combo) if parse_quick_shortcut(combo).is_some() => combo.to_string(),
-        Some(_) => "off".to_string(),
+    let Some(data) = value.get("data") else {
+        return "Alt+Space".to_string();
+    };
+    let Some(data) = data.as_object() else {
+        return "off".to_string();
+    };
+    match data.get("sodium.quickShortcut") {
         None => "Alt+Space".to_string(),
+        Some(v) => match v.as_str() {
+            Some("off") => "off".to_string(),
+            Some(combo) if parse_quick_shortcut(combo).is_some() => combo.to_string(),
+            _ => "off".to_string(),
+        },
     }
 }
 
@@ -8751,6 +8755,24 @@ struct QuickShortcutOutcome {
 /// terlambat sesudah timeout UI. Bukti terdaftar/lepas
 /// dibaca dari is_registered plugin, bukan dari Ok
 /// panggilan yang dapat berhenti di tengah set.
+#[derive(serde::Serialize)]
+struct QuickShortcutState { combo: String, status: &'static str }
+
+/// Combo yang benar-benar dipegang Rust dari config
+/// startup: UI menyinkronkan variabel/label/lokal dari
+/// sini, bukan mendorong combo lokal basi menimpanya.
+#[tauri::command]
+fn quick_shortcut_state(state: State<'_, AppState>) -> QuickShortcutState {
+    let combo = lock_recover(&state.quick_shortcut).clone();
+    let desired = *lock_recover(&state.focus_shortcut_desired);
+    let applied = *lock_recover(&state.focus_shortcut_applied);
+    let status = if combo == "off" { "stored" }
+        else if applied == Some(true) && desired { "registered" }
+        else if applied == Some(false) && !desired { "stored" }
+        else { "pending" };
+    QuickShortcutState { combo, status }
+}
+
 #[tauri::command]
 async fn set_quick_shortcut(
     app: tauri::AppHandle,
@@ -8758,6 +8780,7 @@ async fn set_quick_shortcut(
     combo: String,
     seq: u64,
 ) -> Result<QuickShortcutOutcome, String> {
+    startup_log("quick_shortcut_set_enter");
     if combo != "off" && parse_quick_shortcut(&combo).is_none() {
         return Err("quick-shortcut-invalid".to_string());
     }
@@ -8931,12 +8954,14 @@ async fn set_quick_shortcut(
     .map_err(|e| e.to_string())?;
     match outcome {
         Ok((status, schedule)) => {
+            startup_log("quick_shortcut_set_done");
             if let Some((desired, gen)) = schedule {
                 schedule_focus_shortcuts_if_gen(&app, desired, Some(gen));
             }
             Ok(QuickShortcutOutcome { status })
         }
         Err((code, schedule)) => {
+            startup_log("quick_shortcut_set_failed");
             if let Some((desired, gen)) = schedule {
                 schedule_focus_shortcuts_if_gen(&app, desired, Some(gen));
             }
@@ -10695,6 +10720,7 @@ async fn save_config(app: tauri::AppHandle, data: String) -> Result<(), String> 
         };
         backup_config_once(&dir)?;
         let data = preserve_healthy_services(existing.as_deref(), data);
+        let data = preserve_quick_shortcut(existing.as_deref(), data);
         let data = preserve_lock_key(existing.as_deref(), data);
         startup_log_once("config_save_enter");
         match write_data_file_atomic(&dir, "config.json", &data) {
@@ -10712,6 +10738,30 @@ async fn save_config(app: tauri::AppHandle, data: String) -> Result<(), String> 
     .map_err(|e| e.to_string())?
 }
 
+/// Combo config sehat tidak hilang jadi Alt+Space
+/// bawaan hanya karena snapshot masuk kehilangan kunci
+/// atau membawa nilai tidak sah/reserved.
+fn preserve_quick_shortcut(existing: Option<&str>, data: String) -> String {
+    let Some(text) = existing else { return data };
+    let Ok(existing) = serde_json::from_str::<serde_json::Value>(text) else { return data };
+    let Some(saved) = existing.get("data").and_then(|d| d.get("sodium.quickShortcut")).and_then(|v| v.as_str()) else { return data };
+    if saved != "off" && parse_quick_shortcut(saved).is_none() { return data; }
+    let Ok(mut incoming) = serde_json::from_str::<serde_json::Value>(&data) else { return data };
+    let Some(obj) = incoming.as_object_mut() else { return data };
+    let data_obj = obj.entry("data".to_string()).or_insert_with(|| serde_json::json!({}));
+    let Some(data_obj) = data_obj.as_object_mut() else { return data };
+    let incoming_ok = match data_obj.get("sodium.quickShortcut").and_then(|v| v.as_str()) {
+        Some("off") => true,
+        Some(combo) => parse_quick_shortcut(combo).is_some(),
+        None => false,
+    };
+    if !incoming_ok {
+        data_obj.insert("sodium.quickShortcut".to_string(), serde_json::Value::String(saved.to_string()));
+        if let Ok(out) = serde_json::to_string(&incoming) { return out; }
+    }
+    data
+}
+
 /// Carry the top-level "sodium.lock" entry of the on-disk
 /// config over into an incoming UI snapshot that lacks it.
 /// Any parse failure along the way leaves the incoming data
@@ -10723,9 +10773,9 @@ fn preserve_lock_key(existing: Option<&str>, data: String) -> String {
     let Some(obj) = incoming.as_object_mut() else {
         return data;
     };
-    if obj.contains_key("sodium.lock") {
-        return data;
-    }
+    // Kunci lock asing di snapshot masuk tidak pernah
+    // dipercaya: buang, hanya lock disk yang dibawa.
+    obj.remove("sodium.lock");
     let Some(text) = existing else {
         return data;
     };
@@ -12030,6 +12080,7 @@ pub fn run() {
             drawer_drag_stop,
             set_sidebar_width,
             set_quick_shortcut,
+            quick_shortcut_state,
             close_service,
             close_webview,
             free_ram,
@@ -12222,7 +12273,7 @@ mod tests {
         claim_boot_gen, focus_shortcut_skip, create_new_no_follow,
         open_append_no_follow, open_truncate_no_follow,
         quick_shortcut_plan, QuickShortcutPlan, backup_config_capped,
-        claim_quick_shortcut_seq, read_config_text, read_config_state, ConfigRead, parse_config_object,
+        claim_quick_shortcut_seq, preserve_lock_key, preserve_quick_shortcut, read_config_text, read_config_state, ConfigRead, parse_config_object,
     };
     use std::cell::Cell;
     use std::collections::{HashMap, HashSet, VecDeque};
@@ -13954,6 +14005,19 @@ mod tests {
         assert!(!dir.join("config.json.bak").exists());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "rahasia");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preserve_combo_and_foreign_lock() {
+        let existing = r#"{"data":{"sodium.quickShortcut":"Ctrl+Shift+K"},"sodium.lock":{"v":1}}"#;
+        let out = preserve_quick_shortcut(Some(existing), r#"{"data":{}}"#.to_string());
+        assert!(out.contains("Ctrl+Shift+K"));
+        let out = preserve_quick_shortcut(Some(existing), r#"{"data":{"sodium.quickShortcut":"Alt+Shift+L"}}"#.to_string());
+        assert!(out.contains("Ctrl+Shift+K"));
+        let out = preserve_lock_key(Some(existing), r#"{"data":{},"sodium.lock":{"v":99}}"#.to_string());
+        assert!(out.contains(r#""v":1"#) && !out.contains("99"));
+        let out = preserve_lock_key(None, r#"{"data":{},"sodium.lock":{"v":99}}"#.to_string());
+        assert!(!out.contains("sodium.lock"));
     }
 
     #[test]
