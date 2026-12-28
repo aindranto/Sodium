@@ -7952,11 +7952,16 @@ let lockHidePending = false;
 // Lupa), boot gate, dan retry bukti hide berbagi satu
 // gerbang. Klik + Enter + digit keenam, Hello bersamaan
 // PIN, atau lock event di tengah unlock tidak pernah
-// menjalankan dua invoke transisi paralel. Pemanggil yang
-// datang saat sibuk ditolak (false), bukan diantrekan:
-// hasil transisi pertama tetap koheren dan pengguna
-// mengulang sesudah kontrol aktif lagi.
+// menjalankan dua invoke transisi paralel. Pemanggil
+// unlock/boot yang datang saat sibuk ditolak (false) dan
+// pengguna mengulang sesudah kontrol aktif lagi. Intent
+// KUNCI tidak pernah ditolak: tray, Alt+Shift+L, idle,
+// atau tombol kunci di tengah unlock/boot disimpan
+// pending dan dijalankan dalam flight yang sama sesudah
+// transisi berjalan selesai, jadi unlock yang berhasil
+// tidak menelan perintah kunci yang datang di tengahnya.
 let lockBusy = false;
+let pendingLockIntent = false;
 let lockFocusAfter = null;
 function lockWaitActive() { return lockWaitUntil > Date.now(); }
 function paintLockControls() {
@@ -7969,7 +7974,7 @@ function paintLockControls() {
   // Buka hanya aktif sebagai coba lagi bukti hide selama
   // hide belum terbukti; selama transisi atau jeda PIN
   // tombol ini nonaktif seperti kontrol lain.
-  unlock.disabled = lockBusy || waiting;
+  unlock.disabled = lockBusy || (waiting && !lockHidePending);
   unlock.textContent = lockBusy ? t("lock.processing")
     : lockHidePending ? t("common.retry") : t("lock.unlock");
   unlock.setAttribute("aria-label", lockBusy ? t("lock.processingAria")
@@ -8005,7 +8010,18 @@ async function runLockTransition(fn) {
   lockFocusAfter = null;
   paintLockControls();
   try {
-    return await fn();
+    const result = await fn();
+    // Drain intent kunci yang datang selama transisi ini,
+    // masih di dalam flight yang sama: tidak ada jeda
+    // shell bebas yang bisa diklik antara unlock selesai
+    // dan kunci pending jalan. Unlock gagal berarti sudah
+    // terkunci, lockAppInner menjadi no-op dan intent
+    // selesai. Intent baru selama drain ikut putaran ini.
+    while (pendingLockIntent && !bootGatePending) {
+      pendingLockIntent = false;
+      await lockAppInner();
+    }
+    return result;
   } finally {
     lockBusy = false;
     paintLockControls();
@@ -8147,7 +8163,18 @@ async function lockAppInner() {
   else focusLockControl("unlock");
   return true;
 }
-function lockApp() { return runLockTransition(lockAppInner); }
+function lockApp() {
+  // Sibuk atau gerbang boot belum selesai: simpan intent,
+  // jangan tolak. Selama boot status PIN belum tentu
+  // terbaca (lockConfigured bisa masih false), jadi
+  // memeriksa configured di sini akan membuang intent;
+  // lockAppInner yang memeriksa sesudah boot selesai.
+  if (lockBusy || bootGatePending) {
+    pendingLockIntent = true;
+    return Promise.resolve(false);
+  }
+  return runLockTransition(lockAppInner);
+}
 
 // unlockAppInner hanya dipanggil dari dalam transisi
 // single-flight tryUnlock/Hello/Lupa yang sudah memegang
@@ -8167,6 +8194,14 @@ async function unlockAppInner() {
     if (linkPopupOpen && !(await closeLinkPopup())) throw new Error("layout-timeout");
     await invoke("set_app_locked", { locked: false });
     await invoke("set_services_visible", { visible: true });
+    // Intent kunci datang selama unlock: jangan bebaskan
+    // shell dulu baru mengunci di drain. Perlakukan sama
+    // seperti unlock gagal di bawah: kunci ulang terbukti,
+    // tetap terkunci, intent selesai di sini.
+    if (pendingLockIntent) {
+      pendingLockIntent = false;
+      throw new Error("lock-intent-pending");
+    }
   } catch (err) {
     // Fail-closed penuh: kunci lagi di Rust dan sembunyikan
     // layanan lagi, supaya trailing pass tidak menampilkan
@@ -8186,7 +8221,12 @@ async function unlockAppInner() {
     el("lockScreen").hidden = false;
     el("lockPin").value = "";
     paintLockHidePending(!relockOk);
-    if (relockOk) { lockMsg(t("layout.timeout")); focusLockControl("pin"); }
+    if (relockOk && err && err.message === "lock-intent-pending") {
+      // PIN benar, kunci pending yang menang: bukan pesan
+      // timeout, layar kunci bersih siap PIN berikutnya.
+      el("lockMsg").hidden = true;
+      focusLockControl("pin");
+    } else if (relockOk) { lockMsg(t("layout.timeout")); focusLockControl("pin"); }
     else focusLockControl("unlock");
     return false;
   }
@@ -8240,7 +8280,7 @@ async function initLockGateInner() {
   lockHelloOn = !!st.hello_on;
   // Startup lock choice: "idle" opens without the lock; the
   // independent idle watcher above still follows its duration.
-  if (!lockConfigured || lockTriggerMode() !== "startup") {
+  if (!lockConfigured || (lockTriggerMode() !== "startup" && !pendingLockIntent)) {
     // Laporkan gerbang selesai ke Rust sebelum shell bebas:
     // switch Rust menolak selama boot gate belum dilaporkan.
     // Laporan gagal = shell tetap inert dengan coba lagi,
@@ -8254,9 +8294,13 @@ async function initLockGateInner() {
       return;
     }
     bootGatePending = false;
+    pendingLockIntent = false;
     setShellInert(false);
     return;
   }
+  // Intent kunci selama boot dengan mode idle: jalur
+  // terkunci di bawah yang menjalankannya, intent selesai.
+  pendingLockIntent = false;
   appLocked = true;
   drawerLocked = true; // a pinned panel waits behind the lock
   lockMuteHold = true;
@@ -8327,7 +8371,7 @@ function paintLockWait() {
 }
 
 async function tryUnlockInner() {
-  if (!appLocked || lockWaitActive()) return;
+  if (!appLocked) return;
   if (lockHidePending) {
     // Tombol Buka = coba lagi membuktikan hide pane.
     const ok = await proveLockedHide();
@@ -8336,6 +8380,7 @@ async function tryUnlockInner() {
     else focusLockControl("unlock");
     return;
   }
+  if (lockWaitActive()) return;
   const pin = el("lockPin").value.trim();
   if (!/^\d{4,6}$/.test(pin)) { lockMsg(t("lock.pinWrong"), true); shakePin(); return; }
   let res = null;

@@ -8302,6 +8302,12 @@ async fn set_services_visible(app: tauri::AppHandle, state: State<'_, AppState>,
                 return Err("layout-timeout".to_string());
             }
         }
+        // Fokus dibuktikan terakhir, sesudah layout hide
+        // mendarat: set_focus sebelum pass tidak membuktikan
+        // fokus OS masih di UI sesudah pass selesai.
+        if !focus_ui_webview(&app) {
+            return Err("focus-failed".to_string());
+        }
         return Ok(());
     }
     if let Some(window) = lock_recover(&state.main_window).clone() {
@@ -11310,6 +11316,12 @@ async fn set_app_locked(app: tauri::AppHandle, state: State<'_, AppState>, locke
             if !wait_layout_applied(&state, layout_gen) {
                 return Err("layout-timeout".to_string());
             }
+        }
+        // Fokus OS ke UI dibuktikan sesudah layout
+        // trailing, bukan hanya sebelum hide. Ok berarti
+        // hide + layout + fokus terakhir terbukti.
+        if !focus_ui_webview(&app) {
+            return Err("focus-failed".to_string());
         }
     }
     Ok(())
