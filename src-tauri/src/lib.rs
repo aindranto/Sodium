@@ -115,6 +115,39 @@ fn path_is_symlink(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(windows)]
+fn file_has_multiple_links(file: &std::fs::File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    #[derive(Default)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: [u32; 2],
+        last_access_time: [u32; 2],
+        last_write_time: [u32; 2],
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+    extern "system" {
+        fn GetFileInformationByHandle(
+            handle: *mut core::ffi::c_void,
+            info: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+    let mut info = ByHandleFileInformation::default();
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) != 0 };
+    ok && info.number_of_links > 1
+}
+
+#[cfg(not(windows))]
+fn file_has_multiple_links(_file: &std::fs::File) -> bool {
+    false
+}
+
 fn open_startup_log(dir: &Path) -> Option<std::fs::File> {
     if std::fs::create_dir_all(dir).is_err() {
         return None;
@@ -141,47 +174,52 @@ fn open_startup_log(dir: &Path) -> Option<std::fs::File> {
     if path_is_symlink(&path) {
         return None;
     }
-    std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
-        .ok()
+        .ok()?;
+    // A hard link is not a symlink: appending would write into
+    // the other name too. Refuse; the writer retries later.
+    if file_has_multiple_links(&file) {
+        return None;
+    }
+    Some(file)
 }
 
 fn startup_log_writer(rx: mpsc::Receiver<StartupLogMsg>) {
     let mut pending: VecDeque<String> = VecDeque::new();
     let mut file: Option<std::fs::File> = None;
+    let mut dir: Option<PathBuf> = None;
+    let mut last_open_try: Option<Instant> = None;
+    let mut written_since_rotate: u64 = 0;
     while let Ok(msg) = rx.recv() {
-        match msg {
-            StartupLogMsg::Init(dir) => {
-                if file.is_none() {
-                    file = open_startup_log(&dir);
-                    if file.is_some() {
-                        pending.push_back(startup_log_line("startup_log_ready", None));
+        let mut msgs = vec![msg];
+        while let Ok(m) = rx.try_recv() {
+            msgs.push(m);
+        }
+        for msg in msgs {
+            match msg {
+                StartupLogMsg::Init(d) => dir = Some(d),
+                StartupLogMsg::Line(line) => {
+                    if pending.len() >= 512 {
+                        pending.pop_front();
                     }
-                }
-            }
-            StartupLogMsg::Line(line) => {
-                if pending.len() < 512 {
                     pending.push_back(line);
                 }
             }
         }
-        // Drain what is already queued so one flush covers a
-        // burst. The writer is the only thread doing IO.
-        while let Ok(msg) = rx.try_recv() {
-            match msg {
-                StartupLogMsg::Init(dir) => {
-                    if file.is_none() {
-                        file = open_startup_log(&dir);
-                        if file.is_some() {
-                            pending.push_back(startup_log_line("startup_log_ready", None));
-                        }
-                    }
-                }
-                StartupLogMsg::Line(line) => {
-                    if pending.len() < 512 {
-                        pending.push_back(line);
+        if file.is_none() {
+            if let Some(d) = dir.as_ref() {
+                let retry_ok = last_open_try
+                    .map(|t| t.elapsed() >= Duration::from_secs(5))
+                    .unwrap_or(true);
+                if retry_ok {
+                    last_open_try = Some(Instant::now());
+                    file = open_startup_log(d);
+                    if file.is_some() {
+                        written_since_rotate = 0;
+                        pending.push_back(startup_log_line("startup_log_ready", None));
                     }
                 }
             }
@@ -190,19 +228,23 @@ fn startup_log_writer(rx: mpsc::Receiver<StartupLogMsg>) {
             let mut ok = true;
             while let Some(line) = pending.pop_front() {
                 if f.write_all(line.as_bytes()).is_err() {
+                    pending.push_front(line);
                     ok = false;
                     break;
                 }
+                written_since_rotate += line.len() as u64;
             }
             if ok {
-                let _ = f.flush();
-                let _ = f.sync_data();
-            } else {
-                file = None;
-                pending.clear();
+                ok = f.flush().is_ok() && f.sync_data().is_ok();
             }
-        } else if pending.len() > 512 {
-            pending.clear();
+            if !ok {
+                file = None;
+                last_open_try = Some(Instant::now());
+            } else if written_since_rotate > 256 * 1024 {
+                // Rotate during a long run too, not only at open.
+                file = None;
+                last_open_try = None;
+            }
         }
     }
 }
@@ -261,27 +303,41 @@ fn write_atomic(path: &Path, bytes: &[u8], backup: bool) -> Result<(), String> {
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or("nama berkas data tidak valid")?;
-    let tmp = dir.join(format!("{file_name}.tmp"));
-    refuse_symlink(&tmp)?;
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let unique = format!(
+        "{}.{}.{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed),
+        elapsed_ms()
+    );
+    let tmp = dir.join(format!("{file_name}.{unique}.tmp"));
+    let write_new = |target: &Path, data: &[u8]| -> Result<(), String> {
+        // create_new refuses an existing symlink or hard link
+        // planted at the temp name instead of following it.
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(target)
+            .map_err(|e| e.to_string())?;
+        f.write_all(data).map_err(|e| e.to_string())?;
+        f.flush().map_err(|e| e.to_string())?;
+        f.sync_data().map_err(|e| e.to_string())
+    };
     if backup && path.exists() {
         let bak = dir.join(format!("{file_name}.bak"));
-        let bak_tmp = dir.join(format!("{file_name}.bak.tmp"));
+        let bak_tmp = dir.join(format!("{file_name}.{unique}.bak.tmp"));
         refuse_symlink(&bak)?;
-        refuse_symlink(&bak_tmp)?;
         let previous = std::fs::read(path).map_err(|e| e.to_string())?;
-        {
-            let mut f = std::fs::File::create(&bak_tmp).map_err(|e| e.to_string())?;
-            f.write_all(&previous).map_err(|e| e.to_string())?;
-            f.flush().map_err(|e| e.to_string())?;
-            f.sync_data().map_err(|e| e.to_string())?;
+        if let Err(e) = write_new(&bak_tmp, &previous) {
+            let _ = std::fs::remove_file(&bak_tmp);
+            return Err(e);
         }
+        refuse_symlink(&bak)?;
         std::fs::rename(&bak_tmp, &bak).map_err(|e| e.to_string())?;
     }
-    {
-        let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(bytes).map_err(|e| e.to_string())?;
-        f.flush().map_err(|e| e.to_string())?;
-        f.sync_data().map_err(|e| e.to_string())?;
+    if let Err(e) = write_new(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
     refuse_symlink(path)?;
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
@@ -318,16 +374,26 @@ const KNOWN_CFG_KEYS: &[&str] = &[
 ];
 
 fn read_config_file(path: &Path) -> Result<Option<serde_json::Value>, String> {
+    use std::io::Read;
     refuse_symlink(path)?;
-    let meta = match std::fs::metadata(path) {
-        Ok(m) => m,
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.to_string()),
     };
+    let meta = file.metadata().map_err(|e| e.to_string())?;
     if !meta.is_file() || meta.len() > CONFIG_MAX_BYTES {
         return Err("config.json tidak valid atau terlalu besar".to_string());
     }
-    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    std::io::Read::by_ref(&mut file)
+        .take(CONFIG_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > CONFIG_MAX_BYTES {
+        return Err("config.json tidak valid atau terlalu besar".to_string());
+    }
+    let text = String::from_utf8(bytes).map_err(|_| "config.json rusak".to_string())?;
     let value: serde_json::Value =
         serde_json::from_str(&text).map_err(|_| "config.json rusak".to_string())?;
     if !value.is_object() {
@@ -352,12 +418,30 @@ fn merge_preserving_foreign_config(
         data.remove("sodium.lock");
     }
     if let Some(existing_obj) = existing.and_then(|v| v.as_object()) {
+        // Never downgrade the on-disk schema or revision: a
+        // stale UI snapshot must not rewind a newer config.
+        if let Some(existing_schema) = existing_obj.get("schemaVersion") {
+            let incoming_schema = obj
+                .get("schemaVersion")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            if existing_schema.as_u64().unwrap_or(0) > incoming_schema {
+                obj.insert("schemaVersion".to_string(), existing_schema.clone());
+            }
+        }
+        if let Some(existing_rev) = existing_obj.get("rev") {
+            let incoming_rev = obj.get("rev").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            if existing_rev.as_f64().unwrap_or(0.0) > incoming_rev {
+                obj.insert("rev".to_string(), existing_rev.clone());
+            }
+        }
         for (key, value) in existing_obj {
             if key == "sodium.lock" {
                 obj.insert(key.clone(), value.clone());
-            } else if !matches!(key.as_str(), "schemaVersion" | "rev" | "data")
-                && !obj.contains_key(key)
-            {
+            } else if !matches!(key.as_str(), "schemaVersion" | "rev" | "data") {
+                // Foreign top-level keys belong to the disk
+                // copy; an incoming snapshot never overwrites
+                // or deletes them.
                 obj.insert(key.clone(), value.clone());
             }
         }
@@ -367,10 +451,7 @@ fn merge_preserving_foreign_config(
                 .or_insert_with(|| serde_json::json!({}));
             if let Some(data_obj) = data.as_object_mut() {
                 for (key, value) in existing_data {
-                    if key != "sodium.lock"
-                        && !KNOWN_CFG_KEYS.contains(&key.as_str())
-                        && !data_obj.contains_key(key)
-                    {
+                    if key != "sodium.lock" && !KNOWN_CFG_KEYS.contains(&key.as_str()) {
                         data_obj.insert(key.clone(), value.clone());
                     }
                 }
@@ -4764,11 +4845,25 @@ fn data_guard_allows(already_exists: bool) -> bool {
 /// is leaked on purpose: the OS releases it when the
 /// process dies, crash included.
 #[cfg(target_os = "windows")]
-fn claim_data_guard() -> bool {
-    use windows::core::w;
+fn claim_data_guard(app: &tauri::AppHandle) -> bool {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    use windows::core::HSTRING;
     use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows::Win32::System::Threading::CreateMutexW;
-    let handle = unsafe { CreateMutexW(None, false, w!("Local\\SodiumDataGuard")) };
+    // Guard the data folder, not the build identity: Dev and
+    // standard with separate folders run side by side, while
+    // two builds pointed at one folder through a junction
+    // still refuse each other.
+    let dir = app
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("sodium-dev"));
+    let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
+    let mut hasher = DefaultHasher::new();
+    canonical.to_string_lossy().to_lowercase().hash(&mut hasher);
+    let name = HSTRING::from(format!("Local\\SodiumDataGuard-{:016x}", hasher.finish()));
+    let handle = unsafe { CreateMutexW(None, false, &name) };
     match handle {
         Ok(h) => {
             let exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
@@ -4782,7 +4877,7 @@ fn claim_data_guard() -> bool {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn claim_data_guard() -> bool {
+fn claim_data_guard(_app: &tauri::AppHandle) -> bool {
     true
 }
 
@@ -5797,6 +5892,9 @@ fn register_update_installer(
     size: u64,
     version: String,
 ) -> Result<(), String> {
+    let _ = (&sha256, size, &version);
+    return Err("Pembaruan dimatikan pada Sodium Dev base v0.19.9.".to_string());
+    #[allow(unreachable_code)]
     validate_installer_registration(&sha256, size, &version, env!("CARGO_PKG_VERSION"))?;
     *state.pending_installer.lock().unwrap() = Some(PendingInstaller {
         sha256: sha256.to_ascii_lowercase(),
@@ -5895,6 +5993,9 @@ fn clear_pending_installer_if(state: &AppState, snapshot: &PendingInstaller) {
 /// fully waits for Authenticode signing.
 #[tauri::command]
 fn run_installer(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let _ = (&app, &state);
+    return Err("Pembaruan dimatikan pada Sodium Dev base v0.19.9.".to_string());
+    #[allow(unreachable_code)]
     let pending = state.pending_installer.lock().unwrap().clone();
     let Some(pending) = pending else {
         return Err(
@@ -7040,6 +7141,10 @@ fn read_lock_store(app: &tauri::AppHandle) -> Option<LockStore> {
 fn write_lock_store(app: &tauri::AppHandle, store: Option<&LockStore>) -> Result<(), String> {
     let state = app.state::<AppState>();
     let _config_guard = state.config_lock.lock().unwrap();
+    write_lock_store_locked(app, store)
+}
+
+fn write_lock_store_locked(app: &tauri::AppHandle, store: Option<&LockStore>) -> Result<(), String> {
     let mut cfg = read_config_value(app)?.unwrap_or_else(|| serde_json::json!({}));
     let obj = cfg.as_object_mut().ok_or("config.json rusak")?;
     match store {
@@ -7242,6 +7347,7 @@ fn unlock_token(store: &LockStore, pin: &str) -> Option<Vec<u8>> {
 struct LockStatus {
     configured: bool,
     hello_on: bool,
+    invalid: bool,
 }
 
 /// Whether a PIN credential exists, and whether the Windows
@@ -7253,14 +7359,17 @@ fn lock_status(app: tauri::AppHandle) -> LockStatus {
         LockState::Valid(s) => LockStatus {
             configured: true,
             hello_on: s.hello_on && s.hello.is_some(),
+            invalid: false,
         },
         LockState::Invalid => LockStatus {
             configured: true,
             hello_on: false,
+            invalid: true,
         },
         LockState::Missing => LockStatus {
             configured: false,
             hello_on: false,
+            invalid: false,
         },
     }
 }
@@ -7277,10 +7386,17 @@ fn lock_setup(
     if !valid_pin(&pin) {
         return Err("PIN harus 4–6 digit angka.".to_string());
     }
+    let _config_guard = state.config_lock.lock().unwrap();
     // R42: setup must not silently replace an existing PIN —
     // changing the PIN goes through lock_change (old PIN first).
-    if !matches!(read_lock_state(&app), LockState::Missing) {
-        return Err("PIN sudah diatur — pakai Ganti PIN.".to_string());
+    match read_lock_state(&app) {
+        LockState::Missing => {}
+        LockState::Valid(_) => {
+            return Err("PIN sudah diatur — pakai Ganti PIN.".to_string());
+        }
+        LockState::Invalid => {
+            return Err("Data kunci rusak atau tidak terbaca. PIN tidak direset.".to_string());
+        }
     }
     let token = random_token()?;
     let blob = dpapi_protect(&token, Some(pin.as_bytes()))?;
@@ -7290,7 +7406,7 @@ fn lock_setup(
         hello: None,
         hello_on: false,
     };
-    write_lock_store(&app, Some(&store))?;
+    write_lock_store_locked(&app, Some(&store))?;
     *state.lock_configured.lock().unwrap() = true;
     refresh_tray_menu(&app, &state);
     Ok(())
@@ -7331,18 +7447,23 @@ fn lock_verify(
 /// token with the new one. A Hello blob, if any, stays valid —
 /// it wraps the same token.
 #[tauri::command]
-fn lock_change(app: tauri::AppHandle, old_pin: String, new_pin: String) -> Result<bool, String> {
+fn lock_change(app: tauri::AppHandle, state: State<'_, AppState>, old_pin: String, new_pin: String) -> Result<bool, String> {
+    let _config_guard = state.config_lock.lock().unwrap();
     if !valid_pin(&new_pin) {
         return Err("PIN baru harus 4–6 digit angka.".to_string());
     }
-    let Some(mut store) = read_lock_store(&app) else {
-        return Ok(false);
+    let mut store = match read_lock_state(&app) {
+        LockState::Valid(s) => s,
+        LockState::Invalid => {
+            return Err("Data kunci rusak atau tidak terbaca. PIN tidak direset.".to_string());
+        }
+        LockState::Missing => return Ok(false),
     };
     let Some(token) = unlock_token(&store, &old_pin) else {
         return Ok(false);
     };
     store.pin = b64_encode(&dpapi_protect(&token, Some(new_pin.as_bytes()))?);
-    write_lock_store(&app, Some(&store))?;
+    write_lock_store_locked(&app, Some(&store))?;
     Ok(true)
 }
 
@@ -7354,13 +7475,18 @@ fn lock_disable(
     state: State<'_, AppState>,
     pin: String,
 ) -> Result<bool, String> {
-    let Some(store) = read_lock_store(&app) else {
-        return Ok(false);
+    let _config_guard = state.config_lock.lock().unwrap();
+    let store = match read_lock_state(&app) {
+        LockState::Valid(s) => s,
+        LockState::Invalid => {
+            return Err("Data kunci rusak atau tidak terbaca. PIN tidak direset.".to_string());
+        }
+        LockState::Missing => return Ok(false),
     };
     if unlock_token(&store, &pin).is_none() {
         return Ok(false);
     }
-    write_lock_store(&app, None)?;
+    write_lock_store_locked(&app, None)?;
     *state.lock_configured.lock().unwrap() = false;
     *state.app_locked.lock().unwrap() = false;
     refresh_tray_menu(&app, &state);
@@ -7427,7 +7553,7 @@ fn hello_verify_blocking(hwnd: windows::Win32::Foundation::HWND) -> bool {
     (|| -> windows::core::Result<bool> {
         let interop: IUserConsentVerifierInterop =
             windows::core::factory::<UserConsentVerifier, IUserConsentVerifierInterop>()?;
-        let message = windows::core::HSTRING::from("Buka kunci Sodium");
+        let message = windows::core::HSTRING::from("Buka kunci Sodium Dev");
         let op: IAsyncOperation<UserConsentVerificationResult> =
             unsafe { interop.RequestVerificationForWindowAsync(hwnd, &message) }?;
         Ok(op.join()? == UserConsentVerificationResult::Verified)
@@ -7453,16 +7579,21 @@ fn lock_hello_available() -> bool {
 /// the second blob. From then on the OS verification is the
 /// only gate on that blob.
 #[tauri::command]
-fn lock_hello_setup(app: tauri::AppHandle, pin: String) -> Result<bool, String> {
-    let Some(mut store) = read_lock_store(&app) else {
-        return Ok(false);
+fn lock_hello_setup(app: tauri::AppHandle, state: State<'_, AppState>, pin: String) -> Result<bool, String> {
+    let _config_guard = state.config_lock.lock().unwrap();
+    let mut store = match read_lock_state(&app) {
+        LockState::Valid(s) => s,
+        LockState::Invalid => {
+            return Err("Data kunci rusak atau tidak terbaca. PIN tidak direset.".to_string());
+        }
+        LockState::Missing => return Ok(false),
     };
     let Some(token) = unlock_token(&store, &pin) else {
         return Ok(false);
     };
     store.hello = Some(b64_encode(&dpapi_protect(&token, None)?));
     store.hello_on = true;
-    write_lock_store(&app, Some(&store))?;
+    write_lock_store_locked(&app, Some(&store))?;
     Ok(true)
 }
 
@@ -7470,11 +7601,18 @@ fn lock_hello_setup(app: tauri::AppHandle, pin: String) -> Result<bool, String> 
 /// flagged off, so nothing recoverable without the PIN stays
 /// behind.
 #[tauri::command]
-fn lock_hello_disable(app: tauri::AppHandle) -> Result<(), String> {
-    if let Some(mut store) = read_lock_store(&app) {
-        store.hello = None;
-        store.hello_on = false;
-        write_lock_store(&app, Some(&store))?;
+fn lock_hello_disable(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let _config_guard = state.config_lock.lock().unwrap();
+    match read_lock_state(&app) {
+        LockState::Valid(mut store) => {
+            store.hello = None;
+            store.hello_on = false;
+            write_lock_store_locked(&app, Some(&store))?;
+        }
+        LockState::Invalid => {
+            return Err("Data kunci rusak atau tidak terbaca. PIN tidak direset.".to_string());
+        }
+        LockState::Missing => {}
     }
     Ok(())
 }
@@ -7607,6 +7745,9 @@ fn spawn_idle_watcher(app: tauri::AppHandle) {
 /// Returns false when the dialog was cancelled.
 #[tauri::command]
 fn export_config(data: String) -> Result<bool, String> {
+    if data.len() as u64 > CONFIG_MAX_BYTES || data.contains("\"sodium.lock\"") {
+        return Err("Data ekspor tidak valid.".to_string());
+    }
     let Some(path) = rfd::FileDialog::new()
         .set_file_name("sodium-config.json")
         .add_filter("JSON", &["json"])
@@ -7631,11 +7772,21 @@ fn import_config() -> Result<Option<String>, String> {
     else {
         return Ok(None);
     };
-    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    if size > 16 * 1024 * 1024 {
+    use std::io::Read;
+    let mut file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.len() > CONFIG_MAX_BYTES {
         return Err("Berkas terlalu besar (maks 16 MB).".to_string());
     }
-    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    std::io::Read::by_ref(&mut file)
+        .take(CONFIG_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > CONFIG_MAX_BYTES {
+        return Err("Berkas terlalu besar (maks 16 MB).".to_string());
+    }
+    let text = String::from_utf8(bytes).map_err(|_| "Berkas konfigurasi tidak valid.".to_string())?;
     Ok(Some(text))
 }
 
@@ -7726,7 +7877,7 @@ pub fn run() {
             // data folder. Runs after single-instance, so a
             // second launch of this same build never lands
             // here.
-            if !claim_data_guard() {
+            if !claim_data_guard(app.handle()) {
                 startup_log("data_guard_refused");
                 data_guard_refused_message();
                 std::process::exit(0);
@@ -8047,6 +8198,19 @@ mod tests {
         assert_eq!(merged["data"]["sodium.futureSetting"], "keep");
         assert!(merged["data"].get("sodium.lock").is_none());
         assert!(merged["data"].get("sodium.theme").is_none());
+        let existing = serde_json::json!({
+            "schemaVersion": 2, "rev": 50, "futureTop": "disk",
+            "data": {"sodium.futureSetting": "disk"}
+        });
+        let incoming = serde_json::json!({
+            "schemaVersion": 1, "rev": 3, "futureTop": "incoming",
+            "data": {"sodium.futureSetting": "incoming"}
+        });
+        let merged = merge_preserving_foreign_config(Some(&existing), incoming).unwrap();
+        assert_eq!(merged["schemaVersion"], 2);
+        assert_eq!(merged["rev"], 50);
+        assert_eq!(merged["futureTop"], "disk");
+        assert_eq!(merged["data"]["sodium.futureSetting"], "disk");
     }
 
     #[test]

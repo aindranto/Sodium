@@ -3989,7 +3989,7 @@ function saveDownloads() {
 
 function sourceName(sourceId) {
   if (sourceId === "link-popup") return "Popup link";
-  if (sourceId === "sodium-update") return "Update Sodium";
+  if (sourceId === "sodium-update") return "Update Sodium Dev";
   const s = services.find(x => x.id === sourceId);
   return s ? s.name : sourceId;
 }
@@ -5369,6 +5369,7 @@ for (const c of el("muteSchedCustom").querySelectorAll("input[data-mute-day]")) 
 let appLocked = false;
 let lockConfigured = false;
 let lockHelloOn = false;
+let lockInvalid = false;
 // Sisa tunggu PIN hanya dilukis di sini dari angka Rust
 // (waitSecs). Penghitung gagal dan jedanya milik Rust, jadi
 // mengunci lagi tidak meng-nol-kan apa pun.
@@ -5434,19 +5435,20 @@ async function lockApp() {
   // next attempt is answered with the remaining wait.
   if (lockWaitTimer) { clearInterval(lockWaitTimer); lockWaitTimer = null; }
   lockWaitUntil = 0;
-  el("lockPin").disabled = false;
-  el("lockUnlockBtn").disabled = false;
+  el("lockPin").disabled = lockInvalid;
+  el("lockUnlockBtn").disabled = lockInvalid;
   await closePanels().catch(() => {});
   lockMuteHold = true;
   evaluateMute();
   el("lockPin").value = "";
   el("lockMsg").hidden = true;
   el("lockForgotText").hidden = true;
-  el("lockHelloBtn").hidden = !lockHelloOn;
+  el("lockHelloBtn").hidden = !lockHelloOn || lockInvalid;
   el("lockScreen").hidden = false;
+  if (lockInvalid) lockMsg("Data kunci rusak atau tidak terbaca. PIN tidak direset.");
   paintLoadBars();
   await invoke("set_services_visible", { visible: false }).catch(() => {});
-  el("lockPin").focus();
+  if (!lockInvalid) el("lockPin").focus();
 }
 
 async function unlockApp() {
@@ -5484,19 +5486,25 @@ async function initLockGate() {
   try { st = await invoke("lock_status"); } catch { st = null; }
   lockConfigured = !!(st && st.configured);
   lockHelloOn = !!(st && st.hello_on);
+  lockInvalid = !st || !!(st && st.invalid);
+  if (lockInvalid) lockConfigured = true;
   if (!lockConfigured) return;
   // Startup lock choice: "idle" opens without the lock; the
   // independent idle watcher above still follows its duration.
-  if (lockTriggerMode() !== "startup") return;
+  // Invalid credential data still locks: never open silently.
+  if (lockTriggerMode() !== "startup" && !lockInvalid) return;
   appLocked = true;
   drawerLocked = true; // a pinned panel waits behind the lock
   invoke("set_app_locked", { locked: true }).catch(() => {});
   lockMuteHold = true;
   evaluateMute();
-  el("lockHelloBtn").hidden = !lockHelloOn;
+  el("lockHelloBtn").hidden = !lockHelloOn || lockInvalid;
+  el("lockPin").disabled = lockInvalid;
+  el("lockUnlockBtn").disabled = lockInvalid;
   el("lockScreen").hidden = false;
+  if (lockInvalid) lockMsg("Data kunci rusak atau tidak terbaca. PIN tidak direset. Tutup Sodium Dev dan periksa config.json, atau hapus kunci sodium.lock dari berkas itu untuk mengatur ulang.");
   await invoke("set_services_visible", { visible: false }).catch(() => {});
-  el("lockPin").focus();
+  if (!lockInvalid) el("lockPin").focus();
 }
 
 function lockMsg(text) {
@@ -5586,7 +5594,12 @@ async function paintLockSettings() {
   try { st = await invoke("lock_status"); } catch { st = null; }
   lockConfigured = !!(st && st.configured);
   lockHelloOn = !!(st && st.hello_on);
+  lockInvalid = !st || !!(st && st.invalid);
+  if (lockInvalid) lockConfigured = true;
   el("lockOnToggle").checked = lockConfigured;
+  el("lockOnToggle").disabled = lockInvalid;
+  el("lockChangeBtn").disabled = lockInvalid;
+  el("lockNowBtn").disabled = lockInvalid;
   el("lockControls").hidden = !lockConfigured;
   el("lockAutoSel").value = String(lockAutoMinutes());
   el("lockTriggerSel").value = lockTriggerMode();
@@ -5604,6 +5617,12 @@ async function paintLockSettings() {
   const helloToggle = el("lockHelloToggle");
   helloToggle.checked = lockHelloOn;
   const note = el("lockHelloNote");
+  if (lockInvalid) {
+    helloToggle.disabled = true;
+    note.hidden = false;
+    note.textContent = "Data kunci rusak atau tidak terbaca. PIN tidak direset. Ubah, matikan, dan Windows Hello dinonaktifkan sampai config.json diperbaiki dari luar aplikasi.";
+    return;
+  }
   if (!lockConfigured) {
     // S22: the reason the toggle is dead must be visible —
     // "set a PIN first" is the actionable next step, and the
@@ -5664,6 +5683,7 @@ async function saveLockForm() {
       if (nw !== nw2) return lockFormError("Ulangi PIN baru tidak sama.");
       await invoke("lock_setup", { pin: nw });
       lockConfigured = true;
+      lockInvalid = false;
       showToast("Kunci aplikasi aktif.");
     } else if (lockFormMode === "change") {
       if (!pinRe.test(nw)) return lockFormError("PIN baru harus 4–6 digit angka.");
@@ -5675,6 +5695,7 @@ async function saveLockForm() {
       const ok = await invoke("lock_disable", { pin: old });
       if (!ok) return lockFormError("PIN salah.");
       lockConfigured = false;
+      lockInvalid = false;
       lockHelloOn = false;
       showToast("Kunci aplikasi dimatikan.");
     } else if (lockFormMode === "hello") {
@@ -5990,6 +6011,8 @@ function versionNewer(latest, current) {
 }
 
 async function checkUpdate(manual) {
+  if (manual) showToast("Pembaruan dimatikan pada Sodium Dev base v0.19.9.");
+  return;
   try {
     const res = await fetch("https://api.github.com/repos/aindranto/Sodium/releases/latest", {
       headers: { "Accept": "application/vnd.github+json" },
@@ -6076,8 +6099,9 @@ async function checkUpdate(manual) {
 // while Sodium keeps running — a release dropped mid-day is noticed
 // without waiting for a restart or the next day.
 function scheduleAutoUpdateChecks() {
-  setTimeout(() => checkUpdate(false), 5000);
-  setInterval(() => checkUpdate(false), 6 * 60 * 60 * 1000);
+  // Sodium Dev base v0.19.9: update channel off. The standard
+  // installer must never overwrite this Dev build, and no
+  // update toast may disturb the base field test.
 }
 
 el("updateBtn").addEventListener("click", () => {
@@ -6490,7 +6514,7 @@ function quickCommands() {
     run: async () => { await closePanels(); await openSettings(); },
   });
   if (lockConfigured) cmds.push({
-    id: "lock", label: "Kunci Sodium", caption: "Perintah",
+    id: "lock", label: "Kunci Sodium Dev", caption: "Perintah",
     keywords: "lock kunci pin gembok lock app",
     shortcut: "Alt+Shift+L", icon: QUICK_ICONS.lock,
     run: async () => { await closePanels(); await lockApp(); },
@@ -6904,7 +6928,7 @@ el("restoreBackupBtn").addEventListener("click", () => {
   try { validateImport(snap); }
   catch (err) {
     showToast(err && err.message === "schema-newer"
-      ? "Cadangan ini dari versi Sodium yang lebih baru. Perbarui Sodium dulu, lalu pulihkan lagi. Konfigurasi saat ini tidak berubah."
+      ? "Cadangan ini dari versi Sodium yang lebih baru. Perbarui Sodium Dev dulu, lalu pulihkan lagi. Konfigurasi saat ini tidak berubah."
       : "Cadangan sebelum impor tidak valid.");
     return;
   }
@@ -7198,7 +7222,7 @@ async function importConfig() {
     // sebelum cadangan pra-impor ditulis, jadi tidak ada yang
     // berubah.
     showToast(err && err.message === "schema-newer"
-      ? "File ini dari versi Sodium yang lebih baru. Perbarui Sodium dulu, lalu impor lagi. Konfigurasi saat ini tidak berubah."
+      ? "File ini dari versi Sodium yang lebih baru. Perbarui Sodium Dev dulu, lalu impor lagi. Konfigurasi saat ini tidak berubah."
       : "File konfigurasi tidak valid.");
     return;
   }
@@ -7254,7 +7278,7 @@ async function applyImport(snap) {
       if (k in snap.data) localStorage.setItem(k, snap.data[k]);
       else localStorage.removeItem(k);
     }
-    if (typeof snap.rev === "number") cfgRev = snap.rev;
+    cfgRev = Math.max(cfgRev, typeof snap.rev === "number" && Number.isFinite(snap.rev) ? snap.rev : 0) + 1;
     localStorage.setItem("sodium.cfgRev", String(cfgRev));
     applyingConfig = false;
     scheduleConfigSave();
@@ -7536,16 +7560,14 @@ async function init() {
   // stored model during applyConfigFromRust, so reload it and
   // push the effective bool before any webview exists.
   resyncMute();
+
+  // App lock gate before first render: service names must
+  // not flash in the sidebar before lock status is known.
+  await initLockGate();
+  startupLog("ui_lock_done");
   render();
   requestAnimationFrame(() => startupLog("ui_render"));
   renderDlBtn();
-
-  // App lock gate (v0.15.0): if a PIN credential exists, the
-  // app starts locked — lock screen up, services hidden —
-  // BEFORE anything below can show content. The session
-  // restore further down is deferred until the first unlock.
-  await initLockGate();
-  startupLog("ui_lock_done");
 
   // One-time favicon fetch for services that still have no icon image
   // (new custom services fetch theirs when they are added).
