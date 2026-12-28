@@ -2354,7 +2354,7 @@ Perbaikan bug dari laporan pengguna di Threads (diteruskan Agung 3 Des 2026): pi
 
 - **Rilis produksi v0.23.1 (25 Des 2026)**: Agung gas publish sesudah Dev 0.23.1 terkirim. Gabungan dwibahasa 0.23.0 dan rel kanan 0.23.1, publish 0.23.0 terpisah dilewati. Tree produksi `~/workspace/sodium-batch-02301/` dari tree Dev, identitas produksi `id.sodium.desktop` / Sodium, label Sodium v0.23.1 tanpa Dev, jalur folder data bantuan PIN `id.sodium.desktop`. README Versi terbaru 0.23.1. Website unduhan dan galeri dwibahasa deploy bersama rilis ini.
 
-## 72. DNS aman dan adblock full (Dev 0.24.0)
+## 72. DNS aman dan adblock full (Dev 0.24.0, DICABUT, lihat seksi terakhir)
 
 - **Persetujuan dan fondasi**: Agung gas satu paket full sesudah publish dwibahasa, adblock bawaan nyala. Fondasi main v0.23.1 commit `3677ffe379e883a4b08bb197667d7da12069cfba`, tree Dev `sodium-batch-02400-dev`, versi 0.24.0, identitas `id.sodium.dev` / Sodium Dev. Main tidak disentuh, tidak publish, workflow tidak diedit. Cabang uji `test/v0.24.0-parallel`, PR draft hanya CI.
 - **DNS**: Pengaturan > Umum > Jaringan, Sistem bawaan atau Cloudflare 1.1.1.1, tanpa custom DNS. `sodium.dnsMode` masuk CFG_KEYS, mirror, ekspor, dan impor tervalidasi; nilai rusak jatuh Sistem. Rust membaca config sebelum webview pertama. Mode Sistem tidak memasang argumen custom supaya default wry tetap persis. Mode Cloudflare memasang argumen lengkap termasuk default wry dan `--enable-features=DnsOverHttps:Fallback/true/Templates/https%3A%2F%2Fcloudflare-dns.com%2Fdns-query` ke UI, layanan, dan popup. Ganti pilihan wajib restart, UI membandingkan pilihan tersimpan dengan mode aktif Rust, ada tombol kembali ke Sistem, restart sekarang, dan uji resolver `https://one.one.one.one/help` di popup Sodium. Penjelasan dwibahasa menyebut Cloudflare dapat melihat domain, bukan VPN, intranet dan captive portal dapat gagal, fallback sistem. Flag Chromium ini belum terbukti dihormati WebView2; jangan klaim resolver berubah sebelum uji Windows menunjukkan DoH aktif, termasuk profil lama, profil kedua, popup, fallback, dan capture port 53.
@@ -2369,3 +2369,13 @@ Perbaikan bug dari laporan pengguna di Threads (diteruskan Agung 3 Des 2026): pi
 
 ## 73. Patch WhatsApp blank (Dev 0.24.1)
 - Laporan Agung WhatsApp blank hitam Dev 0.24.0. Dokumen utama tidak pernah diblokir kosong. Domain inti katalog dilindungi network cosmetic scriptlet kecuali jalur iklan jelas, WhatsApp whatsapp.com dan whatsapp.net aman. Fixture WhatsApp dokumen script websocket media wam lolos, iklan fixture tetap blokir.
+
+
+## Cabut adblock penuh dan log startup berkas (Dev 0.24.1, 28 Des 2026)
+
+- Keputusan Agung: balik tanpa adblock penuh, UI Dev dipertahankan, skrip ekstra YouTube lama `adblock/youtube.js` dan `adblock/manifest.json` dipertahankan seperti v0.23.1. DNS dan Cloudflare tetap tidak ada, resolver mengikuti sistem.
+- Dicabut: engine Brave adblock-rust, crate `adblock`, `privacy.rs`, daftar EasyList EasyPrivacy ABPindo, brave-resources, bridge cosmetic, watcher jaringan, injeksi scriptlet dan cosmetic, warm startup, perintah invoke adblock penuh, Pengaturan adblock penuh, pengecualian per layanan, jeda, lapor rusak, CSP easylist, kunci bahasa adblock penuh.
+- Antre layanan langsung muat satu-satu dengan status Menunggu, Memuat, Siap, Gagal. Tidak ada tunggu engine, tidak ada tombol Matikan adblock.
+- Config lama: kunci `sodium.adblock`, `sodium.adblockPausedUntil`, `sodium.adblockInfo`, dan field pengecualian layanan diabaikan saat baca dan impor. Tidak error, tidak dihapus paksa dari berkas pengguna, tidak ditulis lagi.
+- Log startup berkas `startup.log` di folder data aplikasi, append, flush tiap baris, rotasi di atas 256 KB menjadi `startup.log.old`. Isi hanya nama tahap dan durasi: data guard, geometri, window, shortcut, notifikasi, sebelum dan sesudah add_child UI, tray, setup, render pertama UI, heartbeat stale. Tanpa isi config, PIN, token, atau cookie.
+- Seksi 72 dan patch adblock sesudahnya adalah catatan sejarah, bukan janji fitur. README tidak lagi menjanjikan adblock penuh atau Cloudflare.

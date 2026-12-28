@@ -482,7 +482,6 @@ body.drawerOccupied #welcome{margin-right:min(var(--drawer-w,360px),calc(100vw -
 .editMediaLabel{display:flex;flex-direction:column;gap:2px;color:var(--text);font-size:13px}
 .editMediaLabel small{color:var(--muted);font-size:11px;line-height:1.4}
 .editMediaRow select{flex:none}
-#editAdblockBtn{margin-top:14px;padding:8px 14px;border-radius:8px;border:0;font-weight:600;cursor:pointer}
 .pickerFoot .footLeft{margin-right:auto}
 #updateBtn{position:relative}
 .updateDot{position:absolute;top:4px;right:4px;width:8px;height:8px;border-radius:50%;background:var(--badge);pointer-events:none}

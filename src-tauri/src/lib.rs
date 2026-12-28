@@ -9,7 +9,6 @@ use tauri::webview::{
 use tauri::{Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewUrl, WindowEvent};
 
 mod autostart;
-mod privacy;
 
 /// Width of the sidebar rendered by Sodium's own UI (ui/index.html).
 const SIDEBAR_W: f64 = 76.0;
@@ -34,18 +33,70 @@ static MAIN_HEARTBEAT_MS: std::sync::atomic::AtomicU64 =
 static MAIN_HEARTBEAT_STALE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Log tahap startup tanpa isi config atau data pengguna.
-/// Timestamp epoch ms membuat urutan Rust dan UI dapat
-/// dibandingkan sesudah hang.
+/// Log tahap startup ke berkas startup.log di folder data
+/// aplikasi (%APPDATA%\\id.sodium.dev di Windows), append dan
+/// flush tiap baris supaya tahap terakhir sebelum hang tetap
+/// terbaca. Rotasi kecil: di atas 256 KB berkas lama menjadi
+/// startup.log.old. Isi hanya nama tahap dan durasi; tidak ada
+/// isi config, PIN, token, atau cookie. Baris sebelum folder
+/// data dikenal ditampung lalu ditulis saat init.
+static STARTUP_LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
+static STARTUP_LOG_PENDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn startup_log_write(line: String) {
+    eprintln!("{line}");
+    let mut slot = STARTUP_LOG.lock().unwrap();
+    match slot.as_mut() {
+        Some(file) => {
+            use std::io::Write;
+            let _ = writeln!(file, "{line}");
+            let _ = file.flush();
+        }
+        None => {
+            let mut pending = STARTUP_LOG_PENDING.lock().unwrap();
+            if pending.len() < 200 {
+                pending.push(line);
+            }
+        }
+    }
+}
+
+fn startup_log_init(dir: &Path) {
+    let path = dir.join("startup.log");
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 256 * 1024 {
+            let _ = std::fs::rename(&path, dir.join("startup.log.old"));
+        }
+    }
+    if let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        *STARTUP_LOG.lock().unwrap() = Some(file);
+    }
+    let pending: Vec<String> = STARTUP_LOG_PENDING.lock().unwrap().drain(..).collect();
+    for line in pending {
+        startup_log_write(line);
+    }
+    startup_log("startup_log_file_ready");
+}
+
 fn startup_log(stage: &str) {
-    eprintln!("sodium startup t_ms={} stage={}", epoch_ms(), stage);
+    startup_log_write(format!(
+        "sodium startup t_ms={} stage={}",
+        epoch_ms(),
+        stage
+    ));
 }
 
 fn startup_stage(stage: &str, started: std::time::Instant) {
-    eprintln!(
+    startup_log_write(format!(
         "sodium startup t_ms={} stage={} ms={}",
-        epoch_ms(), stage, started.elapsed().as_millis()
-    );
+        epoch_ms(),
+        stage,
+        started.elapsed().as_millis()
+    ));
 }
 
 #[tauri::command]
@@ -55,18 +106,20 @@ fn startup_log_command(stage: String, ms: Option<u64>) {
         "ui_init_enter", "render_first", "render_first_failed",
         "render_after_config", "config_applied",
         "split_gate_enter", "split_gate_done_or_timeout",
-        "split_gate_late_done", "adblock_push_enter",
-        "adblock_push_enabled_done", "adblock_push_done",
-        "adblock_push_done_or_timeout", "adblock_push_late_done",
+        "split_gate_late_done", "yt_script_push_enter",
+        "yt_script_push_enabled_done", "yt_script_push_done",
+        "yt_script_push_done_or_timeout", "yt_script_push_late_done",
         "restore_start", "restore_done",
-        "adblock_queue_wait_start", "adblock_queue_wait_done",
         "shell_lite_off", "shell_responsive", "config_apply_done",
     ];
     if STAGES.contains(&stage.as_str()) {
         match ms {
-            Some(ms) if ms <= 600_000 => {
-                eprintln!("sodium startup t_ms={} stage={} ms={}", epoch_ms(), stage, ms)
-            }
+            Some(ms) if ms <= 600_000 => startup_log_write(format!(
+                "sodium startup t_ms={} stage={} ms={}",
+                epoch_ms(),
+                stage,
+                ms
+            )),
             _ => startup_log(&stage),
         }
     }
@@ -80,63 +133,14 @@ fn spawn_main_heartbeat_watchdog() {
         let stale_ms = epoch_ms().saturating_sub(last);
         if stale_ms > 5000 {
             if !MAIN_HEARTBEAT_STALE.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                eprintln!(
+                startup_log_write(format!(
                     "sodium startup t_ms={} stage=main_heartbeat_stale stale_ms={}",
                     epoch_ms(), stale_ms
-                );
+                ));
             }
         } else if MAIN_HEARTBEAT_STALE.swap(false, std::sync::atomic::Ordering::SeqCst) {
             startup_log("main_heartbeat_recovered");
         }
-    });
-}
-
-#[cfg(target_os = "windows")]
-fn lower_current_thread_priority() {
-    extern "system" {
-        fn GetCurrentThread() -> isize;
-        fn SetThreadPriority(thread: isize, priority: i32) -> i32;
-    }
-    // THREAD_PRIORITY_BELOW_NORMAL: engine build tidak
-    // merebut CPU dari thread utama dan render shell.
-    unsafe {
-        let _ = SetThreadPriority(GetCurrentThread(), -1);
-    }
-}
-#[cfg(not(target_os = "windows"))]
-fn lower_current_thread_priority() {}
-
-/// Warm adblock selalu di thread latar prioritas rendah.
-/// Delay startup memberi shell kesempatan render sidebar
-/// dan title bar lebih dulu; antre layanan tetap menunggu
-/// status ready, jadi dokumen tidak jalan tanpa filter.
-fn spawn_adblock_warm(
-    app_handle: tauri::AppHandle,
-    adblock: std::sync::Arc<privacy::AdblockState>,
-    claimed: bool,
-    delay_ms: u64,
-) {
-    startup_log("adblock_warm_scheduled");
-    std::thread::spawn(move || {
-        lower_current_thread_priority();
-        if delay_ms > 0 {
-            std::thread::sleep(Duration::from_millis(delay_ms));
-        }
-        startup_log("adblock_warm_start");
-        let started = std::time::Instant::now();
-        let result = if claimed {
-            adblock.ensure_engine().map(|_| ())
-        } else {
-            Ok(())
-        };
-        eprintln!(
-            "sodium adblock warm: state={} delay_ms={} ms={} ok={}",
-            adblock.engine_state(),
-            delay_ms,
-            started.elapsed().as_millis(),
-            result.is_ok()
-        );
-        let _ = app_handle.emit_to(UI_LABEL, "adblock-ready", adblock.status());
     });
 }
 
@@ -550,26 +554,8 @@ struct AppState {
     adblock_script: Mutex<String>,
     /// Whether the YouTube adblock is switched on (UI setting,
     /// pushed to Rust at startup and whenever the switch flips).
-    /// This is the extra YouTube script only; the full network
-    /// blocker has its own state below.
+    /// This is the extra YouTube script only.
     adblock_enabled: Mutex<bool>,
-    /// Adblock state: one shared Brave adblock-rust
-    /// engine, global switch, pause, per-service exemptions,
-    /// list metadata, cache, and counters.
-    adblock: std::sync::Arc<privacy::AdblockState>,
-    /// Document-start cosmetic/scriptlet registrations per
-    /// webview label, keyed by host plus payload hash. A new
-    /// host or changed payload registers once; the script
-    /// itself checks hostname before running.
-    adblock_scripts: Mutex<HashMap<String, HashSet<String>>>,
-    /// WebView2 registration ids for those document scripts,
-    /// per webview label (Patch 1). Turning the blocker off,
-    /// pausing it, or exempting a service removes every id
-    /// here through RemoveScriptToExecuteOnDocumentCreated,
-    /// so a reload runs no cosmetic payload or scriptlet.
-    /// Without the ids the registrations lived as long as
-    /// the webview and the switch only stopped new ones.
-    adblock_script_ids: Mutex<HashMap<String, Vec<String>>>,
     /// Service lifecycle serialization (v0.16.3): held for the
     /// whole body of the five lifecycle commands (switch_service,
     /// start_service_hidden, split_set_companion, close_service,
@@ -4071,19 +4057,16 @@ fn popup_bounds(window: &tauri::Window, drawer_open: bool, rail_w: f64, drawer_p
 /// Apply the shared browser arguments to one builder.
 /// Every environment (UI, service, popup) must receive the
 /// same string; WebView2 rejects different arguments for one
-/// user-data folder.
+/// user-data folder. Default wry mematikan
+/// msSmartScreenProtection, jadi Sodium memasang argumen
+/// sendiri tanpa fitur itu: SmartScreen Protection tetap
+/// aktif. msWebOOUI dan msPdfOOUI tetap mati seperti
+/// default wry, autoplay tetap seperti default wry.
+/// Tidak ada argumen DNS: resolver mengikuti sistem.
 fn with_browser_args(builder: WebviewBuilder<tauri::Wry>) -> WebviewBuilder<tauri::Wry> {
-    match privacy::browser_args() {
-        Some(args) => builder.additional_browser_args(args),
-        None => builder,
-    }
-}
-
-fn cosmetic_init_script(enabled: bool) -> String {
-    format!(
-        "window.__sodiumAdblockEnabledAtStart={};\n{}",
-        if enabled { "true" } else { "false" },
-        privacy::COSMETIC_SCRIPT
+    builder.additional_browser_args(
+        "--disable-features=msWebOOUI,msPdfOOUI \
+         --autoplay-policy=no-user-gesture-required",
     )
 }
 
@@ -4099,13 +4082,6 @@ fn create_service_webview(
     role: InitialRole,
 ) -> Result<(), String> {
     let label = label_for(id);
-    // Ready gate: a service document must never run before the
-    // adblock engine is ready, or ads slip through silently on
-    // first open. The UI queue waits for the ready signal and
-    // retries; this is the backstop for every other path.
-    if state.adblock.service_enabled(Some(id)) && state.adblock.engine_if_ready().is_none() {
-        return Err("adblock-loading".to_string());
-    }
     // Bump this id's profile generation BEFORE its folder is
     // (re)created (v0.16.3): a profile-delete retry still
     // running from an earlier close_service of the same id
@@ -4134,13 +4110,7 @@ fn create_service_webview(
     let id_for_links = id.to_string();
     let mut load_incarnation_slot =
         std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    // Start on about:blank and navigate only after the
-    // WebResourceRequested handler is registered in
-    // attach_adblock. Building straight at the service URL
-    // would race the first document and subresources against
-    // the queued with_webview closure.
-    let blank = tauri::Url::parse("about:blank").expect("about:blank parses");
-    let mut builder = WebviewBuilder::new(&label, WebviewUrl::External(blank))
+    let mut builder = WebviewBuilder::new(&label, WebviewUrl::External(parsed.clone()))
         .data_directory(data_dir)
         // Tauri's own drop handler replaces WebView2's on Windows,
         // so dropped files would never reach the page (no attaching
@@ -4249,11 +4219,7 @@ fn create_service_webview(
     // touched — the scripts apply from the next time the
     // service is created.
     let mut init_script = String::from(BRIDGE_SCRIPT);
-    init_script.push_str("\n;\n");
-    init_script.push_str(&cosmetic_init_script(
-        state.adblock.service_enabled(Some(id)),
-    ));
-    if *state.adblock_enabled.lock().unwrap() && state.adblock.service_enabled(Some(id)) {
+    if *state.adblock_enabled.lock().unwrap() {
         if let Some(host) = parsed.host_str() {
             if is_youtube_host(host) {
                 let script = state.adblock_script.lock().unwrap().clone();
@@ -4299,7 +4265,6 @@ fn create_service_webview(
     if visibility_gate(state).blocked {
         let _ = wv.hide();
     }
-    attach_adblock(app, &wv, &label, Some(id.to_string()), Some(url.to_string()));
     attach_bridge(app, &wv, id);
     // Crash/nav watchers (v0.18.3): ProcessFailed recovery and
     // the history/source reports behind the topbar buttons.
@@ -4317,842 +4282,6 @@ fn create_service_webview(
     // for the observe-only discipline.
     attach_download_observer(app, &wv, id, Some(incarnation));
     Ok(())
-}
-
-/// Adblock WebView2 door (Dev 0.24.0).
-///
-/// New service and popup webviews start on about:blank. This
-/// function queues one with_webview closure that registers the
-/// WebResourceRequested filter/handler, frame cosmetic doors,
-/// and only then navigates to the real URL. That ordering is
-/// the point: attaching after navigation would race the first
-/// document and its subresources. Every failure is fail-open:
-/// registration trouble releases the claim and still navigates,
-/// so adblock can never blank a service by itself.
-///
-/// The handler reads policy live on every request. Fixed
-/// service webviews carry their id; the reused link popup
-/// reads popup_source live, matching its media policy.
-#[cfg(target_os = "windows")]
-fn adblock_wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-#[cfg(target_os = "windows")]
-fn adblock_effective_id(
-    app: &tauri::AppHandle,
-    fixed: &Option<String>,
-) -> Option<String> {
-    if fixed.is_some() {
-        return fixed.clone();
-    }
-    app.state::<AppState>()
-        .popup_source
-        .lock()
-        .unwrap()
-        .clone()
-}
-
-#[cfg(target_os = "windows")]
-fn adblock_cosmetic_reply(
-    app: &tauri::AppHandle,
-    fixed: &Option<String>,
-    text: &str,
-) -> Option<String> {
-    if text.len() > 8192 {
-        return None;
-    }
-    let value: serde_json::Value = serde_json::from_str(text).ok()?;
-    if value.get("v").and_then(|item| item.as_u64()) != Some(1)
-        || value.get("t").and_then(|item| item.as_str()) != Some("adblock-cosmetic")
-    {
-        return None;
-    }
-    let url = value.get("url")?.as_str()?;
-    if url.len() > 2048 {
-        return None;
-    }
-    let parsed = tauri::Url::parse(url).ok()?;
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-        return None;
-    }
-    let read_names = |key: &str, max: usize| -> Vec<String> {
-        value
-            .get(key)
-            .and_then(|item| item.as_array())
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| item.as_str())
-                    .filter(|name| !name.is_empty() && name.len() <= 128)
-                    .take(max)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    let classes = read_names("classes", 80);
-    let ids = read_names("ids", 40);
-    if classes.is_empty() && ids.is_empty() {
-        return None;
-    }
-    let state = app.state::<AppState>();
-    let service_id = adblock_effective_id(app, fixed);
-    if !state.adblock.service_enabled(service_id.as_deref()) {
-        return None;
-    }
-    let engine = state.adblock.engine_if_ready()?;
-    let (selectors, generichide) =
-        privacy::generic_selectors(&engine, url, &classes, &ids);
-    let selectors_json = serde_json::to_string(&selectors).ok()?;
-    Some(format!(
-        "window.__sodiumAdblockGeneric&&window.__sodiumAdblockGeneric({selectors_json},{});",
-        if generichide { "true" } else { "false" }
-    ))
-}
-
-// Live child frames per webview label (Patch 1), so a switch
-// change can call __sodiumAdblockSetEnabled in frames too,
-// not only the main frame. COM frame objects belong to the
-// WebView2 apartment thread: FrameCreated handlers and the
-// with_webview closures that read this registry all run on
-// that thread, so a thread-local map is the apartment-correct
-// home. Destroyed frames are pruned when a switch is applied
-// and the list is capped, so a page spawning frames forever
-// cannot grow it without bound.
-#[cfg(target_os = "windows")]
-thread_local! {
-    static ADBLOCK_FRAMES: std::cell::RefCell<
-        HashMap<String, Vec<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Frame>>,
-    > = std::cell::RefCell::new(HashMap::new());
-}
-
-#[cfg(target_os = "windows")]
-fn remember_adblock_frame(
-    label: &str,
-    frame: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Frame,
-) {
-    ADBLOCK_FRAMES.with(|frames| {
-        let mut frames = frames.borrow_mut();
-        let list = frames.entry(label.to_string()).or_default();
-        list.push(frame.clone());
-        if list.len() > 64 {
-            list.drain(..list.len() - 64);
-        }
-    });
-}
-
-/// Apply the current adblock switch state to live webviews
-/// (Patch 1): the global switch, the pause, and per-service
-/// exemptions all funnel through here after Rust state has
-/// changed. For every label the effective state is read live
-/// from AdblockState, so callers only name the labels a
-/// change can affect.
-///
-/// A label that is now disabled gets three things: its
-/// registered document scripts are removed by id (a reload
-/// then runs no cosmetic payload or scriptlet), its dedup
-/// keys are dropped (switching back on re-registers on the
-/// next document), and __sodiumAdblockSetEnabled(false) runs
-/// in the main frame and every live child frame so cosmetic
-/// hiding and procedural work stop in the open page at once.
-/// A label that is now enabled gets SetEnabled(true) the
-/// same way; scriptlets return from the next navigation,
-/// because the registration was cancelled while disabled
-/// and a scriptlet injected late is not the same scriptlet.
-/// The UI already tells the user a reload gives the full
-/// result.
-fn apply_adblock_switch(app: &tauri::AppHandle, labels: &[String]) {
-    let state = app.state::<AppState>();
-    for label in labels {
-        let Some(wv) = app.get_webview(label) else {
-            continue;
-        };
-        let enabled = if label == POPUP_LABEL {
-            let source = state.popup_source.lock().unwrap().clone();
-            state.adblock.service_enabled(source.as_deref())
-        } else {
-            state
-                .adblock
-                .service_enabled(Some(id_from_label(label)))
-        };
-        let removed_ids: Vec<String> = if enabled {
-            Vec::new()
-        } else {
-            state.adblock_scripts.lock().unwrap().remove(label);
-            state
-                .adblock_script_ids
-                .lock()
-                .unwrap()
-                .remove(label)
-                .unwrap_or_default()
-        };
-        apply_adblock_switch_webview(&wv, label, enabled, removed_ids);
-    }
-}
-
-/// Every label a global or pause change can affect: all live
-/// service webviews plus the link popup.
-fn adblock_all_labels(app: &tauri::AppHandle) -> Vec<String> {
-    app.webviews()
-        .keys()
-        .filter(|label| label.starts_with("service-") || label.as_str() == POPUP_LABEL)
-        .cloned()
-        .collect()
-}
-
-#[cfg(target_os = "windows")]
-fn apply_adblock_switch_webview(
-    wv: &tauri::Webview,
-    label: &str,
-    enabled: bool,
-    removed_ids: Vec<String>,
-) {
-    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Frame2;
-    use webview2_com::ExecuteScriptCompletedHandler;
-    use windows::core::{Interface, PCWSTR};
-
-    let label = label.to_string();
-    let _ = wv.with_webview(move |platform| {
-        let controller = platform.controller();
-        let Ok(core) = (unsafe { controller.CoreWebView2() }) else {
-            return;
-        };
-        // Cancel the old registrations first: even if the
-        // page navigates during this closure, no document
-        // created after the switch change runs them.
-        for id in &removed_ids {
-            let wide = adblock_wide(id);
-            let _ = unsafe {
-                core.RemoveScriptToExecuteOnDocumentCreated(PCWSTR(wide.as_ptr()))
-            };
-        }
-        let script = format!(
-            "window.__sodiumAdblockSetEnabled&&window.__sodiumAdblockSetEnabled({});",
-            if enabled { "true" } else { "false" }
-        );
-        let wide = adblock_wide(&script);
-        let completed =
-            ExecuteScriptCompletedHandler::create(Box::new(|_error, _result| Ok(())));
-        let _ = unsafe { core.ExecuteScript(PCWSTR(wide.as_ptr()), &completed) };
-        ADBLOCK_FRAMES.with(|frames| {
-            let mut frames = frames.borrow_mut();
-            if let Some(list) = frames.get_mut(&label) {
-                list.retain(|frame| {
-                    let mut destroyed = windows::core::BOOL(0);
-                    let alive = unsafe { frame.IsDestroyed(&mut destroyed) }.is_ok()
-                        && !destroyed.as_bool();
-                    if alive {
-                        if let Ok(frame2) = frame.cast::<ICoreWebView2Frame2>() {
-                            let completed = ExecuteScriptCompletedHandler::create(
-                                Box::new(|_error, _result| Ok(())),
-                            );
-                            let _ = unsafe {
-                                frame2.ExecuteScript(PCWSTR(wide.as_ptr()), &completed)
-                            };
-                        }
-                    }
-                    alive
-                });
-            }
-        });
-    });
-}
-
-/// Non-Windows has no WebView2 registration to cancel; the
-/// cosmetic script still runs from the initialization
-/// script, so the switch reaches the open page through eval.
-/// Child frames cannot be reached there.
-#[cfg(not(target_os = "windows"))]
-fn apply_adblock_switch_webview(
-    wv: &tauri::Webview,
-    _label: &str,
-    enabled: bool,
-    _removed_ids: Vec<String>,
-) {
-    let _ = wv.eval(format!(
-        "window.__sodiumAdblockSetEnabled&&window.__sodiumAdblockSetEnabled({});",
-        if enabled { "true" } else { "false" }
-    ));
-}
-
-#[cfg(target_os = "windows")]
-fn attach_frame_adblock(
-    app: &tauri::AppHandle,
-    frame: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Frame,
-    fixed: Option<String>,
-    label: String,
-) {
-    remember_adblock_frame(&label, &frame);
-    use webview2_com::Microsoft::Web::WebView2::Win32::{
-        ICoreWebView2Frame2, ICoreWebView2Frame7,
-    };
-    use webview2_com::{
-        take_pwstr, ExecuteScriptCompletedHandler, FrameChildFrameCreatedEventHandler,
-        FrameDOMContentLoadedEventHandler, FrameWebMessageReceivedEventHandler,
-    };
-    use windows::core::{Interface, PCWSTR, PWSTR};
-
-    if let Ok(frame2) = frame.cast::<ICoreWebView2Frame2>() {
-        let message_app = app.clone();
-        let message_fixed = fixed.clone();
-        let handler = FrameWebMessageReceivedEventHandler::create(Box::new(
-            move |sender, args| {
-                let (Some(sender), Some(args)) = (sender, args) else {
-                    return Ok(());
-                };
-                let mut raw = PWSTR::null();
-                if unsafe { args.TryGetWebMessageAsString(&mut raw) }.is_err() {
-                    return Ok(());
-                }
-                let text = take_pwstr(raw);
-                if let Some(script) =
-                    adblock_cosmetic_reply(&message_app, &message_fixed, &text)
-                {
-                    if let Ok(frame2) = sender.cast::<ICoreWebView2Frame2>() {
-                        let wide = adblock_wide(&script);
-                        let completed = ExecuteScriptCompletedHandler::create(Box::new(
-                            |_error, _result| Ok(()),
-                        ));
-                        let _ = unsafe {
-                            frame2.ExecuteScript(PCWSTR(wide.as_ptr()), &completed)
-                        };
-                    }
-                }
-                Ok(())
-            },
-        ));
-        let mut token = Default::default();
-        let _ = unsafe { frame2.add_WebMessageReceived(&handler, &mut token) };
-
-        // Initialization scripts are not guaranteed to reach
-        // every child frame. DOMContentLoaded is late for
-        // scriptlets, but it still starts generic cosmetic
-        // reporting in frames the document script missed. The
-        // script guard makes a duplicate start a no-op.
-        let dom_app = app.clone();
-        let dom_fixed = fixed.clone();
-        let dom_handler = FrameDOMContentLoadedEventHandler::create(Box::new(
-            move |sender, _args| {
-                let Some(sender) = sender else {
-                    return Ok(());
-                };
-                let state = dom_app.state::<AppState>();
-                let service_id = adblock_effective_id(&dom_app, &dom_fixed);
-                let script = cosmetic_init_script(
-                    state.adblock.service_enabled(service_id.as_deref()),
-                );
-                if let Ok(frame2) = sender.cast::<ICoreWebView2Frame2>() {
-                    let wide = adblock_wide(&script);
-                    let completed = ExecuteScriptCompletedHandler::create(Box::new(
-                        |_error, _result| Ok(()),
-                    ));
-                    let _ = unsafe {
-                        frame2.ExecuteScript(PCWSTR(wide.as_ptr()), &completed)
-                    };
-                }
-                Ok(())
-            },
-        ));
-        let mut token = Default::default();
-        let _ = unsafe { frame2.add_DOMContentLoaded(&dom_handler, &mut token) };
-    }
-
-    if let Ok(frame7) = frame.cast::<ICoreWebView2Frame7>() {
-        let child_app = app.clone();
-        let child_fixed = fixed.clone();
-        let child_label = label.clone();
-        let handler = FrameChildFrameCreatedEventHandler::create(Box::new(
-            move |_sender, args| {
-                let Some(args) = args else {
-                    return Ok(());
-                };
-                if let Ok(child) = unsafe { args.Frame() } {
-                    attach_frame_adblock(
-                        &child_app,
-                        child,
-                        child_fixed.clone(),
-                        child_label.clone(),
-                    );
-                }
-                Ok(())
-            },
-        ));
-        let mut token = Default::default();
-        let _ = unsafe { frame7.add_FrameCreated(&handler, &mut token) };
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn attach_adblock(
-    app: &tauri::AppHandle,
-    wv: &tauri::Webview,
-    label: &str,
-    fixed_service_id: Option<String>,
-    initial_url: Option<String>,
-) {
-    use webview2_com::Microsoft::Web::WebView2::Win32::{
-        ICoreWebView2, ICoreWebView2_2, ICoreWebView2_22, ICoreWebView2_4,
-        COREWEBVIEW2_WEB_RESOURCE_CONTEXT,
-        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-        COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
-    };
-    use webview2_com::{
-        take_pwstr, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
-        DOMContentLoadedEventHandler, ExecuteScriptCompletedHandler,
-        FrameCreatedEventHandler, WebMessageReceivedEventHandler,
-        WebResourceRequestedEventHandler,
-    };
-    use windows::core::{Interface, PCWSTR, PWSTR};
-
-    let claimed = {
-        let state = app.state::<AppState>();
-        claim_watcher(&state, label, "adblock-network")
-    };
-    if !claimed {
-        // Live popup reuse: the handler from creation is still
-        // registered and reads popup_source live. The caller
-        // navigates. A service never reaches this branch with
-        // an initial URL unless creation is being retried on a
-        // live webview, where navigating again would be wrong.
-        return;
-    }
-
-    let app = app.clone();
-    let label = label.to_string();
-    let fallback_app = app.clone();
-    let fallback_label = label.clone();
-    let fallback_url = initial_url.clone();
-    let queued = wv.with_webview(move |platform| {
-        let navigate = |core: &ICoreWebView2| {
-            if let Some(url) = initial_url.as_deref() {
-                let wide = adblock_wide(url);
-                let _ = unsafe { core.Navigate(PCWSTR(wide.as_ptr())) };
-            }
-        };
-        let release = |app: &tauri::AppHandle| {
-            let state = app.state::<AppState>();
-            release_watcher(&state, &label, "adblock-network");
-        };
-
-        let controller = platform.controller();
-        let core: ICoreWebView2 = match unsafe { controller.CoreWebView2() } {
-            Ok(core) => core,
-            Err(_) => {
-                release(&app);
-                return;
-            }
-        };
-        let environment = match core
-            .cast::<ICoreWebView2_2>()
-            .and_then(|core2| unsafe { core2.Environment() })
-        {
-            Ok(environment) => environment,
-            Err(_) => {
-                release(&app);
-                navigate(&core);
-                return;
-            }
-        };
-
-        // Main-frame generic cosmetic replies. Bridge messages
-        // share this event; adblock_cosmetic_reply accepts only
-        // its exact validated shape and ignores everything else.
-        {
-            let message_app = app.clone();
-            let message_fixed = fixed_service_id.clone();
-            let handler = WebMessageReceivedEventHandler::create(Box::new(
-                move |sender, args| {
-                    let (Some(sender), Some(args)) = (sender, args) else {
-                        return Ok(());
-                    };
-                    let mut raw = PWSTR::null();
-                    if unsafe { args.TryGetWebMessageAsString(&mut raw) }.is_err() {
-                        return Ok(());
-                    }
-                    let text = take_pwstr(raw);
-                    if let Some(script) =
-                        adblock_cosmetic_reply(&message_app, &message_fixed, &text)
-                    {
-                        let wide = adblock_wide(&script);
-                        let completed = ExecuteScriptCompletedHandler::create(Box::new(
-                            |_error, _result| Ok(()),
-                        ));
-                        let _ = unsafe {
-                            sender.ExecuteScript(PCWSTR(wide.as_ptr()), &completed)
-                        };
-                    }
-                    Ok(())
-                },
-            ));
-            let mut token = Default::default();
-            let _ = unsafe { core.add_WebMessageReceived(&handler, &mut token) };
-        }
-
-        // Patch 5: late first document retry, once per
-        // navigation at DOMContentLoaded. Registration
-        // during the document request can miss the first
-        // document; this executes the same guarded script
-        // in the live page. The per-payload guard in
-        // document_script makes a duplicate a no-op, the
-        // hostname check keeps it out of other sites, and
-        // the switch gate is read again here. The main
-        // document is never held for this.
-        if let Ok(core2) = core.cast::<ICoreWebView2_2>() {
-            let dom_app = app.clone();
-            let dom_fixed = fixed_service_id.clone();
-            let dom_handler =
-                DOMContentLoadedEventHandler::create(Box::new(move |sender, _args| {
-                    let Some(sender) = sender else {
-                        return Ok(());
-                    };
-                    let state = dom_app.state::<AppState>();
-                    let service_id = adblock_effective_id(&dom_app, &dom_fixed);
-                    if !state.adblock.service_enabled(service_id.as_deref()) {
-                        return Ok(());
-                    }
-                    let mut raw = PWSTR::null();
-                    if unsafe { sender.Source(&mut raw) }.is_err() {
-                        return Ok(());
-                    }
-                    let url = take_pwstr(raw);
-                    if url.is_empty() || url.len() > 8192 {
-                        return Ok(());
-                    }
-                    let Some(engine) = state.adblock.engine_if_ready() else {
-                        return Ok(());
-                    };
-                    let payload = privacy::cosmetic_payload(&engine, &url);
-                    if !privacy::payload_has_content(&payload) {
-                        return Ok(());
-                    }
-                    if let Some(script) = privacy::document_script(&url, &payload) {
-                        let wide = adblock_wide(&script);
-                        let completed = ExecuteScriptCompletedHandler::create(Box::new(
-                            |_error, _result| Ok(()),
-                        ));
-                        let _ = unsafe {
-                            sender.ExecuteScript(PCWSTR(wide.as_ptr()), &completed)
-                        };
-                    }
-                    Ok(())
-                }));
-            let mut token = Default::default();
-            let _ = unsafe { core2.add_DOMContentLoaded(&dom_handler, &mut token) };
-        }
-
-        // Child frames get their own message and DOM doors.
-        if let Ok(core4) = core.cast::<ICoreWebView2_4>() {
-            let frame_app = app.clone();
-            let frame_fixed = fixed_service_id.clone();
-            let frame_label = label.clone();
-            let handler = FrameCreatedEventHandler::create(Box::new(
-                move |_sender, args| {
-                    let Some(args) = args else {
-                        return Ok(());
-                    };
-                    if let Ok(frame) = unsafe { args.Frame() } {
-                        attach_frame_adblock(
-                            &frame_app,
-                            frame,
-                            frame_fixed.clone(),
-                            frame_label.clone(),
-                        );
-                    }
-                    Ok(())
-                },
-            ));
-            let mut token = Default::default();
-            let _ = unsafe { core4.add_FrameCreated(&handler, &mut token) };
-        }
-
-        let handler_app = app.clone();
-        let handler_label = label.clone();
-        let handler_fixed = fixed_service_id.clone();
-        let handler_environment = environment.clone();
-        let handler_core = core.clone();
-        let handler = WebResourceRequestedEventHandler::create(Box::new(
-            move |_sender, args| {
-                let Some(args) = args else {
-                    return Ok(());
-                };
-                let state = handler_app.state::<AppState>();
-                let service_id = adblock_effective_id(&handler_app, &handler_fixed);
-                if !state.adblock.service_enabled(service_id.as_deref()) {
-                    return Ok(());
-                }
-                let Ok(request) = (unsafe { args.Request() }) else {
-                    return Ok(());
-                };
-                let read = |get: &dyn Fn(&mut PWSTR) -> windows::core::Result<()>| {
-                    let mut raw = PWSTR::null();
-                    if get(&mut raw).is_err() {
-                        return String::new();
-                    }
-                    take_pwstr(raw)
-                };
-                let url = read(&|raw| unsafe { request.Uri(raw) });
-                if url.is_empty() || url.len() > 8192 {
-                    return Ok(());
-                }
-                let method = read(&|raw| unsafe { request.Method(raw) });
-                let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT(16);
-                let _ = unsafe { args.ResourceContext(&mut context) };
-                let context_value = context.0;
-
-                let mut source_url = String::new();
-                if let Ok(headers) = unsafe { request.Headers() } {
-                    for name in ["Referer", "Origin"] {
-                        let wide = adblock_wide(name);
-                        let value = read(&|raw| unsafe {
-                            headers.GetHeader(PCWSTR(wide.as_ptr()), raw)
-                        });
-                        if !value.is_empty() {
-                            source_url = value;
-                            break;
-                        }
-                    }
-                }
-                if source_url.is_empty() {
-                    source_url = read(&|raw| unsafe { handler_core.Source(raw) });
-                }
-
-                let Some(engine) = state.adblock.engine_if_ready() else {
-                    return Ok(());
-                };
-                let decision = privacy::check_network(
-                    &engine,
-                    &url,
-                    &source_url,
-                    context_value,
-                    &method,
-                );
-
-                // Document and subdocument requests register the
-                // URL-specific cosmetic, procedural, CSP, and
-                // scriptlet payload before the document runs.
-                // The deferral holds only this request until
-                // AddScriptToExecuteOnDocumentCreated completes.
-                // Registration is deduped by host plus payload
-                // hash; the script itself rechecks hostname.
-                if matches!(context_value, 1) {
-                    state.adblock.note_document();
-                }
-                let is_document = matches!(context_value, 1);
-                if is_document
-                    && !matches!(decision, privacy::NetworkDecision::Block)
-                {
-                    let payload = privacy::cosmetic_payload(&engine, &url);
-                    if let Some(script) = privacy::document_script(&url, &payload) {
-                        let host = tauri::Url::parse(&url)
-                            .ok()
-                            .and_then(|parsed| parsed.host_str().map(str::to_string))
-                            .unwrap_or_default();
-                        let key = format!(
-                            "{host}:{}",
-                            privacy::sha256_hex(script.as_bytes())
-                        );
-                        let fresh = {
-                            let mut map = state.adblock_scripts.lock().unwrap();
-                            map.entry(handler_label.clone())
-                                .or_default()
-                                .insert(key.clone())
-                        };
-                        // Never defer the main document: a held
-                        // document request blanks the whole
-                        // service. Empty payloads register nothing.
-                        if fresh && privacy::payload_has_content(&payload) {
-                            // Keep the registration id (Patch 1):
-                            // a switch change removes the script
-                            // by id instead of leaving it running
-                            // for the webview's whole life. If the
-                            // switch was turned off while this
-                            // registration was in flight, remove
-                            // it right here and drop the dedup
-                            // key, so switching back on can
-                            // register again.
-                            let done_app = handler_app.clone();
-                            let done_label = handler_label.clone();
-                            let done_fixed = handler_fixed.clone();
-                            let done_core = handler_core.clone();
-                            let done_key = key.clone();
-                            let completed = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |error, id_text| {
-                                if error.is_err() || id_text.is_empty() {
-                                    // Patch 5: failed registration
-                                    // drops the dedup key, so the
-                                    // next document retries once
-                                    // instead of never.
-                                    let state = done_app.state::<AppState>();
-                                    let mut map =
-                                        state.adblock_scripts.lock().unwrap();
-                                    if let Some(keys) = map.get_mut(&done_label) {
-                                        keys.remove(&done_key);
-                                    }
-                                } else if error.is_ok() && !id_text.is_empty() {
-                                    {
-                                        let state = done_app.state::<AppState>();
-                                        let service_id =
-                                            adblock_effective_id(&done_app, &done_fixed);
-                                        if state
-                                            .adblock
-                                            .service_enabled(service_id.as_deref())
-                                        {
-                                            state
-                                                .adblock_script_ids
-                                                .lock()
-                                                .unwrap()
-                                                .entry(done_label.clone())
-                                                .or_default()
-                                                .push(id_text);
-                                        } else {
-                                            let wide = adblock_wide(&id_text);
-                                            let _ = unsafe {
-                                                done_core
-                                                    .RemoveScriptToExecuteOnDocumentCreated(
-                                                        PCWSTR(wide.as_ptr()),
-                                                    )
-                                            };
-                                            if let Some(keys) = state
-                                                .adblock_scripts
-                                                .lock()
-                                                .unwrap()
-                                                .get_mut(&done_label)
-                                            {
-                                                keys.remove(&done_key);
-                                            }
-                                        }
-                                    }
-                                }
-                                Ok(())
-                            }));
-                            let wide = adblock_wide(&script);
-                            if unsafe { handler_core.AddScriptToExecuteOnDocumentCreated(PCWSTR(wide.as_ptr()), &completed) }.is_err() {
-                                if let Some(keys) = state
-                                    .adblock_scripts
-                                    .lock()
-                                    .unwrap()
-                                    .get_mut(&handler_label)
-                                {
-                                    keys.remove(&key);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                let make_response = |body: &[u8], mime: &str, status: i32| {
-                    let stream = unsafe {
-                        windows::Win32::UI::Shell::SHCreateMemStream(Some(body))
-                    }?;
-                    let reason = adblock_wide(if status == 200 { "OK" } else { "No Content" });
-                    let headers = adblock_wide(&format!(
-                        "Content-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store",
-                        body.len()
-                    ));
-                    unsafe {
-                        handler_environment.CreateWebResourceResponse(
-                            &stream,
-                            status,
-                            PCWSTR(reason.as_ptr()),
-                            PCWSTR(headers.as_ptr()),
-                        )
-                    }
-                    .ok()
-                };
-
-                match decision {
-                    privacy::NetworkDecision::Allow => {}
-                    privacy::NetworkDecision::Rewrite(rewritten) => {
-                        let wide = adblock_wide(&rewritten);
-                        if unsafe { request.SetUri(PCWSTR(wide.as_ptr())) }.is_ok() {
-                            state.adblock.note_rewritten();
-                        }
-                    }
-                    privacy::NetworkDecision::Redirect { mime, body } => {
-                        if let Some(response) = make_response(&body, &mime, 200) {
-                            if unsafe { args.SetResponse(&response) }.is_ok() {
-                                state.adblock.note_redirected();
-                            }
-                        }
-                    }
-                    privacy::NetworkDecision::Block => {
-                        let mime = match context_value {
-                            1 => "text/html; charset=utf-8",
-                            2 => "text/css; charset=utf-8",
-                            3 => "image/gif",
-                            6 => "application/javascript; charset=utf-8",
-                            8 | 7 => "application/json; charset=utf-8",
-                            _ => "text/plain; charset=utf-8",
-                        };
-                        let status = if context_value == 1 { 403 } else { 204 };
-                        if let Some(response) = make_response(&[], mime, status) {
-                            if unsafe { args.SetResponse(&response) }.is_ok() {
-                                state.adblock.note_blocked();
-                            }
-                        }
-                    }
-                }
-                Ok(())
-            },
-        ));
-
-        let filter = adblock_wide("*");
-        // Prefer the source-kinds filter so service-worker,
-        // shared-worker, and cross-origin iframe requests are
-        // intercepted too. Older WebView2 runtimes fall back to
-        // the document filter instead of losing adblock.
-        let filter_ok = match core.cast::<ICoreWebView2_22>() {
-            Ok(core22) => unsafe {
-                core22.AddWebResourceRequestedFilterWithRequestSourceKinds(
-                    PCWSTR(filter.as_ptr()),
-                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-                    COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
-                )
-            }
-            .is_ok(),
-            Err(_) => unsafe {
-                core.AddWebResourceRequestedFilter(
-                    PCWSTR(filter.as_ptr()),
-                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-                )
-            }
-            .is_ok(),
-        };
-        let mut token = Default::default();
-        let handler_ok = filter_ok
-            && unsafe { core.add_WebResourceRequested(&handler, &mut token) }.is_ok();
-        if !handler_ok {
-            release(&app);
-        }
-        navigate(&core);
-    });
-    if queued.is_err() {
-        let state = fallback_app.state::<AppState>();
-        release_watcher(&state, &fallback_label, "adblock-network");
-        if let Some(url) = fallback_url {
-            if let Ok(parsed) = tauri::Url::parse(&url) {
-                let _ = wv.navigate(parsed);
-            }
-        }
-    }
-}
-
-/// Non-Windows build-checks keep the old direct navigation:
-/// there is no WebView2 handler to wait for, and the webview
-/// must not sit on about:blank.
-#[cfg(not(target_os = "windows"))]
-fn attach_adblock(
-    _app: &tauri::AppHandle,
-    wv: &tauri::Webview,
-    _label: &str,
-    _fixed_service_id: Option<String>,
-    initial_url: Option<String>,
-) {
-    if let Some(url) = initial_url {
-        if let Ok(parsed) = tauri::Url::parse(&url) {
-            let _ = wv.navigate(parsed);
-        }
-    }
 }
 
 /// Attach the receiving end of the bridge (v0.10.0) to
@@ -5552,8 +4681,6 @@ fn attach_download_observer(
 /// and recovery panel never outlive the webview.
 fn clear_crash_state(app: &tauri::AppHandle, state: &AppState, id: &str) {
     let label = label_for(id);
-    state.adblock_scripts.lock().unwrap().remove(&label);
-    state.adblock_script_ids.lock().unwrap().remove(&label);
     state.watchers_attached.lock().unwrap().remove(&label);
     state
         .watcher_claims
@@ -5972,12 +5099,6 @@ fn attach_popup_watchers(_app: &tauri::AppHandle, _wv: &tauri::Webview, _incarna
 /// (download in flight) keeps both until settle_popup_close
 /// destroys the webview for real.
 fn clear_popup_load_state(app: &tauri::AppHandle, state: &AppState) {
-    state.adblock_scripts.lock().unwrap().remove(POPUP_LABEL);
-    state
-        .adblock_script_ids
-        .lock()
-        .unwrap()
-        .remove(POPUP_LABEL);
     state.watchers_attached.lock().unwrap().remove(POPUP_LABEL);
     state
         .watcher_claims
@@ -7660,9 +6781,9 @@ fn apply_window_geometry(window: &tauri::Window, geo: (f64, f64, f64, f64)) {
 /// Jepit geometri window yang ada ke area kerja sebelum
 /// ditampilkan. Maximized tidak disentuh. Hanya operasi
 /// window dan query monitor: jalur show tidak mengambil
-/// lock lifecycle, engine adblock, atau antre layanan,
+/// lock lifecycle atau antre layanan,
 /// jadi tray dan taskbar tetap responsif walau layanan
-/// atau engine sedang sibuk.
+/// atau layanan sedang sibuk.
 fn repair_window_geometry(app: &tauri::AppHandle, window: &tauri::Window) {
     if window.is_maximized().unwrap_or(false) {
         return;
@@ -8773,13 +7894,6 @@ async fn open_link_popup(
     if !valid_url(&url) {
         return Err("invalid url".into());
     }
-    // Same ready gate as service documents: a popup document
-    // must not run before the engine is ready.
-    if state.adblock.service_enabled(source.as_deref())
-        && state.adblock.engine_if_ready().is_none()
-    {
-        return Err("adblock-loading".to_string());
-    }
     let window = state
         .main_window
         .lock()
@@ -8849,7 +7963,6 @@ async fn open_link_popup(
         // initial load state under the same incarnation, so
         // its bar covers this wait too.
         let incarnation = restart_load_state(&app, &state, POPUP_LABEL, &url);
-        attach_adblock(&app, &wv, POPUP_LABEL, None, None);
         attach_popup_watchers(&app, &wv, incarnation);
         // Popup lama disembunyikan dan dikeluarkan layar
         // sebelum navigasi. Bounds layar dan show hanya
@@ -8888,8 +8001,7 @@ async fn open_link_popup(
         let app_for_links = app.clone();
         let mut popup_incarnation_slot =
             std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let blank = tauri::Url::parse("about:blank").expect("about:blank parses");
-        let mut builder = WebviewBuilder::new(POPUP_LABEL, WebviewUrl::External(blank))
+        let mut builder = WebviewBuilder::new(POPUP_LABEL, WebviewUrl::External(parsed.clone()))
             .data_directory(data_dir)
             .disable_drag_drop_handler()
             // Same loading-bar safety net as services
@@ -8950,8 +8062,7 @@ async fn open_link_popup(
                     _ => PermissionResponse::Default,
                 }
             });
-        builder = with_browser_args(builder)
-            .initialization_script(cosmetic_init_script(state.adblock.service_enabled(None)));
+        builder = with_browser_args(builder);
         let (_pos, size) = popup_bounds(&window, *lock_recover(&state.drawer_open), sidebar_w(&state), *lock_recover(&state.drawer_w));
         // Initial load state before add_child (v0.19.1),
         // like services: the first NavigationStarting may
@@ -8986,7 +8097,6 @@ async fn open_link_popup(
                 return Err(e.to_string());
             }
         };
-        attach_adblock(&app, &wv, POPUP_LABEL, None, Some(url.clone()));
         attach_popup_watchers(&app, &wv, incarnation);
         // Download observer (v0.14.0), same as the services.
         attach_download_observer(&app, &wv, "link-popup", Some(incarnation));
@@ -9963,11 +9073,6 @@ fn alive_services(state: State<'_, AppState>) -> Vec<String> {
 /// otherwise needs a service round-trip to recover).
 #[tauri::command]
 fn reload_service(app: tauri::AppHandle, state: State<'_, AppState>) {
-    // Reloading into a not-ready engine would run the document
-    // unfiltered; the queue/status UI explains the wait.
-    if state.adblock.service_enabled(None) && state.adblock.engine_if_ready().is_none() {
-        return;
-    }
     let active = state.active.lock().unwrap().clone();
     if let Some(label) = active {
         if let Some(wv) = app.get_webview(&label) {
@@ -10109,9 +9214,6 @@ async fn reload_service_id(
         entry.unresponsive_count = 0;
         entry.unresponsive_marked = false;
         entry.last_recovery_ms = unix_ms();
-    }
-    if state.adblock.service_enabled(Some(&id)) && state.adblock.engine_if_ready().is_none() {
-        return Err("adblock-loading".to_string());
     }
     let was_crashed = state.crashed.lock().unwrap().remove(&label);
     if let Some(wv) = app.get_webview(&label) {
@@ -10344,130 +9446,6 @@ fn restart_app(app: tauri::AppHandle, state: State<'_, AppState>) {
     if claim_restart_pending(&state.restart_pending, &state.shutting_down) {
         begin_graceful_shutdown(&app);
     }
-}
-
-#[tauri::command]
-async fn adblock_status(state: State<'_, AppState>) -> Result<privacy::AdblockStatus, String> {
-    // Async: polling antre tiap 300 ms tidak membebani
-    // thread utama yang menggambar shell.
-    let started = std::time::Instant::now();
-    let status = state.adblock.status();
-    let ms = started.elapsed().as_millis();
-    if ms > 50 {
-        eprintln!("sodium adblock stage=status_slow ms={}", ms);
-    }
-    Ok(status)
-}
-
-#[tauri::command]
-async fn set_full_adblock_enabled(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    enabled: bool,
-) -> Result<privacy::AdblockStatus, String> {
-    let adblock = state.adblock.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        adblock.set_enabled(enabled);
-    })
-    .await
-    .map_err(|error| error.to_string())?;
-    // Patch 1: the switch reaches cosmetic and scriptlet in
-    // live webviews too, not only the network handler.
-    let labels = adblock_all_labels(&app);
-    apply_adblock_switch(&app, &labels);
-    // Turning adblock on (or retrying after a failed build)
-    // must actually build the engine. The flag alone left the
-    // queue waiting forever on an engine nobody started.
-    // Build in the background and signal the UI when done.
-    if enabled && state.adblock.begin_warm() {
-        spawn_adblock_warm(app.clone(), state.adblock.clone(), true, 0);
-    } else {
-        let _ = app.emit_to(UI_LABEL, "adblock-ready", state.adblock.status());
-    }
-    // Status sesudah begin_warm, bukan sebelum: retry dari
-    // failed harus terbaca loading, bukan failed basi.
-    Ok(state.adblock.status())
-}
-
-#[tauri::command]
-fn set_adblock_pause(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    paused_until_ms: u64,
-) -> privacy::AdblockStatus {
-    state.adblock.set_paused_until(paused_until_ms);
-    let labels = adblock_all_labels(&app);
-    apply_adblock_switch(&app, &labels);
-    if paused_until_ms > 0 {
-        // Pause expiry has no UI event: the network handler
-        // reads the clock live and resumes by itself, but
-        // cosmetic was switched off above and its document
-        // registrations were cancelled. Wake at expiry and
-        // apply the switch again, unless the pause was
-        // extended or cancelled meanwhile.
-        let wake_app = app.clone();
-        std::thread::spawn(move || loop {
-            let state = wake_app.state::<AppState>();
-            if state.adblock.paused_until() != paused_until_ms {
-                return;
-            }
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_millis() as u64)
-                .unwrap_or(0);
-            if now >= paused_until_ms {
-                let labels = adblock_all_labels(&wake_app);
-                apply_adblock_switch(&wake_app, &labels);
-                return;
-            }
-            let wait = (paused_until_ms - now).min(60_000);
-            std::thread::sleep(std::time::Duration::from_millis(wait));
-        });
-    }
-    state.adblock.status()
-}
-
-#[tauri::command]
-fn set_service_adblock(app: tauri::AppHandle, state: State<'_, AppState>, id: String, enabled: bool) {
-    state.adblock.set_service_exempt(id.clone(), !enabled);
-    // Only this service changes. The popup follows when it
-    // is showing a link from this service, matching how its
-    // network handler reads popup_source live.
-    let mut labels = vec![label_for(&id)];
-    if state.popup_source.lock().unwrap().as_deref() == Some(id.as_str()) {
-        labels.push(POPUP_LABEL.to_string());
-    }
-    apply_adblock_switch(&app, &labels);
-}
-
-#[tauri::command]
-async fn adblock_update_lists(
-    state: State<'_, AppState>,
-    lists: Vec<privacy::DownloadedList>,
-) -> Result<privacy::AdblockStatus, String> {
-    // Building a fresh engine from three lists is CPU work;
-    // keep it off the UI and command threads. The old engine
-    // keeps serving requests until the new one is installed.
-    let adblock = state.adblock.clone();
-    tauri::async_runtime::spawn_blocking(move || adblock.update_lists(lists))
-        .await
-        .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-fn adblock_mark_checked(state: State<'_, AppState>, error: Option<String>) -> privacy::AdblockStatus {
-    state.adblock.mark_checked(error);
-    state.adblock.status()
-}
-
-#[tauri::command]
-async fn adblock_rollback(
-    state: State<'_, AppState>,
-) -> Result<privacy::AdblockStatus, String> {
-    let adblock = state.adblock.clone();
-    tauri::async_runtime::spawn_blocking(move || adblock.rollback())
-        .await
-        .map_err(|error| error.to_string())?
 }
 
 fn healthy_services_value(value: Option<&serde_json::Value>) -> Option<String> {
@@ -11602,6 +10580,10 @@ pub fn run() {
         })
         .setup(move |app| {
             let setup_started = std::time::Instant::now();
+            if let Ok(dir) = app.path().app_data_dir() {
+                let _ = std::fs::create_dir_all(&dir);
+                startup_log_init(&dir);
+            }
             startup_log("setup_enter");
             // Shared data guard (v0.19.5): refuse to start
             // while the other Sodium build runs on the same
@@ -11615,24 +10597,6 @@ pub fn run() {
                 std::process::exit(0);
             }
             startup_stage("data_guard_claimed", stage_started);
-            let stage_started = std::time::Instant::now();
-            // Adblock seed before the first webview: the first
-            // service document must meet a ready engine.
-            // Config lama/rusak jatuh ke adblock nyala.
-            if let Ok(dir) = app.path().app_data_dir() {
-                let state = app.state::<AppState>();
-                state.adblock.set_data_dir(dir.clone());
-                state
-                    .adblock
-                    .set_paused_until(privacy::saved_adblock_paused_until(&dir));
-                state.adblock.set_enabled(privacy::saved_adblock_enabled(&dir));
-            }
-            // Klaim slot warm sekarang, bangun engine sesudah
-            // setup selesai plus jeda: shell dan sidebar
-            // render lebih dulu, CPU build tidak menahan
-            // thread utama. Antre layanan menunggu ready.
-            let adblock_warm_claimed = app.state::<AppState>().adblock.begin_warm();
-            startup_stage("adblock_seed_done", stage_started);
             let stage_started = std::time::Instant::now();
             // The main window is built here as a plain `tauri::Window`
             // (tauri.conf.json declares no windows) because only `Window`
@@ -11673,9 +10637,11 @@ pub fn run() {
                 win_builder = win_builder.maximized(true);
             }
             startup_stage("geometry_done", stage_started);
+            startup_log("window_create_start");
             let stage_started = std::time::Instant::now();
             let window = win_builder.build()?;
             startup_stage("window_created", stage_started);
+            startup_log("shortcuts_start");
             let stage_started = std::time::Instant::now();
             {
                 use tauri_plugin_global_shortcut::GlobalShortcutExt;
@@ -11688,6 +10654,7 @@ pub fn run() {
                     .register_multiple(focus_shortcuts(quick));
             }
             startup_stage("shortcuts_done", stage_started);
+            startup_log("notifications_load_start");
             let stage_started = std::time::Instant::now();
             let size = window.inner_size()?;
             let state = app.state::<AppState>();
@@ -11715,6 +10682,7 @@ pub fn run() {
                     state.download_dir.clone(),
                     "sodium-update".to_string(),
                 ));
+            startup_log("ui_webview_create_start");
             let ui_wv = window.add_child(ui_builder, LogicalPosition::new(0.0, 0.0), size)?;
             startup_stage("ui_webview_created", stage_started);
             let stage_started = std::time::Instant::now();
@@ -11739,6 +10707,7 @@ pub fn run() {
             if let Ok(dir) = app.path().download_dir() {
                 *state.download_dir.lock().unwrap() = dir;
             }
+            startup_log("tray_start");
             if build_tray(app.handle()).is_ok() {
                 startup_stage("tray_done", stage_started);
                 state
@@ -11777,12 +10746,6 @@ pub fn run() {
             }
             spawn_idle_watcher(app.handle().clone());
             startup_stage("setup_done", setup_started);
-            spawn_adblock_warm(
-                app.handle().clone(),
-                app.state::<AppState>().adblock.clone(),
-                adblock_warm_claimed,
-                1000,
-            );
             Ok(())
         })
         // Allow notification requests (unanswered, WebView2 denies
@@ -11858,13 +10821,6 @@ pub fn run() {
             restart_app,
             autostart_status,
             set_autostart,
-            adblock_status,
-            set_full_adblock_enabled,
-            set_adblock_pause,
-            set_service_adblock,
-            adblock_update_lists,
-            adblock_mark_checked,
-            adblock_rollback,
             notifications_list,
             notifications_clear,
             notifications_delete,

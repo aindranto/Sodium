@@ -194,7 +194,7 @@ function isLayoutTimeout(err) {
   return String(err && err.message ? err.message : err || "").includes("layout-timeout");
 }
 function layoutTimeoutToast() { showToast(t("layout.timeout")); }
-const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.inboxPinned", "sodium.drawerWidth", "sodium.mute", "sodium.lockAuto", "sodium.lockTrigger", "sodium.theme", "sodium.customTheme", "sodium.newYearStickers", "sodium.quickShortcut", "sodium.language", "sodium.adblock", "sodium.adblockPausedUntil", "sodium.adblockInfo", "sodium.windowOpenMode"];
+const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.inboxPinned", "sodium.drawerWidth", "sodium.mute", "sodium.lockAuto", "sodium.lockTrigger", "sodium.theme", "sodium.customTheme", "sodium.newYearStickers", "sodium.quickShortcut", "sodium.language", "sodium.windowOpenMode"];
 let cfgRev = parseInt(localStorage.getItem("sodium.cfgRev") || "0", 10) || 0;
 let cfgTimer = null;
 // Pilihan Cloudflare dicabut 26 Des 2026 sesudah uji DoH
@@ -2535,8 +2535,6 @@ async function openCtx(s, fromParked) {
   // through setCompanion, which swaps the right pane without
   // closing the old companion's webview.
   el("ctxSplit").hidden = !splitGateOk || disabled.has(s.id) || s.id === activeId || (splitOn && s.id === companionId);
-  el("ctxAdblock").hidden = false;
-  el("ctxAdblock").textContent = t(serviceAdblockExcluded(s) ? "adblock.contextOff" : "adblock.contextOn");
   await openPanel(ctxPanel);
   el("ctxPin").focus();
 }
@@ -3074,11 +3072,9 @@ function scrollActiveTileIntoView() {
 }
 
 
-// Antrean aktivasi layanan (paket ready): satu layanan dibuat
-// pada satu waktu. Klik dobel layanan yang sama mengembalikan
-// janji yang sama. Dokumen layanan tidak jalan sebelum engine
-// adblock siap; gagal engine berhenti di sini dengan pilihan
-// coba lagi atau matikan adblock, tidak diam-diam tanpa filter.
+// Antrean aktivasi layanan: satu layanan dibuat pada satu
+// waktu, langsung muat tanpa menunggu apa pun. Klik dobel
+// layanan yang sama mengembalikan janji yang sama.
 const svcQueue = [];
 const svcQueueById = new Map();
 let svcQueueBusy = false;
@@ -3089,18 +3085,13 @@ function paintQueue(item) {
   if (!item) { box.hidden = true; return; }
   clearTimeout(queueHideTimer);
   box.hidden = false;
-  const key = item.cancelled ? "queue.cancelled"
-    : item.state === "adblock-wait" ? "queue.adblockWaiting"
-    : item.state === "adblock-failed" ? "queue.adblockFailed"
-    : "queue." + item.state;
+  const key = item.cancelled ? "queue.cancelled" : "queue." + item.state;
   const more = svcQueue.length > 1 ? t("queue.more", { count: svcQueue.length - 1 }) : "";
   el("queueText").textContent = t(key, { name: item.service.name }) + more;
   el("queueCancel").textContent = t("queue.cancel");
   el("queueRetry").textContent = t("queue.retry");
-  el("queueOff").textContent = t("queue.offAdblock");
-  el("queueCancel").hidden = item.cancelled || !(item.state === "waiting" || item.state === "adblock-wait" || item.state === "adblock-failed");
-  el("queueRetry").hidden = item.cancelled || !(item.state === "failed" || item.state === "adblock-failed");
-  el("queueOff").hidden = item.cancelled || item.state !== "adblock-failed";
+  el("queueCancel").hidden = item.cancelled || item.state !== "waiting";
+  el("queueRetry").hidden = item.cancelled || item.state !== "failed";
   box.dataset.queueId = item.service.id;
   box.dataset.queueKind = item.kind;
   box.dataset.queueState = item.cancelled ? "cancelled" : item.state;
@@ -3109,49 +3100,6 @@ function paintQueue(item) {
   }
 }
 
-async function waitAdblockReady(item) {
-  if (adblockPausedUntil > Date.now() || serviceAdblockExcluded(item.service)) return true;
-  const started = performance.now();
-  startupLog("adblock_queue_wait_start");
-  for (;;) {
-    if (item.cancelled) return false;
-    let status = null;
-    try { status = await invoke("adblock_status"); } catch { status = null; }
-    if (status) {
-      adblockStatusCache = status;
-      // Rust status is authoritative: adblock toggled off to
-      // on while this item waited must still gate the document,
-      // and on to off must release it without a stale local flag.
-      if (!status.enabled || status.ready) {
-        startupLog("adblock_queue_wait_done", performance.now() - started);
-        return true;
-      }
-      if (status.engineState === "failed") {
-        item.state = "adblock-failed"; paintQueue(item);
-        const choice = await new Promise((resolve) => { item.adblockChoice = resolve; });
-        item.adblockChoice = null;
-        if (choice === "cancel") { item.cancelled = true; return false; }
-        if (choice === "off") {
-          try {
-            paintAdblockStatus(await invoke("set_full_adblock_enabled", { enabled: false }));
-            localStorage.setItem("sodium.adblock", "0"); scheduleConfigSave();
-          } catch { return false; }
-          return true;
-        }
-        // Retry: Rust rebuilds the engine in the background and
-        // emits adblock-ready; the loop polls the honest state.
-        item.state = "adblock-wait"; paintQueue(item);
-        try {
-          paintAdblockStatus(await invoke("set_full_adblock_enabled", { enabled: true }));
-          localStorage.setItem("sodium.adblock", "1"); scheduleConfigSave();
-        } catch { /* loop reports failed again */ }
-      }
-    }
-    if (item.cancelled) return false;
-    item.state = "adblock-wait"; paintQueue(item);
-    await new Promise((r) => setTimeout(r, 300));
-  }
-}
 async function processSvcQueue() {
   if (svcQueueBusy) return;
   svcQueueBusy = true;
@@ -3159,10 +3107,8 @@ async function processSvcQueue() {
     const item = svcQueue[0];
     const queuedAt = item.queuedAt;
     try {
-      if (!(await waitAdblockReady(item))) {
-        // Cancel is not a failure and never changes the
-        // adblock setting; only the explicit off choice does.
-        item.state = item.cancelled ? "cancelled" : "failed";
+      if (item.cancelled) {
+        item.state = "cancelled";
         paintQueue(item);
         item.resolve(false);
       } else {
@@ -3212,7 +3158,7 @@ function enqueueService(service, kind) {
   }
   const item = {
     service, kind, state: "waiting", cancelled: false,
-    queuedAt: performance.now(), adblockChoice: null,
+    queuedAt: performance.now(),
     resolve: null, promise: null,
   };
   item.promise = new Promise((resolve) => { item.resolve = resolve; });
@@ -3323,17 +3269,6 @@ function enqueueHidden(s) {
   return enqueueService(s, "hidden");
 }
 
-function takeAdblockChoice(item, choice) {
-  // One choice, once, only for the head item that is actually
-  // parked on the failed-engine prompt. A stale button for a
-  // waiting or cancelled item must not resolve anything.
-  if (!item || item.cancelled || svcQueue[0] !== item) return false;
-  if (item.state !== "adblock-failed" || !item.adblockChoice) return false;
-  const resolve = item.adblockChoice;
-  item.adblockChoice = null;
-  resolve(choice);
-  return true;
-}
 el("queueCancel").addEventListener("click", () => {
   const item = svcQueueById.get(el("queueStatus").dataset.queueId);
   if (!item || item.cancelled) return;
@@ -3351,23 +3286,15 @@ el("queueCancel").addEventListener("click", () => {
   }
   // Head item: processSvcQueue owns removing it. Splicing it
   // here made the loop shift() the next waiting service away.
-  // Mark cancelled instead; the wait loop (or the parked
-  // adblock choice) settles it and the loop removes exactly
-  // this item. This also makes Batal work while the head is
-  // in adblock-wait, where it used to do nothing.
+  // Mark cancelled instead; the loop settles it and removes
+  // exactly this item.
   if (item.state === "loading" || item.state === "ready" || item.state === "failed") return;
   item.cancelled = true;
   paintQueue(item);
-  if (item.adblockChoice) {
-    const resolve = item.adblockChoice;
-    item.adblockChoice = null;
-    resolve("cancel");
-  }
 });
 el("queueRetry").addEventListener("click", () => {
   const box = el("queueStatus");
   const item = svcQueueById.get(box.dataset.queueId);
-  if (takeAdblockChoice(item, "retry")) return;
   // A failed service item has already left the queue and the
   // by-id map; retry from the painted dataset instead of a
   // lookup that can never find it.
@@ -3375,14 +3302,6 @@ el("queueRetry").addEventListener("click", () => {
   const s = services.find((x) => x.id === box.dataset.queueId);
   if (s) enqueueService(s, box.dataset.queueKind || "switch");
 });
-el("queueOff").addEventListener("click", () => {
-  const item = svcQueueById.get(el("queueStatus").dataset.queueId);
-  takeAdblockChoice(item, "off");
-});
-window.__TAURI__.event.listen("adblock-ready", (e) => {
-  if (e.payload) { adblockStatusCache = e.payload; paintAdblockStatus(e.payload); }
-});
-
 async function switchToNow(s) {
   const mySwitch = ++switchSeq;
   if (disabled.has(s.id)) return false;
@@ -3580,17 +3499,6 @@ el("ctxDisable").addEventListener("click", async () => {
 el("ctxManage").addEventListener("click", async () => {
   await openManage();
 });
-el("ctxAdblock").addEventListener("click", async () => {
-  if (!ctxService) return;
-  const s = ctxService;
-  const excluded = !serviceAdblockExcluded(s);
-  if (excluded) s.adblock = "off"; else delete s.adblock;
-  store.save(services);
-  pushServiceAdblock(s);
-  showToast(t(excluded ? "adblock.excludedToast" : "adblock.includedToast", { name: s.name }));
-  await closePanels();
-});
-
 el("addBtn").addEventListener("click", openPicker);
 searchInput.addEventListener("input", renderPicker);
 el("pickerSkip").addEventListener("click", async () => { markOnboarded(); await closePanels(); });
@@ -3889,7 +3797,6 @@ function editFormState() {
     disabled: el("editDisabled").checked,
     notif: el("editNotif").value,
     media: el("editMedia").value,
-    adblock: el("editAdblock").value,
     zoom: el("editZoom").value,
     draft: editDraft,
   });
@@ -3920,8 +3827,8 @@ function refreshGroupDatalist() {
 }
 
 async function openEditDialog(s, opts) {
-  // keepDraft (T4): returning from Settings via the Adblock
-  // door reopens the dialog with the unsaved draft intact —
+  // keepDraft (T4): returning from Settings reopens the
+  // dialog with the unsaved draft intact —
   // the form fields still hold the user's edits (the panel was
   // only hidden, never rebuilt) and editDraft/editSnapshot are
   // untouched. Rebuilding here would silently throw the draft
@@ -3947,12 +3854,10 @@ async function openEditDialog(s, opts) {
     el("editDisabled").checked = disabled.has(s.id);
     el("editNotif").value = notifModeOf(s);
     el("editMedia").value = mediaModeOf(s);
-    el("editAdblock").value = serviceAdblockExcluded(s) ? "off" : "global";
     el("editZoom").value = zoomByService[s.id] ? String(zoomByService[s.id]) : "";
     el("editIconMsg").textContent = "";
     el("editErr").hidden = true;
   }
-  el("editAdblockBtn").hidden = false;
   refreshGroupDatalist();
   paintEditWarn();
   paintEditIcon();
@@ -4125,9 +4030,6 @@ el("hueReset").addEventListener("click", () => {
   editDraft.hue = 0;
   paintEditIcon();
 });
-el("editAdblockBtn").addEventListener("click", async () => {
-  if (editId) await openSettings("adblock", { returnEditId: editId });
-});
 el("editDuplicate").addEventListener("click", async () => {
   const s = services.find(x => x.id === editId);
   if (!s) return;
@@ -4232,8 +4134,9 @@ async function saveEditService(s, name, url, httpConfirmed) {
   // Microphone/camera mode: same storage semantics as notif.
   const wantMedia = el("editMedia").value;
   if (wantMedia === "default" || wantMedia === "deny") s.media = wantMedia; else delete s.media;
-  const wasAdblockExcluded = serviceAdblockExcluded(s);
-  if (el("editAdblock").value === "off") s.adblock = "off"; else delete s.adblock;
+  // Field pengecualian adblock lama dibersihkan saat edit
+  // disimpan; config lama tidak error, hanya diabaikan.
+  delete s.adblock;
   const wantZoom = parseFloat(el("editZoom").value);
   if (ZOOM_STEPS.includes(wantZoom)) zoomByService[s.id] = wantZoom; else delete zoomByService[s.id];
   localStorage.setItem("sodium.zoomByService", JSON.stringify(zoomByService)); scheduleConfigSave();
@@ -4267,10 +4170,6 @@ async function saveEditService(s, name, url, httpConfirmed) {
   if (wantPin !== pinned.has(s.id)) togglePin(s);
   pushNotifPolicy(s);
   pushMediaPolicy(s);
-  pushServiceAdblock(s);
-  if (wasAdblockExcluded !== serviceAdblockExcluded(s)) {
-    showToast(t(serviceAdblockExcluded(s) ? "adblock.excludedToast" : "adblock.includedToast", { name: s.name }));
-  }
   render();
 
   if (urlChanged) {
@@ -4422,19 +4321,15 @@ const manageList = el("manageList");
 // Doors: the sidebar gear (this section's last-used section),
 // the sidebar Kelola button (straight to Layanan — managing
 // services is the frequent task, so it stays one click), the
-// YouTube adblock doors in the context menu / edit dialog
-// (straight to Adblock), Ctrl+, and a Quick Switcher action
+// Ctrl+, and a Quick Switcher action
 // row. The panel is a normal member of allPanels, so the
 // shared machinery gives it the scrim, the exit beat, focus
 // restore, and the rule that every service-switch path closes
 // it before switching (switchTo closes all panels first).
 let settingsSectionName = "umum";
 const SET_COLLAPSED_KEY = "sodium.setCollapsed";
-// Set when the panel was opened from the edit dialog's
-// adblock door: the X button then hands the user back to that
-// dialog, mirroring the old adblock panel's Tutup button. Any
-// other way out (Esc, outside click, another door) just
-// closes, as the old panel did.
+// Set when the panel was opened with a return edit dialog:
+// the X button then hands the user back to that dialog.
 let settingsReturnEditId = null;
 
 async function openSettings(section, opts) {
@@ -4672,7 +4567,6 @@ el("maxAliveSeg").addEventListener("keydown", (e) => {
   next.focus(); next.click();
 });
 el("notifPerServiceBtn").addEventListener("click", () => { settingsSectionName = "layanan"; paintSettingsSection(); el("manageFilter").focus(); });
-el("adblockExceptionsBtn").addEventListener("click", () => { settingsSectionName = "layanan"; paintSettingsSection(); el("manageFilter").focus(); });
 
 for (const b of settingsPanel.querySelectorAll(".setNavItem")) {
   b.addEventListener("click", () => {
@@ -4701,8 +4595,7 @@ const SETTINGS_INDEX = [
   { id:"zoom", idLabel:"Zoom bawaan", enLabel:"Default zoom", section:"tampilan", group:"zoom", target:"#defaultZoomSel", keys:"perbesar ukuran teks scale text size zoom default bawaan", help:"Layanan dengan zoom sendiri tidak berubah Services with their own zoom do not change" },
   { id:"lock", idLabel:"Kunci Aplikasi dengan PIN", enLabel:"App lock with PIN", section:"keamanan", group:"kunci", target:"#lockOnToggle", keys:"kunci lock pin keamanan security hello wajah face sidik jari fingerprint", help:"PIN bukan enkripsi A PIN is not encryption" },
   { id:"forgot-pin", idLabel:"Lupa PIN", enLabel:"Forgot PIN", section:"keamanan", group:"kunci", target:"#lockForgotDetails", keys:"terkunci reset PIN forgot locked out lupa", help:"Windows Hello config.json sodium.lock" },
-  { id:"adblock", idLabel:"Blokir iklan di semua layanan", enLabel:"Block ads in all services", section:"adblock", group:null, target:"#fullAdblockToggle", keys:"iklan adblock ads ad blocker pelacak tracker jeda pause pengecualian exception", help:"Jeda 15 menit Pause for 15 minutes Lanjutkan Resume" },
-  { id:"adblock-report", idLabel:"Laporkan situs rusak", enLabel:"Report a broken site", section:"adblock", group:null, target:"#adblockReportBtn", keys:"lapor report rusak broken github issue", help:"Isi halaman tidak dikirim Page content is not sent" },
+  { id:"adblock", idLabel:"Skrip ekstra YouTube", enLabel:"YouTube extra script", section:"adblock", group:null, target:"#adblockToggle", keys:"iklan adblock ads ad blocker youtube skrip script", help:"Cek skrip Check script" },
   { id:"update", idLabel:"Cek pembaruan", enLabel:"Check for updates", section:"data", group:"pembaruan", target:"#settingsUpdateBtn", keys:"update versi baru new version pembaruan", help:"Catatan rilis Release notes Unduh installer Download installer" },
   { id:"export-import", idLabel:"Ekspor konfigurasi", enLabel:"Export configuration", section:"data", group:"konfigurasi", target:"#exportBtn", keys:"cadangan pindah laptop backup transfer ekspor export impor import pulihkan restore", help:"PIN dan sesi login tidak ikut PIN and login sessions are not included" },
   { id:"import", idLabel:"Impor konfigurasi", enLabel:"Import configuration", section:"data", group:"konfigurasi", target:"#importBtn", keys:"cadangan pindah laptop backup transfer impor import", help:"Autostart dan pengaturan kunci tidak diimpor" },
@@ -5014,8 +4907,8 @@ el("lockBtn").addEventListener("click", async () => {
   await openSettings("keamanan");
   openLockForm("setup");
 });
-// Leaving Settings back to the edit dialog it came from (the
-// Adblock door, T4): reopen the dialog with the unsaved draft
+// Leaving Settings back to the edit dialog it came from:
+// reopen the dialog with the unsaved draft
 // intact (keepDraft) instead of rebuilding it from the saved
 // service. The X button, Esc, and outside click all use this
 // same path, so no way out of Settings can silently drop the
@@ -7914,7 +7807,7 @@ let appLocked = false;
 // Gerbang boot fail-closed: sejak paint pertama shell inert
 // (sidebar ter-render dari localStorage, terlihat, tidak bisa
 // diklik/fokus) sampai initLockGate selesai memeriksa status
-// PIN. Jeda config/split/adblock sebelum gerbang itu bukan
+// PIN. Jeda config/split sebelum gerbang itu bukan
 // lagi celah klik layanan atau Pengaturan, dan PIN tidak
 // bisa diisi sebelum layar kunci benar-benar siap.
 let bootGatePending = true;
@@ -9130,9 +9023,9 @@ function ytAdblockVersion() {
   return ytAdblockInfo().version || ADBLOCK_BUNDLED_VERSION;
 }
 async function pushAdblockToRust() {
-  startupLog("adblock_push_enter");
+  startupLog("yt_script_push_enter");
   await invokeWithTimeout(invoke("set_adblock_enabled", { enabled: ytAdblockEnabled }), 1500, null);
-  startupLog("adblock_push_enabled_done");
+  startupLog("yt_script_push_enabled_done");
   const script = localStorage.getItem("sodium.ytAdblockScript");
   if (!script) return;
   // R41: the stored script may predate the hash pin (or have
@@ -9149,7 +9042,7 @@ async function pushAdblockToRust() {
     }
   } catch { return; }
   await invokeWithTimeout(invoke("set_adblock_script", { script }), 1500, null);
-  startupLog("adblock_push_done");
+  startupLog("yt_script_push_done");
 }
 async function checkYtAdblock(manual) {
   try {
@@ -9193,279 +9086,12 @@ function scheduleYtAdblockCheck() {
   setTimeout(() => checkYtAdblock(false), 7000);
 }
 
-// Pemblokir iklan (Dev 0.24.0).
-//
-// Bawaan nyala, bukan full: 29 domain inti dan 10 host CDN selalu lolos. UI mengunduh tiga daftar resmi
-// lewat HTTPS, menghitung SHA-256, lalu mengirimnya ke Rust.
-// Rust memvalidasi ulang ukuran, judul, versi, dan checksum,
-// membangun engine baru, menulis cache atomik, dan baru
-// menukar engine. Daftar filter tidak masuk config, ekspor,
-// atau impor.
-let fullAdblockEnabled = localStorage.getItem("sodium.adblock") !== "0";
-let adblockPausedUntil = Number(localStorage.getItem("sodium.adblockPausedUntil") || "0") || 0;
-let adblockStatusCache = null;
-let adblockStatusBusy = false;
-let adblockUpdateBusy = false;
-
-
-function serviceAdblockExcluded(s) {
-  return !!(s && s.adblock === "off");
-}
-function pushServiceAdblock(s) {
-  if (!s) return;
-  invoke("set_service_adblock", { id: s.id, enabled: !serviceAdblockExcluded(s) }).catch(() => {});
-}
-function adblockInfo() {
-  try {
-    const info = JSON.parse(localStorage.getItem("sodium.adblockInfo") || "{}");
-    return info && typeof info === "object" && !Array.isArray(info) ? info : {};
-  } catch { return {}; }
-}
-function saveAdblockInfo(info) {
-  try { localStorage.setItem("sodium.adblockInfo", JSON.stringify(info)); } catch {}
-  scheduleConfigSave();
-}
-async function pushPrivacyToRust() {
-  fullAdblockEnabled = localStorage.getItem("sodium.adblock") !== "0";
-  adblockPausedUntil = Number(localStorage.getItem("sodium.adblockPausedUntil") || "0") || 0;
-  if (adblockPausedUntil <= Date.now()) adblockPausedUntil = 0;
-  try {
-    adblockStatusCache = await invoke("set_full_adblock_enabled", { enabled: fullAdblockEnabled });
-  } catch { /* older Rust */ }
-  try {
-    adblockStatusCache = await invoke("set_adblock_pause", { pausedUntilMs: adblockPausedUntil });
-  } catch { /* older Rust */ }
-  for (const s of services) pushServiceAdblock(s);
-}
-function adblockSourceLabel(source) {
-  if (source === "cache") return t("adblock.sourceCache");
-  if (source === "update") return t("adblock.sourceUpdate");
-  if (source === "rollback") return t("adblock.sourceRollback");
-  return t("adblock.sourceBundled");
-}
-let adblockStatusKnown = false;
-function paintAdblockUnavailable() {
-  adblockStatusKnown = false;
-  el("adblockStatusText").textContent = t("common.statusUnavailable");
-  el("adblockSource").textContent = t("common.statusUnavailable");
-  el("adblockUpdated").textContent = t("common.statusUnavailable");
-  el("adblockListsChecked").textContent = t("common.statusUnavailable");
-  el("adblockStats").textContent = t("common.statusUnavailable");
-  el("adblockRetry").hidden = false;
-}
-function paintAdblockStatus(status) {
-  if (!status) { paintAdblockUnavailable(); return; }
-  adblockStatusKnown = true;
-  el("adblockRetry").hidden = true;
-  adblockStatusCache = status;
-  fullAdblockEnabled = !!status.enabled;
-  adblockPausedUntil = Number(status.pausedUntilMs || 0) || 0;
-  el("fullAdblockToggle").checked = fullAdblockEnabled;
-  const paused = adblockPausedUntil > Date.now();
-  el("adblockStatusText").textContent = !fullAdblockEnabled ? t("adblock.off") : paused
-    ? t("adblock.paused") + " · " + t("adblock.pausedUntil", { time: window.SodiumI18n.formatClock(adblockPausedUntil) })
-    : t("adblock.on") + " · " + t(status.ready ? "adblock.ready" : "adblock.notReady");
-  el("adblockPauseBtn").hidden = paused || !fullAdblockEnabled;
-  el("adblockResumeBtn").hidden = !paused;
-  const meta = status.meta || {};
-  el("adblockSource").textContent = adblockSourceLabel(meta.source);
-  const lists = el("adblockLists");
-  lists.innerHTML = "";
-  for (const list of Array.isArray(meta.lists) ? meta.lists : []) {
-    const row = document.createElement("div");
-    row.className = "setRow";
-    const name = document.createElement("span");
-    name.textContent = t("adblock.listVersion", { title: list.title || list.id || "", version: list.version || "-" });
-    const size = document.createElement("strong");
-    size.textContent = window.SodiumI18n.formatNumber(Number(list.bytes || 0));
-    row.append(name, size);
-    lists.appendChild(row);
-  }
-  el("adblockUpdated").textContent = meta.updatedAtMs
-    ? window.SodiumI18n.formatDateTime(meta.updatedAtMs)
-    : t("common.never");
-  el("adblockListsChecked").textContent = meta.lastCheckMs
-    ? window.SodiumI18n.formatDateTime(meta.lastCheckMs)
-    : t("common.never");
-  el("adblockStats").textContent = t("adblock.stats", {
-    blocked: window.SodiumI18n.formatNumber(Number(status.blocked || 0)),
-    redirected: window.SodiumI18n.formatNumber(Number(status.redirected || 0)),
-    rewritten: window.SodiumI18n.formatNumber(Number(status.rewritten || 0)),
-    documents: window.SodiumI18n.formatNumber(Number(status.documents || 0)),
-  });
-  const err = el("adblockError");
-  err.hidden = !meta.error;
-  err.textContent = meta.error || "";
-  const info = adblockInfo();
-  const nextInfo = {
-    lastCheck: Number(meta.lastCheckMs || info.lastCheck || 0) || 0,
-    updatedAt: Number(meta.updatedAtMs || info.updatedAt || 0) || 0,
-    source: String(meta.source || info.source || "bundled"),
-  };
-  if (JSON.stringify(info) !== JSON.stringify(nextInfo)) saveAdblockInfo(nextInfo);
-}
-async function refreshAdblockStatus() {
-  if (adblockStatusBusy) return adblockStatusCache;
-  adblockStatusBusy = true;
-  try {
-    const status = await invoke("adblock_status");
-    paintAdblockStatus(status);
-    return status;
-  } catch {
-    paintAdblockUnavailable();
-    return null;
-  } finally {
-    adblockStatusBusy = false;
-  }
-}
 function paintAdblockPanel() {
   const info = ytAdblockInfo();
   el("adblockToggle").checked = ytAdblockEnabled;
   el("adblockVersion").textContent = "v" + ytAdblockVersion() + " (" + (info.source || t("adblock.bundled")) + ")";
   el("adblockChecked").textContent = info.lastCheck ? window.SodiumI18n.formatDateTime(info.lastCheck) : t("common.never");
-  el("fullAdblockToggle").checked = fullAdblockEnabled;
-  if (adblockStatusCache) paintAdblockStatus(adblockStatusCache);
-  refreshAdblockStatus();
 }
-el("adblockRetry").addEventListener("click", () => refreshAdblockStatus());
-el("fullAdblockToggle").addEventListener("change", async () => {
-  const prev = fullAdblockEnabled;
-  fullAdblockEnabled = el("fullAdblockToggle").checked;
-  try {
-    paintAdblockStatus(await invoke("set_full_adblock_enabled", { enabled: fullAdblockEnabled }));
-    try { localStorage.setItem("sodium.adblock", fullAdblockEnabled ? "1" : "0"); } catch {}
-    scheduleConfigSave();
-  } catch {
-    fullAdblockEnabled = prev;
-    el("fullAdblockToggle").checked = prev;
-    const err = el("adblockError"); err.hidden = false; err.textContent = t("common.saveFailedReverted");
-  }
-});
-el("adblockPauseBtn").addEventListener("click", async () => {
-  adblockPausedUntil = Date.now() + 15 * 60 * 1000;
-  try { localStorage.setItem("sodium.adblockPausedUntil", String(adblockPausedUntil)); } catch {}
-  scheduleConfigSave();
-  try { paintAdblockStatus(await invoke("set_adblock_pause", { pausedUntilMs: adblockPausedUntil })); showToast(t("adblock.pausedToast")); }
-  catch { adblockPausedUntil = 0; try { localStorage.setItem("sodium.adblockPausedUntil", "0"); } catch {} scheduleConfigSave(); paintAdblockUnavailable(); }
-});
-el("adblockResumeBtn").addEventListener("click", async () => {
-  adblockPausedUntil = 0;
-  try { localStorage.setItem("sodium.adblockPausedUntil", "0"); } catch {}
-  scheduleConfigSave();
-  try { paintAdblockStatus(await invoke("set_adblock_pause", { pausedUntilMs: 0 })); showToast(t("adblock.resumedToast")); }
-  catch { paintAdblockUnavailable(); }
-});
-
-const ADBLOCK_LIST_SOURCES = [
-  {
-    id: "easylist",
-    urls: ["https://easylist.to/easylist/easylist.txt", "https://easylist-downloads.adblockplus.org/easylist.txt"],
-    minBytes: 500000,
-    maxBytes: 6000000,
-  },
-  {
-    id: "easyprivacy",
-    urls: ["https://easylist.to/easylist/easyprivacy.txt", "https://easylist-downloads.adblockplus.org/easyprivacy.txt"],
-    minBytes: 300000,
-    maxBytes: 5000000,
-  },
-  {
-    id: "abpindo",
-    urls: ["https://raw.githubusercontent.com/ABPindo/indonesianadblockrules/master/subscriptions/abpindo.txt"],
-    minBytes: 50000,
-    maxBytes: 2000000,
-  },
-];
-async function fetchAdblockList(source) {
-  let lastError = null;
-  for (const url of source.urls) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 30000);
-    try {
-      const res = await fetch(url, { signal: controller.signal, cache: "no-store" });
-      if (!res.ok) throw new Error("http " + res.status);
-      const declared = Number(res.headers.get("content-length") || "0") || 0;
-      if (declared && (declared < source.minBytes || declared > source.maxBytes)) {
-        throw new Error("size");
-      }
-      const text = await res.text();
-      const bytes = new TextEncoder().encode(text).length;
-      if (bytes < source.minBytes || bytes > source.maxBytes || text.includes("\0") || !text.startsWith("[Adblock")) {
-        throw new Error("shape");
-      }
-      return { id: source.id, text, sha256: await sha256Hex(text) };
-    } catch (err) {
-      lastError = err;
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-  throw lastError || new Error("fetch");
-}
-async function updateAdblockLists(manual) {
-  if (adblockUpdateBusy) return false;
-  adblockUpdateBusy = true;
-  el("adblockUpdateBtn").disabled = true;
-  try {
-    const lists = [];
-    for (const source of ADBLOCK_LIST_SOURCES) lists.push(await fetchAdblockList(source));
-    const status = await invoke("adblock_update_lists", { lists });
-    paintAdblockStatus(status);
-    if (manual) showToast(t("adblock.updatedToast"));
-    return true;
-  } catch (err) {
-    const message = errText(err);
-    try { paintAdblockStatus(await invoke("adblock_mark_checked", { error: message })); } catch {}
-    if (manual) showToast(t("adblock.updateFailed"));
-    return false;
-  } finally {
-    adblockUpdateBusy = false;
-    el("adblockUpdateBtn").disabled = false;
-  }
-}
-el("adblockUpdateBtn").addEventListener("click", () => updateAdblockLists(true));
-el("adblockRollbackBtn").addEventListener("click", async () => {
-  try {
-    paintAdblockStatus(await invoke("adblock_rollback"));
-    showToast(t("adblock.rollbackToast"));
-  } catch {
-    showToast(t("adblock.rollbackFailed"));
-  }
-});
-function scheduleAdblockListCheck() {
-  const info = adblockInfo();
-  const last = Number(info.lastCheck || 0) || 0;
-  if (Date.now() - last < 24 * 60 * 60 * 1000) return;
-  setTimeout(() => updateAdblockLists(false), 9000);
-}
-el("adblockReportBtn").addEventListener("click", async () => {
-  const service = services.find(s => s.id === activeId) || null;
-  const status = adblockStatusCache || await refreshAdblockStatus();
-  const lists = status && status.meta && Array.isArray(status.meta.lists)
-    ? status.meta.lists.map(list => (list.title || list.id) + " " + (list.version || "-")).join(", ")
-    : "-";
-  const body = [
-    t("adblock.reportService") + ": " + (service ? service.name : "-"),
-    t("adblock.reportHost") + ": " + (service ? hostOf(service.url) : "-"),
-    t("adblock.reportVersion") + ": " + (appVer || "-"),
-    t("adblock.reportLists") + ": " + lists,
-    t("adblock.reportGlobal") + ": " + t(fullAdblockEnabled ? "adblock.reportYes" : "adblock.reportNo"),
-    t("adblock.reportException") + ": " + t(service && serviceAdblockExcluded(service) ? "adblock.reportYes" : "adblock.reportNo"),
-  ].join("\n");
-  const url = "https://github.com/aindranto/Sodium/issues/new?title="
-    + encodeURIComponent(t("adblock.reportTitle"))
-    + "&body=" + encodeURIComponent(body);
-  try {
-    await invoke("open_external", { url });
-    showToast(t("adblock.reportOpened"));
-  } catch {
-    try { await navigator.clipboard.writeText(body); } catch {}
-    showToast(t("adblock.browserFailedCopied"));
-  }
-});
-el("adblockLicenseBtn").addEventListener("click", () => {
-  invoke("open_external", { url: "https://github.com/aindranto/Sodium/blob/test/v0.24.1-parallel/adblock/LICENSES.md" }).catch(() => {});
-});
 el("adblockToggle").addEventListener("change", async () => {
   ytAdblockEnabled = el("adblockToggle").checked;
   localStorage.setItem("sodium.ytAdblock", ytAdblockEnabled ? "1" : "0"); scheduleConfigSave();
@@ -10185,19 +9811,11 @@ async function importImpact(snap, importedServices) {
     const closable = aliveClosableIds().filter(id => !closing.has(id) && !importedPinned.has(id));
     for (const id of closable.slice(0, excess)) closing.add(id);
   }
-  const pausedUntil = Number(snap.data["sodium.adblockPausedUntil"] || "0");
-  return {
-    closeCount: closing.size,
-    adblockOff: fullAdblockEnabled && snap.data["sodium.adblock"] === "0",
-    adblockPaused: fullAdblockEnabled && snap.data["sodium.adblock"] !== "0"
-      && pausedUntil > Date.now() && pausedUntil > adblockPausedUntil,
-  };
+  return { closeCount: closing.size };
 }
 function importDialogBody(snap, importedServices, impact, restore) {
   const parts = [restore ? t("data.restoreReplace") : t("data.importReplace", { count: importedServices.length })];
   if (impact.closeCount > 0) parts.push(t("data.closeImpact", { count: impact.closeCount }));
-  if (impact.adblockOff) parts.push(t("data.adblockOffImpact"));
-  else if (impact.adblockPaused) parts.push(t("data.adblockPausedImpact"));
   parts.push(restore ? t("data.autostartLockUnchanged") : t("data.autostartLockNotImported"));
   parts.push(t("data.sessionUnchanged"));
   return parts.join(" ");
@@ -10240,7 +9858,7 @@ el("restoreBackupBtn").addEventListener("click", async () => {
   });
 });
 
-const EXPORT_KEYS = ["sodium.services","sodium.pinned","sodium.disabled","sodium.groups","sodium.zoom","sodium.zoomByService","sodium.maxAlive","sodium.iconSize","sodium.ytAdblock","sodium.ytAdblockInfo","sodium.inboxPinned","sodium.drawerWidth","sodium.mute","sodium.theme","sodium.customTheme","sodium.newYearStickers","sodium.quickShortcut","sodium.language","sodium.adblock","sodium.adblockPausedUntil","sodium.adblockInfo"];
+const EXPORT_KEYS = ["sodium.services","sodium.pinned","sodium.disabled","sodium.groups","sodium.zoom","sodium.zoomByService","sodium.maxAlive","sodium.iconSize","sodium.ytAdblock","sodium.ytAdblockInfo","sodium.inboxPinned","sodium.drawerWidth","sodium.mute","sodium.theme","sodium.customTheme","sodium.newYearStickers","sodium.quickShortcut","sodium.language"];
 async function exportConfig() {
   const data = {};
   for (const k of EXPORT_KEYS) {
@@ -10281,7 +9899,7 @@ function validateImport(snap) {
   }
   if (!snap.data || typeof snap.data !== "object" || Array.isArray(snap.data)) throw new Error("data");
   const beforeData = { ...snap.data };
-  const knownKeys = new Set([...CFG_KEYS, "sodium.sidebarMode", "sodium.showNames", "sodium.dnsMode", "sodium.ytAdblockScript", "sodium.lock"]);
+  const knownKeys = new Set([...CFG_KEYS, "sodium.sidebarMode", "sodium.showNames", "sodium.dnsMode", "sodium.ytAdblockScript", "sodium.lock", "sodium.adblock", "sodium.adblockPausedUntil", "sodium.adblockInfo"]);
   let unknownCount = 0;
   for (const k of Object.keys(snap.data)) {
     if (!knownKeys.has(k)) { delete snap.data[k]; unknownCount++; }
@@ -10312,7 +9930,7 @@ function validateImport(snap) {
     // bukan data yang bisa dibawa file. Layanan http hasil
     // impor meminta konfirmasi sekali saat pertama dibuka.
     delete s.httpAck;
-    if (s.adblock !== undefined && s.adblock !== "off") delete s.adblock;
+    delete s.adblock; // pengecualian adblock lama diabaikan
     if (s.notif !== undefined && s.notif !== "default" && s.notif !== "deny") delete s.notif;
     if (s.media !== undefined && s.media !== "default" && s.media !== "deny") delete s.media;
     if (s.img !== undefined) {
@@ -10539,27 +10157,11 @@ function validateImport(snap) {
   // Pilihan Cloudflare dicabut: kunci DNS lama dari impor
   // dibuang, resolver selalu mengikuti sistem.
   delete snap.data["sodium.dnsMode"];
-  if (snap.data["sodium.adblock"] !== undefined) {
-    snap.data["sodium.adblock"] = snap.data["sodium.adblock"] === "0" ? "0" : "1";
-  }
-  if (snap.data["sodium.adblockPausedUntil"] !== undefined) {
-    const paused = Number(snap.data["sodium.adblockPausedUntil"]);
-    const cap = Date.now() + 15 * 60 * 1000;
-    snap.data["sodium.adblockPausedUntil"] = Number.isFinite(paused) && paused > Date.now()
-      ? String(Math.floor(Math.min(paused, cap)))
-      : "0";
-  }
-  if (snap.data["sodium.adblockInfo"] !== undefined) {
-    try {
-      const info = JSON.parse(snap.data["sodium.adblockInfo"]);
-      if (!info || typeof info !== "object" || Array.isArray(info)) throw new Error("shape");
-      const clean = {};
-      if (typeof info.lastCheck === "number" && info.lastCheck <= Date.now()) clean.lastCheck = info.lastCheck;
-      if (typeof info.updatedAt === "number" && info.updatedAt <= Date.now()) clean.updatedAt = info.updatedAt;
-      if (["bundled", "cache", "update", "rollback"].includes(info.source)) clean.source = info.source;
-      snap.data["sodium.adblockInfo"] = JSON.stringify(clean);
-    } catch { delete snap.data["sodium.adblockInfo"]; }
-  }
+  // Kunci adblock penuh lama diabaikan: tidak error, tidak
+  // diterapkan, tidak ditulis lagi. Berkas impor lama tetap sah.
+  delete snap.data["sodium.adblock"];
+  delete snap.data["sodium.adblockPausedUntil"];
+  delete snap.data["sodium.adblockInfo"];
   if (snap.data["sodium.mute"] !== undefined) {
     try {
       const mute = JSON.parse(snap.data["sodium.mute"]);
@@ -10773,13 +10375,11 @@ async function reloadImportedState(oldUrls, oldPinned) {
   resyncMute();
   resyncLanguage(true);
   ytAdblockEnabled = localStorage.getItem("sodium.ytAdblock") !== "0";
-  await invokeWithTimeout(pushAdblockToRust(), 2500, null, () => startupLog("adblock_push_late_done"));
-  startupLog("adblock_push_done_or_timeout", performance.now() - initStarted);
-  await pushPrivacyToRust();
-  await pushPrivacyToRust();
+  await invokeWithTimeout(pushAdblockToRust(), 2500, null, () => startupLog("yt_script_push_late_done"));
+  startupLog("yt_script_push_done_or_timeout", performance.now() - initStarted);
   repaintLanguageChrome();
   for (const id of pinned) invoke("set_pinned", { id, pinned: true });
-  for (const s of services) { pushNotifPolicy(s); pushMediaPolicy(s); pushServiceAdblock(s); }
+  for (const s of services) { pushNotifPolicy(s); pushMediaPolicy(s); }
   for (const id of oldPinned) {
     if (!pinned.has(id)) invoke("set_pinned", { id, pinned: false });
   }
@@ -11000,12 +10600,12 @@ async function init() {
   startupLog("split_gate_done_or_timeout", performance.now() - initStarted);
   refreshSplitBtn();
 
-  // Adblock state goes to Rust before any service webview is
+  // YouTube script state goes to Rust before any service webview is
   // created below: the script and the switch only apply at
   // webview-creation time.
   ytAdblockEnabled = localStorage.getItem("sodium.ytAdblock") !== "0";
-  await invokeWithTimeout(pushAdblockToRust(), 2500, null, () => startupLog("adblock_push_late_done"));
-  startupLog("adblock_push_done_or_timeout", performance.now() - initStarted);
+  await invokeWithTimeout(pushAdblockToRust(), 2500, null, () => startupLog("yt_script_push_late_done"));
+  startupLog("yt_script_push_done_or_timeout", performance.now() - initStarted);
 
   // "Hidup bareng" setting: how many non-pinned services may stay
   // alive. Stored locally, pushed to Rust on startup and on change.
@@ -11175,7 +10775,6 @@ async function init() {
   setTimeout(() => { applyInboxPinnedPref().catch(() => {}); }, 600);
   scheduleAutoUpdateChecks();
   scheduleYtAdblockCheck();
-  scheduleAdblockListCheck();
   applyIconSize();
   refreshAliveMarkers();
 }

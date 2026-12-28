@@ -55,7 +55,7 @@ Uji lapangan 12 Desember 2026 pada Sodium 0.18.1 di PC Intel Core i5-8300H, RAM 
 - **Pemulihan crash**: bila proses sebuah layanan berhenti, Sodium memulihkannya otomatis satu kali dan menampilkan panel pemulihan bila terulang, bukan layar kosong tanpa penjelasan. Sesi login tetap tersimpan karena folder profil layanannya tidak berubah.
 
 ### Rapi, dan bisa diatur sesukamu
-- **Panel Pengaturan terpadu** (gir di bawah sidebar, atau **Ctrl+,**): layanan, kelompok, tampilan, adblock, sampai ekspor/impor — semua dalam satu panel. Grup Pengaturan bisa dilipat (bawaan tertutup, statusnya diingat), pengaturannya memakai saklar, dan daftar layanannya bisa disaring menurut nama, alamat, atau kelompok.
+- **Panel Pengaturan terpadu** (gir di bawah sidebar, atau **Ctrl+,**): layanan, kelompok, tampilan, pemblokir iklan YouTube, sampai ekspor/impor — semua dalam satu panel. Grup Pengaturan bisa dilipat (bawaan tertutup, statusnya diingat), pengaturannya memakai saklar, dan daftar layanannya bisa disaring menurut nama, alamat, atau kelompok.
 - **Tiga tingkat tema**: Basic Obsidian Gelap dan Obsidian Terang, Medium Graphite, High Glass dengan permukaan berlapis — pilih di Pengaturan > Tampilan. Sidebar cukup ikon dengan tooltip, penanda layanan aktif garis kuning di samping ikon.
 - **Dua bahasa**: Bahasa Indonesia dan English, ganti langsung tanpa restart di Pengaturan > Umum > Bahasa. Pengguna lama tetap Bahasa Indonesia, pengguna baru mengikuti bahasa sistem.
 - **Rel kanan tetap**: ikon notifikasi dan unduhan selalu terlihat di rel ramping kanan, klik untuk membuka panelnya, klik di luar panel untuk menutup, notifikasi bisa dipin tetap terbuka.
@@ -65,7 +65,7 @@ Uji lapangan 12 Desember 2026 pada Sodium 0.18.1 di PC Intel Core i5-8300H, RAM 
 - **Kunci aplikasi** dengan PIN dan Windows Hello — tombol gembok di sidebar, dan pilihan kapan kunci aktif (saat aplikasi dibuka lagi atau setelah tidak aktif).
 - Ikon layanan memakai logo brand asli atau glyph bersih **tanpa emoji**, dan bisa kamu atur sendiri: unggah gambar, pilih warna tile, sampai geser **slider hue** untuk mewarnai ulang ikon.
 - **Zoom per layanan** 50%–200%, tersimpan permanen.
-- **Pemblokir iklan bawaan nyala, bukan full**: satu mesin Brave adblock-rust untuk semua layanan memakai EasyList, EasyPrivacy, dan ABPindo. Dokumen utama tidak pernah diblokir, 29 domain layanan inti dan 10 host CDN selalu lolos agar layanan utama tidak rusak, jadi iklan dari domain itu sendiri dapat tetap tampil. Blokir jaringan, sembunyi elemen, scriptlet, dan resource pengganti berjalan dari snapshot offline, dengan pengecualian per layanan, jeda global, laporan rusak, pembaruan daftar HTTPS tervalidasi checksum, cache atomik, dan rollback ke daftar baik sebelumnya. Skrip lama khusus YouTube tetap sebagai tambahan. Atribusi dan lisensi ada di Pengaturan > Pemblokir iklan dan `adblock/LICENSES.md`.
+- **Skrip ekstra YouTube**: skrip lama khusus YouTube tetap ada dan bisa dimatikan di Pengaturan > Pemblokir iklan. Tidak ada pemblokir iklan umum untuk layanan lain.
 - **Ekspor & impor konfigurasi** dalam satu file JSON untuk pindah PC (sesi login tidak ikut berpindah — di PC baru cukup login ulang per layanan). Impor yang gagal tidak merusak konfigurasi yang ada, dan cadangan sebelum impor bisa dipulihkan dari Data & Tentang.
 - **Update dari dalam aplikasi**: Sodium memeriksa versi baru secara berkala dan bisa mengunduh serta memasang installernya sendiri, tanpa membuka browser.
 

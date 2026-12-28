@@ -59,7 +59,6 @@
   <div id="queueStatus" role="group" aria-label="Antrean layanan" data-i18n-aria-label="queue.statusAria" hidden>
     <span id="queueText" role="status" aria-live="polite"></span>
     <button id="queueRetry" hidden></button>
-    <button id="queueOff" hidden></button>
     <button id="queueCancel" hidden></button>
   </div>
   <div id="svcTip" role="tooltip" hidden></div>
@@ -189,7 +188,6 @@
       <button id="ctxSplit" class="btnGhost" data-i18n="ctx.openRightPanel">Buka di panel kanan</button>
       <button id="ctxDisable" class="btnGhost">Nonaktifkan layanan</button>
       <button id="ctxManage" class="btnGhost" data-i18n="ctx.manageService">Kelola layanan</button>
-      <button id="ctxAdblock" class="btnGhost" data-i18n="adblock.contextOn">Pemblokir iklan: nyala untuk layanan ini</button>
     </div>
   </div>
 
@@ -547,36 +545,10 @@
           <h3 data-i18n="settings.sectionAdblock">Pemblokir iklan</h3>
           <div class="setScroll">
             <div class="setCard">
-            <label class="mgSetItem adblockToggleRow"><input type="checkbox" id="fullAdblockToggle"/><span data-i18n="adblock.activeAll">Blokir iklan di semua layanan</span><span class="switchVisual" aria-hidden="true"></span></label>
-            <p class="setHelp" data-i18n="adblock.help">Bawaan nyala. Mesin Brave adblock-rust memakai EasyList, EasyPrivacy, dan ABPindo untuk blokir jaringan, sembunyi elemen, scriptlet, dan resource pengganti. Pengecualian per layanan ada di menu klik kanan dan dialog edit layanan. Perubahan jaringan berlaku langsung; elemen dan scriptlet yang sudah jalan perlu muat ulang layanan untuk hasil penuh.</p>
-            <div class="setBtnRow"><button id="adblockExceptionsBtn" class="btnGhost" type="button" data-i18n="adblock.exceptions">Atur pengecualian</button></div>
-            <div class="setRow"><span data-i18n="adblock.engineStatus">Status mesin</span><strong id="adblockStatusText">-</strong></div>
-            <button id="adblockRetry" class="btnGhost" type="button" hidden data-i18n="common.retry">Coba lagi</button>
-            <div class="setRow"><span data-i18n="adblock.listSource">Sumber daftar</span><strong id="adblockSource">-</strong></div>
-            <div id="adblockLists"></div>
-            <div class="setRow"><span data-i18n="adblock.lastUpdated">Terakhir diperbarui</span><strong id="adblockUpdated">-</strong></div>
-            <div class="setRow"><span data-i18n="adblock.lastCheckedLists">Terakhir dicek</span><strong id="adblockListsChecked">-</strong></div>
-            <div class="setRow"><span data-i18n="adblock.sessionStats">Sesi ini</span><strong id="adblockStats">-</strong></div>
-            <p class="mgWarn" id="adblockError" role="status" hidden></p>
-            <div class="setBtnRow">
-              <button id="adblockPauseBtn" class="btnGhost" type="button" data-i18n="adblock.pause15">Jeda 15 menit</button>
-              <button id="adblockResumeBtn" class="btnGhost" type="button" hidden data-i18n="adblock.resume">Lanjutkan</button>
-              <button id="adblockUpdateBtn" class="btnGhost" type="button" data-i18n="adblock.updateLists">Perbarui daftar</button>
-              <button id="adblockRollbackBtn" class="btnGhost" type="button" data-i18n="adblock.rollback">Kembali ke daftar sebelumnya</button>
-              <button id="adblockReportBtn" class="btnGhost" type="button" data-i18n="adblock.reportBroken">Laporkan situs rusak</button>
-            </div>
-            <p class="setHelp" data-i18n="adblock.reportHelp">Membuka laporan GitHub dengan nama layanan, host, versi Sodium, dan versi daftar. Isi halaman tidak dikirim.</p>
-            <details class="setDetails"><summary data-i18n="adblock.sourcesLicenses">Sumber dan lisensi</summary>
-            <p class="muted" data-i18n="adblock.attribution">Atribusi: mesin Brave adblock-rust 0.14.0 (MPL-2.0). EasyList dan EasyPrivacy oleh The EasyList authors (https://easylist.to/), ABPindo oleh The ABPindo authors; daftar berlisensi ganda GPLv3 atau lebih baru dan Creative Commons Attribution-ShareAlike 3.0 atau lebih baru. Resource scriptlet dan pengganti dari Brave adblock-rust commit c69c8156, turunan resource uBlock Origin.</p>
-            <div class="setBtnRow">
-              <button id="adblockLicenseBtn" class="btnGhost" type="button" data-i18n="adblock.sourcesLicenses">Sumber dan lisensi</button>
-            </div></details>
-            </div>
-            <div class="setCard">
             <label class="mgSetItem adblockToggleRow"><input type="checkbox" id="adblockToggle"/><span data-i18n="adblock.activeYoutube">Skrip ekstra YouTube</span><span class="switchVisual" aria-hidden="true"></span></label>
             <div class="setRow"><span data-i18n="adblock.scriptVersion">Versi skrip</span><strong id="adblockVersion">-</strong></div>
             <div class="setRow"><span data-i18n="adblock.lastChecked">Terakhir dicek</span><strong id="adblockChecked">-</strong></div>
-            <p class="muted" data-i18n="adblock.note">Skrip lama khusus YouTube tetap sebagai tambahan di bawah pemblokir utama. Tidak 100%: sebagian iklan datang dari domain yang sama dengan videonya. Perubahan berlaku untuk layanan YouTube yang dibuka setelah ini.</p>
+            <p class="muted" data-i18n="adblock.note">Skrip lama khusus YouTube. Tidak 100%: sebagian iklan datang dari domain yang sama dengan videonya. Perubahan berlaku untuk layanan YouTube yang dibuka setelah ini.</p>
             <div class="setBtnRow">
               <button id="adblockCheckBtn" class="btnGhost" data-i18n="adblock.checkYoutube">Cek skrip</button>
             </div>
@@ -773,12 +745,6 @@
           </select>
         </label>
       </div>
-      <label class="mgSetItem"><span data-i18n="service.blockAds">Blokir iklan di layanan ini</span>
-          <select id="editAdblock" aria-label="Pemblokir iklan layanan ini" data-i18n-aria-label="adblock.perService">
-            <option value="global" data-i18n="adblock.followGlobal">Ikut global</option>
-            <option value="off" data-i18n="adblock.excluded">Dikecualikan</option>
-          </select>
-        </label>
       <label class="mgSetItem"><span data-i18n="zoom.title">Zoom</span>
         <select id="editZoom" aria-label="Zoom" data-i18n-aria-label="zoom.title">
           <option value="" data-i18n="service.zoomDefault">Ikuti zoom bawaan</option>
@@ -786,7 +752,6 @@
         </select>
       </label>
       <p class="setHelp" data-i18n="service.zoomHelp">Zoom yang diatur di sini tidak ikut zoom bawaan.</p>
-      <button id="editAdblockBtn" class="btnGhost" data-i18n="settings.sectionAdblock">Pemblokir iklan</button>
       <button id="editDelete" class="btnDanger" type="button" data-i18n="service.remove">Hapus layanan</button>
     </div>
     <div class="pickerFoot">

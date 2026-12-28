@@ -24,11 +24,6 @@ tauri-plugin-global-shortcut = "2"
 # dependency. R39: the lock now lists sha2 as a direct
 # dependency of sodium, so --locked builds work.
 sha2 = "=0.11.2"
-# Adblock full (Dev 0.24.1): Brave adblock-rust terpini.
-# single-thread dimatikan supaya satu engine bersama aman
-# dibaca handler WebView2; resource-assembler tidak dipakai
-# karena resource resmi dibundel sebagai JSON terpin hash.
-adblock = { version = "=0.14.0", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling", "css-validation"] }
 base64 = "=0.23.1"
 
 # Media bridge (v0.10.0): the WebView2 host-message receiver is
