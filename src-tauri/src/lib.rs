@@ -17,6 +17,10 @@ const SIDEBAR_W: f64 = 76.0;
 /// active service name, zoom controls and the "Hidup bareng" setting.
 const TOPBAR_H: f64 = 44.0;
 
+/// Width of the right rail (Info, Notifikasi, Unduhan, Senyap,
+/// Pengaturan, Kunci) rendered by Sodium's own UI.
+const RIGHT_RAIL_W: f64 = 52.0;
+
 /// Height of the link bar the UI shows above the link popup.
 const LINKBAR_H: f64 = 40.0;
 
@@ -2103,7 +2107,7 @@ fn service_bounds(window: &tauri::Window) -> (LogicalPosition<f64>, LogicalSize<
     let h = size.height.max(TOPBAR_H + 100.0);
     (
         LogicalPosition::new(SIDEBAR_W, TOPBAR_H),
-        LogicalSize::new(w - SIDEBAR_W, h - TOPBAR_H),
+        LogicalSize::new((w - SIDEBAR_W - RIGHT_RAIL_W).max(0.0), h - TOPBAR_H),
     )
 }
 
@@ -2355,7 +2359,7 @@ fn layout_order(
 /// overlap.
 fn drawer_width(window: &tauri::Window) -> f64 {
     (380.0f64)
-        .min(logical_inner_size(window).width - 108.0)
+        .min(logical_inner_size(window).width - 160.0)
         .max(0.0)
 }
 
@@ -2885,6 +2889,48 @@ fn save_window_state(app: &tauri::AppHandle, window: &tauri::Window) {
     }
 }
 
+
+/// Caption buttons of the custom title bar. The UI owns the
+/// buttons; Rust owns the window. Returns the maximized state
+/// after the action so the icon can flip to restore (diagonal
+/// B). Close goes through the normal CloseRequested path.
+#[tauri::command]
+fn window_control(state: State<'_, AppState>, action: String) -> bool {
+    let Some(window) = state.main_window.lock().unwrap().clone() else {
+        return false;
+    };
+    match action.as_str() {
+        "minimize" => { let _ = window.minimize(); }
+        "toggle-maximize" => {
+            if window.is_maximized().unwrap_or(false) {
+                let _ = window.unmaximize();
+            } else {
+                let _ = window.maximize();
+            }
+        }
+        "close" => { let _ = window.close(); }
+        _ => {}
+    }
+    window.is_maximized().unwrap_or(false)
+}
+
+#[tauri::command]
+fn window_is_maximized(state: State<'_, AppState>) -> bool {
+    state.main_window.lock().unwrap().clone()
+        .map(|w| w.is_maximized().unwrap_or(false)).unwrap_or(false)
+}
+
+/// Drag the window from an empty title-bar or brand area.
+/// HTML caption buttons are not native caption buttons, so
+/// the Windows 11 snap flyout on hover does not appear;
+/// Win+arrow and drag-to-edge snapping stay with the OS.
+#[tauri::command]
+fn window_drag_start(state: State<'_, AppState>) {
+    if let Some(window) = state.main_window.lock().unwrap().clone() {
+        let _ = window.start_dragging();
+    }
+}
+
 /// Bounds for the link popup: floating over the content area with a
 /// margin on every side, below the top bar and the UI's link bar.
 /// While a right-side drawer is open (v0.18.2) the popup shrinks by
@@ -2895,7 +2941,7 @@ fn popup_bounds(window: &tauri::Window, drawer_open: bool) -> (LogicalPosition<f
     let size = logical_inner_size(window);
     let x = SIDEBAR_W + 24.0;
     let y = TOPBAR_H + LINKBAR_H + 16.0;
-    let mut w = (size.width - x - 24.0).max(200.0);
+    let mut w = (size.width - x - 24.0 - RIGHT_RAIL_W).max(200.0);
     if drawer_open {
         w = (w - drawer_width(window)).max(200.0);
     }
@@ -6747,7 +6793,7 @@ fn split_drag_start(app: tauri::AppHandle, state: State<'_, AppState>) {
             } else {
                 0.0
             };
-            let content_w = size.width - SIDEBAR_W - drawer_w;
+            let content_w = size.width - SIDEBAR_W - RIGHT_RAIL_W - drawer_w;
             if content_w <= DIVIDER_W + 2.0 {
                 continue;
             }
@@ -8114,7 +8160,8 @@ pub fn run() {
             let mut win_builder = tauri::window::WindowBuilder::new(app, "main")
                 .title("Sodium Dev")
                 .inner_size(1280.0, 800.0)
-                .min_inner_size(900.0, 600.0);
+                .min_inner_size(900.0, 600.0)
+                .decorations(!cfg!(target_os = "windows"));
             if let Some(saved) = load_window_state(app.handle()) {
                 win_builder = win_builder.inner_size(saved.width, saved.height);
                 if let (Some(x), Some(y)) = (saved.x, saved.y) {
@@ -8274,7 +8321,10 @@ pub fn run() {
             lock_hello_verify,
             set_lock_idle,
             set_app_locked,
-            startup_log_stage
+            startup_log_stage,
+            window_control,
+            window_is_maximized,
+            window_drag_start
         ])
         .on_window_event(|window, event| {
             if window.label() != "main" {

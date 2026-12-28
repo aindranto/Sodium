@@ -237,7 +237,7 @@ function loadStageCeiling(phase) {
   const st = LOAD_STAGE[phase];
   return st ? st[1] : 0;
 }
-let showNames = localStorage.getItem("sodium.showNames") === "1";
+let showNames = false; // Tahap 1: sidebar ikon saja, nama di tooltip.
 // Sidebar icon size (40/48/56 px button): a CSS variable the
 // stylesheet reads, so low-resolution screens can shrink the icons.
 let iconSize = parseInt(localStorage.getItem("sodium.iconSize") || "48", 10) || 48;
@@ -252,7 +252,7 @@ applyIconSize();
 // (chrome blur, CSS saja). Nilai liar dari impor/config lama
 // jatuh ke obsidian, jadi tampilan lama tidak pernah rusak.
 let theme = localStorage.getItem("sodium.theme") || "obsidian";
-if (theme !== "glass") theme = "obsidian";
+if (!["obsidian","obsidian-light","graphite","glass"].includes(theme)) theme = "obsidian";
 function applyTheme() {
   document.documentElement.setAttribute("data-theme", theme);
 }
@@ -728,7 +728,7 @@ function drawerStripOccupied() {
 }
 function drawerWidthPx() {
   return drawerStripOccupied()
-    ? Math.min(380, Math.max(0, window.innerWidth - 108))
+    ? Math.min(380, Math.max(0, window.innerWidth - 160))
     : 0;
 }
 function reloadSplitPrefs() {
@@ -758,7 +758,7 @@ function saveSplitPrefs() {
 // mirroring split_pane_widths in lib.rs, so both panes shrink
 // beside a pinned panel instead of the companion parking.
 function splitMainW() {
-  const avail = Math.max(0, window.innerWidth - 76 - drawerWidthPx() - SPLIT_DIVIDER_W);
+  const avail = Math.max(0, window.innerWidth - 76 - 52 - drawerWidthPx() - SPLIT_DIVIDER_W);
   if (avail <= 0) return 0;
   const minMain = Math.min(SPLIT_MIN_PANE, avail / 2);
   return Math.min(Math.max(avail * splitRatio, minMain), avail - minMain);
@@ -782,14 +782,14 @@ function layoutSplitChrome() {
   const mainW = splitMainW();
   div.hidden = false;
   div.style.left = (76 + mainW) + "px";
-  const avail = Math.max(1, window.innerWidth - 76 - drawerWidthPx() - SPLIT_DIVIDER_W);
+  const avail = Math.max(1, window.innerWidth - 76 - 52 - drawerWidthPx() - SPLIT_DIVIDER_W);
   div.setAttribute("aria-valuenow", String(Math.round(mainW / avail * 100)));
   const rightLeft = 76 + mainW + SPLIT_DIVIDER_W;
   // The companion strip and picker end where the drawer strip
   // begins (v0.19.0); their CSS right:0 would otherwise slide
   // the Ganti/Tutup buttons under a pinned panel.
-  bar.style.right = drawerWidthPx() + "px";
-  picker.style.right = drawerWidthPx() + "px";
+  bar.style.right = (52 + drawerWidthPx()) + "px";
+  picker.style.right = (52 + drawerWidthPx()) + "px";
   if (companionId && !splitPicking) {
     // Companion on display: its header strip owns the top of
     // the right pane (Rust shrinks the webview by the same
@@ -3190,7 +3190,7 @@ el("iconSizeSel").addEventListener("change", () => {
   render();
 });
 el("themeSel").addEventListener("change", () => {
-  theme = el("themeSel").value === "glass" ? "glass" : "obsidian";
+  theme = ["obsidian","obsidian-light","graphite","glass"].includes(el("themeSel").value) ? el("themeSel").value : "obsidian";
   localStorage.setItem("sodium.theme", theme); scheduleConfigSave();
   applyTheme();
 });
@@ -5088,7 +5088,7 @@ function paintLoadBars() {
   const modalOpen = allPanels.some(p => !p.hidden);
   const popupOpen = !el("linkBar").hidden;
   const blocked = modalOpen || appLocked;
-  const contentW = Math.max(0, window.innerWidth - 76 - drawerWidthPx());
+  const contentW = Math.max(0, window.innerWidth - 76 - 52 - drawerWidthPx());
   let mainW = contentW;
   let compLeft = 0;
   let compW = 0;
@@ -5102,7 +5102,7 @@ function paintLoadBars() {
   paintLoadSegment(el("loadBarCompanion"), companionId, compLeft, compW,
     !blocked && !popupOpen && splitOn && splitGateOk && !!companionId &&
     !splitPicking && !crashedServices.has(companionId));
-  const popupW = Math.max(0, window.innerWidth - 100 - 24 - drawerWidthPx());
+  const popupW = Math.max(0, window.innerWidth - 100 - 24 - 52 - drawerWidthPx());
   paintLoadSegment(el("loadBarPopup"), "link-popup", 100, popupW,
     !blocked && popupOpen);
 }
@@ -5156,7 +5156,7 @@ function paintCrashPanel() {
   // its width, and in split mode both panes share what the
   // drawer leaves (v0.19.0) at splitRatio with a 6px divider.
   const W = window.innerWidth, H = window.innerHeight;
-  let left = 76, top = 44, width = W - 76, height = H - 44;
+  let left = 76, top = 44, width = W - 76 - 52, height = H - 44;
   if (splitOn && splitGateOk) {
     const avail = width - drawerWidthPx() - 6;
     let mainW = avail * splitRatio;
@@ -5862,7 +5862,7 @@ splitDivider.addEventListener("dblclick", async () => {
 splitDivider.addEventListener("keydown", async (e) => {
   if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
   e.preventDefault();
-  const avail = Math.max(1, window.innerWidth - 76 - drawerWidthPx() - SPLIT_DIVIDER_W);
+  const avail = Math.max(1, window.innerWidth - 76 - 52 - drawerWidthPx() - SPLIT_DIVIDER_W);
   const cur = splitMainW() / avail;
   const next = Math.min(0.95, Math.max(0.05, cur + (e.key === "ArrowRight" ? 0.02 : -0.02)));
   splitRatio = next;
@@ -6151,10 +6151,6 @@ function scheduleAutoUpdateChecks() {
   // update toast may disturb the base field test.
 }
 
-el("updateBtn").addEventListener("click", () => {
-  if (pendingLatest) { openPanel(updatePanel); return; }
-  checkUpdate(true);
-});
 el("updateLater").addEventListener("click", closePanels);
 el("updateBrowser").addEventListener("click", () => {
   if (updateReleaseUrl) invoke("open_external", { url: updateReleaseUrl }).catch(() => {});
@@ -6311,7 +6307,7 @@ el("adblockCheckBtn").addEventListener("click", () => checkYtAdblock(true));
 
 // Read the version from the app so it cannot go stale.
 window.__TAURI__.app.getVersion()
-  .then(v => { appVer = v; el("appVersion").textContent = "Sodium Dev v" + v; el("settingsVersion").textContent = "Sodium Dev v" + v; })
+  .then(v => { appVer = v; el("settingsVersion").textContent = "Sodium Dev v" + v; })
   .catch(() => {});
 
 // Unread badge counts from Rust (page-title watcher in each service
@@ -7197,7 +7193,7 @@ function validateImport(snap) {
     if (![40, 48, 56].includes(iz)) delete snap.data["sodium.iconSize"];
   }
   if (snap.data["sodium.theme"] !== undefined) {
-    if (!["obsidian", "glass"].includes(snap.data["sodium.theme"])) delete snap.data["sodium.theme"];
+    if (!["obsidian", "obsidian-light", "graphite", "glass"].includes(snap.data["sodium.theme"])) delete snap.data["sodium.theme"];
   }
   // S5 (v0.17.2): lock settings never ride an import — the
   // user's own lock stays exactly as it is. Overwrite with
@@ -7407,11 +7403,11 @@ async function reloadImportedState(oldUrls, oldPinned) {
   disabled = store.disabled();
   loadGroups();
   reloadSplitPrefs();
-  showNames = localStorage.getItem("sodium.showNames") === "1";
+  showNames = false;
   iconSize = parseInt(localStorage.getItem("sodium.iconSize") || "48", 10) || 48;
   applyIconSize();
   theme = localStorage.getItem("sodium.theme") || "obsidian";
-  if (theme !== "glass") theme = "obsidian";
+  if (!["obsidian","obsidian-light","graphite","glass"].includes(theme)) theme = "obsidian";
   applyTheme();
   try { zoomByService = JSON.parse(localStorage.getItem("sodium.zoomByService") || "{}"); } catch { zoomByService = {}; }
   try { downloads = JSON.parse(localStorage.getItem("sodium.downloads") || "[]"); } catch { downloads = []; }
@@ -7751,14 +7747,52 @@ async function applyConfigFromRust() {
     disabled = store.disabled();
     loadGroups();
     reloadSplitPrefs();
-    showNames = localStorage.getItem("sodium.showNames") === "1";
+    showNames = false;
     iconSize = parseInt(localStorage.getItem("sodium.iconSize") || "48", 10) || 48;
     applyIconSize();
     theme = localStorage.getItem("sodium.theme") || "obsidian";
-    if (theme !== "glass") theme = "obsidian";
+    if (!["obsidian","obsidian-light","graphite","glass"].includes(theme)) theme = "obsidian";
     applyTheme();
     try { zoomByService = JSON.parse(localStorage.getItem("sodium.zoomByService") || "{}"); } catch { zoomByService = {}; }
     el("showNamesToggle").checked = showNames;
     el("themeSel").value = theme;
   } catch { applyingConfig = false; }
 }
+
+// Tahap 1 fondasi shell: Info langsung Data dan Tentang,
+// caption HTML (restore diagonal B, maximize satu kotak),
+// drag area kosong topbar dan brand.
+el("infoBtn").addEventListener("click", () => openSettings("data"));
+(function wireWindowControls() {
+  const maxBtn = el("winMax");
+  function paintMaximized(maximized) {
+    el("winMaxIcon").hidden = !!maximized;
+    el("winRestoreIcon").hidden = !maximized;
+    const label = maximized ? "Pulihkan jendela" : "Perbesar jendela";
+    maxBtn.title = label; maxBtn.setAttribute("aria-label", label);
+  }
+  async function control(action) {
+    try { paintMaximized(await invoke("window_control", { action })); } catch { /* abaikan */ }
+  }
+  el("winMin").addEventListener("click", () => control("minimize"));
+  maxBtn.addEventListener("click", () => control("toggle-maximize"));
+  el("winClose").addEventListener("click", () => control("close"));
+  invoke("window_is_maximized").then(paintMaximized).catch(() => {});
+  let resizeTimer = null;
+  window.addEventListener("resize", () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => invoke("window_is_maximized").then(paintMaximized).catch(() => {}), 120);
+  });
+  for (const zone of [el("topbar"), el("brand")]) {
+    if (!zone) continue;
+    zone.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
+      if (e.target.closest("button, a, input, select, textarea, [role='button']")) return;
+      invoke("window_drag_start").catch(() => {});
+    });
+    zone.addEventListener("dblclick", (e) => {
+      if (e.target.closest("button, a, input, select, textarea, [role='button']")) return;
+      control("toggle-maximize");
+    });
+  }
+})();

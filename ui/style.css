@@ -731,3 +731,64 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
 @media (prefers-reduced-motion: reduce){
   #lockPin.shake{animation:none}
 }
+
+/* Tahap 1 fondasi shell dan geometri (port Dev lama ke base
+   v0.19.9): tema Basic Obsidian Gelap/Terang, Medium Graphite,
+   High Glass; brand Sodium DEV; sidebar ikon saja; rel kanan;
+   caption pill Graphite/Glass, Obsidian menyatu topbar. */
+:root{--rail-w:76px;--right-rail-w:52px;--topbar-h:44px;--float-gap:10px;--radius-l:16px;--radius-xl:18px;--accent-text:var(--accent);--focus-ring:var(--accent)}
+:root[data-theme="obsidian-light"]{color-scheme:light;--bg:#f4f2ec;--chrome:#ebe8df;--panel:#fbfaf6;--raised:#efede6;--hover:#e3e0d5;--pressed:#d8d4c7;--border:#d8d4c8;--border-strong:#b9b4a5;--border-dash:#8f8a7a;--text:#1d1f24;--text-2:#33363d;--muted:#4d5158;--faint:#5d6169;--accent-dim:rgba(245,197,24,.28);--accent-text:#6e5200;--focus-ring:#6e5200;--danger-bg:rgba(214,58,64,.12);--danger-bg-hover:rgba(214,58,64,.2);--danger-text:#a61e26;--shadow:0 12px 40px rgba(40,36,20,.22)}
+:root[data-theme="graphite"]{--bg:#0d0e11;--chrome:#17191e;--panel:#1b1d23;--raised:#23262e;--hover:#2b2f38;--pressed:#121317;--border:#2e323b;--border-strong:#414653;--border-dash:#555b68;--text:#f2f3f5;--text-2:#d4d7de;--muted:#a8adb8;--faint:#8d939f;--shadow:0 14px 44px rgba(0,0,0,.55)}
+:root[data-theme="glass"]{--bg:#101116;--chrome:rgba(23,25,33,.76);--panel:rgba(25,27,35,.9);--raised:rgba(40,43,54,.86);--hover:rgba(54,58,70,.9);--pressed:rgba(20,22,29,.88);--border:rgba(255,255,255,.28);--border-strong:rgba(255,255,255,.4);--border-dash:rgba(255,255,255,.48);--text:#f5f6f8;--text-2:#dde0e7;--muted:#c0c5cf;--faint:#aeb5c1;--shadow:0 16px 48px rgba(0,0,0,.55)}
+:root[data-theme="glass"] body{background:radial-gradient(720px 420px at 18% 0%,rgba(245,197,24,.16),transparent 62%),radial-gradient(820px 520px at 92% 12%,rgba(90,120,180,.22),transparent 64%),linear-gradient(150deg,#171923,#0e0f13 58%,#14161c)}
+:root[data-theme="glass"] #sidebar,:root[data-theme="glass"] #topbar,:root[data-theme="glass"] #rightRail{background-image:linear-gradient(160deg,rgba(255,255,255,.13),rgba(255,255,255,.02) 42%,rgba(90,120,180,.16) 78%,rgba(245,197,24,.09))}
+:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
+#brand{position:fixed;left:14px;top:0;width:136px;height:44px;display:flex;align-items:center;gap:8px;z-index:12;color:var(--text);cursor:default}
+#brand svg{flex:none;display:block}
+.brandName{font-size:17px;font-weight:600;letter-spacing:.2px;line-height:1;white-space:nowrap}
+.brandDev{font-size:10px;font-weight:700;letter-spacing:1px;color:var(--accent);line-height:1}
+:root[data-theme="obsidian-light"] #brand{color:#1c1a14}
+:root[data-theme="obsidian-light"] .brandDev{color:#8a6400}
+:root[data-theme="glass"] #brand{color:#fff;text-shadow:0 1px 8px rgba(0,0,0,.55)}
+#sidebar{top:44px}
+#topbar{left:160px;right:var(--right-rail-w)}
+.svcName{display:none!important}
+body.showNames .svc{height:var(--svc)}
+#addBtn{flex:none;display:flex;align-items:center;justify-content:center}
+#rightRail{position:fixed;right:0;top:0;bottom:0;width:var(--right-rail-w);background:var(--chrome);border-left:1px solid var(--border);display:flex;flex-direction:column;align-items:center;padding:50px 0 10px;gap:4px;z-index:11;overflow-y:auto;overflow-x:hidden;scrollbar-width:none}
+#rightRail::-webkit-scrollbar{display:none}
+.railSep{width:24px;flex:none;border-top:1px solid var(--border-strong);margin:3px 0}
+.railSpacer{flex:1 1 auto;min-height:8px}
+#rightRail .rightRailBtn{position:relative;width:44px;min-width:44px;height:44px;flex:none;padding:0;display:flex;align-items:center;justify-content:center;border-radius:12px;border:1px solid transparent;background:transparent;color:var(--muted);cursor:pointer}
+#rightRail .rightRailBtn:hover,#rightRail .rightRailBtn:focus-visible{background:var(--hover);color:var(--text);border-color:var(--border-strong)}
+#rightRail .rightRailBtn[aria-expanded="true"]{color:var(--text)}
+#rightRail .rightRailBtn[aria-expanded="true"]::before{content:"";position:absolute;left:-4px;top:10px;bottom:10px;width:3px;border-radius:2px;background:var(--accent)}
+#rightRail #muteBtn.on{background:var(--accent-dim);color:var(--accent-text)}
+#infoBtn .updateDot{position:absolute;top:7px;right:7px;width:8px;height:8px;border-radius:50%;background:var(--accent);pointer-events:none}
+body.locked #updateDot{display:none!important}
+#crashPanel,#linkBar,#scrim{right:var(--right-rail-w)}
+#welcome{margin-right:var(--right-rail-w)}
+.drawer{right:var(--right-rail-w);width:min(380px,calc(100vw - 160px))}
+body.drawerOccupied #linkBar{right:calc(var(--right-rail-w) + min(380px,calc(100vw - 160px)))}
+body.drawerOccupied #welcome{margin-right:calc(var(--right-rail-w) + min(380px,calc(100vw - 160px)))}
+#winControls{flex:0 0 138px;display:flex;height:44px;margin-left:8px;position:relative;z-index:2}
+.winBtn{width:46px;height:44px;flex:none;display:flex;align-items:center;justify-content:center;background:transparent;border:0;color:var(--text);cursor:pointer;padding:0}
+.winBtn:hover{background:var(--hover)}
+.winBtn:active{background:var(--pressed)}
+.winClose:hover{background:#c42b1c;color:#fff}
+.topLeft{flex:1 1 auto;overflow:hidden}
+.topTools{flex:0 1 auto;overflow:hidden;justify-content:flex-end}
+#activeName{flex:1 1 auto}
+:root[data-theme="graphite"] #sidebar,:root[data-theme="glass"] #sidebar{top:calc(var(--topbar-h) + var(--float-gap));bottom:var(--float-gap);left:var(--float-gap);width:calc(var(--rail-w) - var(--float-gap));border:1px solid var(--border);border-radius:var(--radius-xl);box-shadow:var(--shadow)}
+:root[data-theme="graphite"] #topbar,:root[data-theme="glass"] #topbar{top:var(--float-gap);left:160px;right:calc(var(--float-gap) * 2 + 138px);height:calc(var(--topbar-h) - var(--float-gap));border:1px solid var(--border);border-radius:var(--radius-l);box-shadow:var(--shadow);padding-right:10px;overflow:hidden}
+:root[data-theme="graphite"] #brand,:root[data-theme="glass"] #brand{top:var(--float-gap);height:calc(var(--topbar-h) - var(--float-gap))}
+:root[data-theme="graphite"] #rightRail,:root[data-theme="glass"] #rightRail{top:calc(var(--topbar-h) + var(--float-gap));bottom:var(--float-gap);right:var(--float-gap);width:calc(var(--right-rail-w) - var(--float-gap));border:1px solid var(--border);border-radius:var(--radius-xl);box-shadow:var(--shadow);padding-top:10px}
+:root[data-theme="graphite"] #winControls,:root[data-theme="glass"] #winControls{position:fixed;top:var(--float-gap);right:var(--float-gap);width:138px;height:calc(var(--topbar-h) - var(--float-gap));margin-left:0;overflow:hidden;z-index:40;background:var(--chrome);border:1px solid var(--border);border-radius:99px;box-shadow:var(--shadow)}
+:root[data-theme="glass"] #winControls{border-color:rgba(255,255,255,.22);background-image:linear-gradient(160deg,rgba(255,255,255,.13),rgba(255,255,255,.02) 42%,rgba(90,120,180,.16) 78%,rgba(245,197,24,.09))}
+:root[data-theme="graphite"] #winControls .winBtn,:root[data-theme="glass"] #winControls .winBtn{width:46px;height:100%}
+:root[data-theme="graphite"] #winControls .winBtn:first-child,:root[data-theme="glass"] #winControls .winBtn:first-child{border-radius:99px 0 0 99px}
+:root[data-theme="graphite"] #winControls .winClose,:root[data-theme="glass"] #winControls .winClose{border-radius:0 99px 99px 0}
+@media (max-width:1100px){.brandDev{display:none}#brand{width:112px}#topbar{left:136px}:root[data-theme="graphite"] #topbar,:root[data-theme="glass"] #topbar{left:136px}}
+@media (max-width:900px){.brandName,.brandDev{display:none}#brand{width:36px;left:10px}#topbar{left:56px}:root[data-theme="graphite"] #topbar,:root[data-theme="glass"] #topbar{left:56px}:root{--float-gap:5px}}
+@media (prefers-reduced-transparency:reduce){:root[data-theme="glass"] #brand{text-shadow:none}:root[data-theme="glass"] #winControls{background-image:none}}
+@media (forced-colors:active){.railSep{border-top-color:CanvasText}#rightRail .rightRailBtn[aria-expanded="true"]::before{background:Highlight}}
