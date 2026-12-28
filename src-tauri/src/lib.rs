@@ -64,7 +64,41 @@ static STARTUP_LOG_ONCE: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None)
 static STARTUP_LOG_INIT: Mutex<()> = Mutex::new(());
 static STARTUP_LOG_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static STARTUP_LOG_RETRY_MS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+static STARTUP_LOG_READY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static STARTUP_LOG_DRAIN_SCHEDULED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static STARTUP_LOG_MONO_BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// Milidetik monotonik sejak log pertama: throttle retry
+/// dan durasi hang tidak bergantung jam dinding Unix
+/// (jam mundur/maju atau t_ms=0 sebelum epoch tidak
+/// membuat retry langsung lolos atau tertahan selamanya).
+fn startup_log_monotonic_ms() -> u64 {
+    STARTUP_LOG_MONO_BASE
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+/// Retry init paling cepat 5 detik sesudah percobaan
+/// terakhir. u64::MAX berarti belum ada percobaan
+/// tercatat; kegagalan init mencatat waktunya sendiri
+/// sehingga baris ready yang gagal tidak memicu retry
+/// seketika di thread yang sama.
+fn startup_log_retry_due(last_ms: u64, now_ms: u64) -> bool {
+    last_ms == u64::MAX || now_ms.saturating_sub(last_ms) >= 5000
+}
+
+fn startup_log_line(stage: &str) -> String {
+    format!(
+        "sodium startup t_ms={} mono_ms={} stage={}",
+        epoch_ms(),
+        startup_log_monotonic_ms(),
+        stage
+    )
+}
 
 fn path_is_symlink_or_reparse(path: &Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
@@ -233,10 +267,105 @@ fn startup_log_push_pending(line: String) {
     pending.push(line);
 }
 
+/// Jadwalkan retry init di thread sendiri, ter-throttle
+/// monotonik. Pemanggil log (thread utama handler event,
+/// pemegang ops shortcut, setup Tauri) tidak pernah
+/// menjalankan init/reopen/drain pending secara sinkron:
+/// init yang lambat atau gagal tidak menahan pemanggil
+/// dan tidak rekursi ke mutex init yang sedang dipegang.
+fn schedule_startup_log_retry() {
+    let now = startup_log_monotonic_ms();
+    let last = STARTUP_LOG_RETRY_MS.load(std::sync::atomic::Ordering::SeqCst);
+    if !startup_log_retry_due(last, now)
+        || STARTUP_LOG_RETRY_MS
+            .compare_exchange(
+                last,
+                now,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_err()
+    {
+        return;
+    }
+    let Some(dir) = lock_recover(&STARTUP_LOG_DIR).clone() else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("sodium-startup-log-retry".to_string())
+        .spawn(move || startup_log_init(&dir));
+}
+
+/// Drain pending ke slot yang sudah terbukti terbuka
+/// tidak perlu throttle reopen: satu thread drain saja,
+/// flag dibersihkan sebelum init supaya baris yang
+/// masuk selama drain dapat menjadwalkan drain berikut.
+fn schedule_startup_log_drain() {
+    if !STARTUP_LOG_READY.load(std::sync::atomic::Ordering::SeqCst) {
+        schedule_startup_log_retry();
+        return;
+    }
+    if STARTUP_LOG_DRAIN_SCHEDULED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let Some(dir) = lock_recover(&STARTUP_LOG_DIR).clone() else {
+        STARTUP_LOG_DRAIN_SCHEDULED.store(false, std::sync::atomic::Ordering::SeqCst);
+        return;
+    };
+    if std::thread::Builder::new()
+        .name("sodium-startup-log-drain".to_string())
+        .spawn(move || {
+            STARTUP_LOG_DRAIN_SCHEDULED.store(false, std::sync::atomic::Ordering::SeqCst);
+            startup_log_init(&dir);
+        })
+        .is_err()
+    {
+        STARTUP_LOG_DRAIN_SCHEDULED.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn startup_log_requeue_front(lines: Vec<String>) {
+    if lines.is_empty() {
+        return;
+    }
+    let mut pending = lock_recover(&STARTUP_LOG_PENDING);
+    for line in lines.into_iter().rev() {
+        pending.insert(0, line);
+    }
+    while pending.len() > 200 {
+        pending.remove(0);
+    }
+}
+
 fn startup_log_write(line: String) {
     eprintln!("{line}");
     use std::io::Write;
-    let mut slot = lock_recover(&STARTUP_LOG);
+    // Urutan dijaga: bila pending lama belum terdrain,
+    // baris baru ikut antre di belakangnya dan thread
+    // retry yang mendrain, bukan menyalip ke berkas.
+    if !lock_recover(&STARTUP_LOG_PENDING).is_empty() {
+        startup_log_push_pending(line);
+        schedule_startup_log_drain();
+        return;
+    }
+    // Try-lock slot: pemanggil tidak menunggu mutex log
+    // yang dipegang thread init/rotasi/reopen. Baris
+    // masuk pending dan didrain thread retry.
+    let mut slot = match STARTUP_LOG.try_lock() {
+        Ok(slot) => slot,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            startup_log_push_pending(line);
+            schedule_startup_log_drain();
+            return;
+        }
+    };
+    if slot.is_none() {
+        drop(slot);
+        startup_log_push_pending(line);
+        schedule_startup_log_retry();
+        return;
+    }
     // Rotasi saat berjalan: log proses panjang tetap
     // terikat 256 KB + satu baris, bukan hanya saat init.
     let needs_rotate = slot
@@ -252,13 +381,9 @@ fn startup_log_write(line: String) {
         }
     }
     // Tulis + flush di bawah mutex supaya baris tidak
-    // tercampur, tetapi sync_data di luar mutex: fsync
-    // disk lambat tidak boleh menahan penulis tahap lain
-    // (termasuk thread utama di handler event) di antrean
-    // mutex log. Handle kloning menunjuk berkas yang sama;
-    // rotasi sesudahnya tidak membatalkan sync baris ini.
+    // tercampur, sync_data di luar mutex: fsync disk
+    // lambat tidak menahan penulis tahap lain.
     let mut sync_handle = None;
-    let mut pending_line = None;
     let mut written = false;
     if let Some(log) = slot.as_mut() {
         if writeln!(log.file, "{line}").is_ok() {
@@ -269,10 +394,11 @@ fn startup_log_write(line: String) {
         }
     }
     if !written && slot.is_some() {
-        // Tulis gagal (berkas diganti/dihapus same-user,
-        // disk penuh sesaat): buka ulang sekali lewat
-        // jalur no-follow yang sama dan coba lagi,
-        // bukan membuang baris tahap diam-diam.
+        // Tulis gagal: buka ulang sekali lewat jalur
+        // no-follow dan coba lagi. Reopen/tulis kedua
+        // gagal mengosongkan slot supaya retry init
+        // benar-benar membuka ulang, bukan early-return
+        // slot Some dengan pending tertahan selamanya.
         let dir = slot.as_ref().map(|log| log.dir.clone());
         *slot = dir.as_deref().and_then(open_startup_log_file);
         if let Some(log) = slot.as_mut() {
@@ -281,83 +407,121 @@ fn startup_log_write(line: String) {
                 let _ = log.file.flush();
                 sync_handle = log.file.try_clone().ok();
                 written = true;
+            } else {
+                *slot = None;
+                STARTUP_LOG_READY.store(false, std::sync::atomic::Ordering::SeqCst);
             }
         }
-    }
-    if !written {
-        pending_line = Some(line);
     }
     drop(slot);
     if let Some(file) = sync_handle {
-        // fsync per baris: bukti tahap hang tidak hilang
-        // di buffer OS bila proses dimatikan paksa atau
-        // daya putus sesudah baris ini.
         let _ = file.sync_data();
     }
-    if let Some(line) = pending_line {
+    if !written {
         startup_log_push_pending(line);
-        // Init pertama gagal (symlink/izin sesaat) bukan
-        // berarti pending ditahan selamanya: coba init
-        // lagi paling cepat tiap 5 detik, pending lama
-        // ditulis urut oleh init yang berhasil.
-        let now = epoch_ms();
-        let last = STARTUP_LOG_RETRY_MS.load(std::sync::atomic::Ordering::SeqCst);
-        if now.saturating_sub(last) >= 5000
-            && STARTUP_LOG_RETRY_MS
-                .compare_exchange(last, now, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst)
-                .is_ok()
-        {
-            if let Some(dir) = lock_recover(&STARTUP_LOG_DIR).clone() {
-                startup_log_init(&dir);
-            }
-        }
+        schedule_startup_log_retry();
     }
 }
 
 fn startup_log_init(dir: &Path) {
     *lock_recover(&STARTUP_LOG_DIR) = Some(dir.to_path_buf());
-    // Satu init saja: dua init bersamaan tidak boleh sama
-    // sama membuka/merotasi lalu saling menimpa slot dan
-    // membuang pending dua kali.
-    let _init_guard = lock_recover(&STARTUP_LOG_INIT);
-    {
-        let slot = lock_recover(&STARTUP_LOG);
-        if slot.is_some() {
-            return;
-        }
-    }
-    // Slot dikunci selama pending ditulis: penulis
-    // bersamaan menunggu, jadi baris pending pra-init
-    // tidak disalip baris tahap yang lebih baru.
-    let sync_handle = {
-        use std::io::Write;
-        let mut slot = lock_recover(&STARTUP_LOG);
-        if slot.is_some() {
-            return;
-        }
-        let Some(mut log) = open_startup_log_file(dir) else {
-            // Gagal buka (symlink, direktori, izin):
-            // pending dipertahankan, tidak diklaim
-            // ready, eprintln saja.
-            eprintln!("sodium startup stage=startup_log_file_failed");
-            return;
-        };
-        let pending: Vec<String> =
-            lock_recover(&STARTUP_LOG_PENDING).drain(..).collect();
-        for line in &pending {
-            if writeln!(log.file, "{line}").is_ok() {
-                log.bytes += line.len() as u64 + 1;
+    // Catat percobaan pada basis monotonik sebelum kerja
+    // apa pun: kegagalan di bawah (termasuk baris ready)
+    // ter-throttle 5 detik, bukan retry seketika.
+    STARTUP_LOG_RETRY_MS.store(
+        startup_log_monotonic_ms(),
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    // Try-lock init: init kedua bersamaan atau rekursif
+    // dari jalur ready/write menyerah, tidak deadlock
+    // mutex non-reentrant di thread setup/pemanggil.
+    let _init_guard = match STARTUP_LOG_INIT.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    use std::io::Write;
+    let mut slot = lock_recover(&STARTUP_LOG);
+    if slot.is_none() {
+        match open_startup_log_file(dir) {
+            Some(log) => *slot = Some(log),
+            None => {
+                STARTUP_LOG_READY.store(false, std::sync::atomic::Ordering::SeqCst);
+                // Gagal buka (symlink/junction, direktori,
+                // izin): pending dipertahankan, tidak
+                // diklaim ready. Retry terjadwal dari
+                // baris log berikutnya sesudah throttle.
+                eprintln!("sodium startup stage=startup_log_file_failed");
+                return;
             }
         }
-        let _ = log.file.flush();
-        let sync_handle = log.file.try_clone().ok();
-        *slot = Some(log);
-        sync_handle
-    };
+    }
+    // Drain pending juga bila slot sudah ada (reopen
+    // gagal sebelumnya, try-lock write menyerah): baris
+    // ready ditulis langsung di bawah slot yang sama,
+    // tidak lewat startup_log() yang bisa rekursi ke
+    // init saat ready gagal ditulis.
+    let mut lines: Vec<String> = lock_recover(&STARTUP_LOG_PENDING).drain(..).collect();
+    lines.push(startup_log_line("startup_log_file_ready"));
+    let mut failed: Vec<String> = Vec::new();
+    let mut sync_handle = None;
+    if let Some(log) = slot.as_mut() {
+        for (idx, line) in lines.iter().enumerate() {
+            if writeln!(log.file, "{line}").is_ok() {
+                log.bytes += line.len() as u64 + 1;
+            } else {
+                failed = lines[idx..].to_vec();
+                break;
+            }
+        }
+        if failed.is_empty() {
+            let _ = log.file.flush();
+            sync_handle = log.file.try_clone().ok();
+        }
+    } else {
+        failed = lines;
+    }
+    if !failed.is_empty() {
+        // Handle rusak tidak dipertahankan: slot kosong
+        // memaksa reopen pada retry berikutnya, baris
+        // gagal kembali ke depan pending urut.
+        *slot = None;
+        STARTUP_LOG_READY.store(false, std::sync::atomic::Ordering::SeqCst);
+        drop(slot);
+        startup_log_requeue_front(failed);
+        return;
+    }
+    STARTUP_LOG_READY.store(true, std::sync::atomic::Ordering::SeqCst);
+    drop(slot);
     if let Some(file) = sync_handle {
         let _ = file.sync_data();
     }
-    startup_log("startup_log_file_ready");
+    // Lepas guard init sebelum menjadwalkan drain:
+    // thread drain try-lock init tidak boleh menyerah
+    // karena guard fungsi ini masih hidup.
+    drop(_init_guard);
+    // Baris yang masuk pending selama drain di atas
+    // (try-lock write menyerah) didrain sekarang juga.
+    if !lock_recover(&STARTUP_LOG_PENDING).is_empty() {
+        schedule_startup_log_drain();
+    }
+}
+
+/// Init log dari setup Tauri di thread sendiri: buka
+/// berkas, rotasi, drain pending, dan fsync tidak
+/// menahan setup/jendela bila disk lambat. Urutan baris
+/// dijaga antre pending selama init belum selesai.
+fn startup_log_init_async(dir: PathBuf) {
+    *lock_recover(&STARTUP_LOG_DIR) = Some(dir.clone());
+    if std::thread::Builder::new()
+        .name("sodium-startup-log-init".to_string())
+        .spawn(move || startup_log_init(&dir))
+        .is_err()
+    {
+        // Spawn gagal: pending tetap antre, baris log
+        // berikutnya menjadwalkan retry ter-throttle.
+        STARTUP_LOG_RETRY_MS.store(u64::MAX, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// Tahap sekali per proses untuk event yang berulang
@@ -374,18 +538,13 @@ fn startup_log_once(stage: &'static str) {
 }
 
 fn startup_log(stage: &str) {
-    startup_log_write(format!(
-        "sodium startup t_ms={} stage={}",
-        epoch_ms(),
-        stage
-    ));
+    startup_log_write(startup_log_line(stage));
 }
 
 fn startup_stage(stage: &str, started: std::time::Instant) {
     startup_log_write(format!(
-        "sodium startup t_ms={} stage={} ms={}",
-        epoch_ms(),
-        stage,
+        "{} ms={}",
+        startup_log_line(stage),
         started.elapsed().as_millis()
     ));
 }
@@ -411,9 +570,8 @@ fn startup_log_command(stage: String, ms: Option<u64>) {
     if STAGES.contains(&stage.as_str()) {
         match ms {
             Some(ms) if ms <= 600_000 => startup_log_write(format!(
-                "sodium startup t_ms={} stage={} ms={}",
-                epoch_ms(),
-                stage,
+                "{} ms={}",
+                startup_log_line(&stage),
                 ms
             )),
             _ => startup_log(&stage),
@@ -430,8 +588,9 @@ fn spawn_main_heartbeat_watchdog() {
         if stale_ms > 5000 {
             if !MAIN_HEARTBEAT_STALE.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 startup_log_write(format!(
-                    "sodium startup t_ms={} stage=main_heartbeat_stale stale_ms={}",
-                    epoch_ms(), stale_ms
+                    "{} stale_ms={}",
+                    startup_log_line("main_heartbeat_stale"),
+                    stale_ms
                 ));
             }
         } else if MAIN_HEARTBEAT_STALE.swap(false, std::sync::atomic::Ordering::SeqCst) {
@@ -4011,12 +4170,19 @@ fn parse_quick_shortcut(
     let (key, mods) = parts.split_last()?;
     let mut modifiers = Modifiers::empty();
     for m in mods {
-        match *m {
-            "Ctrl" => modifiers |= Modifiers::CONTROL,
-            "Alt" => modifiers |= Modifiers::ALT,
-            "Shift" => modifiers |= Modifiers::SHIFT,
+        let flag = match *m {
+            "Ctrl" => Modifiers::CONTROL,
+            "Alt" => Modifiers::ALT,
+            "Shift" => Modifiers::SHIFT,
             _ => return None,
+        };
+        // Modifier duplikat (Alt+Alt+Space) tidak sah:
+        // UI menolaknya, Rust tidak boleh mendaftarkannya
+        // lalu label UI tampil failed padahal aktif.
+        if modifiers.contains(flag) {
+            return None;
         }
+        modifiers |= flag;
     }
     if modifiers.is_empty() {
         return None;
@@ -4067,6 +4233,27 @@ fn parse_quick_shortcut(
     Some(Shortcut::new(Some(modifiers), code))
 }
 
+/// Bentuk kanonik combo (Ctrl, Alt, Shift, lalu tombol)
+/// sama seperti normalizeQuickShortcut UI. Combo config
+/// nonkanonik sah (Shift+Alt+K) menjadi Alt+Shift+K di
+/// semua tempat: effective Rust, label UI, perbandingan
+/// swap, dan simpanan berikutnya tidak berbeda string
+/// untuk shortcut yang sama. Duplikat/reserved None.
+fn canonical_quick_shortcut(combo: &str) -> Option<String> {
+    if combo == "off" {
+        return Some("off".to_string());
+    }
+    parse_quick_shortcut(combo)?;
+    let parts: Vec<&str> = combo.split('+').collect();
+    let (key, mods) = parts.split_last()?;
+    let mut out: Vec<&str> = ["Ctrl", "Alt", "Shift"]
+        .into_iter()
+        .filter(|m| mods.contains(m))
+        .collect();
+    out.push(key);
+    Some(out.join("+"))
+}
+
 /// Combo tersimpan config untuk setup: Rust tidak boleh
 /// mendaftarkan bawaan Alt+Space bila pengguna menyimpan
 /// combo lain atau off (mencuri Alt+Space aplikasi lain
@@ -4109,9 +4296,12 @@ fn saved_quick_shortcut_from(state: &ConfigRead) -> SavedQuickShortcut {
         None => SavedQuickShortcut { effective: "Alt+Space".to_string(), display: "Alt+Space".to_string(), invalid: false },
         Some(v) => match v.as_str() {
             Some("off") => SavedQuickShortcut { effective: "off".to_string(), display: "off".to_string(), invalid: false },
-            Some(combo) if parse_quick_shortcut(combo).is_some() => SavedQuickShortcut {
-                effective: combo.to_string(), display: combo.to_string(), invalid: false,
-            },
+            Some(combo) if canonical_quick_shortcut(combo).is_some() => {
+                let canonical = canonical_quick_shortcut(combo).unwrap();
+                SavedQuickShortcut {
+                    effective: canonical.clone(), display: canonical, invalid: false,
+                }
+            }
             // Reserved/tidak sah: label apa adanya (dipotong,
             // tanpa karakter kontrol) + failed, effective off
             // supaya Alt+Space bawaan tidak dicuri.
@@ -8877,10 +9067,13 @@ async fn set_quick_shortcut(
     seq: u64,
 ) -> Result<QuickShortcutOutcome, String> {
     startup_log("quick_shortcut_set_enter");
-    if combo != "off" && parse_quick_shortcut(&combo).is_none() {
+    // Kanonik sejak pintu masuk: invoke langsung
+    // nonkanonik tidak menyimpan string berbeda untuk
+    // shortcut sama, duplikat/reserved ditolak.
+    let Some(combo) = canonical_quick_shortcut(&combo) else {
         startup_log("quick_shortcut_set_failed");
         return Err("quick-shortcut-invalid".to_string());
-    }
+    };
     let handle = app.clone();
     // Ok((status, jadwalkan_worker_desired)) atau
     // Err((kode_error, jadwalkan_worker_desired)).
@@ -8909,7 +9102,10 @@ async fn set_quick_shortcut(
                 return Ok(("stale", None));
             }
             let gs = handle.global_shortcut();
-            let old_combo = lock_recover(&state.quick_shortcut).clone();
+            let old_combo = canonical_quick_shortcut(
+                &lock_recover(&state.quick_shortcut).clone(),
+            )
+            .unwrap_or_else(|| lock_recover(&state.quick_shortcut).clone());
             let (desired, desired_gen) = {
                 let desired = lock_recover(&state.focus_shortcut_desired);
                 (
@@ -10808,6 +11004,12 @@ async fn save_config(app: tauri::AppHandle, data: String) -> Result<(), String> 
         let _config_guard = lock_recover(&state.config_lock);
         let dir = handle.path().app_data_dir().map_err(|e| e.to_string())?;
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        // Snapshot masuk dibatasi cap yang sama dengan
+        // baca: snapshot raksasa tidak diparse/ditulis
+        // menjadi config yang berikutnya tidak terbaca.
+        if data.len() as u64 > CONFIG_MAX_BYTES {
+            return Err("config-too-large".to_string());
+        }
         // Config ada tetapi tidak terbaca: berhenti
         // sebelum backup/save menimpa apa pun. Snapshot
         // masuk juga wajib objek JSON yang sah.
@@ -10824,6 +11026,11 @@ async fn save_config(app: tauri::AppHandle, data: String) -> Result<(), String> 
         let data = preserve_healthy_services(existing.as_deref(), data);
         let data = preserve_quick_shortcut(existing.as_deref(), data);
         let data = preserve_lock_key(existing.as_deref(), data);
+        // Key asing/lock disk yang dipertahankan tidak
+        // boleh mendorong hasil melewati cap baca.
+        if data.len() as u64 > CONFIG_MAX_BYTES {
+            return Err("config-too-large".to_string());
+        }
         startup_log_once("config_save_enter");
         match write_data_file_atomic(&dir, "config.json", &data) {
             Ok(()) => {
@@ -10846,22 +11053,33 @@ async fn save_config(app: tauri::AppHandle, data: String) -> Result<(), String> 
 fn preserve_quick_shortcut(existing: Option<&str>, data: String) -> String {
     let Some(text) = existing else { return data };
     let Ok(existing) = serde_json::from_str::<serde_json::Value>(text) else { return data };
-    let Some(saved) = existing.get("data").and_then(|d| d.get("sodium.quickShortcut")).and_then(|v| v.as_str()) else { return data };
-    if saved != "off" && parse_quick_shortcut(saved).is_none() { return data; }
+    let Some(saved_raw) = existing.get("data").and_then(|d| d.get("sodium.quickShortcut")).and_then(|v| v.as_str()) else { return data };
+    let Some(saved) = canonical_quick_shortcut(saved_raw) else { return data };
     let Ok(mut incoming) = serde_json::from_str::<serde_json::Value>(&data) else { return data };
     let Some(obj) = incoming.as_object_mut() else { return data };
     let data_obj = obj.entry("data".to_string()).or_insert_with(|| serde_json::json!({}));
     let Some(data_obj) = data_obj.as_object_mut() else { return data };
-    let incoming_ok = match data_obj.get("sodium.quickShortcut").and_then(|v| v.as_str()) {
-        Some("off") => true,
-        Some(combo) => parse_quick_shortcut(combo).is_some(),
-        None => false,
-    };
-    if !incoming_ok {
-        data_obj.insert("sodium.quickShortcut".to_string(), serde_json::Value::String(saved.to_string()));
-        if let Ok(out) = serde_json::to_string(&incoming) { return out; }
+    let incoming_canonical = data_obj
+        .get("sodium.quickShortcut")
+        .and_then(|v| v.as_str())
+        .and_then(canonical_quick_shortcut);
+    match incoming_canonical {
+        Some(canonical) => {
+            // Nonkanonik sah ditulis ulang kanonik, bukan
+            // dipertahankan sebagai string berbeda.
+            data_obj.insert(
+                "sodium.quickShortcut".to_string(),
+                serde_json::Value::String(canonical),
+            );
+        }
+        None => {
+            data_obj.insert(
+                "sodium.quickShortcut".to_string(),
+                serde_json::Value::String(saved),
+            );
+        }
     }
-    data
+    serde_json::to_string(&incoming).unwrap_or(data)
 }
 
 /// Carry the top-level "sodium.lock" entry of the on-disk
@@ -10883,8 +11101,13 @@ fn preserve_lock_key(existing: Option<&str>, data: String) -> String {
         return data;
     };
     obj.remove("sodium.lock");
+    // Key asing snapshot masuk tidak dipercaya/ditanam:
+    // hanya sampul + data sodium.* dari UI, key asing
+    // yang dipertahankan hanya yang sudah ada di disk.
+    obj.retain(|k, _| matches!(k.as_str(), "schemaVersion" | "rev" | "data"));
     if let Some(data_obj) = obj.get_mut("data").and_then(|d| d.as_object_mut()) {
         data_obj.remove("sodium.lock");
+        data_obj.retain(|k, _| k.starts_with("sodium."));
     }
     if let Some(text) = existing {
         if let Ok(existing) = serde_json::from_str::<serde_json::Value>(text) {
@@ -10987,6 +11210,9 @@ fn write_config_value(app: &tauri::AppHandle, value: &serde_json::Value) -> Resu
     }
     backup_config_once(&dir)?;
     let text = serde_json::to_string(value).map_err(|e| e.to_string())?;
+    if text.len() as u64 > CONFIG_MAX_BYTES {
+        return Err("config-too-large".to_string());
+    }
     write_data_file_atomic(&dir, "config.json", &text).map_err(|e| e.to_string())
 }
 
@@ -11993,12 +12219,12 @@ pub fn run() {
             let guard_ms = stage_started.elapsed();
             if let Ok(dir) = app.path().app_data_dir() {
                 let _ = std::fs::create_dir_all(&dir);
-                startup_log_init(&dir);
+                startup_log_init_async(dir);
             }
             startup_log("setup_enter");
             startup_log_write(format!(
-                "sodium startup t_ms={} stage=data_guard_claimed ms={}",
-                epoch_ms(),
+                "{} ms={}",
+                startup_log_line("data_guard_claimed"),
                 guard_ms.as_millis()
             ));
             let stage_started = std::time::Instant::now();
@@ -12397,7 +12623,7 @@ mod tests {
         claim_boot_gen, focus_shortcut_skip, create_new_no_follow,
         open_append_no_follow, open_truncate_no_follow,
         quick_shortcut_plan, QuickShortcutPlan, backup_config_capped,
-        claim_quick_shortcut_seq, preserve_lock_key, saved_quick_shortcut_from, preserve_quick_shortcut, read_config_text, read_config_state, ConfigRead, parse_config_object,
+        claim_quick_shortcut_seq, preserve_lock_key, saved_quick_shortcut_from, preserve_quick_shortcut, read_config_text, read_config_state, ConfigRead, parse_config_object, canonical_quick_shortcut, parse_quick_shortcut, startup_log_retry_due,
     };
     use std::cell::Cell;
     use std::collections::{HashMap, HashSet, VecDeque};
@@ -14174,6 +14400,54 @@ mod tests {
     }
 
     #[test]
+    fn quick_shortcut_canonical_duplicate_noncanonical() {
+        assert_eq!(canonical_quick_shortcut("Shift+Alt+K").as_deref(), Some("Alt+Shift+K"));
+        assert_eq!(canonical_quick_shortcut("Shift+Ctrl+Alt+K").as_deref(), Some("Ctrl+Alt+Shift+K"));
+        assert_eq!(canonical_quick_shortcut("off").as_deref(), Some("off"));
+        // Duplikat ditolak Rust dan UI sama-sama.
+        assert!(canonical_quick_shortcut("Alt+Alt+Space").is_none());
+        assert!(parse_quick_shortcut("Alt+Alt+Space").is_none());
+        // Reserved nonkanonik tetap reserved.
+        assert!(canonical_quick_shortcut("Shift+Alt+L").is_none());
+        assert!(canonical_quick_shortcut("Alt+Space ").is_none());
+        let saved = saved_quick_shortcut_from(&ConfigRead::Text(
+            r#"{"data":{"sodium.quickShortcut":"Shift+Alt+K"}}"#.to_string()));
+        assert_eq!(saved.effective, "Alt+Shift+K");
+        assert_eq!(saved.display, "Alt+Shift+K");
+        assert!(!saved.invalid);
+        let dup = saved_quick_shortcut_from(&ConfigRead::Text(
+            r#"{"data":{"sodium.quickShortcut":"Alt+Alt+Space"}}"#.to_string()));
+        assert_eq!(dup.effective, "off");
+        assert_eq!(dup.display, "Alt+Alt+Space");
+        assert!(dup.invalid);
+    }
+
+    #[test]
+    fn startup_log_retry_throttle_monotonic() {
+        // Belum ada percobaan: lolos. Percobaan baru saja
+        // gagal (termasuk baris ready): tahan 5 detik,
+        // tidak rekursi/retry seketika di thread sama.
+        assert!(startup_log_retry_due(u64::MAX, 0));
+        assert!(!startup_log_retry_due(100, 100));
+        assert!(!startup_log_retry_due(100, 5099));
+        assert!(startup_log_retry_due(100, 5100));
+        // Jam monotonik mundur tidak ada; saturating aman.
+        assert!(!startup_log_retry_due(5100, 100));
+    }
+
+    #[test]
+    fn preserve_strips_incoming_foreign_keys() {
+        let existing = r#"{"data":{"asingDisk":1},"asingTopDisk":true,"sodium.lock":{"v":1}}"#;
+        let out = preserve_lock_key(
+            Some(existing),
+            r#"{"schemaVersion":1,"rev":2,"data":{"sodium.theme":"glass","asingMasuk":2},"asingTopMasuk":true}"#.to_string(),
+        );
+        assert!(out.contains("asingDisk") && out.contains("asingTopDisk"));
+        assert!(!out.contains("asingMasuk") && !out.contains("asingTopMasuk"));
+        assert!(out.contains("glass"));
+    }
+
+    #[test]
     fn quick_shortcut_seq_rejects_stale_late_invoke() {
         // Invoke timeout UI yang mendarat terlambat tidak
         // boleh menimpa combo permintaan yang lebih baru.
@@ -14224,6 +14498,28 @@ mod tests {
         assert!(read_config_text(&dir).is_none());
         assert!(backup_config_capped(&dir, 1024).is_err());
         assert!(!dir.join("config.json.bak").exists());
+        // startup.log junction: open log menolak, isi
+        // folder target tidak disentuh.
+        assert!(open_startup_log_file(&dir).is_none());
+        // .tmp junction: tulis atomik membersihkan
+        // tautannya saja lalu menulis berkas biasa.
+        let tmp_link = dir.join("window-state.json.tmp");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&tmp_link)
+            .arg(&target_dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        write_data_file_atomic(&dir, "window-state.json", "{}").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("window-state.json")).unwrap(),
+            "{}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(target_dir.join("content.txt")).unwrap(),
+            "jangan"
+        );
         let _ = std::fs::remove_dir(&link);
         let _ = std::fs::remove_dir(&cfg_link);
         let _ = std::fs::remove_dir_all(&dir);
