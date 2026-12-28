@@ -34,52 +34,197 @@ static MAIN_HEARTBEAT_STALE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// Log tahap startup ke berkas startup.log di folder data
-/// aplikasi (%APPDATA%\\id.sodium.dev di Windows), append dan
+/// aplikasi (%APPDATA%\id.sodium.dev di Windows), append dan
 /// flush tiap baris supaya tahap terakhir sebelum hang tetap
 /// terbaca. Rotasi kecil: di atas 256 KB berkas lama menjadi
-/// startup.log.old. Isi hanya nama tahap dan durasi; tidak ada
-/// isi config, PIN, token, atau cookie. Baris sebelum folder
-/// data dikenal ditampung lalu ditulis saat init.
-static STARTUP_LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
+/// startup.log.old, juga saat proses berjalan lama. Isi hanya
+/// nama tahap dan durasi; tidak ada isi config, PIN, token,
+/// cookie, atau URL. Baris sebelum folder data dikenal
+/// ditampung lalu ditulis saat init. Init hanya sesudah
+/// data guard diklaim, jadi build lain yang ditolak tidak
+/// merotasi atau menulis log proses yang sedang jalan.
+/// Symlink/reparse point pada startup.log ditolak: proses
+/// same-user lain tidak dapat mengarahkan append log ke
+/// berkas lain lewat tautan yang ditanam di folder data.
+const STARTUP_LOG_MAX_BYTES: u64 = 256 * 1024;
+struct StartupLogFile {
+    file: std::fs::File,
+    dir: PathBuf,
+    bytes: u64,
+}
+static STARTUP_LOG: Mutex<Option<StartupLogFile>> = Mutex::new(None);
 static STARTUP_LOG_PENDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static STARTUP_LOG_ONCE: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
+
+fn path_is_symlink_or_reparse(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT: junction dan reparse
+        // lain tidak selalu terbaca is_symlink.
+        if meta.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Berkas log aman dibuka append: belum ada, atau berkas
+/// biasa bukan symlink/reparse. Direktori dan jenis lain
+/// ditolak, metadata tautan tidak diikuti.
+fn startup_log_path_safe(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta.is_file() && !path_is_symlink_or_reparse(path),
+        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+/// Hapus startup.log.old sebelum rotasi. Di Windows rename
+/// gagal bila tujuan sudah ada, jadi .old lama wajib
+/// dibersihkan dulu. Symlink .old dihapus tautannya saja,
+/// targetnya tidak disentuh. Direktori biasa tidak dihapus.
+fn remove_startup_log_old(dir: &Path) -> std::io::Result<()> {
+    let old = dir.join("startup.log.old");
+    let meta = match std::fs::symlink_metadata(&old) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if meta.is_dir() && !path_is_symlink_or_reparse(&old) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "startup.log.old is a directory",
+        ));
+    }
+    std::fs::remove_file(&old).or_else(|_| std::fs::remove_dir(&old))
+}
+
+fn rotate_startup_log_file(dir: &Path) -> std::io::Result<()> {
+    let path = dir.join("startup.log");
+    if !startup_log_path_safe(&path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "startup.log is not a regular file",
+        ));
+    }
+    remove_startup_log_old(dir)?;
+    std::fs::rename(&path, dir.join("startup.log.old"))
+}
+
+fn open_startup_log_file(dir: &Path) -> Option<StartupLogFile> {
+    let path = dir.join("startup.log");
+    if !startup_log_path_safe(&path) {
+        return None;
+    }
+    // Ukuran dari symlink_metadata: tautan sudah ditolak di
+    // atas, jadi angka ini milik berkas log sendiri.
+    let existing = std::fs::symlink_metadata(&path)
+        .map(|meta| meta.len())
+        .unwrap_or(0);
+    if existing > STARTUP_LOG_MAX_BYTES {
+        // Rotasi gagal (mis. .old terkunci) tidak boleh
+        // membuat log tumbuh tanpa batas: potong berkas
+        // log sendiri, tahap baru tetap tercatat.
+        if rotate_startup_log_file(dir).is_err() {
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&path);
+        }
+    }
+    if !startup_log_path_safe(&path) {
+        return None;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .ok()?;
+    // Metadata dari handle terbuka, bukan path: yang diukur
+    // berkas yang benar-benar akan ditulis.
+    let bytes = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    Some(StartupLogFile {
+        file,
+        dir: dir.to_path_buf(),
+        bytes,
+    })
+}
+
+fn startup_log_push_pending(line: String) {
+    let mut pending = lock_recover(&STARTUP_LOG_PENDING);
+    if pending.len() >= 200 {
+        pending.remove(0);
+    }
+    pending.push(line);
+}
 
 fn startup_log_write(line: String) {
     eprintln!("{line}");
-    let mut slot = STARTUP_LOG.lock().unwrap();
-    match slot.as_mut() {
-        Some(file) => {
-            use std::io::Write;
-            let _ = writeln!(file, "{line}");
-            let _ = file.flush();
+    use std::io::Write;
+    let mut slot = lock_recover(&STARTUP_LOG);
+    // Rotasi saat berjalan: log proses panjang tetap
+    // terikat 256 KB + satu baris, bukan hanya saat init.
+    let needs_rotate = slot
+        .as_ref()
+        .map(|log| log.bytes > 0 && log.bytes + line.len() as u64 + 1 > STARTUP_LOG_MAX_BYTES)
+        .unwrap_or(false);
+    if needs_rotate {
+        if let Some(log) = slot.take() {
+            let dir = log.dir.clone();
+            drop(log.file);
+            let _ = rotate_startup_log_file(&dir);
+            *slot = open_startup_log_file(&dir);
         }
-        None => {
-            let mut pending = STARTUP_LOG_PENDING.lock().unwrap();
-            if pending.len() < 200 {
-                pending.push(line);
+    }
+    match slot.as_mut() {
+        Some(log) => {
+            if writeln!(log.file, "{line}").is_ok() {
+                log.bytes += line.len() as u64 + 1;
+                let _ = log.file.flush();
             }
         }
+        None => startup_log_push_pending(line),
     }
 }
 
 fn startup_log_init(dir: &Path) {
-    let path = dir.join("startup.log");
-    if let Ok(meta) = std::fs::metadata(&path) {
-        if meta.len() > 256 * 1024 {
-            let _ = std::fs::rename(&path, dir.join("startup.log.old"));
+    {
+        let slot = lock_recover(&STARTUP_LOG);
+        if slot.is_some() {
+            return;
         }
     }
-    if let Ok(file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
-        *STARTUP_LOG.lock().unwrap() = Some(file);
-    }
-    let pending: Vec<String> = STARTUP_LOG_PENDING.lock().unwrap().drain(..).collect();
+    let Some(log) = open_startup_log_file(dir) else {
+        // Gagal buka (symlink, direktori, izin): pending
+        // dipertahankan, tidak diklaim ready, eprintln saja.
+        eprintln!("sodium startup stage=startup_log_file_failed");
+        return;
+    };
+    *lock_recover(&STARTUP_LOG) = Some(log);
+    let pending: Vec<String> = lock_recover(&STARTUP_LOG_PENDING).drain(..).collect();
     for line in pending {
         startup_log_write(line);
     }
     startup_log("startup_log_file_ready");
+}
+
+/// Tahap sekali per proses untuk event yang berulang
+/// (config save, navigasi pertama): log tetap kecil dan
+/// tidak memuat URL atau isi config.
+fn startup_log_once(stage: &'static str) {
+    let fresh = {
+        let mut seen = lock_recover(&STARTUP_LOG_ONCE);
+        seen.get_or_insert_with(HashSet::new).insert(stage)
+    };
+    if fresh {
+        startup_log(stage);
+    }
 }
 
 fn startup_log(stage: &str) {
@@ -142,6 +287,52 @@ fn spawn_main_heartbeat_watchdog() {
             startup_log("main_heartbeat_recovered");
         }
     });
+}
+
+
+/// Tulis berkas data atomik lewat .tmp di folder yang sama.
+/// .tmp symlink/reparse atau bukan berkas biasa dibersihkan
+/// tautannya dulu, jadi tulisan tidak mengikuti tautan
+/// same-user ke berkas lain. Rename mengganti tujuan.
+fn write_data_file_atomic(dir: &Path, file_name: &str, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!("{file_name}.tmp"));
+    if let Ok(meta) = std::fs::symlink_metadata(&tmp) {
+        if path_is_symlink_or_reparse(&tmp) || !meta.is_file() {
+            std::fs::remove_file(&tmp).or_else(|_| std::fs::remove_dir(&tmp))?;
+        }
+    }
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)?;
+        file.write_all(text.as_bytes())?;
+        file.flush()?;
+    }
+    std::fs::rename(&tmp, dir.join(file_name))
+}
+
+/// Baca teks pilihan pengguna dengan batas keras dari
+/// handle terbuka: metadata path lalu read terpisah dapat
+/// ditukar symlink same-user di antaranya dan melewati cap.
+fn read_text_capped(path: &Path, max_bytes: u64) -> Result<String, String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let size = file.metadata().map_err(|e| e.to_string())?.len();
+    if size > max_bytes {
+        return Err("file-too-large".to_string());
+    }
+    let mut text = String::new();
+    file.take(max_bytes + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| e.to_string())?;
+    if text.len() as u64 > max_bytes {
+        return Err("file-too-large".to_string());
+    }
+    Ok(text)
 }
 
 /// Bahasa aktif untuk teks Rust (v0.23.0). Frontend yang
@@ -3980,7 +4171,7 @@ fn save_window_state(app: &tauri::AppHandle, window: &tauri::Window) {
     if let Ok(dir) = app.path().app_data_dir() {
         let _ = std::fs::create_dir_all(&dir);
         if let Ok(text) = serde_json::to_string(&saved) {
-            let _ = std::fs::write(dir.join("window-state.json"), text);
+            let _ = write_data_file_atomic(&dir, "window-state.json", &text);
         }
     }
 }
@@ -4265,7 +4456,7 @@ fn create_service_webview(
     if visibility_gate(state).blocked {
         let _ = wv.hide();
     }
-    attach_bridge(app, &wv, id);
+    attach_bridge(app, &wv, id, incarnation);
     // Crash/nav watchers (v0.18.3): ProcessFailed recovery and
     // the history/source reports behind the topbar buttons.
     // The creation URL is remembered first, so a browser-
@@ -4329,7 +4520,7 @@ fn create_service_webview(
 /// makes registration exactly-once however the calls
 /// interleave.
 #[cfg(target_os = "windows")]
-fn attach_bridge(app: &tauri::AppHandle, wv: &tauri::Webview, id: &str) {
+fn attach_bridge(app: &tauri::AppHandle, wv: &tauri::Webview, id: &str, incarnation: u64) {
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
     use webview2_com::{take_pwstr, WebMessageReceivedEventHandler};
     use windows::core::PWSTR;
@@ -4351,18 +4542,30 @@ fn attach_bridge(app: &tauri::AppHandle, wv: &tauri::Webview, id: &str) {
         }
     }
     let _ = wv.with_webview(move |platform| {
+        // Closure antre dari webview lama yang sudah dihancur
+        // dan dibuat ulang tidak boleh mendaftar handler
+        // incarnation basi atau mencuri klaim yang baru.
+        {
+            let state = app.state::<AppState>();
+            if load_incarnation(&state, &id) != Some(incarnation) {
+                return;
+            }
+        }
         let controller = platform.controller();
         let core: ICoreWebView2 = match unsafe { controller.CoreWebView2() } {
             Ok(c) => c,
             Err(_) => {
                 // Release the claim so the show paths can
                 // retry instead of leaving the bridge dead.
+                // Hanya bila incarnation ini masih yang hidup.
                 let state = app.state::<AppState>();
-                state
-                    .bridge_attached
-                    .lock()
-                    .unwrap()
-                    .remove(&label_for(&id));
+                if load_incarnation(&state, &id) == Some(incarnation) {
+                    state
+                        .bridge_attached
+                        .lock()
+                        .unwrap()
+                        .remove(&label_for(&id));
+                }
                 return;
             }
         };
@@ -4370,6 +4573,13 @@ fn attach_bridge(app: &tauri::AppHandle, wv: &tauri::Webview, id: &str) {
         let handler_app = app.clone();
         let handler_id = id.clone();
         let handler = WebMessageReceivedEventHandler::create(Box::new(move |_sender, args| {
+            // Event webview lama sesudah recreate diabaikan.
+            {
+                let state = handler_app.state::<AppState>();
+                if load_incarnation(&state, &handler_id) != Some(incarnation) {
+                    return Ok(());
+                }
+            }
             // Liveness before everything (v0.10.1): count the
             // RAW callback — before the message is extracted,
             // let alone parsed. The count measures whether the
@@ -4417,6 +4627,12 @@ fn attach_bridge(app: &tauri::AppHandle, wv: &tauri::Webview, id: &str) {
                 let native_id = id.clone();
                 let native_handler =
                     NotificationReceivedEventHandler::create(Box::new(move |_sender, args| {
+                        {
+                            let state = native_app.state::<AppState>();
+                            if load_incarnation(&state, &native_id) != Some(incarnation) {
+                                return Ok(());
+                            }
+                        }
                         let Some(args) = args else {
                             return Ok(());
                         };
@@ -4496,7 +4712,9 @@ fn attach_bridge(app: &tauri::AppHandle, wv: &tauri::Webview, id: &str) {
             // next show (the retry insurance itself is
             // v0.10.1).
             let state = app.state::<AppState>();
-            state.bridge_attached.lock().unwrap().remove(&label);
+            if load_incarnation(&state, &id) == Some(incarnation) {
+                state.bridge_attached.lock().unwrap().remove(&label);
+            }
         }
     });
 }
@@ -4504,7 +4722,7 @@ fn attach_bridge(app: &tauri::AppHandle, wv: &tauri::Webview, id: &str) {
 /// Sodium ships for Windows only; anywhere else the bridge is
 /// simply absent and pages cannot report notifications.
 #[cfg(not(target_os = "windows"))]
-fn attach_bridge(_app: &tauri::AppHandle, _wv: &tauri::Webview, _id: &str) {}
+fn attach_bridge(_app: &tauri::AppHandle, _wv: &tauri::Webview, _id: &str, _incarnation: u64) {}
 
 /// Re-attach insurance (v0.10.1): paths that SHOW a service
 /// call this so a live webview whose handler registration
@@ -4518,8 +4736,10 @@ fn ensure_bridge_attached(app: &tauri::AppHandle, state: &AppState, id: &str) {
     if state.bridge_attached.lock().unwrap().contains(&label) {
         return;
     }
-    if let Some(wv) = app.get_webview(&label) {
-        attach_bridge(app, &wv, id);
+    if let (Some(wv), Some(incarnation)) =
+        (app.get_webview(&label), load_incarnation(state, id))
+    {
+        attach_bridge(app, &wv, id, incarnation);
     }
 }
 
@@ -4603,12 +4823,25 @@ fn attach_download_observer(
     let app = app.clone();
     let source = source.to_string();
     let _ = wv.with_webview(move |platform| {
+        // Closure antre incarnation lama tidak mendaftar
+        // observer basi dan tidak menghapus klaim baru.
+        if let Some(incarnation) = incarnation {
+            let state = app.state::<AppState>();
+            if load_incarnation(&state, &source) != Some(incarnation) {
+                return;
+            }
+        }
         let controller = platform.controller();
         let core: ICoreWebView2 = match unsafe { controller.CoreWebView2() } {
             Ok(c) => c,
             Err(_) => {
                 let state = app.state::<AppState>();
-                state.dl_observed.lock().unwrap().remove(&label);
+                if incarnation
+                    .map(|inc| load_incarnation(&state, &source) == Some(inc))
+                    .unwrap_or(true)
+                {
+                    state.dl_observed.lock().unwrap().remove(&label);
+                }
                 return;
             }
         };
@@ -4616,13 +4849,24 @@ fn attach_download_observer(
             Ok(c) => c,
             Err(_) => {
                 let state = app.state::<AppState>();
-                state.dl_observed.lock().unwrap().remove(&label);
+                if incarnation
+                    .map(|inc| load_incarnation(&state, &source) == Some(inc))
+                    .unwrap_or(true)
+                {
+                    state.dl_observed.lock().unwrap().remove(&label);
+                }
                 return;
             }
         };
         let handler_app = app.clone();
         let handler_source = source.clone();
         let handler = DownloadStartingEventHandler::create(Box::new(move |_sender, args| {
+            if let Some(incarnation) = incarnation {
+                let state = handler_app.state::<AppState>();
+                if load_incarnation(&state, &handler_source) != Some(incarnation) {
+                    return Ok(());
+                }
+            }
             let Some(args) = args else {
                 return Ok(());
             };
@@ -4656,7 +4900,12 @@ fn attach_download_observer(
             // (or the webview's re-creation) can retry instead
             // of leaving the observer silently dead.
             let state = app.state::<AppState>();
-            state.dl_observed.lock().unwrap().remove(&label);
+            if incarnation
+                .map(|inc| load_incarnation(&state, &source) == Some(inc))
+                .unwrap_or(true)
+            {
+                state.dl_observed.lock().unwrap().remove(&label);
+            }
         }
     });
 }
@@ -4810,6 +5059,7 @@ fn attach_load_watchers(
                 && unsafe { args.Uri(&mut raw) }.is_ok()
             {
                 let uri = take_pwstr(raw);
+                startup_log_once("webview2_navigation_first_start");
                 apply_load_event(
                     &handler_app,
                     &handler_id,
@@ -4899,6 +5149,11 @@ fn attach_load_watchers(
             if unsafe { args.NavigationId(&mut navigation_id) }.is_ok()
                 && unsafe { args.IsSuccess(&mut success) }.is_ok()
             {
+                startup_log_once(if success.as_bool() {
+                    "webview2_navigation_first_done"
+                } else {
+                    "webview2_navigation_first_failed"
+                });
                 apply_load_event(
                     &handler_app,
                     &handler_id,
@@ -4982,6 +5237,12 @@ fn attach_service_watchers(
             let handler_app = app.clone();
             let handler_id = id.clone();
             let handler = ProcessFailedEventHandler::create(Box::new(move |_sender, args| {
+                {
+                    let state = handler_app.state::<AppState>();
+                    if load_incarnation(&state, &handler_id) != Some(incarnation) {
+                        return Ok(());
+                    }
+                }
                 let Some(args) = args else {
                     return Ok(());
                 };
@@ -5001,6 +5262,12 @@ fn attach_service_watchers(
             let handler_app = app.clone();
             let handler_id = id.clone();
             let handler = HistoryChangedEventHandler::create(Box::new(move |sender, _args| {
+                {
+                    let state = handler_app.state::<AppState>();
+                    if load_incarnation(&state, &handler_id) != Some(incarnation) {
+                        return Ok(());
+                    }
+                }
                 if let Some(core) = sender {
                     emit_nav_state(&handler_app, &handler_id, &core);
                 }
@@ -5016,6 +5283,12 @@ fn attach_service_watchers(
             let handler_app = app.clone();
             let handler_id = id.clone();
             let handler = SourceChangedEventHandler::create(Box::new(move |sender, _args| {
+                {
+                    let state = handler_app.state::<AppState>();
+                    if load_incarnation(&state, &handler_id) != Some(incarnation) {
+                        return Ok(());
+                    }
+                }
                 if let Some(core) = sender {
                     emit_nav_state(&handler_app, &handler_id, &core);
                 }
@@ -6555,11 +6828,7 @@ fn persist_notifications(app: &tauri::AppHandle) {
         let list = state.page_notifications.lock().unwrap();
         serde_json::to_string(&*list).unwrap_or_else(|_| "[]".to_string())
     };
-    let _ = std::fs::create_dir_all(dir);
-    let tmp = dir.join("notifications.json.tmp");
-    if std::fs::write(&tmp, text).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
-    }
+    let _ = write_data_file_atomic(dir, "notifications.json", &text);
 }
 
 /// Debounced persist (v0.11.0): notifications can arrive in
@@ -9511,7 +9780,13 @@ fn backup_config_once(dir: &Path) {
     }
     let src = dir.join("config.json");
     if src.exists() {
-        match std::fs::copy(&src, dir.join("config.json.bak")) {
+        // Tujuan backup symlink dibersihkan tautannya dulu:
+        // copy tidak menulis menembus tautan same-user.
+        let bak = dir.join("config.json.bak");
+        if path_is_symlink_or_reparse(&bak) {
+            let _ = std::fs::remove_file(&bak).or_else(|_| std::fs::remove_dir(&bak));
+        }
+        match std::fs::copy(&src, &bak) {
             Ok(_) => startup_log("config_backup_done"),
             Err(_) => startup_log("config_backup_failed"),
         }
@@ -9523,10 +9798,14 @@ fn backup_config_once(dir: &Path) {
 /// the webview profile data; this file survives that.
 #[tauri::command]
 fn load_config(app: tauri::AppHandle) -> Option<String> {
-    startup_log("invoke_load_config_enter");
+    startup_log_once("config_load_enter");
     let path = app.path().app_data_dir().ok()?.join("config.json");
     let text = std::fs::read_to_string(path).ok();
-    startup_log("invoke_load_config_done");
+    startup_log_once(if text.is_some() {
+        "config_load_done"
+    } else {
+        "config_load_missing_or_failed"
+    });
     text
 }
 
@@ -9554,10 +9833,17 @@ fn save_config(app: tauri::AppHandle, data: String) -> Result<(), String> {
     let existing = std::fs::read_to_string(dir.join("config.json")).ok();
     let data = preserve_healthy_services(existing.as_deref(), data);
     let data = preserve_lock_key(&dir.join("config.json"), data);
-    let tmp = dir.join("config.json.tmp");
-    std::fs::write(&tmp, &data).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, dir.join("config.json")).map_err(|e| e.to_string())?;
-    Ok(())
+    startup_log_once("config_save_enter");
+    match write_data_file_atomic(&dir, "config.json", &data) {
+        Ok(()) => {
+            startup_log_once("config_save_done");
+            Ok(())
+        }
+        Err(err) => {
+            startup_log_once("config_save_failed");
+            Err(err.to_string())
+        }
+    }
 }
 
 /// Carry the top-level "sodium.lock" entry of the on-disk
@@ -9647,11 +9933,8 @@ fn write_config_value(app: &tauri::AppHandle, value: &serde_json::Value) -> Resu
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     backup_config_once(&dir);
-    let tmp = dir.join("config.json.tmp");
     let text = serde_json::to_string(value).map_err(|e| e.to_string())?;
-    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, dir.join("config.json")).map_err(|e| e.to_string())?;
-    Ok(())
+    write_data_file_atomic(&dir, "config.json", &text).map_err(|e| e.to_string())
 }
 
 fn read_lock_store(app: &tauri::AppHandle) -> Option<LockStore> {
@@ -10404,12 +10687,16 @@ fn import_config(state: State<'_, AppState>) -> Result<Option<String>, String> {
     else {
         return Ok(None);
     };
-    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    if size > 16 * 1024 * 1024 {
-        return Err(pick(en, "Berkas terlalu besar (maks 16 MB).", "File is too large (maximum 16 MB).").to_string());
+    match read_text_capped(&path, 16 * 1024 * 1024) {
+        Ok(text) => Ok(Some(text)),
+        Err(err) if err == "file-too-large" => Err(pick(
+            en,
+            "Berkas terlalu besar (maks 16 MB).",
+            "File is too large (maximum 16 MB).",
+        )
+        .to_string()),
+        Err(err) => Err(err),
     }
-    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    Ok(Some(text))
 }
 
 
@@ -10426,12 +10713,16 @@ fn import_theme_file(state: State<'_, AppState>) -> Result<Option<String>, Strin
     else {
         return Ok(None);
     };
-    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    if size > 128 * 1024 {
-        return Err(pick(en, "File tema terlalu besar, maksimal 128 KB.", "Theme file is too large, maximum 128 KB.").to_string());
+    match read_text_capped(&path, 128 * 1024) {
+        Ok(text) => Ok(Some(text)),
+        Err(err) if err == "file-too-large" => Err(pick(
+            en,
+            "File tema terlalu besar, maksimal 128 KB.",
+            "Theme file is too large, maximum 128 KB.",
+        )
+        .to_string()),
+        Err(err) => Err(err),
     }
-    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    Ok(Some(text))
 }
 
 /// Export the active custom theme. The suggested file name is
@@ -10580,23 +10871,30 @@ pub fn run() {
         })
         .setup(move |app| {
             let setup_started = std::time::Instant::now();
-            if let Ok(dir) = app.path().app_data_dir() {
-                let _ = std::fs::create_dir_all(&dir);
-                startup_log_init(&dir);
-            }
-            startup_log("setup_enter");
             // Shared data guard (v0.19.5): refuse to start
             // while the other Sodium build runs on the same
             // data folder. Runs after single-instance, so a
             // second launch of this same build never lands
-            // here.
+            // here. Log berkas dibuka sesudah guard diklaim:
+            // build yang ditolak tidak merotasi atau menulis
+            // startup.log milik proses yang sedang jalan.
             let stage_started = std::time::Instant::now();
             if !claim_data_guard() {
                 startup_log("data_guard_refused");
                 data_guard_refused_message(saved_language_en(app.handle()));
                 std::process::exit(0);
             }
-            startup_stage("data_guard_claimed", stage_started);
+            let guard_ms = stage_started.elapsed();
+            if let Ok(dir) = app.path().app_data_dir() {
+                let _ = std::fs::create_dir_all(&dir);
+                startup_log_init(&dir);
+            }
+            startup_log("setup_enter");
+            startup_log_write(format!(
+                "sodium startup t_ms={} stage=data_guard_claimed ms={}",
+                epoch_ms(),
+                guard_ms.as_millis()
+            ));
             let stage_started = std::time::Instant::now();
             // The main window is built here as a plain `tauri::Window`
             // (tauri.conf.json declares no windows) because only `Window`
@@ -10677,6 +10975,12 @@ pub fn run() {
                 UI_LABEL,
                 WebviewUrl::App("index.html".into()),
             ))
+                .on_page_load(|_wv, payload| {
+                    startup_log_once(match payload.event() {
+                        PageLoadEvent::Started => "ui_navigation_start",
+                        PageLoadEvent::Finished => "ui_navigation_done",
+                    });
+                })
                 .on_download(make_download_handler(
                     app.handle().clone(),
                     state.download_dir.clone(),
@@ -10968,7 +11272,8 @@ mod tests {
         unresponsive_should_mark, valid_id, valid_url, validate_installer_registration,
         CrashAction, InstallerGate, LoadEvent, LoadPhase, LoadState, LockAttempts,
         LogicalPosition, LogicalSize, PaneRect, INSTALLER_MAX_BYTES, INSTALLER_MIN_BYTES,
-        PARK_POS,
+        PARK_POS, open_startup_log_file, read_text_capped, rotate_startup_log_file,
+        startup_log_path_safe, write_data_file_atomic, STARTUP_LOG_MAX_BYTES,
     };
     use std::cell::Cell;
     use std::collections::{HashMap, HashSet, VecDeque};
@@ -12398,5 +12703,100 @@ mod tests {
         )
         .unwrap();
         assert!(new.maximized);
+    }
+
+    fn temp_test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sodium-p2-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn startup_log_rotation_replaces_existing_old() {
+        let dir = temp_test_dir("rotate");
+        std::fs::write(dir.join("startup.log"), "baru").unwrap();
+        std::fs::write(dir.join("startup.log.old"), "lama").unwrap();
+        rotate_startup_log_file(&dir).unwrap();
+        assert!(!dir.join("startup.log").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("startup.log.old")).unwrap(),
+            "baru"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_log_open_rotates_oversized_and_caps() {
+        let dir = temp_test_dir("oversized");
+        std::fs::write(
+            dir.join("startup.log"),
+            vec![b'x'; (STARTUP_LOG_MAX_BYTES + 1) as usize],
+        )
+        .unwrap();
+        std::fs::write(dir.join("startup.log.old"), "lama").unwrap();
+        let log = open_startup_log_file(&dir).unwrap();
+        assert_eq!(log.bytes, 0);
+        assert_eq!(
+            std::fs::metadata(dir.join("startup.log.old")).unwrap().len(),
+            STARTUP_LOG_MAX_BYTES + 1
+        );
+        drop(log);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_log_symlink_refused_and_old_link_cleaned() {
+        let dir = temp_test_dir("symlink");
+        let target = dir.join("target.txt");
+        std::fs::write(&target, "jangan").unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("startup.log")).unwrap();
+        assert!(!startup_log_path_safe(&dir.join("startup.log")));
+        assert!(open_startup_log_file(&dir).is_none());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "jangan");
+        // .old symlink dibersihkan tautannya, target utuh.
+        std::fs::remove_file(dir.join("startup.log")).unwrap();
+        std::fs::write(dir.join("startup.log"), "isi").unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("startup.log.old")).unwrap();
+        rotate_startup_log_file(&dir).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "jangan");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("startup.log.old")).unwrap(),
+            "isi"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn data_atomic_tmp_symlink_not_followed() {
+        let dir = temp_test_dir("atomic");
+        let target = dir.join("target.txt");
+        std::fs::write(&target, "jangan").unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("config.json.tmp")).unwrap();
+        write_data_file_atomic(&dir, "config.json", "{}").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "jangan");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("config.json")).unwrap(),
+            "{}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_text_capped_enforces_limit() {
+        let dir = temp_test_dir("capped");
+        let path = dir.join("import.json");
+        std::fs::write(&path, "12345").unwrap();
+        assert_eq!(read_text_capped(&path, 5).unwrap(), "12345");
+        assert_eq!(read_text_capped(&path, 4).unwrap_err(), "file-too-large");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
