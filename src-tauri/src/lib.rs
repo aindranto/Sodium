@@ -75,6 +75,64 @@ fn path_is_symlink_or_reparse(path: &Path) -> bool {
     false
 }
 
+/// Buka berkas tanpa mengikuti symlink/reparse, menutup
+/// celah TOCTOU cek-lalu-buka: tautan yang ditanam
+/// same-user di antara symlink_metadata dan open tidak
+/// diikuti. Unix memakai O_NOFOLLOW, Windows membuka
+/// reparse point-nya sendiri lalu handle diverifikasi
+/// bukan reparse dan berkas biasa sebelum dipakai.
+fn open_no_follow(path: &Path, options: &mut std::fs::OpenOptions) -> std::io::Result<std::fs::File> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(0o400000); // O_NOFOLLOW
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(0x0100); // O_NOFOLLOW
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "reparse point refused",
+            ));
+        }
+    }
+    Ok(file)
+}
+
+fn open_append_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    open_no_follow(path, std::fs::OpenOptions::new().create(true).append(true))
+}
+
+fn open_truncate_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    open_no_follow(path, std::fs::OpenOptions::new().write(true).truncate(true))
+}
+
+/// Buat berkas baru saja: nama yang sudah ada (berkas,
+/// symlink, junction) membuat open gagal, tidak pernah
+/// mengikuti tautan yang ditanam sesudah pembersihan.
+fn create_new_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    open_no_follow(path, std::fs::OpenOptions::new().create_new(true).write(true))
+}
+
 /// Berkas log aman dibuka append: belum ada, atau berkas
 /// biasa bukan symlink/reparse. Direktori dan jenis lain
 /// ditolak, metadata tautan tidak diikuti.
@@ -132,20 +190,13 @@ fn open_startup_log_file(dir: &Path) -> Option<StartupLogFile> {
         // membuat log tumbuh tanpa batas: potong berkas
         // log sendiri, tahap baru tetap tercatat.
         if rotate_startup_log_file(dir).is_err() {
-            let _ = std::fs::OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(&path);
+            let _ = open_truncate_no_follow(&path);
         }
     }
     if !startup_log_path_safe(&path) {
         return None;
     }
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .ok()?;
+    let file = open_append_no_follow(&path).ok()?;
     // Metadata dari handle terbuka, bukan path: yang diukur
     // berkas yang benar-benar akan ditulis.
     let bytes = file.metadata().map(|meta| meta.len()).unwrap_or(0);
@@ -187,6 +238,10 @@ fn startup_log_write(line: String) {
             if writeln!(log.file, "{line}").is_ok() {
                 log.bytes += line.len() as u64 + 1;
                 let _ = log.file.flush();
+                // fsync per baris: bukti tahap hang tidak
+                // hilang di buffer OS bila proses dimatikan
+                // paksa atau daya putus sesudah baris ini.
+                let _ = log.file.sync_data();
             }
         }
         None => startup_log_push_pending(line),
@@ -259,6 +314,7 @@ fn startup_log_command(stage: String, ms: Option<u64>) {
         "boot_lock_status_enter", "boot_lock_status_done",
         "boot_lock_status_timeout", "boot_set_locked_enter",
         "boot_set_locked_done", "boot_set_locked_timeout",
+        "boot_invoke_stale",
     ];
     if STAGES.contains(&stage.as_str()) {
         match ms {
@@ -294,28 +350,41 @@ fn spawn_main_heartbeat_watchdog() {
 
 
 /// Tulis berkas data atomik lewat .tmp di folder yang sama.
-/// .tmp symlink/reparse atau bukan berkas biasa dibersihkan
-/// tautannya dulu, jadi tulisan tidak mengikuti tautan
-/// same-user ke berkas lain. Rename mengganti tujuan.
+/// .tmp lama dibersihkan lalu dibuat create-new no-follow,
+/// jadi tulisan tidak mengikuti tautan same-user ke berkas
+/// lain walau tautan ditanam di tengah (TOCTOU). Isi
+/// di-fsync sebelum rename mengganti tujuan.
 fn write_data_file_atomic(dir: &Path, file_name: &str, text: &str) -> std::io::Result<()> {
     use std::io::Write;
     std::fs::create_dir_all(dir)?;
     let tmp = dir.join(format!("{file_name}.tmp"));
-    if let Ok(meta) = std::fs::symlink_metadata(&tmp) {
-        if path_is_symlink_or_reparse(&tmp) || !meta.is_file() {
-            std::fs::remove_file(&tmp).or_else(|_| std::fs::remove_dir(&tmp))?;
-        }
+    // .tmp lama apa pun dibersihkan dulu (berkas biasa,
+    // symlink, junction: tautannya saja yang hilang), lalu
+    // dibuat create-new no-follow. Tautan yang ditanam
+    // same-user sesudah pembersihan membuat open gagal,
+    // bukan diikuti ke berkas lain (TOCTOU tertutup).
+    if std::fs::symlink_metadata(&tmp).is_ok() {
+        std::fs::remove_file(&tmp).or_else(|_| std::fs::remove_dir(&tmp))?;
     }
     {
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp)?;
+        let mut file = create_new_no_follow(&tmp)?;
         file.write_all(text.as_bytes())?;
         file.flush()?;
+        // fsync sebelum rename: crash sesudah rename tidak
+        // meninggalkan config kosong atau setengah tertulis.
+        file.sync_all()?;
     }
-    std::fs::rename(&tmp, dir.join(file_name))
+    std::fs::rename(&tmp, dir.join(file_name))?;
+    // fsync direktori supaya rename-nya sendiri tahan
+    // crash; Windows tidak membuka direktori begini,
+    // di sana rename + sync_all berkas yang berlaku.
+    #[cfg(unix)]
+    {
+        if let Ok(dir_file) = std::fs::File::open(dir) {
+            let _ = dir_file.sync_all();
+        }
+    }
+    Ok(())
 }
 
 /// Baca teks pilihan pengguna dengan batas keras dari
@@ -462,6 +531,14 @@ struct AppState {
     /// entah bagaimana bisa diklik. set_app_locked dari
     /// gerbang boot (terkunci atau tidak) yang menyalakannya.
     boot_gate_done: Mutex<bool>,
+    /// Generasi invoke gerbang boot tertinggi yang sudah
+    /// diterapkan Rust. Invoke boot timeout di UI dapat
+    /// mendarat terlambat sesudah retry keputusan
+    /// berlawanan; generasi lebih tua ditolak atomik
+    /// dengan flip gerbang, jadi invoke basi tidak
+    /// membebaskan gerbang di bawah layar kunci dan
+    /// tidak mengunci Rust di bawah shell bebas.
+    boot_invoke_gen: Mutex<u64>,
     /// P1 forgot-PIN permit. Memory only, one use, granted
     /// only by lock_forgot_hello_verify from the lock screen.
     /// Holds the grant instant: it expires after
@@ -747,6 +824,11 @@ struct AppState {
     /// menyusul keadaan terakhir yang masuk selama ia
     /// menunggu thread utama.
     focus_shortcut_gen: std::sync::atomic::AtomicU64,
+    /// Keadaan shortcut fokus yang benar-benar diterapkan
+    /// plugin. None berarti register/unregister terakhir
+    /// gagal sesudah retry: Focused berikutnya tidak
+    /// dilewati walau desired sama, ia mencoba lagi.
+    focus_shortcut_applied: Mutex<Option<bool>>,
     /// True once a graceful shutdown has begun: further exit
     /// requests are no longer intercepted, so the exit scheduled by
     /// begin_graceful_shutdown can actually proceed.
@@ -2407,6 +2489,27 @@ fn with_gate_lock<T, F: FnOnce() -> T>(state: &AppState, apply: F) -> T {
 /// hanya inert di UI.
 fn boot_gate_open(state: &AppState) -> bool {
     *lock_recover(&state.boot_gate_done) && !*lock_recover(&state.app_locked)
+}
+
+/// Klaim generasi invoke boot: generasi lebih tua dari
+/// yang sudah diterapkan adalah invoke basi (timeout UI
+/// yang mendarat sesudah retry) dan ditolak. Generasi
+/// sama adalah invoke berikutnya percobaan yang sama
+/// (set_app_locked lalu bukti hide). None adalah invoke
+/// non-boot (lock/unlock sesudah gerbang) dan selalu
+/// diterima. Pemanggil yang membalik flag gerbang wajib
+/// mengklaim di dalam transition_focus_gate yang sama
+/// dengan flip-nya: klaim dan flip atomik, jadi urutan
+/// eksekusi thread pool tidak dapat membalik keputusan
+/// generasi tertinggi.
+fn claim_boot_gen(state: &AppState, boot_gen: Option<u64>) -> bool {
+    let Some(gen) = boot_gen else { return true };
+    let mut highest = lock_recover(&state.boot_invoke_gen);
+    if gen < *highest {
+        return false;
+    }
+    *highest = gen;
+    true
 }
 
 fn focus_ui_webview(app: &tauri::AppHandle) -> bool {
@@ -7189,11 +7292,21 @@ fn show_main_window(app: &tauri::AppHandle) {
 /// menyusul keadaan terakhir yang masuk selama ia
 /// menunggu, jadi blur/fokus cepat berakhir di keadaan
 /// fokus yang benar.
+/// Focused dilewati hanya bila keadaan yang diminta sama
+/// dan benar-benar sudah diterapkan plugin. Register yang
+/// gagal sesudah retry meninggalkan applied None, jadi
+/// alt-tab kembali mencoba lagi, bukan shortcut mati
+/// sampai blur/fokus berikutnya mengubah desired.
+fn focus_shortcut_skip(desired: bool, applied: Option<bool>, focused: bool) -> bool {
+    desired == focused && applied == Some(focused)
+}
+
 fn schedule_focus_shortcuts(app: &tauri::AppHandle, focused: bool) {
     let state = app.state::<AppState>();
     {
         let mut desired = lock_recover(&state.focus_shortcut_desired);
-        if *desired == focused {
+        let applied = *lock_recover(&state.focus_shortcut_applied);
+        if focus_shortcut_skip(*desired, applied, focused) {
             return;
         }
         *desired = focused;
@@ -7214,19 +7327,60 @@ fn schedule_focus_shortcuts(app: &tauri::AppHandle, focused: bool) {
             .focus_shortcut_gen
             .load(std::sync::atomic::Ordering::SeqCst);
         let focused = *lock_recover(&state.focus_shortcut_desired);
-        {
+        // Retry terbatas: register dapat gagal sesaat
+        // (konflik shortcut aplikasi lain, plugin belum
+        // siap) dan hasil gagal tidak boleh ditelan.
+        // Register ulang membersihkan pendaftaran sebagian
+        // dulu. Generasi bergerak di tengah retry berarti
+        // keadaan fokus baru menang, retry lama berhenti.
+        let mut applied_ok = false;
+        for attempt in 0..3 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(150 * attempt));
+                if state
+                    .focus_shortcut_gen
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    != seen
+                {
+                    break;
+                }
+            }
             use tauri_plugin_global_shortcut::GlobalShortcutExt;
             let quick = parse_quick_shortcut(
                 &lock_recover(&state.quick_shortcut),
             );
-            if focused {
-                let _ = handle
+            let result = if focused {
+                if attempt > 0 {
+                    let _ = handle
+                        .global_shortcut()
+                        .unregister_multiple(focus_shortcuts(quick));
+                }
+                handle
                     .global_shortcut()
-                    .register_multiple(focus_shortcuts(quick));
+                    .register_multiple(focus_shortcuts(quick))
             } else {
-                let _ = handle
+                handle
                     .global_shortcut()
-                    .unregister_multiple(focus_shortcuts(quick));
+                    .unregister_multiple(focus_shortcuts(quick))
+            };
+            if result.is_ok() {
+                applied_ok = true;
+                break;
+            }
+        }
+        if state
+            .focus_shortcut_gen
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == seen
+        {
+            *lock_recover(&state.focus_shortcut_applied) =
+                if applied_ok { Some(focused) } else { None };
+            if !applied_ok {
+                startup_log(if focused {
+                    "focus_shortcut_register_failed"
+                } else {
+                    "focus_shortcut_unregister_failed"
+                });
             }
         }
         if state
@@ -7763,7 +7917,7 @@ fn evict_down_to(app: &tauri::AppHandle, state: &AppState, target: usize) {
 /// utama tetap bebas menyelesaikan pass-nya, karena
 /// perintah ini menunggu di thread pool.
 #[tauri::command]
-async fn set_services_visible(app: tauri::AppHandle, state: State<'_, AppState>, visible: bool) -> Result<(), String> {
+async fn set_services_visible(app: tauri::AppHandle, state: State<'_, AppState>, visible: bool, boot_gen: Option<u64>) -> Result<(), String> {
     // Show ditolak selama terkunci atau gerbang boot belum
     // selesai: satu-satunya jalan show adalah unlock yang
     // membuka gerbang Rust lebih dulu. Hide selalu boleh.
@@ -7771,15 +7925,26 @@ async fn set_services_visible(app: tauri::AppHandle, state: State<'_, AppState>,
         return Err("gate-blocked".to_string());
     }
     // Flip flag di bawah kunci, fokus WebView2 di luar
-    // kunci (anti siklus deadlock thread utama).
-    transition_focus_gate(&state, || {
+    // kunci (anti siklus deadlock thread utama). Klaim
+    // generasi boot di dalam kunci yang sama: hide basi
+    // percobaan lama tidak menyembunyikan layanan sesudah
+    // retry/unlock menampilkan lagi.
+    let gen_ok = transition_focus_gate(&state, || {
+        if !claim_boot_gen(&state, boot_gen) {
+            return false;
+        }
         *lock_recover(&state.services_hidden) = !visible;
         if !visible {
             *lock_recover(&state.services_parked) = false;
             *lock_recover(&state.preview_parked) = false;
             *lock_recover(&state.preview_intent) = false;
         }
+        true
     });
+    if !gen_ok {
+        startup_log("boot_invoke_stale_rejected");
+        return Err("boot-invoke-stale".to_string());
+    }
     let mut focus_ok = true;
     if !visible {
         focus_ok = focus_ui_webview(&app);
@@ -9904,14 +10069,14 @@ fn backup_config_once(dir: &Path) {
     }
     let src = dir.join("config.json");
     if src.exists() {
-        // Tujuan backup symlink dibersihkan tautannya dulu:
-        // copy tidak menulis menembus tautan same-user.
-        let bak = dir.join("config.json.bak");
-        if path_is_symlink_or_reparse(&bak) {
-            let _ = std::fs::remove_file(&bak).or_else(|_| std::fs::remove_dir(&bak));
-        }
-        match std::fs::copy(&src, &bak) {
-            Ok(_) => startup_log("config_backup_done"),
+        // Backup lewat jalur atomik no-follow yang sama:
+        // tujuan .bak symlink tidak pernah ditembus copy,
+        // dan isi backup ter-fsync sebelum rename.
+        match std::fs::read_to_string(&src)
+            .map_err(|e| e)
+            .and_then(|text| write_data_file_atomic(dir, "config.json.bak", &text))
+        {
+            Ok(()) => startup_log("config_backup_done"),
             Err(_) => startup_log("config_backup_failed"),
         }
     }
@@ -10285,8 +10450,16 @@ struct LockStatus {
 /// Hello opener is armed. The UI asks at boot (the startup
 /// gate) and whenever Settings → Umum is painted.
 #[tauri::command]
-async fn lock_status(app: tauri::AppHandle) -> LockStatus {
+async fn lock_status(app: tauri::AppHandle, state: State<'_, AppState>, boot_gen: Option<u64>) -> Result<LockStatus, String> {
     startup_log_once("boot_lock_status_enter");
+    // Klaim generasi percobaan ini: invoke set_app_locked
+    // percobaan lama yang masih terbang sesudah retry
+    // membaca status menjadi basi dan ditolak Rust,
+    // walau keputusan retry belum dikirim.
+    if !claim_boot_gen(&state, boot_gen) {
+        startup_log("boot_invoke_stale_rejected");
+        return Err("boot-invoke-stale".to_string());
+    }
     let status = match read_lock_store(&app) {
         Some(s) => LockStatus {
             configured: true,
@@ -10298,7 +10471,7 @@ async fn lock_status(app: tauri::AppHandle) -> LockStatus {
         },
     };
     startup_log_once("boot_lock_status_done");
-    status
+    Ok(status)
 }
 
 /// Create the credential: mint the token, encrypt it with the
@@ -10677,13 +10850,13 @@ fn set_lock_idle(state: State<'_, AppState>, minutes: u32) {
 /// The UI pushes its locked state so the idle watcher does
 /// not re-fire the lock event at a locked UI.
 #[tauri::command]
-async fn set_app_locked(app: tauri::AppHandle, state: State<'_, AppState>, locked: bool) -> Result<(), String> {
+async fn set_app_locked(app: tauri::AppHandle, state: State<'_, AppState>, locked: bool, boot_gen: Option<u64>) -> Result<(), String> {
     startup_log_once(if locked {
         "boot_set_locked_true_enter"
     } else {
         "boot_set_locked_false_enter"
     });
-    let result = set_app_locked_inner(&app, &state, locked);
+    let result = set_app_locked_inner(&app, &state, locked, boot_gen);
     startup_log_once(match (locked, result.is_ok()) {
         (true, true) => "boot_set_locked_true_done",
         (true, false) => "boot_set_locked_true_failed",
@@ -10693,7 +10866,7 @@ async fn set_app_locked(app: tauri::AppHandle, state: State<'_, AppState>, locke
     result
 }
 
-fn set_app_locked_inner(app: &tauri::AppHandle, state: &AppState, locked: bool) -> Result<(), String> {
+fn set_app_locked_inner(app: &tauri::AppHandle, state: &AppState, locked: bool, boot_gen: Option<u64>) -> Result<(), String> {
     if locked {
         *state.lock_reset_permit.lock().unwrap() = None;
     }
@@ -10701,7 +10874,13 @@ fn set_app_locked_inner(app: &tauri::AppHandle, state: &AppState, locked: bool) 
     // fokus dan keputusan show pass layout: sejak titik
     // ini tidak ada show yang dapat mendarat di atas layar
     // kunci, walau hide layout sesudahnya timeout.
-    transition_focus_gate(state, || {
+    let gen_ok = transition_focus_gate(state, || {
+        // Klaim generasi atomik dengan flip: invoke basi
+        // tidak membalik app_locked/boot_gate_done sama
+        // sekali, keputusan retry yang menang.
+        if !claim_boot_gen(state, boot_gen) {
+            return false;
+        }
         *lock_recover(&state.app_locked) = locked;
         if locked {
             *lock_recover(&state.services_hidden) = true;
@@ -10713,7 +10892,12 @@ fn set_app_locked_inner(app: &tauri::AppHandle, state: &AppState, locked: bool) 
         // tidak) membuka gerbang Rust; sebelum itu switch dan
         // popup ditolak fail-closed.
         *lock_recover(&state.boot_gate_done) = true;
+        true
     });
+    if !gen_ok {
+        startup_log("boot_invoke_stale_rejected");
+        return Err("boot-invoke-stale".to_string());
+    }
     if locked {
         // Bukti, bukan Ok kosong: hide langsung tiap pane,
         // fokus OS ke UI, dan layout trailing mendarat.
@@ -11089,13 +11273,19 @@ pub fn run() {
                 let quick = parse_quick_shortcut(
                     &app.state::<AppState>().quick_shortcut.lock().unwrap(),
                 );
-                let _ = app
+                let registered = app
                     .handle()
                     .global_shortcut()
-                    .register_multiple(focus_shortcuts(quick));
+                    .register_multiple(focus_shortcuts(quick))
+                    .is_ok();
                 // Shortcut terdaftar sejak setup: Focused(true)
                 // pertama dilewati schedule_focus_shortcuts.
+                // Register setup gagal: applied tetap None,
+                // Focused(true) pertama mencoba lagi lewat
+                // worker retry, bukan dilewati selamanya.
                 *lock_recover(&app.state::<AppState>().focus_shortcut_desired) = true;
+                *lock_recover(&app.state::<AppState>().focus_shortcut_applied) =
+                    if registered { Some(true) } else { None };
             }
             startup_stage("shortcuts_done", stage_started);
             startup_log("notifications_load_start");
@@ -11408,6 +11598,8 @@ mod tests {
         LogicalPosition, LogicalSize, PaneRect, INSTALLER_MAX_BYTES, INSTALLER_MIN_BYTES,
         PARK_POS, open_startup_log_file, read_text_capped, rotate_startup_log_file,
         startup_log_path_safe, write_data_file_atomic, STARTUP_LOG_MAX_BYTES,
+        claim_boot_gen, focus_shortcut_skip, create_new_no_follow,
+        open_append_no_follow,
     };
     use std::cell::Cell;
     use std::collections::{HashMap, HashSet, VecDeque};
@@ -11874,6 +12066,89 @@ mod tests {
             with_gate_lock(&state, || show_decision(visibility_gate(&state), true)),
             ShowDecision::Hidden
         );
+    }
+
+
+    #[test]
+    fn boot_gen_stale_invoke_never_reverses_retry_decision() {
+        // Timeout false percobaan 1 mendarat sesudah retry
+        // true percobaan 2: basi ditolak, gerbang tetap
+        // tertutup di bawah layar kunci.
+        let state = AppState::default();
+        assert!(claim_boot_gen(&state, Some(2)));
+        assert!(!claim_boot_gen(&state, Some(1)));
+        // Bukti hide percobaan yang sama: generasi sama ok.
+        assert!(claim_boot_gen(&state, Some(2)));
+        // Arah sebaliknya: timeout true lama sesudah retry
+        // bebas baru juga basi, shell bebas tidak dikunci
+        // Rust diam-diam.
+        let state = AppState::default();
+        assert!(claim_boot_gen(&state, Some(1)));
+        assert!(claim_boot_gen(&state, Some(3)));
+        assert!(!claim_boot_gen(&state, Some(2)));
+        assert!(!claim_boot_gen(&state, Some(1)));
+        // Invoke non-boot (lock/unlock/intent sesudah
+        // gerbang) selalu diterima dan tidak menaikkan
+        // generasi boot.
+        assert!(claim_boot_gen(&state, None));
+        assert_eq!(*state.boot_invoke_gen.lock().unwrap(), 3);
+    }
+
+    #[test]
+    fn focus_shortcut_failed_register_retries_on_next_focus() {
+        // Alt-tab: blur terdaftar, fokus kembali terdaftar,
+        // keadaan sama yang sudah diterapkan dilewati.
+        assert!(focus_shortcut_skip(true, Some(true), true));
+        assert!(focus_shortcut_skip(false, Some(false), false));
+        // Register gagal sesudah retry (applied None):
+        // Focused(true) berikutnya mencoba lagi walau
+        // desired tidak berubah.
+        assert!(!focus_shortcut_skip(true, None, true));
+        assert!(!focus_shortcut_skip(false, None, false));
+        // Keadaan berubah selalu jalan.
+        assert!(!focus_shortcut_skip(true, Some(true), false));
+        assert!(!focus_shortcut_skip(false, Some(false), true));
+    }
+
+    #[test]
+    fn startup_gate_matrix_maximized_pin_timeout_intent() {
+        // Matriks gerbang startup: selama boot belum
+        // dilaporkan (maximized, resize, modal, popup, atau
+        // intent kunci apa pun), pane hidden, popup tidak
+        // tampil, fokus layanan dilarang. Ketikan tidak
+        // dapat masuk layanan sebelum PIN terbukti.
+        let state = AppState::default();
+        for (locked, hidden, parked, link) in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (false, true, false, false),
+            (false, false, true, false),
+            (false, false, false, true),
+            (true, true, true, true),
+        ] {
+            *state.app_locked.lock().unwrap() = locked;
+            *state.services_hidden.lock().unwrap() = hidden;
+            *state.services_parked.lock().unwrap() = parked;
+            *state.link_open.lock().unwrap() = link;
+            let gate = visibility_gate(&state);
+            assert_eq!(show_decision(gate, true), ShowDecision::Hidden);
+            assert!(!popup_showable(gate));
+            assert!(!service_focus_allowed(gate));
+            assert!(!boot_gate_open(&state));
+        }
+        // Laporan bebas retry membuka gerbang; intent kunci
+        // sesudahnya menutup lagi walau services_hidden
+        // belum terbalik (timeout unlock/intent).
+        *state.app_locked.lock().unwrap() = false;
+        *state.services_hidden.lock().unwrap() = false;
+        *state.services_parked.lock().unwrap() = false;
+        *state.link_open.lock().unwrap() = false;
+        *state.boot_gate_done.lock().unwrap() = true;
+        assert!(boot_gate_open(&state));
+        assert_eq!(show_decision(visibility_gate(&state), true), ShowDecision::OnScreen);
+        *state.app_locked.lock().unwrap() = true;
+        assert!(!boot_gate_open(&state));
+        assert_eq!(show_decision(visibility_gate(&state), true), ShowDecision::Hidden);
     }
 
     #[test]
@@ -12934,6 +13209,27 @@ mod tests {
             std::fs::read_to_string(dir.join("config.json")).unwrap(),
             "{}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_follow_open_refuses_symlink_planted_after_check() {
+        // TOCTOU: cek path lolos saat berkas belum ada,
+        // lalu symlink ditanam sebelum open. Open no-follow
+        // dan create-new wajib menolak, target utuh.
+        let dir = temp_test_dir("toctou");
+        let target = dir.join("target.txt");
+        std::fs::write(&target, "jangan").unwrap();
+        let log = dir.join("startup.log");
+        assert!(startup_log_path_safe(&log));
+        std::os::unix::fs::symlink(&target, &log).unwrap();
+        assert!(open_append_no_follow(&log).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "jangan");
+        let tmp = dir.join("config.json.tmp");
+        std::os::unix::fs::symlink(&target, &tmp).unwrap();
+        assert!(create_new_no_follow(&tmp).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "jangan");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

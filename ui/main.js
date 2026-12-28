@@ -7931,20 +7931,20 @@ async function runLockTransition(fn) {
     if (which) focusLockControl(which);
   }
 }
-async function proveLockedHide(boot) {
+async function proveLockedHide(boot, gen) {
   // Bukti dua lapis: gerbang Rust tertutup + hide langsung
   // + fokus OS ke UI (set_app_locked), lalu layout hide
   // mendarat (set_services_visible). Satu gagal = belum
   // terbukti, walau invoke lain Ok.
   try {
     if (boot) {
-      await bootSetLocked(true);
-      await bootInvoke("set_services_visible", { visible: false },
+      await bootSetLocked(true, gen);
+      await bootInvoke("set_services_visible", { visible: false, bootGen: gen },
         "boot_set_locked_enter", "boot_set_locked_done",
-        "boot_set_locked_timeout");
+        "boot_set_locked_timeout", gen);
     } else {
-      await invoke("set_app_locked", { locked: true });
-      await invoke("set_services_visible", { visible: false });
+      await lockStateInvoke("set_app_locked", { locked: true, bootGen: null });
+      await lockStateInvoke("set_services_visible", { visible: false, bootGen: null });
     }
     return true;
   } catch { return false; }
@@ -8032,7 +8032,7 @@ async function lockAppInner() {
   // mengulang gerbang + hide dan PIN tetap nonaktif
   // selama belum terbukti.
   let gateOk = true;
-  try { await invoke("set_app_locked", { locked: true }); } catch { gateOk = false; }
+  try { await lockStateInvoke("set_app_locked", { locked: true, bootGen: null }); } catch { gateOk = false; }
   // The Rust counter itself survives relocking: the next
   // attempt is answered with the remaining wait.
   await closePanels();
@@ -8091,7 +8091,20 @@ function lockApp() {
     // ditutup di sini: tidak ada layar kunci untuk
     // membukanya lagi, keputusan boot yang memeriksa.
     if (lockConfigured && !appLocked) {
-      invoke("set_app_locked", { locked: true }).catch(() => {});
+      // Lewat antre serial yang sama: invoke intent tidak
+      // boleh mendarat sesudah keputusan retry yang lebih
+      // baru. Selama boot ia membawa generasi percobaan
+      // berjalan; retry menaikkan generasi dan intent basi
+      // tidak dikirim, pendingLockIntent yang mengemudikan
+      // keputusan retry ke jalur terkunci.
+      if (bootGatePending) {
+        enqueueLockInvoke(() => {
+          if (bootInvokeGen !== bootAttemptGen) throw new Error("boot-invoke-stale");
+          return invoke("set_app_locked", { locked: true, bootGen: bootAttemptGen });
+        }).catch(() => {});
+      } else {
+        lockStateInvoke("set_app_locked", { locked: true, bootGen: null }).catch(() => {});
+      }
     }
     return Promise.resolve(false);
   }
@@ -8114,8 +8127,8 @@ async function unlockAppInner() {
     // Popup yang gagal ditutup saat lock ditutup ulang
     // lebih dulu; timeout berarti tetap terkunci.
     if (linkPopupOpen && !(await closeLinkPopup())) throw new Error("layout-timeout");
-    await invoke("set_app_locked", { locked: false });
-    await invoke("set_services_visible", { visible: true });
+    await lockStateInvoke("set_app_locked", { locked: false, bootGen: null });
+    await lockStateInvoke("set_services_visible", { visible: true, bootGen: null });
     // Intent kunci datang selama unlock: jangan bebaskan
     // shell dulu baru mengunci di drain. Perlakukan sama
     // seperti unlock gagal di bawah: kunci ulang terbukti,
@@ -8195,18 +8208,56 @@ async function unlockAppInner() {
   return true;
 }
 
-// Invoke gerbang boot berbatas waktu: thread utama Rust
-// yang macet tidak boleh meninggalkan teks Checking
-// selamanya tanpa tombol coba lagi. Timeout atau gagal
-// sama-sama jatuh ke overlay fail-closed yang sudah ada,
-// shell tetap inert. Invoke yang terlambat mendarat
-// sesudah timeout dicatat tahapnya; retry mengulang
-// keputusan dari lock_status, bukan dari hasil basi.
+// Invoke gerbang boot berbatas waktu dan serial bergenerasi:
+// thread utama Rust yang macet tidak boleh meninggalkan teks
+// Checking selamanya tanpa tombol coba lagi. Timeout atau
+// gagal sama-sama jatuh ke overlay fail-closed yang sudah
+// ada, shell tetap inert.
+//
+// Race yang ditutup (penahan Mika): invoke percobaan lama
+// yang timeout dapat mendarat terlambat di Rust sesudah
+// retry mengirim keputusan berlawanan (false lalu true,
+// atau true lalu false), membebaskan gerbang Rust di bawah
+// layar kunci atau mengunci Rust di bawah shell bebas.
+// Dua lapis penutup:
+// 1. Antre serial: semua invoke keadaan kunci (boot,
+//    intent, lock, unlock, bukti hide) dikirim satu-satu.
+//    Retry tidak mengirim invoke baru sebelum invoke lama
+//    yang timeout benar-benar selesai di Rust, jadi urutan
+//    mendarat sama dengan urutan keputusan. Invoke yang
+//    belum terkirim saat generasinya basi dibatalkan
+//    sebelum dikirim, bukan dikirim lalu diabaikan.
+// 2. Token generasi ke Rust (bootGen): Rust menolak
+//    generasi lebih tua dari yang sudah diterapkan,
+//    atomik dengan flip gerbangnya, jadi invoke basi yang
+//    entah bagaimana tetap mendarat tidak membalik keadaan.
+// Timeout mencakup tunggu antre: retry saat invoke lama
+// belum selesai kembali ke overlay coba lagi, shell tetap
+// inert, tidak ada keputusan baru yang dikirim mendahului.
 const BOOT_INVOKE_TIMEOUT_MS = 6000;
-async function bootInvoke(cmd, args, enterStage, doneStage, timeoutStage) {
+let bootAttemptGen = 0;
+let bootInvokeGen = 0;
+let lockInvokeQueue = Promise.resolve();
+function enqueueLockInvoke(task) {
+  const run = lockInvokeQueue.then(task, task);
+  lockInvokeQueue = run.then(() => {}, () => {});
+  return run;
+}
+function lockStateInvoke(cmd, args) {
+  return enqueueLockInvoke(() => invoke(cmd, args));
+}
+async function bootInvoke(cmd, args, enterStage, doneStage, timeoutStage, gen) {
   startupLog(enterStage);
   let timedOut = false;
-  const guarded = invoke(cmd, args).then(
+  const queued = enqueueLockInvoke(() => {
+    if (gen !== bootAttemptGen) {
+      startupLog("boot_invoke_stale");
+      throw new Error("boot-invoke-stale");
+    }
+    bootInvokeGen = gen;
+    return invoke(cmd, args);
+  });
+  const guarded = queued.then(
     value => { startupLog(doneStage); return value; },
     err => { if (!timedOut) startupLog(timeoutStage); throw err; }
   );
@@ -8219,15 +8270,15 @@ async function bootInvoke(cmd, args, enterStage, doneStage, timeoutStage) {
     }, BOOT_INVOKE_TIMEOUT_MS)),
   ]);
 }
-function bootLockStatus() {
-  return bootInvoke("lock_status", undefined,
+function bootLockStatus(gen) {
+  return bootInvoke("lock_status", { bootGen: gen },
     "boot_lock_status_enter", "boot_lock_status_done",
-    "boot_lock_status_timeout");
+    "boot_lock_status_timeout", gen);
 }
-function bootSetLocked(locked) {
-  return bootInvoke("set_app_locked", { locked },
+function bootSetLocked(locked, gen) {
+  return bootInvoke("set_app_locked", { locked, bootGen: gen },
     "boot_set_locked_enter", "boot_set_locked_done",
-    "boot_set_locked_timeout");
+    "boot_set_locked_timeout", gen);
 }
 
 // The boot gate: asked BEFORE the pinned services start and
@@ -8235,6 +8286,7 @@ function bootSetLocked(locked) {
 // a frame of chat content — the restore is deferred whole and
 // runs on the first unlock instead.
 async function initLockGateInner() {
+  const gen = ++bootAttemptGen;
   pushLockIdle();
   // Shell inert sejak paint; status pemeriksaan terbaca di
   // overlay boot. Kegagalan membaca status = tetap inert
@@ -8243,7 +8295,7 @@ async function initLockGateInner() {
   el("bootGateText").textContent = t("lock.checking");
   el("bootGateRetry").hidden = true;
   let st = null;
-  try { st = await bootLockStatus(); } catch { st = null; }
+  try { st = await bootLockStatus(gen); } catch { st = null; }
   if (!st) {
     el("bootGateText").textContent = t("lock.checkFailed");
     el("bootGateRetry").hidden = false;
@@ -8267,7 +8319,7 @@ async function initLockGateInner() {
     // selesai dan shell bebas seperti biasa.
     let reportOk = true;
     try {
-      await bootSetLocked(false);
+      await bootSetLocked(false, gen);
     } catch (err) { reportOk = false; }
     if (!reportOk) {
       el("bootGateText").textContent = t("lock.checkFailed");
@@ -8324,14 +8376,14 @@ async function initLockGateInner() {
   // bukti. Laporan gagal: overlay boot tetap tampil,
   // shell inert, gerbang boot Rust tetap tertutup.
   try {
-    await bootSetLocked(true);
+    await bootSetLocked(true, gen);
   } catch (err) {
     el("bootGateText").textContent = t("lock.checkFailed");
     el("bootGateRetry").hidden = false;
     focusLockControl("bootRetry");
     return;
   }
-  const hideOk = await proveLockedHide(true);
+  const hideOk = await proveLockedHide(true, gen);
   pendingLockIntent = false;
   bootGatePending = false;
   el("bootGate").hidden = true;
@@ -8462,7 +8514,7 @@ window.__TAURI__.event.listen("lock-app", () => { lockApp(); });
 // (each mode shows only the fields it needs).
 async function paintLockSettings() {
   let st = null;
-  try { st = await invoke("lock_status"); } catch { st = null; }
+  try { st = await invoke("lock_status", { bootGen: null }); } catch { st = null; }
   lockConfigured = !!(st && st.configured);
   lockHelloOn = !!(st && st.hello_on);
   el("lockOnToggle").checked = lockConfigured;
