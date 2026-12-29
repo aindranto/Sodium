@@ -3226,6 +3226,13 @@ function render() {
     nav.appendChild(b);
   }
   popId = null;
+  // End spacer (Dev 0.25.1 sidebar): sized by layoutSvcSnap so
+  // the furthest scroll rests on a tile top, never half a tile.
+  const svcSpacer = document.createElement("div");
+  svcSpacer.className = "svcEndSpacer";
+  svcSpacer.setAttribute("aria-hidden", "true");
+  nav.appendChild(svcSpacer);
+  layoutSvcSnap();
   // Restore the scroll position saved above, before the pill
   // measures the active tile (its rect depends on the scroll).
   nav.scrollTop = savedScrollTop;
@@ -3418,13 +3425,73 @@ function showSvcThumb() {
   clearTimeout(svcThumbTimer);
   svcThumbTimer = setTimeout(() => thumb.classList.remove("show"), 900);
 }
+// Pure snap/fade math (Dev 0.25.1 sidebar): rest offsets are
+// tile tops, so no tile sits half-cut under the brand strip or
+// at the foot of the rail when scrolling stops. Kept pure so
+// the logic harness can cover it without a DOM.
+function svcSnapTarget(tileTops, current, maxScroll) {
+  if (maxScroll <= 1) return 0;
+  let best = 0;
+  let bestDist = Math.abs(current);
+  for (const top of tileTops) {
+    const off = Math.min(Math.max(0, top), maxScroll);
+    const dist = Math.abs(off - current);
+    if (dist < bestDist) { best = off; bestDist = dist; }
+  }
+  if (Math.abs(maxScroll - current) < bestDist) best = maxScroll;
+  return best;
+}
+function svcFadeState(scrollTop, clientHeight, scrollHeight) {
+  const canScroll = scrollHeight > clientHeight + 1;
+  return {
+    top: canScroll && scrollTop > 1,
+    bottom: canScroll && scrollTop + clientHeight < scrollHeight - 1,
+  };
+}
+// Extra room after the last tile so the furthest scroll also
+// lands on a tile top instead of half a tile: the first tile
+// top at or past the natural max becomes the new max.
+function svcEndSpacerHeight(tileTops, maxScroll) {
+  if (maxScroll <= 1) return 0;
+  for (const top of tileTops) {
+    if (top >= maxScroll - 1) return Math.max(0, Math.round(top - maxScroll));
+  }
+  return 0;
+}
+function svcTileTops() {
+  const navTop = nav.getBoundingClientRect().top;
+  return [...nav.querySelectorAll(".svc")].map(
+    (tile) => tile.getBoundingClientRect().top - navTop + nav.scrollTop
+  );
+}
+let svcThumbDragging = false;
+let svcSnapTimer = null;
+function layoutSvcSnap() {
+  const spacer = nav.querySelector(".svcEndSpacer");
+  if (!spacer) return;
+  spacer.style.height = "0px";
+  const maxScroll = nav.scrollHeight - nav.clientHeight;
+  spacer.style.height = svcEndSpacerHeight(svcTileTops(), maxScroll) + "px";
+}
+function settleSvcSnap() {
+  if (svcThumbDragging) return;
+  const maxScroll = Math.max(0, nav.scrollHeight - nav.clientHeight);
+  const target = svcSnapTarget(svcTileTops(), nav.scrollTop, maxScroll);
+  if (Math.abs(target - nav.scrollTop) > 1) nav.scrollTop = target;
+  updateSvcFades();
+  positionPill(true);
+}
+function scheduleSvcSnap() {
+  clearTimeout(svcSnapTimer);
+  svcSnapTimer = setTimeout(settleSvcSnap, 140);
+}
 function updateSvcFades() {
-  const canScroll = nav.scrollHeight > nav.clientHeight + 1;
-  svcFadeTop.hidden = !canScroll || nav.scrollTop <= 1;
-  svcFadeBottom.hidden = !canScroll || nav.scrollTop + nav.clientHeight >= nav.scrollHeight - 1;
+  const fade = svcFadeState(nav.scrollTop, nav.clientHeight, nav.scrollHeight);
+  svcFadeTop.hidden = !fade.top;
+  svcFadeBottom.hidden = !fade.bottom;
   paintSvcThumb();
 }
-nav.addEventListener("scroll", () => { positionPill(true); updateSvcFades(); showSvcThumb(); });
+nav.addEventListener("scroll", () => { positionPill(true); updateSvcFades(); showSvcThumb(); scheduleSvcSnap(); });
 el("sidebar").addEventListener("focusin", showSvcThumb);
 // Tooltip nama lengkap hover dan fokus keyboard. Title bawaan
 // tetap ada sebagai cadangan, tooltip ini yang tampil cepat.
@@ -3463,18 +3530,21 @@ el("svcScrollThumb").addEventListener("pointerdown", (e) => {
   const trackH = nav.clientHeight;
   const h = thumb.offsetHeight;
   const ratio = (nav.scrollHeight - trackH) / Math.max(1, trackH - h);
+  svcThumbDragging = true;
   const move = (ev) => { nav.scrollTop = startScroll + (ev.clientY - startY) * ratio; };
   const up = () => {
+    svcThumbDragging = false;
     thumb.removeEventListener("pointermove", move);
     thumb.removeEventListener("pointerup", up);
     thumb.removeEventListener("pointercancel", up);
     showSvcThumb();
+    scheduleSvcSnap();
   };
   thumb.addEventListener("pointermove", move);
   thumb.addEventListener("pointerup", up);
   thumb.addEventListener("pointercancel", up);
 });
-window.addEventListener("resize", () => { positionPill(true); updateSvcFades(); });
+window.addEventListener("resize", () => { layoutSvcSnap(); positionPill(true); updateSvcFades(); scheduleSvcSnap(); });
 
 // Session usage order for the command palette's "Terakhir
 // dipakai" (v0.16.0): service ids, most recent first, kept
@@ -3499,9 +3569,16 @@ let switchSeq = 0;
 // the fold scrolls the rail to it. Instant (behavior "auto"),
 // so reduced-motion stays safe; "nearest" only scrolls when
 // the tile is actually out of view.
+// Boot starts the rail at the very top, first tile whole under
+// the topbar (Dev 0.25.1 sidebar); the boot restore switch must
+// not yank it down to the restored tile. Cleared once the
+// restore session finishes, so later switches scroll as before.
+let svcBootRailTop = true;
 function scrollActiveTileIntoView() {
+  if (svcBootRailTop) { nav.scrollTop = 0; updateSvcFades(); return; }
   const active = nav.querySelector(".svc.active");
   if (active) active.scrollIntoView({ block: "nearest", behavior: "auto" });
+  scheduleSvcSnap();
 }
 
 // Pendamping tidak pernah jadi layanan utama lewat switch
@@ -10250,6 +10327,7 @@ async function init() {
       }
     };
     favWorker(); favWorker();
+    svcBootRailTop = false;
   };
   if (appLocked) deferredRestore = restoreSession;
   else await restoreSession();
