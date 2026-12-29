@@ -384,6 +384,53 @@ async function waitShellReady() {
   startupLog("shell_ready");
   startupLog("phase_render");
 }
+
+// Loading awal (Dev 0.26.0): overlay menutup isi selama
+// kerangka dibangun di belakang. Siap = sidebar, topbar, rel
+// kanan, panel notifikasi pinned, dan Split view terpasang
+// di geometri akhir; situs selesai dimuat tidak ditunggu.
+// Webview layanan disembunyikan selama loading karena
+// webview native tampil di atas HTML. Batas lunak 4 detik
+// mengganti teks tahap, batas keras 8 detik menghilangkan
+// overlay apa adanya. Timer tidak jalan selama terkunci:
+// PIN menang, loading lanjut sesudah buka kunci.
+let bootLoadingDone = false;
+let bootStageKey = "boot.preparing";
+let bootSoftTimer = null;
+let bootHardTimer = null;
+function setBootStage(key) {
+  bootStageKey = key;
+  const stageEl = el("bootStage");
+  if (stageEl) stageEl.textContent = t(key);
+}
+function armBootTimers() {
+  clearTimeout(bootSoftTimer);
+  clearTimeout(bootHardTimer);
+  if (bootLoadingDone) return;
+  bootSoftTimer = setTimeout(() => {
+    if (!bootLoadingDone && !appLocked) setBootStage("boot.waiting");
+  }, 4000);
+  bootHardTimer = setTimeout(() => finishBootLoading("timeout"), 8000);
+}
+function showBootLoading() {
+  if (bootLoadingDone) return;
+  const overlay = el("bootLoading");
+  if (overlay) overlay.hidden = false;
+  setBootStage(bootStageKey);
+  invoke("set_services_visible", { visible: false }).catch(() => {});
+  armBootTimers();
+  startupLog("loading_shown");
+}
+function finishBootLoading(reason) {
+  if (bootLoadingDone) return;
+  bootLoadingDone = true;
+  clearTimeout(bootSoftTimer);
+  clearTimeout(bootHardTimer);
+  const overlay = el("bootLoading");
+  if (overlay) overlay.hidden = true;
+  if (!appLocked) invoke("set_services_visible", { visible: true }).catch(() => {});
+  startupLog("loading_hidden_" + reason);
+}
 // Loading-bar state per service id (and "link-popup"), as
 // last reported by Rust's WebView2 navigation watchers
 // (event "load-state", v0.19.1). Rust is the source of
@@ -7940,7 +7987,13 @@ async function unlockApp() {
   setShellInert(false);
   el("lockScreen").hidden = true;
   el("lockPin").value = "";
-  await invoke("set_services_visible", { visible: true }).catch(() => {});
+  if (deferredRestore) {
+    // Restore boot belum jalan: loading tampil lagi dan
+    // webview layanan tetap sembunyi sampai kerangka siap.
+    showBootLoading();
+  } else if (bootLoadingDone) {
+    await invoke("set_services_visible", { visible: true }).catch(() => {});
+  }
   if (deferredRestore) {
     const f = deferredRestore;
     deferredRestore = null;
@@ -10199,6 +10252,7 @@ function bootRestoreNote(last, isDisabled) {
 }
 
 async function init() {
+  showBootLoading();
   startupLog("ui_init");
   startupLog("phase_shell");
   // Patch 3/4: satu startup_state dari config satu baca.
@@ -10209,6 +10263,7 @@ async function init() {
   applyDrawerWidth(localStorage.getItem("sodium.drawerWidth"), { push: false });
   resyncLanguage(window.SodiumI18n.hadExistingData || services.length > 0);
   repaintLanguageChrome();
+  setBootStage(bootStageKey);
   startupLog("ui_config_done");
   startupLog("phase_config_lock");
 
@@ -10281,6 +10336,7 @@ async function init() {
       const lastId = localStorage.getItem("sodium.lastActive");
       const last = services.find(s => s.id === lastId);
       if (last && !disabled.has(last.id)) {
+        setBootStage("boot.opening");
         // Skrip YouTube tersimpan diverifikasi sebelum
         // webview aktif dibuat; hash lokal, bukan jaringan.
         await pushAdblockToRust();
@@ -10291,6 +10347,7 @@ async function init() {
       }
       if (localStorage.getItem("sodium.splitOn") === "1") {
         if (mainRestored) {
+          setBootStage("boot.split");
           if (companionId) setServiceStatus(companionId, "loading");
           await enterSplit();
           if (companionId) setServiceStatus(companionId, "ready");
@@ -10299,9 +10356,16 @@ async function init() {
         }
       }
     }
+    // Panel notifikasi pinned terpasang sebelum overlay
+    // hilang dan tidak menunggu antrean layanan pinned.
+    setBootStage("boot.almost");
+    drawerBootReady = true;
+    try { await applyInboxPinnedPref(); } catch { /* panel dapat dibuka manual */ }
+    startupLog("panel_split_applied");
     // Patch 5: pinned antre satu per satu sesudah aktif
-    // dan companion. Klik tile mempromosikan lewat switchTo
-    // yang membatalkan item antreannya.
+    // dan companion, di background sesudah overlay hilang.
+    // Klik tile mempromosikan lewat switchTo yang
+    // membatalkan item antreannya.
     startupLog("phase_pinned");
     for (const id of pinned) {
       const s = services.find(x => x.id === id);
@@ -10315,24 +10379,32 @@ async function init() {
         },
       });
     }
-    await runStartupQueue(gen);
-    startupLog("phase_background");
-    // Favicon belakangan, konkurensi kecil dua.
-    const favQueue = services.filter(s => !s.img && !s.brand);
-    let favIdx = 0;
-    const favWorker = async () => {
-      while (favIdx < favQueue.length && !appLocked) {
-        const s = favQueue[favIdx++];
-        try { await fetchFaviconFor(s); } catch {}
-      }
-    };
-    favWorker(); favWorker();
+    const backgroundQueue = (async () => {
+      await runStartupQueue(gen);
+      startupLog("phase_background");
+      // Favicon belakangan, konkurensi kecil dua.
+      const favQueue = services.filter(s => !s.img && !s.brand);
+      let favIdx = 0;
+      const favWorker = async () => {
+        while (favIdx < favQueue.length && !appLocked) {
+          const s = favQueue[favIdx++];
+          try { await fetchFaviconFor(s); } catch {}
+        }
+      };
+      favWorker(); favWorker();
+    })();
+    backgroundQueue.catch(() => {});
     svcBootRailTop = false;
+    startupLog("shell_ready_overlay");
+    finishBootLoading("ready");
   };
-  if (appLocked) deferredRestore = restoreSession;
-  else await restoreSession();
-  drawerBootReady = true;
-  await applyInboxPinnedPref();
+  if (appLocked) {
+    // PIN menang: overlay menunggu di belakang layar kunci,
+    // timer berhenti, restore jalan sesudah buka kunci.
+    deferredRestore = restoreSession;
+    clearTimeout(bootSoftTimer);
+    clearTimeout(bootHardTimer);
+  } else await restoreSession();
   startupLog("ui_restore_done");
   scheduleAutoUpdateChecks();
   scheduleYtAdblockCheck();

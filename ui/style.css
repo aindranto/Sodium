@@ -958,3 +958,16 @@ body::after{content:"";position:fixed;left:0;right:0;top:43px;height:1px;backgro
 #addBtn,#parkedBtn{width:44px;height:44px;border:1px solid transparent;border-radius:12px;background:transparent;color:var(--muted)}
 #addBtn:hover,#addBtn:focus-visible,#parkedBtn:hover,#parkedBtn:focus-visible{background:var(--hover);color:var(--text);border-color:var(--border-strong)}
 #addBtn svg,#parkedBtn svg{width:18px;height:18px}
+
+/* Loading awal Dev 0.26.0: overlay di bawah caption (44px)
+   dan layar kunci. Token tema aktif, gerak ringan. */
+#bootLoading{position:fixed;left:0;right:0;top:44px;bottom:0;background:var(--bg);z-index:70;display:flex;align-items:center;justify-content:center}
+#bootLoading[hidden]{display:none}
+.bootCard{display:flex;flex-direction:column;align-items:center;gap:14px;padding:24px;text-align:center}
+.bootName{font-size:22px;font-weight:650;color:var(--text)}
+.bootName span{font-size:11px;font-weight:700;letter-spacing:1px;color:var(--accent-text);vertical-align:2px}
+.bootStage{margin:0;font-size:13.5px;color:var(--muted);min-height:20px}
+.bootBar{width:min(260px,70vw);height:4px;border-radius:2px;background:var(--border);overflow:hidden}
+.bootBarFill{width:40%;height:100%;border-radius:2px;background:var(--accent);animation:bootSlide 1.2s ease-in-out infinite alternate}
+@keyframes bootSlide{from{transform:translateX(-60%)}to{transform:translateX(210%)}}
+@media (prefers-reduced-motion: reduce){.bootBarFill{animation:none;width:100%}}
