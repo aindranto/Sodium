@@ -8996,9 +8996,11 @@ el("groupStart").addEventListener("click", () => { if (groupCtx) startGroup(grou
 // caught as a contiguous run — and the matched letters are
 // bolded in the row. A leading ">" forces command-only mode.
 // With an empty query the panel is a browse list: the
-// Settings command first (the habit since v0.12.0), then up
-// to five most recently used services, then the rest of the
-// list. Every command rides a path that already exists (a
+// Settings command first (the habit since v0.12.0), then
+// active services in sidebar order, then inactive services
+// in sidebar order, each under its own header (Dev 0.26.1).
+// Search keeps the three sections separate; scores only
+// reorder inside a section, ties fall back to sidebar order. Every command rides a path that already exists (a
 // UI function or an invoke) — the palette adds no Rust
 // surface at all. Per-service quick actions live in the
 // footer; see quickActionKeys for their trigger rule.
@@ -9304,6 +9306,11 @@ function quickServiceEntry(s, namePos, groupPos) {
     p.className = "mgPill pin";
     p.textContent = t("common.active");
     row.appendChild(p);
+  } else if (disabled.has(s.id)) {
+    const p = document.createElement("span");
+    p.className = "mgPill";
+    p.textContent = t("common.inactive");
+    row.appendChild(p);
   }
   return { svc: s, row };
 }
@@ -9351,45 +9358,65 @@ function renderQuickList(q, keepId) {
     quickRows.push(entry);
     quickList.appendChild(entry.row);
   };
+  // Section headers are presentation only: never in quickRows,
+  // so arrow keys skip them and Enter always runs the visible
+  // highlighted row (Dev 0.26.1, Agung: commands on top, then
+  // active, then inactive, each in sidebar order).
+  const addHead = (key) => {
+    const h = document.createElement("div");
+    h.className = "qHead";
+    h.setAttribute("role", "presentation");
+    h.setAttribute("aria-hidden", "true");
+    h.textContent = t(key);
+    quickList.appendChild(h);
+  };
+  // Sidebar order: the rail as rendered (split companion last),
+  // then parked inactive services in stored order.
+  const companionSvc = railServices().find(s => isSplitCompanion(s)) || null;
+  const activeOrder = companionSvc ? [...mainRailServices(), companionSvc] : railServices();
+  const inactiveOrder = parkedServices();
+  const sideIdx = new Map([...activeOrder, ...inactiveOrder].map((s, i) => [s.id, i]));
   if (cmdMode && !query) {
     // ">" alone enumerates the registry, in registry order.
+    addHead("quick.sectionCommands");
     for (const c of quickCommands()) addRow(quickCommandEntry(c, null));
   } else if (!query) {
-    // Browse mode: Settings first, then up to five most
-    // recently used services (the persisted lastActive seeds
-    // the session order), then every remaining service.
+    // Browse mode: Settings command first (the habit since
+    // v0.12.0), then active services in sidebar order, then
+    // inactive services in sidebar order. No recency shuffle:
+    // positions stay where the sidebar taught them.
     const settings = quickCommands().find(c => c.id === "settings");
-    if (settings) addRow(quickCommandEntry(settings, null));
-    const recentIds = [];
-    for (const id of [localStorage.getItem("sodium.lastActive"), ...recentUse]) {
-      if (id && !recentIds.includes(id)) recentIds.push(id);
+    if (settings) { addHead("quick.sectionCommands"); addRow(quickCommandEntry(settings, null)); }
+    if (activeOrder.length) {
+      addHead("quick.sectionActive");
+      for (const s of activeOrder) addRow(quickServiceEntry(s, null, null));
     }
-    const shown = new Set();
-    for (const id of recentIds.slice(0, 5)) {
-      const s = services.find(x => x.id === id);
-      if (s) { addRow(quickServiceEntry(s, null, null)); shown.add(s.id); }
-    }
-    for (const s of services) {
-      if (!shown.has(s.id)) addRow(quickServiceEntry(s, null, null));
+    if (inactiveOrder.length) {
+      addHead("quick.sectionInactive");
+      for (const s of inactiveOrder) addRow(quickServiceEntry(s, null, null));
     }
   } else {
-    // Search mode: fuzzy over services (name first, group
-    // name as the fallback field) and commands (label first,
-    // keywords as the fallback field). Services before
-    // commands, each by score; the fallback field carries a
-    // flat penalty so a name/label hit always outranks it.
-    const svcHits = [];
+    // Search mode: sections stay separate (commands, active,
+    // inactive). Inside a section the best fuzzy score rises
+    // first; equal scores fall back to sidebar order. The
+    // fallback field (group name / keywords) carries a flat
+    // penalty so a name/label hit always outranks it.
+    const svcHits = { active: [], inactive: [] };
     if (!cmdMode) {
-      services.forEach((s, idx) => {
+      for (const s of services) {
+        const bucket = disabled.has(s.id) ? svcHits.inactive : svcHits.active;
+        const idx = sideIdx.get(s.id);
         const m = fuzzyMatch(query, s.name.toLowerCase());
-        if (m) { svcHits.push({ s, score: m.score, pos: m.positions, gPos: null, idx }); return; }
+        if (m) { bucket.push({ s, score: m.score, pos: m.positions, gPos: null, idx }); continue; }
         const g = groupOf(s);
         if (g) {
           const gm = fuzzyMatch(query, g.toLowerCase());
-          if (gm) svcHits.push({ s, score: gm.score - 20000, pos: null, gPos: gm.positions, idx });
+          if (gm) bucket.push({ s, score: gm.score - 20000, pos: null, gPos: gm.positions, idx });
         }
-      });
-      svcHits.sort((a, b) => b.score - a.score || a.idx - b.idx);
+      }
+      for (const bucket of [svcHits.active, svcHits.inactive]) {
+        bucket.sort((a, b) => b.score - a.score || a.idx - b.idx);
+      }
     }
     const cmdHits = [];
     quickCommands().forEach((c, idx) => {
@@ -9399,13 +9426,21 @@ function renderQuickList(q, keepId) {
       if (km) cmdHits.push({ c, score: km.score - 20000, pos: null, idx });
     });
     cmdHits.sort((a, b) => b.score - a.score || a.idx - b.idx);
-    const makers = [
-      ...svcHits.map(h => () => quickServiceEntry(h.s, h.pos, h.gPos)),
-      ...cmdHits.map(h => () => quickCommandEntry(h.c, h.pos)),
-    ].slice(0, QUICK_MAX_RESULTS);
-    for (const make of makers) addRow(make());
+    if (cmdHits.length) {
+      addHead("quick.sectionCommands");
+      for (const h of cmdHits.slice(0, QUICK_MAX_RESULTS)) addRow(quickCommandEntry(h.c, h.pos));
+    }
+    if (svcHits.active.length) {
+      addHead("quick.sectionActive");
+      for (const h of svcHits.active.slice(0, QUICK_MAX_RESULTS)) addRow(quickServiceEntry(h.s, h.pos, h.gPos));
+    }
+    if (svcHits.inactive.length) {
+      addHead("quick.sectionInactive");
+      for (const h of svcHits.inactive.slice(0, QUICK_MAX_RESULTS)) addRow(quickServiceEntry(h.s, h.pos, h.gPos));
+    }
   }
   if (!quickRows.length) {
+    quickList.innerHTML = "";
     const d = document.createElement("div");
     d.className = "dlEmpty";
     d.textContent = cmdMode ? t("quick.noCommandMatch") : t("quick.noMatch");
@@ -9447,7 +9482,7 @@ function paintQuickSel() {
 // so each service is reachable by arrows alone and the
 // letters can be commands; the moment typing starts, the
 // letters are text again and the footer stops offering
-// them. R is offered only for the active service:
+// them. (Browse order is sidebar order since Dev 0.26.1.) R is offered only for the active service:
 // reload_service in Rust reloads the active service, and
 // there is no per-service reload path without new Rust.
 function quickActionKeys(entry) {

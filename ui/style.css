@@ -417,6 +417,7 @@ body.drawerOccupied #welcome{margin-right:min(var(--drawer-w,360px),calc(100vw -
 .qRow:hover{background:var(--hover)}
 .qRow.sel{background:var(--hover)}
 .qRow.off{opacity:.55}
+.qHead{position:sticky;top:0;z-index:1;padding:8px 10px 2px;font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);background:var(--panel,transparent)}
 .qTile{width:32px;height:32px;border-radius:9px;font-size:16px;flex:none}
 .qInfo{flex:1;min-width:0}
 .qName{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
