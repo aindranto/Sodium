@@ -319,8 +319,7 @@ let startupQueueGen = 0;
 const startupQueue = [];
 let startupQueueRunning = false;
 function serviceStatusLabel(status) {
-  const en = window.SodiumI18n && window.SodiumI18n.active === "en";
-  return { waiting: en ? "Waiting" : "Menunggu", loading: en ? "Loading" : "Memuat", ready: en ? "Ready" : "Siap", failed: en ? "Failed" : "Gagal" }[status] || "";
+  return { waiting: t("status.waiting"), loading: t("status.loading"), ready: t("status.ready"), failed: t("status.failed") }[status] || "";
 }
 function setServiceStatus(id, status) {
   if (!id) return;
@@ -558,65 +557,65 @@ const THEME_SVG_TAGS = new Set(["svg","g","defs","linearGradient","radialGradien
 const THEME_SVG_ATTRS = new Set(["viewBox","width","height","d","cx","cy","r","rx","ry","x","y","x1","y1","x2","y2","points","fill","stroke","stroke-width","stroke-linecap","stroke-linejoin","stroke-dasharray","opacity","fill-opacity","stroke-opacity","transform","offset","stop-color","stop-opacity","gradientUnits","gradientTransform","spreadMethod"]);
 function sanitizeThemeSvg(svg, slot) {
   const fail = (m) => { throw new Error(t("theme.packageInvalid", { slot })); };
-  if (typeof svg !== "string" || !svg.trim()) fail("invalid-svg");
-  if (new Blob([svg]).size > 16 * 1024) fail("invalid-svg");
-  if (/<!|<\?|&[a-z#][^;]*;|url\s*\(|@import|javascript:|data:|https?:/i.test(svg)) fail("invalid-svg");
+  if (typeof svg !== "string" || !svg.trim()) fail(t("theme.invalidSvg"));
+  if (new Blob([svg]).size > 16 * 1024) fail(t("theme.invalidSvg"));
+  if (/<!|<\?|&[a-z#][^;]*;|url\s*\(|@import|javascript:|data:|https?:/i.test(svg)) fail(t("theme.invalidSvg"));
   let nodes = 0; const stack = []; let out = ""; let pos = 0; let rootSeen = false;
   const esc = (v) => v.replace(/&/g,"&amp;").replace(/"/g,"&quot;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
   while (pos < svg.length) {
     const lt = svg.indexOf("<", pos);
-    if (lt < 0) { if (svg.slice(pos).trim()) fail("invalid-svg"); break; }
-    if (svg.slice(pos, lt).trim()) fail("invalid-svg");
+    if (lt < 0) { if (svg.slice(pos).trim()) fail(t("theme.invalidSvg")); break; }
+    if (svg.slice(pos, lt).trim()) fail(t("theme.invalidSvg"));
     const gt = svg.indexOf(">", lt);
-    if (gt < 0) fail("invalid-svg");
+    if (gt < 0) fail(t("theme.invalidSvg"));
     let inside = svg.slice(lt + 1, gt).trim();
     pos = gt + 1;
     if (inside.startsWith("/")) {
       const tag = inside.slice(1).trim();
-      if (!THEME_SVG_TAGS.has(tag) || stack.pop() !== tag) fail("invalid-svg");
+      if (!THEME_SVG_TAGS.has(tag) || stack.pop() !== tag) fail(t("theme.invalidSvg"));
       out += "</" + tag + ">"; continue;
     }
     const selfClose = inside.endsWith("/");
     if (selfClose) inside = inside.slice(0, -1).trim();
     const m = inside.match(/^([A-Za-z][A-Za-z0-9]*)([\s\S]*)$/);
-    if (!m || !THEME_SVG_TAGS.has(m[1])) fail("invalid-svg");
+    if (!m || !THEME_SVG_TAGS.has(m[1])) fail(t("theme.invalidSvg"));
     const tag = m[1]; nodes++;
-    if (nodes > 80) fail("invalid-svg");
-    if (!rootSeen) { if (tag !== "svg") fail("invalid-svg"); rootSeen = true; }
-    else if (tag === "svg") fail("invalid-svg");
-    if (stack.length > 8) fail("invalid-svg");
+    if (nodes > 80) fail(t("theme.invalidSvg"));
+    if (!rootSeen) { if (tag !== "svg") fail(t("theme.invalidSvg")); rootSeen = true; }
+    else if (tag === "svg") fail(t("theme.invalidSvg"));
+    if (stack.length > 8) fail(t("theme.invalidSvg"));
     let rest = m[2]; const attrs = []; const seenAttrs = new Set();
     while (rest.trim()) {
       const am = rest.match(/^\s+([A-Za-z][A-Za-z0-9-]*)\s*=\s*"([^"]*)"/);
-      if (!am) fail("invalid-svg");
+      if (!am) fail(t("theme.invalidSvg"));
       const name = am[1], value = am[2]; rest = rest.slice(am[0].length);
-      if (!THEME_SVG_ATTRS.has(name) || /^on/i.test(name) || /^(id|class|style|href|tabindex|role)$/i.test(name) || /href/i.test(name)) fail("atribut " + name + " ditolak.");
-      if (seenAttrs.has(name)) fail("invalid-svg");
+      if (!THEME_SVG_ATTRS.has(name) || /^on/i.test(name) || /^(id|class|style|href|tabindex|role)$/i.test(name) || /href/i.test(name)) fail(t("pattern.themeAttrRejected", { name }));
+      if (seenAttrs.has(name)) fail(t("theme.invalidSvg"));
       seenAttrs.add(name);
-      if (/[<>"'`\\]/.test(value)) fail("invalid-svg");
-      if (["fill","stroke","stop-color"].includes(name) && !/^(none|currentColor|#[0-9a-fA-F]{3,8}|rgba?\([\d\s.,%]+\))$/.test(value)) fail("invalid-svg");
-      if (["width","height","r","rx","ry","stroke-width"].includes(name) && !/^\d+(?:\.\d+)?%?$/.test(value)) fail("invalid-svg");
-      if (["cx","cy","x","y","x1","y1","x2","y2"].includes(name) && !/^-?\d+(?:\.\d+)?%?$/.test(value)) fail("invalid-svg");
-      if (["opacity","fill-opacity","stroke-opacity","stop-opacity","offset"].includes(name) && !/^(?:0|1|0?\.\d+|\d{1,3}%)$/.test(value)) fail("invalid-svg");
-      if (name === "stroke-linecap" && !/^(butt|round|square)$/.test(value)) fail("invalid-svg");
-      if (name === "stroke-linejoin" && !/^(miter|round|bevel)$/.test(value)) fail("invalid-svg");
-      if (name === "stroke-dasharray" && !/^(none|[0-9\s.,%+-]+)$/.test(value)) fail("invalid-svg");
-      if (name === "gradientUnits" && !/^(userSpaceOnUse|objectBoundingBox)$/.test(value)) fail("invalid-svg");
-      if (name === "spreadMethod" && !/^(pad|reflect|repeat)$/.test(value)) fail("invalid-svg");
-      if (name === "d" && (value.length > 4000 || !/^[MmLlHhVvCcSsQqTtAaZz0-9\s.,+-]+$/.test(value))) fail("invalid-svg");
-      if (name === "points" && (value.length > 2000 || !/^[0-9\s.,+-]+$/.test(value))) fail("invalid-svg");
-      if ((name === "transform" || name === "gradientTransform") && !/^(translate|scale|rotate|matrix)\([0-9\s.,+-]+\)$/.test(value)) fail("invalid-svg");
-      if (name === "viewBox" && !/^-?\d+(?:\.\d+)?(?:\s+-?\d+(?:\.\d+)?){3}$/.test(value)) fail("invalid-svg");
+      if (/[<>"'`\\]/.test(value)) fail(t("theme.invalidSvg"));
+      if (["fill","stroke","stop-color"].includes(name) && !/^(none|currentColor|#[0-9a-fA-F]{3,8}|rgba?\([\d\s.,%]+\))$/.test(value)) fail(t("theme.invalidSvg"));
+      if (["width","height","r","rx","ry","stroke-width"].includes(name) && !/^\d+(?:\.\d+)?%?$/.test(value)) fail(t("theme.invalidSvg"));
+      if (["cx","cy","x","y","x1","y1","x2","y2"].includes(name) && !/^-?\d+(?:\.\d+)?%?$/.test(value)) fail(t("theme.invalidSvg"));
+      if (["opacity","fill-opacity","stroke-opacity","stop-opacity","offset"].includes(name) && !/^(?:0|1|0?\.\d+|\d{1,3}%)$/.test(value)) fail(t("theme.invalidSvg"));
+      if (name === "stroke-linecap" && !/^(butt|round|square)$/.test(value)) fail(t("theme.invalidSvg"));
+      if (name === "stroke-linejoin" && !/^(miter|round|bevel)$/.test(value)) fail(t("theme.invalidSvg"));
+      if (name === "stroke-dasharray" && !/^(none|[0-9\s.,%+-]+)$/.test(value)) fail(t("theme.invalidSvg"));
+      if (name === "gradientUnits" && !/^(userSpaceOnUse|objectBoundingBox)$/.test(value)) fail(t("theme.invalidSvg"));
+      if (name === "spreadMethod" && !/^(pad|reflect|repeat)$/.test(value)) fail(t("theme.invalidSvg"));
+      if (name === "d" && (value.length > 4000 || !/^[MmLlHhVvCcSsQqTtAaZz0-9\s.,+-]+$/.test(value))) fail(t("theme.invalidSvg"));
+      if (name === "points" && (value.length > 2000 || !/^[0-9\s.,+-]+$/.test(value))) fail(t("theme.invalidSvg"));
+      if ((name === "transform" || name === "gradientTransform") && !/^(translate|scale|rotate|matrix)\([0-9\s.,+-]+\)$/.test(value)) fail(t("theme.invalidSvg"));
+      if (name === "viewBox" && !/^-?\d+(?:\.\d+)?(?:\s+-?\d+(?:\.\d+)?){3}$/.test(value)) fail(t("theme.invalidSvg"));
       attrs.push(name + '="' + esc(value) + '"');
     }
     if (tag === "svg") {
-      if (!attrs.some(a => a.startsWith('viewBox='))) fail("invalid-svg");
+      if (!attrs.some(a => a.startsWith('viewBox='))) fail(t("theme.invalidSvg"));
       attrs.push('aria-hidden="true"','focusable="false"');
     }
     out += "<" + tag + (attrs.length ? " " + attrs.join(" ") : "") + (selfClose ? "/>" : ">");
     if (!selfClose) stack.push(tag);
   }
-  if (!rootSeen || stack.length) fail("invalid-svg");
+  if (!rootSeen || stack.length) fail(t("theme.invalidSvg"));
   return out;
 }
 function validateThemeStickers(obj) {
@@ -632,10 +631,10 @@ function validateThemeStickers(obj) {
 }
 function validateCustomTheme(obj) {
   const fail = (msg) => { throw new Error(msg); };
-  if (!obj || typeof obj !== "object" || Array.isArray(obj)) fail("File tema bukan objek JSON.");
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) fail(t("theme.notJsonObject"));
   for (const k of Object.keys(obj)) {
-    if (["__proto__","constructor","prototype"].includes(k)) fail("Kunci berbahaya ditolak: " + k);
-    if (!["schemaVersion","name","author","version","license","baseTheme","tokens","stickers"].includes(k)) fail("Kunci tidak dikenal: " + k);
+    if (["__proto__","constructor","prototype"].includes(k)) fail(t("pattern.themeDangerousKey", { name: k }));
+    if (!["schemaVersion","name","author","version","license","baseTheme","tokens","stickers"].includes(k)) fail(t("pattern.themeUnknownKey", { name: k }));
   }
   if (![1,2].includes(obj.schemaVersion)) fail(obj.schemaVersion > 2 ? t("theme.schemaNewer") : t("theme.packageSchema"));
   if (!BASE_THEMES.includes(obj.baseTheme) && !LEGACY_LAYERED_THEMES.includes(obj.baseTheme)) fail(t("theme.baseThemeMust"));
@@ -763,7 +762,7 @@ function paintCustomThemeUi() {
   const nameEl = document.getElementById("customThemeName");
   if (!nameEl) return;
   const active = theme === "custom" && customTheme;
-  nameEl.textContent = active ? customTheme.name + (customTheme.version ? " v" + customTheme.version : "") + (customTheme.author ? " oleh " + customTheme.author : "") : (customTheme ? customTheme.name + " (tidak aktif)" : "Belum ada");
+  nameEl.textContent = active ? (customTheme.author ? t("pattern.customThemeByAuthor", { name: customTheme.name + (customTheme.version ? " v" + customTheme.version : ""), author: customTheme.author }) : customTheme.name + (customTheme.version ? " v" + customTheme.version : "")) : (customTheme ? t("pattern.customThemeInactive", { name: customTheme.name }) : t("common.noneYet"));
   document.getElementById("themeExportBtn").disabled = !customTheme;
   document.getElementById("themeDeleteBtn").disabled = !customTheme;
   const sel = document.getElementById("themeSel");
@@ -774,7 +773,7 @@ function paintCustomThemeUi() {
     sel.appendChild(opt);
   }
   if (opt) {
-    if (customTheme) opt.textContent = "Custom: " + customTheme.name;
+    if (customTheme) opt.textContent = t("pattern.customThemeOption", { name: customTheme.name });
     else opt.remove();
   }
   sel.value = theme;
@@ -1579,17 +1578,17 @@ function hostOf(u) {
 // (new URL already lowercases the host).
 function validateServiceUrl(raw) {
   const v = String(raw || "").trim();
-  if (!v) return { ok: false, error: "URL layanan wajib diisi." };
+  if (!v) return { ok: false, error: t("edit.urlRequired") };
   let url = v;
   if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(url)) url = "https://" + url;
   let parsed;
-  try { parsed = new URL(url); } catch { return { ok: false, error: "URL tidak valid." }; }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return { ok: false, error: "URL harus diawali http:// atau https://." };
-  if (!parsed.hostname) return { ok: false, error: "URL tidak punya host." };
+  try { parsed = new URL(url); } catch { return { ok: false, error: t("edit.urlInvalid") }; }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return { ok: false, error: t("edit.urlScheme") };
+  if (!parsed.hostname) return { ok: false, error: t("edit.urlNoHost") };
   // R43: a userinfo URL (https://user:pass@host/) is never a
   // legitimate service address — reject it here so every path
   // (add, edit, import) refuses it the same way.
-  if (parsed.username || parsed.password) return { ok: false, error: "URL tidak boleh memakai userinfo." };
+  if (parsed.username || parsed.password) return { ok: false, error: t("edit.urlUserinfo") };
   return { ok: true, url, key: parsed.href };
 }
 // Peringatan HTTP (v0.18.2, diperketat v0.19.3): URL http://
@@ -1645,9 +1644,9 @@ async function invokeServiceOpen(command, s) {
     if (appLocked) return false;
     return await new Promise((resolve, reject) => {
       openConfirm({
-        title: "Koneksi tidak aman",
-        body: "Layanan \"" + s.name + "\" memakai http://, bukan https://, jadi data yang dikirim bisa disadap di jaringan. Sodium sekarang meminta persetujuan ini sekali untuk tiap layanan http karena pembaruan keamanan. Bila kamu menolak, layanan tetap tersimpan tapi tidak dibuka. Lanjutkan hanya bila kamu percaya jaringan ini.",
-        okLabel: "Tetap buka",
+        title: t("http.insecureTitle"),
+        body: t("pattern.httpConfirmNamed", { name: s.name }),
+        okLabel: t("downloads.keepOpen"),
         onOk: async () => {
           s.httpAck = true;
           store.save(services);
@@ -1792,10 +1791,10 @@ function fmtClock(ms) {
 }
 function muteDaysLabel() {
   const en = window.SodiumI18n.active === "en";
-  if (muteCfg.schedDays === "everyday") return en ? "Every day" : "Setiap hari";
+  if (muteCfg.schedDays === "everyday") return t("quiet.everyDay");
   if (muteCfg.schedDays === "weekdays") return t("quiet.weekdays");
   if (muteCfg.schedDays === "weekend") return t("quiet.weekend");
-  return en ? "Chosen days" : "Hari pilihan";
+  return t("quiet.chosenDays");
 }
 function muteStatusText() {
   const en = window.SodiumI18n.active === "en";
@@ -1804,10 +1803,9 @@ function muteStatusText() {
   if (muteEff.manual) return muteEff.manualEnd
     ? t("quiet.untilStatus", { time: fmtClock(muteEff.manualEnd) })
     : t("quiet.untilOffStatus");
-  if (muteEff.sched) return (en ? "Quiet hours active · " : "Jadwal Tenang aktif · ") + range;
-  if (muteCfg.schedOn) return (en ? "Off · Quiet hours " : "Nonaktif · Jadwal Tenang ")
-    + range + " · " + muteDaysLabel();
-  return en ? "Off" : "Nonaktif";
+  if (muteEff.sched) return t("pattern.quietScheduleActive", { start: window.SodiumI18n.formatTimeString(muteCfg.schedStart), end: window.SodiumI18n.formatTimeString(muteCfg.schedEnd) });
+  if (muteCfg.schedOn) return t("pattern.quietScheduleOff", { start: window.SodiumI18n.formatTimeString(muteCfg.schedStart), end: window.SodiumI18n.formatTimeString(muteCfg.schedEnd), days: muteDaysLabel() });
+  return t("common.off");
 }
 
 // Recompute the effective state, push the bool to Rust when
@@ -2272,7 +2270,7 @@ async function setCompanion(s) {
   try {
     await invoke("set_service_zoom", { id: s.id, scale: zoomFor(s.id) });
     opened = await invokeServiceOpen("split_set_companion", s);
-    if (!opened) showToast("Layanan \"" + s.name + "\" tidak dibuka karena koneksi http belum disetujui. Layanan tetap tersimpan.");
+    if (!opened) showToast(t("pattern.serviceNotOpenedHttp", { name: s.name }));
   } catch { /* pane stays empty; the picker remains available */ }
   layoutSplitChrome();
   render();
@@ -2316,7 +2314,7 @@ async function cancelSplitPick() {
 // choices. refreshNotifBtn() runs at the end of every render(),
 // which covers service switches, edit-dialog saves, deletion /
 // disabling of the active service, config import and startup.
-const NOTIF_LABELS = { allow: "Diizinkan", default: "Ikuti bawaan", deny: "Ditolak" };
+function notifLabel(mode) { return { allow: t("common.allowed"), default: t("common.followDefault"), deny: t("common.denied") }[mode]; }
 function bellSvg(mode) {
   const slash = mode === "deny" ? '<path d="M4.5 4.5l15 15"/>' : "";
   return '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 16v-5a6 6 0 1 1 12 0v5l1.5 3h-15L6 16z"/><path d="M10.3 21a1.9 1.9 0 0 0 3.4 0"/>' + slash + "</svg>";
@@ -2329,7 +2327,7 @@ function refreshNotifBtn() {
   btn.hidden = false;
   btn.innerHTML = bellSvg(mode);
   btn.classList.toggle("notifDim", mode === "default");
-  btn.title = "Notifikasi: " + NOTIF_LABELS[mode] + " — klik untuk mengubah";
+  btn.title = t("pattern.notifModeTitle", { mode: notifLabel(mode) });
 }
 
 // One-time migrations for services stored by older versions: adopt
@@ -2939,7 +2937,7 @@ function processIconFile(file) {
     reader.onload = () => {
       const dataUrl = reader.result;
       if (isIco) {
-        if (dataUrl.length > 700 * 1024) return reject(new Error("File .ico kegedean (maks ~500 KB)."));
+        if (dataUrl.length > 700 * 1024) return reject(new Error(t("file.icoTooLarge")));
         return resolve(dataUrl);
       }
       const img = new Image();
@@ -2951,10 +2949,10 @@ function processIconFile(file) {
         ctx.drawImage(img, (img.width - side) / 2, (img.height - side) / 2, side, side, 0, 0, 96, 96);
         resolve(c.toDataURL("image/png"));
       };
-      img.onerror = () => reject(new Error("Gambar nggak bisa dibaca."));
+      img.onerror = () => reject(new Error(t("file.imageUnreadable")));
       img.src = dataUrl;
     };
-    reader.onerror = () => reject(new Error("File nggak bisa dibaca."));
+    reader.onerror = () => reject(new Error(t("file.unreadable")));
     reader.readAsDataURL(file);
   });
 }
@@ -2967,6 +2965,10 @@ function processIconFile(file) {
 // a logo the user replaced (the pre-v0.8.0 bug: typed text never
 // showed for brand services). Uploaded images always win: render()
 // handles them before calling this.
+function glyphLabel(key) {
+  const label = t("glyph." + key);
+  return label === "glyph." + key ? key : label;
+}
 function glyphSvg(key, px, col) {
   return '<svg viewBox="0 0 24 24" width="' + px + '" height="' + px + '" fill="none" stroke="' + col + '" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + GLYPHS[key] + "</svg>";
 }
@@ -3130,7 +3132,7 @@ function render() {
       sep.className = "svcSep";
       if (g) {
         sep.dataset.group = g;
-        sep.title = "Kelompok " + g;
+        sep.title = t("pattern.groupNamed", { name: g });
         sep.setAttribute("aria-label", sep.title);
         sep.addEventListener("contextmenu", (e) => {
           e.preventDefault();
@@ -3255,8 +3257,8 @@ function paintParkedBtn() {
   const n = parkedServices().length;
   btn.hidden = n === 0;
   el("parkedCount").textContent = n > 99 ? "99+" : String(n);
-  btn.title = "Layanan nonaktif (" + n + ")";
-  btn.setAttribute("aria-label", "Buka layanan nonaktif, " + n + " layanan");
+  btn.title = t("pattern.inactiveServicesCount", { count: n });
+  btn.setAttribute("aria-label", t(n === 1 ? "pattern.openInactiveCount.one" : "pattern.openInactiveCount.other", { count: n }));
 }
 // Parked sections keep the stored service order. A new
 // section starts whenever the group changes, so interleaved
@@ -3280,7 +3282,7 @@ function renderParkedGrid() {
   if (!parked.length) {
     const d = document.createElement("div");
     d.className = "parkedEmpty";
-    d.textContent = "Tidak ada layanan nonaktif. Semua layanan tampil di sidebar. Nonaktifkan layanan dari klik kanan ikonnya atau dari Pengaturan, nanti ikonnya parkir di sini.";
+    d.textContent = t("parked.empty");
     grid.appendChild(d);
     return;
   }
@@ -3293,7 +3295,7 @@ function renderParkedGrid() {
     if (section.group || hasNamedGroup) {
       const h = document.createElement("h3");
       h.className = "parkedGroupHead";
-      h.textContent = section.group || "Lainnya";
+      h.textContent = section.group || t("common.otherLabel");
       h.dir = "auto";
       wrap.appendChild(h);
     }
@@ -3305,7 +3307,7 @@ function renderParkedGrid() {
       const t = document.createElement("button");
       t.type = "button";
       t.className = "parkedMain";
-      t.title = "Aktifkan dan buka " + s.name;
+      t.title = t("pattern.activateOpenService", { name: s.name });
       t.setAttribute("aria-label", t.title);
       const ic = document.createElement("span");
       ic.className = "parkedIcon";
@@ -3328,7 +3330,7 @@ function renderParkedGrid() {
       nm.dir = "auto";
       const on = document.createElement("span");
       on.className = "parkedActivate";
-      on.textContent = "Aktifkan";
+      on.textContent = t("parked.activate");
       // No unread badge and no pin dot here: a parked service
       // is not running, and its pin only matters again once it
       // is back on the rail.
@@ -3342,7 +3344,7 @@ function renderParkedGrid() {
       more.type = "button";
       more.className = "parkedMore";
       more.textContent = "⋯";
-      more.title = "Pilihan lain untuk " + s.name;
+      more.title = t("pattern.moreOptionsFor", { name: s.name });
       more.setAttribute("aria-label", more.title);
       more.addEventListener("click", async () => {
         await openCtx(s, true);
@@ -3608,7 +3610,7 @@ async function switchTo(s) {
       // stored, it is just not opened.
       if (mySwitch === switchSeq) {
         el("welcome").style.display = "";
-        el("ramNote").textContent = "Layanan ini tidak dibuka karena koneksi http belum disetujui. Layanan tetap tersimpan.";
+        el("ramNote").textContent = t("http.notOpened");
         el("ramNote").classList.add("error");
       }
       return;
@@ -3626,7 +3628,7 @@ async function switchTo(s) {
     setServiceStatus(s.id, "failed");
     if (mySwitch === switchSeq) {
       el("welcome").style.display = "";
-      el("ramNote").textContent = "Gagal membuka " + s.name + ": " + err;
+      el("ramNote").textContent = t("pattern.openFailed", { name: s.name, error: err });
       el("ramNote").classList.add("error");
     }
   }
@@ -3688,7 +3690,7 @@ function renderPicker() {
     const t = document.createElement("button");
     t.type = "button";
     t.className = "tile";
-    t.title = "Klik untuk menambah " + cat.name;
+    t.title = t("pattern.clickAddService", { name: cat.name });
     const ic = document.createElement("span");
     ic.className = "tileIcon"; ic.style.background = cat.color;
     ic.appendChild(iconVisual({ brand: cat.slug, glyph: cat.glyph, icon: cat.name.slice(0, 2), name: cat.name, iconColor: "#ffffff" }, 28));
@@ -3710,14 +3712,14 @@ function renderPicker() {
       badge.hidden = false;
       // S16 (v0.17.2): say what was added — the panel stays
       // open for adding more, but the click is no longer silent.
-      showToast(catalogAddedName(cat.name, n) + " ditambahkan.");
+      showToast(t("pattern.addedNamed", { name: catalogAddedName(cat.name, n) }));
     });
     grid.appendChild(t);
   }
   if (!grid.children.length) {
     const d = document.createElement("div");
     d.className = "pickerEmpty";
-    d.textContent = "Tidak ada layanan yang cocok dengan \"" + searchInput.value.trim() + "\". Coba kata lain, atau tambah lewat form custom URL di bawah.";
+    d.textContent = t("pattern.noServiceMatchQuery", { query: searchInput.value.trim() });
     grid.appendChild(d);
   }
 }
@@ -3727,7 +3729,7 @@ function markOnboarded() { localStorage.setItem("sodium.onboarded", "1"); schedu
 async function openPicker() {
   if (appLocked) return;
   searchInput.value = "";
-  el("pickerSkip").textContent = localStorage.getItem("sodium.onboarded") ? "Tutup" : "Lewati";
+  el("pickerSkip").textContent = localStorage.getItem("sodium.onboarded") ? t("common.close") : t("common.skip");
   renderPicker();
   await openPanel(pickerPanel);
   searchInput.focus();
@@ -3790,7 +3792,7 @@ function paintCustomGlyphs() {
     const b = document.createElement("button");
     b.type = "button";
     b.className = "glyphBtn" + (key === customGlyph ? " sel" : "");
-    b.title = GLYPH_LABELS[key] || key;
+    b.title = glyphLabel(key);
     b.setAttribute("aria-label", b.title);
     b.innerHTML = glyphSvg(key, 20, "currentColor");
     b.addEventListener("click", () => {
@@ -3833,8 +3835,8 @@ el("customAdd").addEventListener("click", async () => {
   // Empty name/URL used to stop silently; say what is missing,
   // inline, and focus the first invalid field.
   const cerr = el("customErr");
-  if (!name) { cerr.textContent = "Nama layanan wajib diisi."; cerr.hidden = false; el("cName").focus(); return; }
-  if (!rawUrl) { cerr.textContent = "URL layanan wajib diisi."; cerr.hidden = false; el("cUrl").focus(); return; }
+  if (!name) { cerr.textContent = t("edit.nameRequired"); cerr.hidden = false; el("cName").focus(); return; }
+  if (!rawUrl) { cerr.textContent = t("edit.urlRequired"); cerr.hidden = false; el("cUrl").focus(); return; }
   const checked = validateServiceUrl(rawUrl);
   if (!checked.ok) { cerr.textContent = checked.error; cerr.hidden = false; el("cUrl").focus(); return; }
   cerr.hidden = true;
@@ -3851,9 +3853,9 @@ el("customAdd").addEventListener("click", async () => {
       // Same URL, new service: usually a second account (fine),
       // sometimes a typo (not fine) — ask once, then proceed.
       openConfirm({
-        title: "URL sudah dipakai",
-        body: "URL ini sudah dipakai layanan \"" + dup.name + "\". Tambah sebagai layanan baru?",
-        okLabel: "Tetap tambah",
+        title: t("edit.urlInUseTitle"),
+        body: t("pattern.urlUsedAdd", { name: dup.name }),
+        okLabel: t("edit.keepAdd"),
         returnTo: pickerPanel,
         onOk: async () => { await addCustomService(name, url, httpAck); },
       });
@@ -3865,9 +3867,9 @@ el("customAdd").addEventListener("click", async () => {
   // diizinkan, tapi minta konfirmasi sekali lagi sebelum simpan.
   if (httpAck) {
     openConfirm({
-      title: "Koneksi tidak aman",
-      body: "Layanan ini memakai http://, bukan https://, jadi data yang dikirim bisa disadap di jaringan. Lanjutkan hanya bila kamu percaya jaringan ini.",
-      okLabel: "Tetap tambah",
+      title: t("http.insecureTitle"),
+      body: t("http.serviceBody"),
+      okLabel: t("edit.keepAdd"),
       returnTo: pickerPanel,
       onOk: save,
     });
@@ -3970,7 +3972,7 @@ async function setServiceDisabled(s, off) {
     if (activeId === id) {
       activeId = null;
       if (localStorage.getItem("sodium.lastActive") === id) localStorage.removeItem("sodium.lastActive"); scheduleConfigSave();
-      el("activeName").textContent = "Sodium";
+      el("activeName").textContent = "Sodium Dev";
       el("welcome").style.display = "";
       showZoom();
     }
@@ -4022,7 +4024,7 @@ async function deleteService(id) {
   crashedServices.delete(id);
   if (activeId === id) {
     activeId = null;
-    el("activeName").textContent = "Sodium";
+    el("activeName").textContent = "Sodium Dev";
     el("welcome").style.display = "";
   }
   if (localStorage.getItem("sodium.lastActive") === id) localStorage.removeItem("sodium.lastActive"); scheduleConfigSave();
@@ -4144,7 +4146,7 @@ function paintEditWarn() {
   const nh = hostOf(el("editUrl").value.trim());
   warn.hidden = !(nh && oldHost && nh !== oldHost);
   if (!warn.hidden) {
-    warn.textContent = "Host berubah (" + oldHost + " → " + nh + "): webview layanan ditutup dan dibuka ulang pakai alamat baru. Sesi login lama tetap tersimpan di profil layanan ini.";
+    warn.textContent = t("pattern.hostChanged", { old: oldHost, new: nh });
   }
 }
 el("editUrl").addEventListener("input", paintEditWarn);
@@ -4166,7 +4168,7 @@ function paintSwatches(container, key) {
     b.setAttribute("aria-pressed", editDraft[key].toLowerCase() === c ? "true" : "false");
     b.style.background = c;
     b.title = c;
-    b.setAttribute("aria-label", "Warna " + c);
+    b.setAttribute("aria-label", t("pattern.colourNamed", { name: c }));
     b.addEventListener("click", () => { editDraft[key] = c; paintEditIcon(); });
     container.appendChild(b);
   }
@@ -4180,7 +4182,7 @@ function paintGlyphGrid(container, selected, onPick) {
     b.className = "glyphBtn" + (key === selected ? " sel" : "");
     // R30: the selected glyph must be announced, not just tinted.
     b.setAttribute("aria-pressed", key === selected ? "true" : "false");
-    b.title = GLYPH_LABELS[key] || key;
+    b.title = glyphLabel(key);
     b.setAttribute("aria-label", b.title);
     b.innerHTML = glyphSvg(key, 20, "currentColor");
     b.addEventListener("click", () => onPick(key));
@@ -4336,8 +4338,8 @@ el("editSave").addEventListener("click", async () => {
   // Empty name/URL used to stop silently; say what is missing,
   // inline, and focus the first invalid field.
   const eerr = el("editErr");
-  if (!name) { eerr.textContent = "Nama layanan wajib diisi."; eerr.hidden = false; el("editName").focus(); return; }
-  if (!rawUrl) { eerr.textContent = "URL layanan wajib diisi."; eerr.hidden = false; el("editUrl").focus(); return; }
+  if (!name) { eerr.textContent = t("edit.nameRequired"); eerr.hidden = false; el("editName").focus(); return; }
+  if (!rawUrl) { eerr.textContent = t("edit.urlRequired"); eerr.hidden = false; el("editUrl").focus(); return; }
   const checked = validateServiceUrl(rawUrl);
   if (!checked.ok) { eerr.textContent = checked.error; eerr.hidden = false; el("editUrl").focus(); return; }
   eerr.hidden = true;
@@ -4353,9 +4355,9 @@ el("editSave").addEventListener("click", async () => {
       && !(s.httpAck === true && needsHttpAck(s.url) && hostKey(s.url) === hostKey(url));
     if (mustAsk) {
       openConfirm({
-        title: "Koneksi tidak aman",
-        body: "URL baru layanan ini memakai http://, bukan https://, jadi data yang dikirim bisa disadap di jaringan. Lanjutkan hanya bila kamu percaya jaringan ini.",
-        okLabel: "Tetap simpan",
+        title: t("http.insecureTitle"),
+        body: t("http.newUrlBody"),
+        okLabel: t("edit.keepSave"),
         returnTo: editPanel,
         onOk: async () => { await saveEditService(s, name, url, true); },
       });
@@ -4365,9 +4367,9 @@ el("editSave").addEventListener("click", async () => {
   };
   if (dup) {
     openConfirm({
-      title: "URL sudah dipakai",
-      body: "URL ini sudah dipakai layanan \"" + dup.name + "\". Simpan \"" + name + "\" dengan URL yang sama?",
-      okLabel: "Tetap simpan",
+      title: t("edit.urlInUseTitle"),
+      body: t("pattern.urlUsedSave", { other: dup.name, name }),
+      okLabel: t("edit.keepSave"),
       returnTo: editPanel,
       onOk: proceed,
     });
@@ -4478,7 +4480,7 @@ function openConfirm({ title, body, okLabel, onOk, onCancel, fromManage, returnT
   }
   el("confirmTitle").textContent = title;
   el("confirmBody").textContent = body;
-  el("confirmOk").textContent = okLabel || "Hapus";
+  el("confirmOk").textContent = okLabel || t("common.delete");
   confirmAction = onOk || null;
   confirmCancelAction = onCancel || null;
   confirmFromManage = !!fromManage;
@@ -4533,7 +4535,7 @@ el("confirmOk").addEventListener("click", async () => {
   // promised, and say what failed instead of vanishing.
   if (f) {
     try { await f(); }
-    catch (err) { showToast("Tindakan gagal: " + (err && err.message ? err.message : String(err || "gagal"))); }
+    catch (err) { showToast(t("pattern.actionFailed", { error: err && err.message ? err.message : String(err || t("common.failed")) })); }
   }
   if (back) await openManage();
 });
@@ -4543,9 +4545,9 @@ el("confirmOk").addEventListener("click", async () => {
 // runs whatever the dismissal was heading to (if anything).
 function confirmDiscardEdit(after) {
   openConfirm({
-    title: "Buang perubahan?",
-    body: "Dialog edit punya perubahan yang belum disimpan. Buang perubahan itu?",
-    okLabel: "Buang",
+    title: t("confirm.discardEditTitle"),
+    body: t("confirm.discardEditBody"),
+    okLabel: t("common.discard"),
     returnTo: editPanel,
     onOk: async () => {
       editId = null; editDraft = null; editSnapshot = null;
@@ -4731,7 +4733,7 @@ function paintSettings() {
     dz = ZOOM_STEPS.reduce((a, b) => Math.abs(b - dz) < Math.abs(a - dz) ? b : a, 1);
   }
   el("defaultZoomSel").value = String(dz);
-  el("settingsVersion").textContent = appVer ? "Sodium v" + appVer : "Sodium";
+  el("settingsVersion").textContent = appVer ? "Sodium Dev v" + appVer : "Sodium Dev";
   el("iconSizeSel").value = String(iconSize);
   el("themeSel").value = theme;
   paintCustomThemeUi();
@@ -4972,6 +4974,12 @@ function repaintLanguageChrome() {
   paintPerfStatus();
   paintUpdateStatus();
   paintSaveFailure();
+  paintDataStatus();
+  renderDlPill();
+  for (const id of ["cIconPreview", "editImgPreview"]) {
+    const img = el(id);
+    if (img) img.alt = t("picker.iconPreviewAlt");
+  }
 }
 function resyncLanguage(hadData) {
   const raw = localStorage.getItem("sodium.language");
@@ -5438,7 +5446,7 @@ function mgGroupHeader(name, empty, filtering) {
   h.className = "mgGroupHead" + (empty ? " empty" : "");
   h.dataset.group = name;
   h.setAttribute("role", "group");
-  h.setAttribute("aria-label", "Kelompok " + name);
+  h.setAttribute("aria-label", t("pattern.groupNamed", { name }));
   const nm = document.createElement("span");
   nm.className = "mgGroupName";
   nm.textContent = name;
@@ -5446,27 +5454,27 @@ function mgGroupHeader(name, empty, filtering) {
   if (empty) {
     const tag = document.createElement("span");
     tag.className = "mgGroupTag";
-    tag.textContent = "Kosong";
+    tag.textContent = t("common.empty");
     h.appendChild(tag);
   }
   const acts = document.createElement("span");
   acts.className = "mgGroupActs";
   const { canUp, canDown } = groupMoveState(name);
-  const ren = mgIconButton("edit", "", "Ganti nama kelompok " + name, async () => { await openGroupNamePrompt(name); });
+  const ren = mgIconButton("edit", "", t("pattern.renameGroupNamed", { name }), async () => { await openGroupNamePrompt(name); });
   ren.classList.add("mgGroupRename");
-  const up = mgIconButton("chevUp", "", "Pindah kelompok " + name + " ke atas", () => { moveGroup(name, -1); if (!focusGroupHeadButton(name, "mgGroupUp")) focusGroupHeadButton(name, "mgGroupRename"); });
+  const up = mgIconButton("chevUp", "", t("pattern.moveGroupUp", { name }), () => { moveGroup(name, -1); if (!focusGroupHeadButton(name, "mgGroupUp")) focusGroupHeadButton(name, "mgGroupRename"); });
   up.classList.add("mgGroupUp");
   up.disabled = !canUp || !!filtering;
-  if (filtering) up.title = "Urutan hanya bisa diubah tanpa saringan";
-  else if (!canUp) up.title = "Kelompok ini sudah paling atas";
-  const down = mgIconButton("chevDown", "", "Pindah kelompok " + name + " ke bawah", () => { moveGroup(name, 1); if (!focusGroupHeadButton(name, "mgGroupDown")) focusGroupHeadButton(name, "mgGroupRename"); });
+  if (filtering) up.title = t("manage.reorderNoFilter");
+  else if (!canUp) up.title = t("group.alreadyTop");
+  const down = mgIconButton("chevDown", "", t("pattern.moveGroupDown", { name }), () => { moveGroup(name, 1); if (!focusGroupHeadButton(name, "mgGroupDown")) focusGroupHeadButton(name, "mgGroupRename"); });
   down.classList.add("mgGroupDown");
   down.disabled = !canDown || !!filtering;
-  if (filtering) down.title = "Urutan hanya bisa diubah tanpa saringan";
-  else if (!canDown) down.title = "Kelompok ini sudah paling bawah";
+  if (filtering) down.title = t("manage.reorderNoFilter");
+  else if (!canDown) down.title = t("group.alreadyBottom");
   acts.append(ren, up, down);
   h.appendChild(acts);
-  h.title = "Kelompok " + name;
+  h.title = t("pattern.groupNamed", { name });
   h.addEventListener("contextmenu", (e) => {
     e.preventDefault();
     openGroupMenu(name, h);
@@ -5549,8 +5557,8 @@ function renderManage() {
     // the row to its new position).
     const grip = document.createElement("span");
     grip.className = "mgGrip" + (filtering ? " off" : "");
-    grip.title = filtering ? "Urutan hanya bisa diubah tanpa saringan" : "Seret untuk mengubah urutan";
-    grip.setAttribute("aria-label", "Ubah urutan " + s.name + " (seret, atau fokus lalu tekan panah atas/bawah)");
+    grip.title = filtering ? t("manage.reorderNoFilter") : t("manage.reorderDrag");
+    grip.setAttribute("aria-label", t("pattern.reorderService", { name: s.name }));
     grip.tabIndex = filtering ? -1 : 0;
     grip.setAttribute("role", "button");
     grip.innerHTML = '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><circle cx="9" cy="6" r="1.7"/><circle cx="15" cy="6" r="1.7"/><circle cx="9" cy="12" r="1.7"/><circle cx="15" cy="12" r="1.7"/><circle cx="9" cy="18" r="1.7"/><circle cx="15" cy="18" r="1.7"/></svg>';
@@ -5697,19 +5705,17 @@ function renderManage() {
     const acts = document.createElement("div");
     acts.className = "mgActs";
     acts.append(
-      mgIconButton("edit", "", "Edit layanan", () => openEditDialog(s)),
-      mgIconButton("trash", "danger", "Hapus layanan", () => askDeleteService(s)),
+      mgIconButton("edit", "", t("manage.editService"), () => openEditDialog(s)),
+      mgIconButton("trash", "danger", t("manage.deleteService"), () => askDeleteService(s)),
     );
     row.append(grip, ic, info, slot, acts);
     manageList.appendChild(row);
   });
-  el("manageFilterCount").textContent = filtering
-    ? shown + " dari " + services.length + " layanan"
-    : "";
+  el("manageFilterCount").textContent = filtering ? t(services.length === 1 ? "count.servicesOfTotal.one" : "count.servicesOfTotal.other", { shown, total: services.length }) : "";
   if (filtering && shown === 0) {
     const empty = document.createElement("div");
     empty.className = "mgEmpty";
-    empty.textContent = "Tidak ada layanan yang cocok dengan saringan.";
+    empty.textContent = t("manage.noFilterMatch");
     manageList.appendChild(empty);
   }
   // Empty groups (v0.8.8): dimmed header + dashed drop slot, in
@@ -5723,14 +5729,14 @@ function renderManage() {
     const slotEl = document.createElement("div");
     slotEl.className = "mgDropSlot";
     slotEl.dataset.group = name;
-    slotEl.textContent = "Seret layanan ke sini";
+    slotEl.textContent = t("group.dragHere");
     manageList.appendChild(slotEl);
   }
   if (!filtering) {
     const addGroup = document.createElement("button");
     addGroup.type = "button";
     addGroup.className = "mgAddGroup";
-    addGroup.textContent = "+ Kelompok baru";
+    addGroup.textContent = t("group.addNew");
     addGroup.addEventListener("click", openGroupNamePrompt);
     manageList.appendChild(addGroup);
   }
@@ -5738,8 +5744,8 @@ function renderManage() {
 
 function askDeleteService(s) {
   openConfirm({
-    title: "Hapus layanan",
-    body: "Hapus \"" + s.name + "\" dari Sodium? Webview-nya akan ditutup dan layanan hilang dari daftar.",
+    title: t("manage.deleteService"),
+    body: t("pattern.deleteServiceConfirm", { name: s.name }),
     okLabel: t("common.delete"),
     fromManage: true,
     onOk: async () => { await deleteService(s.id); renderManage(); },
@@ -5781,19 +5787,19 @@ function openGroupMenu(name, anchor) {
   hideGroupMenu();
   const states = groupMenuStates(name);
   groupMenuCtx = { name, anchor };
-  el("groupMenuTitle").textContent = "Kelompok " + name;
+  el("groupMenuTitle").textContent = t("pattern.groupNamed", { name });
   const del = el("groupMenuDelete");
   // S14: real `disabled`, like the header buttons — a
   // keyboard user can no longer focus and press an item
   // that does nothing.
   del.disabled = !states.canDelete;
-  del.title = states.canDelete ? "" : "Hanya kelompok kosong yang bisa dihapus";
+  del.title = states.canDelete ? "" : t("group.onlyEmptyDelete");
   const up = el("groupMenuMoveUp");
   const down = el("groupMenuMoveDown");
   up.disabled = !states.canUp;
-  up.title = states.canUp ? "" : "Kelompok ini sudah paling atas";
+  up.title = states.canUp ? "" : t("group.alreadyTop");
   down.disabled = !states.canDown;
-  down.title = states.canDown ? "" : "Kelompok ini sudah paling bawah";
+  down.title = states.canDown ? "" : t("group.alreadyBottom");
   groupMenu.hidden = false;
   // Anchor under the header row, clamped inside the window; open
   // upward when the space below is not enough.
@@ -5826,8 +5832,8 @@ el("groupMenuDelete").addEventListener("click", () => {
   // a service — even an empty group, because the action cannot
   // be undone and used to happen without a trace.
   openConfirm({
-    title: "Hapus kelompok",
-    body: "Hapus kelompok \"" + name + "\"? Kelompok ini kosong, jadi tidak ada layanan yang berubah.",
+    title: t("group.delete"),
+    body: t("pattern.deleteGroupConfirm", { name }),
     okLabel: t("common.delete"),
     fromManage: true,
     onOk: async () => {
@@ -5836,7 +5842,7 @@ el("groupMenuDelete").addEventListener("click", () => {
       groups = groups.filter(g => !sameGroupName(g, name));
       saveGroups();
       renderManage();
-      showToast("Kelompok \"" + name + "\" dihapus.");
+      showToast(t("pattern.groupDeleted", { name }));
     },
   });
 });
@@ -5890,7 +5896,7 @@ function moveGroup(name, dir) {
   }
   render();
   renderManage();
-  showToast("Kelompok \"" + name + "\" dipindahkan.");
+  showToast(t("pattern.groupMoved", { name }));
 }
 el("groupMenuMoveUp").addEventListener("click", () => {
   if (!groupMenuCtx) return;
@@ -5925,7 +5931,7 @@ async function openGroupNamePrompt(renameOf) {
   el("groupNameInput").value = renameOf ? canonicalGroup(renameOf) : "";
   el("groupNameErr").hidden = true;
   const title = groupNamePanel.querySelector("h2");
-  if (title) title.textContent = renameOf ? "Ganti nama kelompok" : "Kelompok baru";
+  if (title) title.textContent = renameOf ? t("group.renameTitle") : t("group.newTitle");
   await openPanel(groupNamePanel);
   el("groupNameInput").focus();
   if (renameOf) el("groupNameInput").select();
@@ -5941,9 +5947,9 @@ function groupNameIsDirty() {
 }
 function askDiscardGroupName() {
   openConfirm({
-    title: "Buang nama kelompok?",
-    body: "Nama kelompok yang sudah diketik akan hilang.",
-    okLabel: "Buang",
+    title: t("group.discardNameTitle"),
+    body: t("group.discardNameBody"),
+    okLabel: t("common.discard"),
     onOk: async () => { groupNameMode = null; closePanels(); await openManage(); },
     returnTo: groupNamePanel,
   });
@@ -5952,7 +5958,7 @@ function saveGroupName() {
   const name = normalizeGroupName(el("groupNameInput").value);
   const err = el("groupNameErr");
   if (!name) {
-    err.textContent = "Nama kelompok wajib diisi.";
+    err.textContent = t("group.nameRequired");
     err.hidden = false;
     el("groupNameInput").focus();
     return;
@@ -5963,7 +5969,7 @@ function saveGroupName() {
     // as "KERJA") normalises to the same name and saves cleanly.
     const old = groupNameMode.rename;
     if (groups.some(g => !sameGroupName(g, old) && sameGroupName(g, name))) {
-      err.textContent = "Kelompok \"" + name + "\" sudah ada. Pakai nama lain.";
+      err.textContent = t("pattern.groupExists", { name });
       err.hidden = false;
       el("groupNameInput").focus();
       return;
@@ -5980,19 +5986,19 @@ function saveGroupName() {
     saveGroups();
     if (servicesChanged) store.save(services);
     // S15 (v0.17.2): group actions say what happened.
-    showToast("Kelompok diganti namanya menjadi \"" + name + "\".");
+    showToast(t("pattern.groupRenamed", { name }));
     openManage();
     return;
   }
   if (groups.some(g => sameGroupName(g, name))) {
-    err.textContent = "Kelompok \"" + name + "\" sudah ada. Pakai nama lain.";
+    err.textContent = t("pattern.groupExists", { name });
     err.hidden = false;
     el("groupNameInput").focus();
     return;
   }
   groups.push(name);
   saveGroups();
-  showToast("Kelompok \"" + name + "\" dibuat.");
+  showToast(t("pattern.groupCreated", { name }));
   openManage();
 }
 el("groupNameSave").addEventListener("click", saveGroupName);
@@ -6026,7 +6032,7 @@ window.__TAURI__.event.listen("link-clicked", async (e) => {
   currentLink = url;
   el("linkUrlText").textContent = url;
   el("linkUrlText").title = url;
-  el("linkCopy").textContent = "Salin link";
+  el("linkCopy").textContent = t("common.copyLink");
   linkBar.hidden = false;
   linkPopupOpen = true;
   paintLoadBars();
@@ -6056,8 +6062,8 @@ el("linkCopy").addEventListener("click", async () => {
     document.execCommand("copy");
     ta.remove();
   }
-  el("linkCopy").textContent = "Tersalin ✓";
-  setTimeout(() => { el("linkCopy").textContent = "Salin link"; }, 1500);
+  el("linkCopy").textContent = t("common.copied");
+  setTimeout(() => { el("linkCopy").textContent = t("common.copyLink"); }, 1500);
 });
 
 // Downloads: Rust reports starts and finishes. Starts drive the
@@ -6066,7 +6072,7 @@ el("linkCopy").addEventListener("click", async () => {
 let toastTimer = null;
 // Sebab penolakan dari Rust, apa adanya, untuk toast dan catatan.
 function errText(err) {
-  return String(err && err.message ? err.message : err || "sebab tidak diketahui");
+  return String(err && err.message ? err.message : err || t("dl.unknownReason"));
 }
 function showToast(text, title) {
   const toast = el("toast");
@@ -6163,18 +6169,23 @@ function saveDownloads() {
 }
 
 function sourceName(sourceId) {
-  if (sourceId === "link-popup") return "Popup link";
-  if (sourceId === "sodium-update") return "Update Sodium";
+  if (sourceId === "link-popup") return t("downloads.linkPopupSource");
+  if (sourceId === "sodium-update") return t("downloads.updateDevSource");
   const s = services.find(x => x.id === sourceId);
   return s ? s.name : sourceId;
 }
 
+// Sebab gagal unduhan yang ditulis Sodium sendiri diterjemahkan
+// saat ditampilkan; sebab dari Rust/sistem tampil apa adanya.
+function dlReasonText(reason) {
+  return reason === "Sumber unduhan ditutup" ? t("download.sourceClosed") : reason;
+}
 function fmtBytes(n) {
   if (typeof n !== "number" || n < 0) return "";
   if (n < 1024) return n + " B";
-  if (n < 1024 * 1024) return (n / 1024).toLocaleString("id-ID", { maximumFractionDigits: 1 }) + " KB";
-  if (n < 1024 * 1024 * 1024) return (n / (1024 * 1024)).toLocaleString("id-ID", { maximumFractionDigits: 1 }) + " MB";
-  return (n / (1024 * 1024 * 1024)).toLocaleString("id-ID", { maximumFractionDigits: 2 }) + " GB";
+  if (n < 1024 * 1024) return (n / 1024).toLocaleString(window.SodiumI18n.locale(), { maximumFractionDigits: 1 }) + " KB";
+  if (n < 1024 * 1024 * 1024) return (n / (1024 * 1024)).toLocaleString(window.SodiumI18n.locale(), { maximumFractionDigits: 1 }) + " MB";
+  return (n / (1024 * 1024 * 1024)).toLocaleString(window.SodiumI18n.locale(), { maximumFractionDigits: 2 }) + " GB";
 }
 
 function hideDlMenu() {
@@ -6229,8 +6240,8 @@ function renderDlPill() {
   let got = 0, tot = 0;
   for (const r of rows) if (r.total > 0) { got += r.received; tot += r.total; }
   const pct = tot > 0 ? " — " + Math.floor((got / tot) * 100) + "%" : "";
-  if (rows.length === 1) pill.textContent = "Mengunduh: " + (rows[0].name || "file") + pct;
-  else pill.textContent = rows.length + " unduhan berjalan" + pct;
+  if (rows.length === 1) pill.textContent = t("pattern.downloadingNamed", { name: rows[0].name || t("common.file") }) + pct;
+  else pill.textContent = t(rows.length === 1 ? "count.downloadRunning.one" : "count.downloadRunning.other", { count: rows.length }) + pct;
   pill.hidden = false;
 }
 
@@ -6251,7 +6262,7 @@ window.__TAURI__.event.listen("download-started", (e) => {
     return;
   }
   const pill = el("dlPill");
-  pill.textContent = "Mengunduh: " + String(e.payload || "file") + "…";
+  pill.textContent = t("pattern.downloadingNamedEllipsis", { name: String(e.payload || t("common.file")) });
   pill.hidden = false;
 });
 
@@ -6270,7 +6281,7 @@ window.__TAURI__.event.listen("service-evicted", async (e) => {
     activeId = null;
     if (localStorage.getItem("sodium.lastActive") === id) localStorage.removeItem("sodium.lastActive");
     scheduleConfigSave();
-    el("activeName").textContent = "Sodium";
+    el("activeName").textContent = "Sodium Dev";
     el("welcome").style.display = "";
     showZoom();
   }
@@ -6307,12 +6318,12 @@ window.__TAURI__.event.listen("download-finished", (e) => {
     // never added here.
     sessionDownloadPaths.add(String(path));
     if (sourceId === "sodium-update") { installerPath = String(path); installerVerified = false; installerDownloaded = false; refreshUpdateButtons(); verifyInstaller(); }
-    showToast("Tersimpan: " + path, path);
+    showToast(t("pattern.savedPath", { path }), path);
     renderDlBtn();
     renderDlPill();
     if (!dlPanel.hidden) renderDownloads();
   } else if (!success) {
-    showToast("Unduhan gagal atau dibatalkan.");
+    showToast(t("downloads.failedOrCancelled"));
   }
   renderDlPill();
 });
@@ -6395,7 +6406,7 @@ function retireOrphanedDownload(id, status, reason) {
   if (!dlPanel.hidden) renderDownloads();
 }
 window.__TAURI__.event.listen("download-orphaned", (e) => {
-  retireOrphanedDownload(String(e.payload || ""), "failed", "Sumber unduhan ditutup");
+  retireOrphanedDownload(String(e.payload || ""), "failed", t("download.sourceClosed"));
 });
 
 // Reconciliation when the drawer opens (v0.16.1): ask
@@ -6409,7 +6420,7 @@ async function reconcileRunningDownloads() {
   if (!Array.isArray(live)) return;
   const liveSet = new Set(live.map(String));
   for (const id of [...runningDownloads.keys()]) {
-    if (!liveSet.has(id)) retireOrphanedDownload(id, "failed", "Sumber unduhan ditutup");
+    if (!liveSet.has(id)) retireOrphanedDownload(id, "failed", t("download.sourceClosed"));
   }
 }
 
@@ -6464,22 +6475,22 @@ function isExecutableDownload(d) {
 }
 async function openDownloadFile(d) {
   if (d.source === "sodium-update") {
-    showToast("Installer update hanya bisa dijalankan dari panel update.");
+    showToast(t("update.installerOnlyFromPanel"));
     return;
   }
   if (!sessionDownloadPaths.has(d.path)) {
-    showToast("File ini tidak diunduh di sesi ini. Buka lewat File Explorer.");
+    showToast(t("downloads.notThisSession"));
     return;
   }
   const run = async () => {
     try { await invoke("open_file", { path: d.path }); }
-    catch (err) { showToast("File tidak bisa dibuka: " + errText(err) + ". Buka lewat File Explorer."); }
+    catch (err) { showToast(t("pattern.fileOpenFailed", { error: errText(err) })); }
   };
   if (isExecutableDownload(d)) {
     openConfirm({
-      title: "Buka berkas program?",
-      body: "\"" + d.name + "\" bisa menjalankan program di komputer ini. Buka hanya bila kamu percaya sumber unduhannya.",
-      okLabel: "Tetap buka",
+      title: t("downloads.openProgramTitle"),
+      body: t("pattern.programFileConfirm", { name: d.name }),
+      okLabel: t("downloads.keepOpen"),
       returnTo: dlPanel,
       onOk: run,
     });
@@ -6489,11 +6500,11 @@ async function openDownloadFile(d) {
 }
 async function revealDownloadFile(d) {
   if (!sessionDownloadPaths.has(d.path)) {
-    showToast("File ini tidak diunduh di sesi ini. Buka lewat File Explorer.");
+    showToast(t("downloads.notThisSession"));
     return;
   }
   try { await invoke("reveal_file", { path: d.path }); }
-  catch (err) { showToast("Folder file tidak bisa dibuka: " + errText(err) + ". Buka lewat File Explorer."); }
+  catch (err) { showToast(t("pattern.folderOpenFailed", { error: errText(err) })); }
 }
 
 function renderDownloads() {
@@ -6506,7 +6517,7 @@ function renderDownloads() {
     const ny = themeEmptySticker("downloads");
     if (ny) d.appendChild(ny);
     const tx = document.createElement("div");
-    tx.textContent = "Belum ada unduhan.";
+    tx.textContent = t("downloads.empty");
     d.appendChild(tx);
     list.appendChild(d);
     return;
@@ -6514,7 +6525,7 @@ function renderDownloads() {
   if (running.length) {
     const h = document.createElement("div");
     h.className = "inboxGroupHead";
-    h.textContent = "Sedang berjalan";
+    h.textContent = t("downloads.runningHead");
     list.appendChild(h);
     for (const r of running) {
       const row = document.createElement("div");
@@ -6528,13 +6539,14 @@ function renderDownloads() {
       const meta = document.createElement("div");
       meta.className = "dlMeta";
       const src = sourceName(r.source);
-      if (r.status === "paused") meta.textContent = src + " · Dijeda · " + fmtBytes(r.received) + " terunduh";
-      else if (r.status === "interrupted") meta.textContent = src + " · Terputus" + (r.reason ? " — " + r.reason : "") + " · " + fmtBytes(r.received) + " terunduh";
+      if (r.status === "paused") meta.textContent = t("pattern.dlMetaPaused", { source: src, size: fmtBytes(r.received) });
+      else if (r.status === "interrupted") meta.textContent = r.reason ? t("pattern.dlMetaInterruptedReason", { source: src, reason: dlReasonText(r.reason), size: fmtBytes(r.received) }) : t("pattern.dlMetaInterrupted", { source: src, size: fmtBytes(r.received) });
       else if (r.total > 0) {
-        meta.textContent = src + " · " + fmtBytes(r.received) + " dari " + fmtBytes(r.total)
-          + (r.speed > 0 ? " · " + fmtBytes(Math.round(r.speed)) + "/dtk" : "");
+        meta.textContent = r.speed > 0
+          ? t("pattern.dlMetaProgressSpeed", { source: src, received: fmtBytes(r.received), total: fmtBytes(r.total), speed: fmtBytes(Math.round(r.speed)) })
+          : t("pattern.dlMetaProgress", { source: src, received: fmtBytes(r.received), total: fmtBytes(r.total) });
       } else {
-        meta.textContent = src + " · " + fmtBytes(r.received) + " terunduh";
+        meta.textContent = t("pattern.dlMetaDownloaded", { source: src, size: fmtBytes(r.received) });
       }
       info.append(name, meta);
       const bar = document.createElement("div");
@@ -6553,18 +6565,18 @@ function renderDownloads() {
       const acts = document.createElement("div");
       acts.className = "dlActs";
       if (r.status === "downloading") {
-        acts.appendChild(dlActBtn("Jeda", () => invoke("download_pause", { id: r.id })
-          .catch(() => showToast("Jeda gagal — unduhan sudah tidak berjalan."))));
+        acts.appendChild(dlActBtn(t("downloads.pause"), () => invoke("download_pause", { id: r.id })
+          .catch(() => showToast(t("downloads.pauseFailed")))));
       }
       if ((r.status === "paused" || r.status === "interrupted") && r.canResume) {
-        acts.appendChild(dlActBtn("Lanjut", () => invoke("download_resume", { id: r.id })
-          .catch(() => showToast("Lanjut gagal — unduhan sudah tidak bisa dilanjutkan."))));
+        acts.appendChild(dlActBtn(t("downloads.resume"), () => invoke("download_resume", { id: r.id })
+          .catch(() => showToast(t("downloads.resumeFailed")))));
       }
       // Batal always retires the row (v0.16.1): when Rust
       // reports the operation is already gone, the row is
       // retired locally as cancelled instead of the click
       // landing nowhere.
-      acts.appendChild(dlActBtn("Batal", () => invoke("download_cancel", { id: r.id })
+      acts.appendChild(dlActBtn(t("common.cancel"), () => invoke("download_cancel", { id: r.id })
         .catch(() => retireOrphanedDownload(r.id, "cancelled", ""))));
       row.append(info, bar, acts);
       list.appendChild(row);
@@ -6603,7 +6615,7 @@ function renderDownloads() {
     const canOpen = !!d.path && !missing;
     if (canOpen) {
       name.classList.add("dlNameLink");
-      name.title = "Buka file";
+      name.title = t("common.openFile");
       name.setAttribute("role", "button");
       name.tabIndex = 0;
       const openIt = () => { openDownloadFile(d); };
@@ -6618,19 +6630,19 @@ function renderDownloads() {
     meta.className = "dlMeta";
     let metaText = sourceName(d.source)
       + (d.size ? " · " + fmtBytes(d.size) : "")
-      + " · " + new Date(d.time).toLocaleString("id-ID");
-    if (status === "failed") metaText += " · Gagal" + (d.reason ? " — " + d.reason : "");
-    if (status === "cancelled") metaText += " · Dibatalkan";
-    if (missing) metaText += " · Berkas tidak ditemukan";
+      + " · " + window.SodiumI18n.formatDateTime(d.time);
+    if (status === "failed") metaText += d.reason ? t("pattern.dlMetaFailedReason", { reason: dlReasonText(d.reason) }) : t("pattern.dlMetaFailed");
+    if (status === "cancelled") metaText += t("pattern.dlMetaCancelled");
+    if (missing) metaText += t("pattern.dlMetaMissing");
     meta.textContent = metaText;
     if (status === "failed") meta.classList.add("dlStatusFail");
     info.append(name, meta);
     const acts = document.createElement("div");
     acts.className = "dlActs";
     if ((status === "completed" && !missing) || (status === "failed" && d.path && !missing)) {
-      acts.appendChild(dlIconBtn("folder", "", "Buka folder", () => { revealDownloadFile(d); }));
+      acts.appendChild(dlIconBtn("folder", "", t("common.openFolder"), () => { revealDownloadFile(d); }));
     }
-    acts.appendChild(dlIconBtn("trash", "danger", "Hapus", () => {
+    acts.appendChild(dlIconBtn("trash", "danger", t("common.delete"), () => {
       downloads = downloads.filter(x => x !== d);
       saveDownloads();
       renderDownloads();
@@ -6747,10 +6759,10 @@ function saveInboxSeenAt() {
 // is a day old, when a relative label stops meaning anything.
 function relTimeNotif(ms, now) {
   const diff = (now == null ? Date.now() : now) - ms;
-  if (diff < 60 * 1000) return "baru saja";
-  if (diff < 60 * 60 * 1000) return Math.floor(diff / 60000) + " mnt lalu";
-  if (diff < 24 * 60 * 60 * 1000) return Math.floor(diff / 3600000) + " jam lalu";
-  return new Date(ms).toLocaleString("id-ID", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+  if (diff < 60 * 1000) return t("common.justNow");
+  if (diff < 60 * 60 * 1000) { const c = Math.floor(diff / 60000); return t(c === 1 ? "count.minuteShortAgo.one" : "count.minuteShortAgo.other", { count: c }); }
+  if (diff < 24 * 60 * 60 * 1000) { const c = Math.floor(diff / 3600000); return t(c === 1 ? "count.hourAgo.one" : "count.hourAgo.other", { count: c }); }
+  return window.SodiumI18n.formatDateTime(ms, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
 }
 
 // Day grouping for the drawer list (v0.11.1): "Hari ini" and
@@ -6764,9 +6776,9 @@ function inboxDayKey(ms) {
 function inboxDayLabel(ms) {
   const startOf = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
   const days = Math.round((startOf(new Date()) - startOf(new Date(ms))) / 86400000);
-  if (days <= 0) return "Hari ini";
-  if (days === 1) return "Kemarin";
-  return new Date(ms).toLocaleDateString("id-ID", { day: "numeric", month: "long", year: "numeric" });
+  if (days <= 0) return t("common.today");
+  if (days === 1) return t("common.yesterday");
+  return window.SodiumI18n.formatDate(ms, { day: "numeric", month: "long", year: "numeric" });
 }
 
 // Inbox search predicate (v0.19.4): case-insensitive substring
@@ -6836,7 +6848,7 @@ function openInboxPeek(n, svc, btn) {
   inboxPeekReturn = btn || null;
   el("inboxPeekSvc").textContent = svc ? svc.name : n.service_id;
   el("inboxPeekTime").textContent = relTimeNotif(n.at_ms);
-  el("inboxPeekTitle").textContent = n.title || "(tanpa judul)";
+  el("inboxPeekTitle").textContent = n.title || t("inbox.noTitle");
   el("inboxPeekBody").textContent = n.body || "";
   el("inboxPeekOpen").hidden = !(svc && !disabled.has(svc.id));
   el("peekScrim").hidden = false;
@@ -6880,9 +6892,9 @@ el("inboxPeekDelete").addEventListener("click", async () => {
       && (x.body || "") === (n.body || "")));
     renderInboxBadge(false);
     renderInbox();
-    showToast("Notifikasi dihapus.");
+    showToast(t("inbox.deletedOne"));
   } else {
-    showToast("Notifikasi gagal dihapus.");
+    showToast(t("inbox.deleteFailed"));
     refreshInboxFromStore();
   }
 });
@@ -6901,7 +6913,7 @@ function renderInbox() {
       })
     : inboxItems;
   const count = el("inboxSearchCount");
-  if (count) count.textContent = filtering ? shownItems.length + " dari " + inboxItems.length : "";
+  if (count) count.textContent = filtering ? t(inboxItems.length === 1 ? "count.ofTotal.one" : "count.ofTotal.other", { shown: shownItems.length, total: inboxItems.length }) : "";
   list.innerHTML = "";
   if (!inboxItems.length) {
     const wrap = document.createElement("div");
@@ -6911,10 +6923,10 @@ function renderInbox() {
     ic.innerHTML = '<svg viewBox="0 0 24 24" width="40" height="40" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>';
     const t = document.createElement("div");
     t.className = "inboxEmptyTitle";
-    t.textContent = "Belum ada notifikasi tercatat";
+    t.textContent = t("inbox.emptyTitle");
     const sub = document.createElement("div");
     sub.className = "inboxEmptySub";
-    sub.textContent = "Notifikasi dari semua layanan akan terkumpul di sini.";
+    sub.textContent = t("inbox.emptySub");
     const ny = themeEmptySticker("notifications");
     if (ny) wrap.append(ny, t, sub); else wrap.append(ic, t, sub);
     list.appendChild(wrap);
@@ -6925,10 +6937,10 @@ function renderInbox() {
     wrap.className = "inboxEmpty";
     const t = document.createElement("div");
     t.className = "inboxEmptyTitle";
-    t.textContent = "Tidak ada notifikasi yang cocok dengan kata itu.";
+    t.textContent = t("inbox.noMatchTitle");
     const sub = document.createElement("div");
     sub.className = "inboxEmptySub";
-    sub.textContent = "Coba kata lain, atau bersihkan pencarian untuk melihat semua notifikasi tercatat.";
+    sub.textContent = t("inbox.noMatchSub");
     wrap.append(t, sub);
     list.appendChild(wrap);
     return;
@@ -6982,8 +6994,8 @@ function renderInbox() {
     svc.textContent = s ? s.name : n.service_id;
     if (canOpen) {
       svc.type = "button";
-      svc.title = "Buka " + s.name;
-      svc.setAttribute("aria-label", "Buka " + s.name);
+      svc.title = t("pattern.openService", { name: s.name });
+      svc.setAttribute("aria-label", t("pattern.openService", { name: s.name }));
       svc.addEventListener("click", (e) => { e.stopPropagation(); switchTo(s); });
     }
     const time = document.createElement("span");
@@ -6994,14 +7006,14 @@ function renderInbox() {
     if (unread) {
       const dot = document.createElement("span");
       dot.className = "inboxDot";
-      dot.title = "Belum dibaca";
+      dot.title = t("inbox.unread");
       head.appendChild(dot);
     }
     const title = document.createElement("div");
     title.className = "inboxTitle" + (quiet ? " inboxBodyHidden" : "");
     // Senyap menyembunyikan judul juga, bukan hanya isi:
     // judul chat sering memuat pengirim dan pesannya.
-    title.textContent = quiet ? "Isi disembunyikan selama Mode Senyap." : (n.title || "(tanpa judul)");
+    title.textContent = quiet ? t("inbox.hiddenQuiet") : (n.title || t("inbox.noTitle"));
     main.append(head, title);
     let readBtn = null;
     if (!quiet) {
@@ -7014,8 +7026,8 @@ function renderInbox() {
       readBtn = document.createElement("button");
       readBtn.type = "button";
       readBtn.className = "inboxReadBtn";
-      readBtn.textContent = "Baca";
-      readBtn.setAttribute("aria-label", "Baca notifikasi dari " + (s ? s.name : n.service_id));
+      readBtn.textContent = t("inbox.readBtn");
+      readBtn.setAttribute("aria-label", t("inbox.readFrom", { name: s ? s.name : n.service_id }));
       readBtn.addEventListener("click", (e) => {
         e.stopPropagation();
         openInboxPeek(n, s, readBtn);
@@ -7025,7 +7037,7 @@ function renderInbox() {
     row.append(ic, main);
     if (!quiet) {
       row.classList.add("clickable");
-      row.title = "Baca notifikasi";
+      row.title = t("inbox.read");
       row.addEventListener("click", () => openInboxPeek(n, s, readBtn));
     }
     list.appendChild(row);
@@ -7050,7 +7062,7 @@ async function refreshInboxFromStore() {
       if (fresh) {
         inboxPeekItem = fresh;
         el("inboxPeekTime").textContent = relTimeNotif(fresh.at_ms);
-        el("inboxPeekTitle").textContent = fresh.title || "(tanpa judul)";
+        el("inboxPeekTitle").textContent = fresh.title || t("inbox.noTitle");
         el("inboxPeekBody").textContent = fresh.body || "";
       } else {
         closeInboxPeek(false);
@@ -7163,9 +7175,9 @@ el("inboxClear").addEventListener("click", () => {
   hideInboxMenu();
   if (!inboxItems.length) return;
   openConfirm({
-    title: "Bersihkan semua notifikasi?",
-    body: "Seluruh riwayat di panel notifikasi dihapus. Notifikasi Windows dari layanannya sendiri tidak terpengaruh.",
-    okLabel: "Bersihkan",
+    title: t("inbox.clearAllTitle"),
+    body: t("inbox.clearAllBody"),
+    okLabel: t("inbox.clear"),
     returnTo: inboxPanel,
     onOk: async () => {
       await invoke("notifications_clear").catch(() => {});
@@ -7253,7 +7265,7 @@ el("copyUrlBtn").addEventListener("click", async () => {
     // webview's current URL instead of copying a stale guess.
     try { url = (await invoke("service_current_url", { id: activeId })) || ""; } catch { url = ""; }
   }
-  if (!url) { showToast("Alamat belum tersedia."); return; }
+  if (!url) { showToast(t("toast.addressUnavailable")); return; }
   try { await navigator.clipboard.writeText(url); }
   catch {
     const ta = document.createElement("textarea");
@@ -7263,7 +7275,7 @@ el("copyUrlBtn").addEventListener("click", async () => {
     try { document.execCommand("copy"); } catch { /* clipboard unavailable */ }
     ta.remove();
   }
-  showToast("Alamat tersalin.");
+  showToast(t("toast.addressCopied"));
 });
 window.__TAURI__.event.listen("nav-state", (e) => {
   const [id, back, fwd, url] = e.payload || [];
@@ -7443,12 +7455,12 @@ function paintCrashPanel() {
   crashPanelRole = role;
   if (!id) { panel.hidden = true; return; }
   const svc = services.find(s => s.id === id);
-  const name = svc ? svc.name : "Layanan ini";
+  const name = svc ? svc.name : t("crash.thisService");
   const kind = crashedServices.get(id);
-  el("crashTitle").textContent = kind === "unresponsive" ? "Layanan tidak merespons" : "Layanan berhenti";
+  el("crashTitle").textContent = kind === "unresponsive" ? t("crash.notResponding") : t("crash.stopped");
   el("crashText").textContent = kind === "unresponsive"
-    ? name + " tidak merespons. Tunggu sebentar, atau muat ulang layanan. Sesi login tetap tersimpan."
-    : name + " berhenti tiba-tiba dan pemulihan otomatisnya tidak berhasil. Sesi login tetap tersimpan, muat ulang untuk melanjutkan.";
+    ? t("pattern.crashNotResponding", { name })
+    : t("pattern.crashStopped", { name });
   el("crashWait").hidden = kind !== "unresponsive";
   // Geometry mirrors layout_services in Rust: content starts
   // after the 76px rail and 44px topbar; an occupied drawer
@@ -7571,10 +7583,10 @@ for (const b of notifMenu.querySelectorAll(".popItem")) {
 // and expiring durations land on time.
 el("muteBtn").addEventListener("click", async () => {
   if (!muteMenu.hidden) { await closePanels(); return; }
-  el("muteMenuTitle").textContent = muteEff.on ? "Mode Senyap — " + muteStatusText() : "Mode Senyap";
+  el("muteMenuTitle").textContent = muteEff.on ? t("pattern.quietStatusTitle", { status: muteStatusText() }) : t("quiet.title");
   const endItem = el("muteEndItem");
   endItem.hidden = !muteEff.manual;
-  endItem.textContent = muteEff.manual && muteEff.sched ? "Akhiri senyap manual" : "Akhiri sekarang";
+  endItem.textContent = muteEff.manual && muteEff.sched ? t("quiet.endManual") : t("quiet.endNowShort");
   const r = el("muteBtn").getBoundingClientRect();
   const menuLeft = Math.max(8, Math.min(r.left, window.innerWidth - 224));
   muteMenu.style.left = menuLeft + "px";
@@ -7785,9 +7797,7 @@ function pushLockIdle() {
 function lockNoteText(trigger, minutes) {
   if (trigger === "idle" && minutes === 0) return t("lock.noteNever");
   if (trigger === "startup" && minutes === 0) return t("lock.noteStartupOnly");
-  if (trigger === "startup") return window.SodiumI18n.active === "en"
-    ? "Both are on: the app locks when opened and locks again after " + minutes + " minutes idle."
-    : "Keduanya aktif: aplikasi terkunci saat dibuka dan terkunci lagi setelah " + minutes + " menit tidak aktif.";
+  if (trigger === "startup") return t("pattern.lockNoteBoth", { count: minutes });
   return "";
 }
 function paintLockNote() {
@@ -7907,9 +7917,7 @@ async function initLockGate(prefetched) {
 }
 
 function lockInvalidText() {
-  return window.SodiumI18n.active === "en"
-    ? "Lock data is damaged or unreadable. The PIN was not reset. Close Sodium and check config.json in %APPDATA%\\id.sodium.desktop, or remove the sodium.lock key from that file to set it up again."
-    : "Data kunci rusak atau tidak terbaca. PIN tidak direset. Tutup Sodium dan periksa config.json di %APPDATA%\\id.sodium.desktop, atau hapus kunci sodium.lock dari berkas itu untuk mengatur ulang.";
+  return t("lock.invalid");
 }
 function lockMsg(text) {
   const m = el("lockMsg");
@@ -8046,7 +8054,7 @@ async function paintLockSettings() {
   if (lockInvalid) {
     helloToggle.disabled = true;
     note.hidden = false;
-    note.textContent = window.SodiumI18n.active === "en" ? "Lock data is damaged or unreadable. The PIN was not reset. Change, disable, and Windows Hello stay off until config.json is fixed outside the app." : "Data kunci rusak atau tidak terbaca. PIN tidak direset. Ubah, matikan, dan Windows Hello dinonaktifkan sampai config.json diperbaiki dari luar aplikasi.";
+    note.textContent = t("lock.invalidSettings");
     return;
   }
   if (!lockConfigured) {
@@ -8133,7 +8141,7 @@ async function saveLockForm() {
       const ok = await invoke("lock_hello_disable", { pin: old });
       if (!ok) return lockFormError(t("lock.pinWrongDot"));
       lockHelloOn = false;
-      showToast(window.SodiumI18n.active === "en" ? "Windows Hello is off." : "Windows Hello dimatikan.");
+      showToast(t("lock.helloOff"));
     } else if (lockFormMode === "forgot") {
       if (!pinRe.test(nw)) return lockFormError(t("lock.newPinMustDigits"));
       if (nw !== nw2) return lockFormError(t("lock.repeatMismatch"));
@@ -8335,7 +8343,7 @@ function openPermDialog(s) {
     notif: notifModeOf(s) === "deny" ? "deny" : "allow",
     media: mediaModeOf(s) === "deny" ? "deny" : "allow",
   };
-  el("permTitle").textContent = "Izin untuk " + s.name;
+  el("permTitle").textContent = t("pattern.permFor", { name: s.name });
   paintPermDialog();
   openPanel(permPanel);
 }
@@ -8431,7 +8439,7 @@ async function verifyInstaller() {
     installerVerified = false;
     installerDownloaded = false;
     installerRegistered = false;
-    updateNote("Status installer tidak bisa diperiksa: " + errText(err) + ". Tombol Instal tidak tersedia.");
+    updateNote(t("pattern.installerStatusFailed", { error: errText(err) }));
     refreshUpdateButtons();
     return;
   }
@@ -8441,17 +8449,17 @@ async function verifyInstaller() {
     || String(st.version) === pendingLatest;
   installerVerified = !!(st && st.hashOk) && versionOk;
   if (installerReady()) {
-    updateNote("Hash installer cocok (SHA-256) dan sudah diperiksa Sodium. Aman dijalankan.");
+    updateNote(t("update.hashOk"));
   } else if (installerDownloaded && !versionOk) {
-    updateNote("Installer yang terunduh bukan untuk versi update ini. File ini tidak akan dijalankan. Unduh lagi.");
+    updateNote(t("update.installerWrongVersion"));
   } else if (installerDownloaded && st && !st.sizeOk) {
-    updateNote("Ukuran installer tidak cocok dengan rilis di GitHub. File ini tidak akan dijalankan. Unduh lagi.");
+    updateNote(t("update.installerSizeMismatch"));
   } else if (installerDownloaded) {
-    updateNote("Hash installer tidak cocok. File ini tidak akan dijalankan. Unduh lagi.");
+    updateNote(t("update.hashMismatch"));
   } else if (installerRegistered && installerPath) {
-    updateNote("Installer dari sesi sebelumnya tidak bisa dipakai. Unduh lagi untuk memasang update.");
+    updateNote(t("update.installerOldSession"));
   } else if (!installerRegistered && pendingLatest) {
-    updateNote("Installer belum terdaftar untuk diverifikasi. Tombol Instal tidak tersedia.");
+    updateNote(t("update.installerNotRegistered"));
   } else {
     updateNote("");
   }
@@ -8463,16 +8471,18 @@ async function verifyInstaller() {
 function paintUpdateStatus() {
   const status = el("updateStatus");
   if (!status) return;
-  status.textContent = pendingLatest
-    ? t("update.statusAvailable", { version: pendingLatest })
-    : t("update.statusHint");
+  // Kanal pembaruan Dev base tetap mati: status jujur, tombol
+  // nonaktif, tidak ada fetch GitHub yang dihidupkan diam-diam.
+  status.textContent = t("update.offDev");
   status.hidden = false;
   const btn = el("settingsUpdateBtn");
-  if (btn) btn.disabled = false;
+  if (btn) btn.disabled = true;
 }
 let dataStatusText = "";
-function paintDataStatus(text) {
-  if (typeof text === "string") dataStatusText = text;
+let dataStatusKey = "";
+function paintDataStatus(key) {
+  if (typeof key === "string") dataStatusKey = key;
+  dataStatusText = dataStatusKey ? t(dataStatusKey) : "";
   const status = el("dataStatus");
   if (!status) return;
   status.textContent = dataStatusText;
@@ -8499,6 +8509,9 @@ function versionNewer(latest, current) {
 }
 
 async function checkUpdate(manual) {
+  paintUpdateStatus();
+  if (manual) showToast(t("update.offDev"));
+  return;
   try {
     const res = await fetch("https://api.github.com/repos/aindranto/Sodium/releases/latest", {
       headers: { "Accept": "application/vnd.github+json" },
@@ -8519,8 +8532,7 @@ async function checkUpdate(manual) {
       try { await invoke("clear_update_installer", {}); } catch { /* slot sudah kosong */ }
       refreshUpdateDot();
       refreshUpdateButtons();
-      paintUpdateStatus();
-      if (manual) showToast("Sodium sudah versi terbaru (v" + appVer + ").");
+      if (manual) showToast(t("pattern.upToDateVersion", { version: appVer }));
       return;
     }
     const asset = (rel.assets || []).find(a => /setup\.exe$/i.test(a.name));
@@ -8564,22 +8576,21 @@ async function checkUpdate(manual) {
       installerDownloaded = false;
       installerRegistered = false;
       refreshUpdateButtons();
-      updateNote("Installer tidak bisa didaftarkan untuk diverifikasi: " + errText(registerError) + ". Tombol Instal tidak tersedia.");
+      updateNote(t("pattern.installerRegisterFailed", { error: errText(registerError) }));
     } else if (asset) {
       await verifyInstaller();
     }
     // S26: say plainly when the release carries no setup.exe.
     // The Download button is hidden, the browser link is the way.
-    if (!asset) updateNote("Rilis ini tidak membawa installer setup.exe. Unduh dari halaman rilis lewat \"Buka di browser\".");
+    if (!asset) updateNote(t("update.noSetupAsset"));
     refreshUpdateDot();
-    paintUpdateStatus();
-    el("updateTitle").textContent = "Sodium v" + latest + " tersedia";
-    el("updateBody").textContent = (rel.body || "").trim() || "Catatan rilis tidak tersedia.";
+    el("updateTitle").textContent = t("pattern.updateAvailableNamed", { version: latest });
+    el("updateBody").textContent = (rel.body || "").trim() || t("update.releaseNotesUnavailable");
     // Automatic checks only light the dot; the panel opens from the
     // button (or a manual check), never by popping up on its own.
     if (manual) openPanel(updatePanel);
   } catch {
-    if (manual) showToast("Gagal memeriksa update — periksa koneksi internet.");
+    if (manual) showToast(t("update.checkFailedToast"));
   }
 }
 
@@ -8587,8 +8598,9 @@ async function checkUpdate(manual) {
 // while Sodium keeps running — a release dropped mid-day is noticed
 // without waiting for a restart or the next day.
 function scheduleAutoUpdateChecks() {
-  setTimeout(() => checkUpdate(false), 5000);
-  setInterval(() => checkUpdate(false), 6 * 60 * 60 * 1000);
+  // Sodium Dev: update channel off. The standard
+  // installer must never overwrite this Dev build, and no
+  // update toast may disturb the base field test.
 }
 
 el("updateLater").addEventListener("click", closePanels);
@@ -8615,7 +8627,7 @@ el("updateInstall").addEventListener("click", async () => {
   try {
     await invoke("run_installer", {});
   } catch (err) {
-    showToast("Instalasi ditolak: " + errText(err) + ". Unduh lagi installer dari panel update.");
+    showToast(t("pattern.installRejected", { error: errText(err) }));
     await verifyInstaller();
   }
 });
@@ -8697,7 +8709,7 @@ async function checkYtAdblock(manual) {
       if (hash !== ADBLOCK_EXPECTED_SHA256) throw new Error("bad hash");
       localStorage.setItem("sodium.ytAdblockScript", text); scheduleConfigSave();
       info.version = latest;
-      info.source = "Unduhan";
+      info.source = "downloaded";
       saveYtAdblockInfo(info);
       try { await invoke("set_adblock_script", { script: text }); } catch { /* older Rust */ }
       if (manual) showToast(t("pattern.adblockUpdated", { version: latest }));
@@ -8725,7 +8737,7 @@ function scheduleYtAdblockCheck() {
 function paintAdblockPanel() {
   const info = ytAdblockInfo();
   el("adblockToggle").checked = ytAdblockEnabled;
-  el("adblockVersion").textContent = "v" + ytAdblockVersion() + " (" + (info.source === "Unduhan"
+  el("adblockVersion").textContent = "v" + ytAdblockVersion() + " (" + ((info.source === "downloaded" || info.source === "Unduhan")
     ? t("adblock.downloaded") : t("adblock.bundled")) + ")";
   el("adblockChecked").textContent = info.lastCheck
     ? window.SodiumI18n.formatDateTime(info.lastCheck)
@@ -8748,7 +8760,7 @@ el("adblockCheckBtn").addEventListener("click", () => checkYtAdblock(true));
 
 // Read the version from the app so it cannot go stale.
 window.__TAURI__.app.getVersion()
-  .then(v => { appVer = v; el("settingsVersion").textContent = "Sodium v" + v; })
+  .then(v => { appVer = v; el("settingsVersion").textContent = "Sodium Dev v" + v; })
   .catch(() => {});
 
 // Unread badge counts from Rust (page-title watcher in each service
@@ -8819,7 +8831,7 @@ window.__TAURI__.event.listen("shortcut-settings", () => { if (!appLocked) openS
 let groupCtx = null;
 async function openGroupPanel(name) {
   groupCtx = name;
-  el("groupTitle").textContent = "Kelompok " + name;
+  el("groupTitle").textContent = t("pattern.groupNamed", { name });
   await openPanel(groupPanel);
 }
 el("groupCancel").addEventListener("click", closePanels);
@@ -8838,7 +8850,7 @@ async function startGroup(name) {
     if (m.id === activeId || m === members[0]) continue;
     try {
       const opened = await invokeServiceOpen("start_service_hidden", m);
-      if (!opened) showToast("Layanan \"" + m.name + "\" tidak dibuka karena koneksi http belum disetujui. Layanan tetap tersimpan.");
+      if (!opened) showToast(t("pattern.serviceNotOpenedHttp", { name: m.name }));
     } catch { /* ignore */ }
   }
   if (members.length) switchTo(members[0]);
@@ -9006,85 +9018,85 @@ function toggleMuteEffective() {
 function quickCommands() {
   const cmds = [];
   cmds.push({
-    id: "settings", label: "Pengaturan", caption: "Perintah",
+    id: "settings", label: t("common.settings"), caption: t("common.command"),
     keywords: "settings preferences setelan konfigurasi options",
     shortcut: "Ctrl+,", icon: QUICK_ICONS.gear,
     run: async () => { await closePanels(); await openSettings(); },
   });
   if (lockConfigured) cmds.push({
-    id: "lock", label: "Kunci Sodium", caption: "Perintah",
+    id: "lock", label: t("quick.lockSodium"), caption: t("common.command"),
     keywords: "lock kunci pin gembok lock app",
     shortcut: "Alt+Shift+L", icon: QUICK_ICONS.lock,
     run: async () => { await closePanels(); await lockApp(); },
   });
   cmds.push({
-    id: "mute", label: muteOnNow() ? "Matikan Mode Senyap" : "Nyalakan Mode Senyap", caption: "Perintah",
+    id: "mute", label: muteOnNow() ? t("quiet.turnOff") : t("quiet.turnOn"), caption: t("common.command"),
     keywords: "mute unmute senyap quiet diam bisukan notifikasi silent",
     icon: QUICK_ICONS.moon,
     run: async () => { await closePanels(); toggleMuteEffective(); },
   });
   cmds.push({
-    id: "inbox", label: "Buka Notifikasi", caption: "Perintah",
+    id: "inbox", label: t("quick.openNotifications"), caption: t("common.command"),
     keywords: "notifications inbox notifikasi laci pemberitahuan",
     icon: QUICK_ICONS.bell,
     run: async () => { await closePanels(); await openInbox(); },
   });
   cmds.push({
-    id: "downloads", label: "Buka Unduhan", caption: "Perintah",
+    id: "downloads", label: t("quick.openDownloads"), caption: t("common.command"),
     keywords: "downloads download unduhan unduh berkas file",
     icon: QUICK_ICONS.download,
     run: async () => { await closePanels(); openDownloads(); },
   });
   cmds.push({
-    id: "update", label: "Cek update sekarang", caption: "Perintah",
+    id: "update", label: t("quick.checkUpdate"), caption: t("common.command"),
     keywords: "update check pembaruan versi terbaru upgrade periksa",
     icon: QUICK_ICONS.update,
     run: async () => { await closePanels(); await checkUpdate(true); },
   });
   if (activeId) cmds.push({
-    id: "reload", label: "Muat ulang layanan aktif", caption: "Perintah",
+    id: "reload", label: t("topbar.reloadService"), caption: t("common.command"),
     keywords: "reload refresh muat ulang segarkan restart",
     icon: QUICK_ICONS.reload,
     run: async () => { await closePanels(); invoke("reload_service").catch(() => {}); },
   });
   cmds.push({
-    id: "add", label: "Tambah layanan…", caption: "Perintah",
+    id: "add", label: t("quick.addService"), caption: t("common.command"),
     keywords: "add new tambah layanan baru service",
     icon: QUICK_ICONS.plus,
     run: async () => { await closePanels(); openPicker(); },
   });
   cmds.push({
-    id: "export", label: "Ekspor konfigurasi…", caption: "Perintah",
+    id: "export", label: t("quick.exportConfig"), caption: t("common.command"),
     keywords: "export ekspor backup cadangan simpan konfigurasi",
     icon: QUICK_ICONS.export,
     run: async () => { await closePanels(); await exportConfig(); },
   });
   cmds.push({
-    id: "import", label: "Impor konfigurasi…", caption: "Perintah",
+    id: "import", label: t("quick.importConfig"), caption: t("common.command"),
     keywords: "import impor restore pulihkan konfigurasi",
     icon: QUICK_ICONS.import,
     run: async () => { await closePanels(); await importConfig(); },
   });
   for (const name of quickGroupNames()) cmds.push({
-    id: "group:" + name, label: "Mulai kelompok " + name, caption: "Aksi · Kelompok",
+    id: "group:" + name, label: t("pattern.startGroup", { name }), caption: t("common.actionGroup"),
     keywords: "mulai kelompok grup group start jalankan " + name.toLowerCase(),
     icon: QUICK_ICONS.play,
     run: async () => { await startGroup(name); },
   });
   if (splitGateOk && activeId && !splitOn) cmds.push({
-    id: "split-enter", label: "Buka split view", caption: "Perintah",
+    id: "split-enter", label: t("quick.splitEnter"), caption: t("common.command"),
     keywords: "split view buka dua panel pendamping berdampingan",
     icon: QUICK_ICONS.split,
     run: async () => { await closePanels(); await enterSplit(); },
   });
   if (splitOn) cmds.push({
-    id: "split-exit", label: "Keluar dari split view", caption: "Perintah",
+    id: "split-exit", label: t("quick.splitExit"), caption: t("common.command"),
     keywords: "split view keluar tutup selesai single",
     icon: QUICK_ICONS.single,
     run: async () => { await closePanels(); await exitSplit(); },
   });
   cmds.push({
-    id: "tray", label: "Sembunyikan ke tray", caption: "Perintah",
+    id: "tray", label: t("quick.hideTray"), caption: t("common.command"),
     keywords: "tray hide sembunyikan minimize perkecil latar",
     icon: QUICK_ICONS.tray,
     // window.close() in the UI webview lands in Rust's
@@ -9142,25 +9154,25 @@ function quickServiceEntry(s, namePos, groupPos) {
   cap.className = "qGroup";
   const g = groupOf(s);
   if (g) {
-    cap.appendChild(document.createTextNode("Layanan · "));
+    cap.appendChild(document.createTextNode(t("quick.serviceGroupCaption")));
     const gs = document.createElement("span");
     gs.appendChild(highlightedText(g, groupPos));
     cap.appendChild(gs);
   } else {
-    cap.textContent = "Layanan";
+    cap.textContent = t("common.services");
   }
   info.appendChild(cap);
   row.append(tile, info);
   if (quickAlive.has(s.id)) {
     const dot = document.createElement("span");
     dot.className = "qAlive";
-    dot.title = "Sedang hidup";
+    dot.title = t("quick.alive");
     row.appendChild(dot);
   }
   if (s.id === activeId) {
     const p = document.createElement("span");
     p.className = "mgPill pin";
-    p.textContent = "Aktif";
+    p.textContent = t("common.active");
     row.appendChild(p);
   }
   return { svc: s, row };
@@ -9266,7 +9278,7 @@ function renderQuickList(q, keepId) {
   if (!quickRows.length) {
     const d = document.createElement("div");
     d.className = "dlEmpty";
-    d.textContent = cmdMode ? "Tidak ada perintah yang cocok." : "Tidak ada layanan atau perintah yang cocok.";
+    d.textContent = cmdMode ? t("quick.noCommandMatch") : t("quick.noMatch");
     quickList.appendChild(d);
   }
   // Keep the acted-on row selected after an in-palette
@@ -9313,14 +9325,14 @@ function quickActionKeys(entry) {
   if (quickSearch.value.trim() !== "") return null;
   const s = entry.svc;
   const acts = [
-    { key: "p", label: pinned.has(s.id) ? "lepas pin" : "pin" },
-    { key: "d", label: disabled.has(s.id) ? "aktifkan" : "nonaktifkan" },
+    { key: "p", label: pinned.has(s.id) ? t("quick.actUnpin") : t("quick.actPin") },
+    { key: "d", label: disabled.has(s.id) ? t("quick.actActivate") : t("quick.actDeactivate") },
   ];
-  if (s.id === activeId) acts.push({ key: "r", label: "muat ulang" });
+  if (s.id === activeId) acts.push({ key: "r", label: t("quick.actReload") });
   if (splitGateOk && !disabled.has(s.id) && s.id !== activeId && !(splitOn && s.id === companionId)) {
-    acts.push({ key: "s", label: "pendamping split" });
+    acts.push({ key: "s", label: t("quick.actCompanion") });
   }
-  acts.push({ key: "e", label: "kelola" });
+  acts.push({ key: "e", label: t("quick.actManage") });
   return acts;
 }
 
@@ -9416,14 +9428,11 @@ function paintRestoreBackupBtn() {
   btn.disabled = !b;
   const note = el("restoreBackupNote");
   if (note) note.hidden = !!b;
-  btn.title = b
-    ? (window.SodiumI18n.active === "en" ? "Backup from " : "Cadangan dari ")
-      + window.SodiumI18n.formatDateTime(b.at)
-    : t("data.noBackup");
+  btn.title = b ? t("pattern.backupFrom", { when: window.SodiumI18n.formatDateTime(b.at) }) : t("data.noBackup");
 }
 el("restoreBackupBtn").addEventListener("click", () => {
   const b = readPreImportBackup();
-  if (!b) { showToast("Belum ada cadangan impor."); return; }
+  if (!b) { showToast(t("config.noBackupDot")); return; }
   // Pemeriksaan yang sama seperti impor, sampul dulu, sebelum
   // dialog konfirmasi. Cadangan lama tanpa schemaVersion
   // diterima sebagai versi 0.
@@ -9431,21 +9440,21 @@ el("restoreBackupBtn").addEventListener("click", () => {
   try { validateImport(snap); }
   catch (err) {
     showToast(err && err.message === "schema-newer"
-      ? "Cadangan ini dari versi Sodium yang lebih baru. Perbarui Sodium dulu, lalu pulihkan lagi. Konfigurasi saat ini tidak berubah."
-      : "Cadangan sebelum impor tidak valid.");
+      ? t("config.backupNewer")
+      : t("config.backupInvalid"));
     return;
   }
-  const when = b.at ? new Date(b.at).toLocaleString("id-ID") : "";
+  const when = b.at ? window.SodiumI18n.formatDateTime(b.at) : "";
   openConfirm({
-    title: "Pulihkan cadangan sebelum impor",
-    body: "Mengembalikan konfigurasi ke keadaan sebelum impor terakhir" + (when ? " (" + when + ")" : "") + ". Konfigurasi saat ini akan diganti. Sesi login di tiap layanan tidak berubah. Lanjutkan?",
-    okLabel: "Pulihkan",
+    title: t("data.restoreBackup"),
+    body: when ? t("pattern.restoreBackupBody", { when }) : t("pattern.restoreBackupBodyNoWhen"),
+    okLabel: t("common.restore"),
     returnTo: settingsPanel,
     onOk: async () => {
       try { await applyImport(snap); }
-      catch { paintDataStatus(t("common.failedRetry")); showToast(t("common.failedRetry")); return; }
+      catch { paintDataStatus("common.failedRetry"); showToast(t("common.failedRetry")); return; }
       await openSettings("data");
-      paintDataStatus(window.SodiumI18n.active === "en" ? "Pre-import backup restored." : "Cadangan sebelum impor dipulihkan.");
+      paintDataStatus("config.backupRestored");
       showToast(dataStatusText);
     },
   });
@@ -9460,11 +9469,11 @@ async function exportConfig() {
   try {
     const done = await invoke("export_config", { data: JSON.stringify({ schemaVersion: 1, rev: cfgRev, data }) });
     if (done) {
-      paintDataStatus(window.SodiumI18n.active === "en" ? "Configuration exported." : "Konfigurasi diekspor.");
+      paintDataStatus("config.exported");
       showToast(dataStatusText);
     }
   } catch {
-    paintDataStatus(t("common.failedRetry"));
+    paintDataStatus("common.failedRetry");
     showToast(t("common.failedRetry"));
   }
 }
@@ -9768,9 +9777,9 @@ function backupCurrentConfig() {
 async function importConfig() {
   let text;
   try { text = await invoke("import_config"); }
-  catch { showToast("File konfigurasi tidak bisa dibaca (atau terlalu besar)."); return; }
+  catch { showToast(t("config.fileUnreadable")); return; }
   if (!text) return; // dialog cancelled
-  if (text.length > IMPORT_MAX_CHARS) { showToast("File konfigurasi terlalu besar (maks 16 MB)."); return; }
+  if (text.length > IMPORT_MAX_CHARS) { showToast(t("config.fileTooLarge")); return; }
   let snap;
   let importedServices;
   try {
@@ -9781,8 +9790,8 @@ async function importConfig() {
     // sebelum cadangan pra-impor ditulis, jadi tidak ada yang
     // berubah.
     showToast(err && err.message === "schema-newer"
-      ? "File ini dari versi Sodium yang lebih baru. Perbarui Sodium dulu, lalu impor lagi. Konfigurasi saat ini tidak berubah."
-      : "File konfigurasi tidak valid.");
+      ? t("config.fileNewer")
+      : t("config.fileInvalid"));
     return;
   }
 
@@ -9805,19 +9814,19 @@ async function importConfig() {
   // confirmed import proceeds to applyImport. Cancelling returns
   // to the Kelola panel with the current configuration untouched.
   openConfirm({
-    title: "Impor konfigurasi",
-    body: "Impor akan mengganti seluruh konfigurasi Sodium saat ini — daftar layanan, pin, kelompok, zoom, dan pengaturan — dengan isi file ini: " + importedServices.length + " layanan dan " + grpNames.size + " kelompok. Sesi login di tiap layanan tidak berubah. Cadangan konfigurasi saat ini disimpan otomatis sebelum impor. Lanjutkan?",
-    okLabel: "Impor",
+    title: t("config.importTitle"),
+    body: t("pattern.importConfirmBody", { services: importedServices.length, groups: grpNames.size }),
+    okLabel: t("common.import"),
     fromManage: true,
     onOk: async () => {
       // R35: a failed pre-import backup must not stay silent —
       // the import still runs (it validates first), but the
       // user is told there is no backup to roll back to.
       if (!backupCurrentConfig()) {
-        showToast("Cadangan konfigurasi gagal disimpan (penyimpanan penuh) — impor tetap lanjut tanpa cadangan.");
+        showToast(t("config.backupSaveFailed"));
       }
       try { await applyImport(snap); }
-      catch { showToast("Impor gagal — konfigurasi lama dipulihkan."); }
+      catch { showToast(t("config.importFailed")); }
     },
   });
 }
@@ -9856,7 +9865,7 @@ async function applyImport(snap) {
     throw err;
   }
   cfgLastGood = cfgDataNow();
-  paintDataStatus(window.SodiumI18n.active === "en" ? "Configuration imported." : "Konfigurasi diimpor.");
+  paintDataStatus("config.imported");
   showToast(dataStatusText);
 }
 
@@ -9957,7 +9966,7 @@ async function reloadImportedState(oldUrls, oldPinned) {
   if (activeId && !services.some(s => s.id === activeId)) activeGone = true;
   if (activeGone) {
     activeId = null;
-    el("activeName").textContent = "Sodium";
+    el("activeName").textContent = "Sodium Dev";
     el("welcome").style.display = "";
     showZoom();
   }
@@ -9981,7 +9990,7 @@ async function reloadImportedState(oldUrls, oldPinned) {
     await invoke("close_webview", { id: s.id }).catch(() => {});
     if (activeId === s.id) {
       activeId = null;
-      el("activeName").textContent = "Sodium";
+      el("activeName").textContent = "Sodium Dev";
       el("welcome").style.display = "";
       showZoom();
       if (splitOn) await exitSplit();
@@ -10107,8 +10116,8 @@ init();
 // cannot be restored, say why instead of showing a bare
 // welcome screen. Pure, so the logic test can cover it.
 function bootRestoreNote(last, isDisabled) {
-  if (!last) return "Layanan terakhir sudah tidak ada — pilih layanan di sidebar.";
-  if (isDisabled) return "Layanan terakhir (" + last.name + ") nonaktif dan parkir di tombol layanan nonaktif di bawah sidebar.";
+  if (!last) return t("toast.lastServiceGone");
+  if (isDisabled) return t("pattern.lastServiceInactive", { name: last.name });
   return "";
 }
 

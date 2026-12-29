@@ -5933,8 +5933,8 @@ fn data_guard_refused_message() {
     unsafe {
         MessageBoxW(
             None,
-            w!("Sodium lain sedang berjalan dan memakai folder data yang sama. Tutup dulu aplikasi itu, lalu buka lagi."),
-            w!("Sodium"),
+            w!("Sodium lain sedang berjalan dan memakai folder data yang sama. Tutup dulu aplikasi itu, lalu buka lagi.\n\nAnother Sodium is already running with the same data folder. Close that app first, then open this one again."),
+            w!("Sodium Dev"),
             MB_OK | MB_ICONINFORMATION,
         );
     }
@@ -6455,7 +6455,7 @@ fn make_tray_menu(
     let open_item = MenuItem::with_id(
         app,
         "tray-open",
-        if english { "Open Sodium" } else { "Buka Sodium" },
+        if english { "Open Sodium Dev" } else { "Buka Sodium Dev" },
         true,
         None::<&str>,
     )?;
@@ -6474,7 +6474,7 @@ fn make_tray_menu(
     let lock_item = MenuItem::with_id(
         app,
         "tray-lock",
-        if english { "Lock Sodium" } else { "Kunci Sodium" },
+        if english { "Lock Sodium Dev" } else { "Kunci Sodium Dev" },
         lock_configured,
         None::<&str>,
     )?;
@@ -6502,7 +6502,7 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     let menu = make_tray_menu(app, muted, lock_on, english)?;
     *state.tray_menu_key.lock().unwrap() = Some((muted, lock_on, english));
     let mut builder = TrayIconBuilder::with_id("main-tray")
-        .tooltip("Sodium")
+        .tooltip("Sodium Dev")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
@@ -7237,6 +7237,9 @@ fn register_update_installer(
     size: u64,
     version: String,
 ) -> Result<(), String> {
+    let _ = (&sha256, size, &version);
+    return Err("Pembaruan dimatikan pada Sodium Dev.".to_string());
+    #[allow(unreachable_code)]
     validate_installer_registration(&sha256, size, &version, env!("CARGO_PKG_VERSION"))?;
     *state.pending_installer.lock().unwrap() = Some(PendingInstaller {
         sha256: sha256.to_ascii_lowercase(),
@@ -7335,6 +7338,9 @@ fn clear_pending_installer_if(state: &AppState, snapshot: &PendingInstaller) {
 /// fully waits for Authenticode signing.
 #[tauri::command]
 fn run_installer(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let _ = (&app, &state);
+    return Err("Pembaruan dimatikan pada Sodium Dev.".to_string());
+    #[allow(unreachable_code)]
     let pending = state.pending_installer.lock().unwrap().clone();
     let Some(pending) = pending else {
         return Err(
@@ -9092,14 +9098,14 @@ fn hello_available_blocking() -> bool {
 /// no window to attach to from a desktop app). True only when
 /// the system reports the user Verified.
 #[cfg(windows)]
-fn hello_verify_blocking(hwnd: windows::Win32::Foundation::HWND) -> bool {
+fn hello_verify_blocking(hwnd: windows::Win32::Foundation::HWND, english: bool) -> bool {
     use windows::Security::Credentials::UI::{UserConsentVerificationResult, UserConsentVerifier};
     use windows::Win32::System::WinRT::IUserConsentVerifierInterop;
     use windows_future::IAsyncOperation;
     (|| -> windows::core::Result<bool> {
         let interop: IUserConsentVerifierInterop =
             windows::core::factory::<UserConsentVerifier, IUserConsentVerifierInterop>()?;
-        let message = windows::core::HSTRING::from("Buka kunci Sodium");
+        let message = windows::core::HSTRING::from(if english { "Unlock Sodium Dev" } else { "Buka kunci Sodium Dev" });
         let op: IAsyncOperation<UserConsentVerificationResult> =
             unsafe { interop.RequestVerificationForWindowAsync(hwnd, &message) }?;
         Ok(op.join()? == UserConsentVerificationResult::Verified)
@@ -9108,7 +9114,7 @@ fn hello_verify_blocking(hwnd: windows::Win32::Foundation::HWND) -> bool {
 }
 
 #[cfg(not(windows))]
-fn hello_verify_blocking(_hwnd: ()) -> bool {
+fn hello_verify_blocking(_hwnd: (), _english: bool) -> bool {
     false
 }
 
@@ -9204,10 +9210,12 @@ fn lock_hello_verify(app: tauri::AppHandle, state: State<'_, AppState>) -> bool 
         // value as a usize and rebuild the HWND inside the
         // closure (the standard pattern for HWND + threads).
         let hwnd_raw = hwnd.0 as usize;
+        let english = state.language.lock().unwrap().as_str() == "en";
         let verified = run_on_com_thread(move || {
-            hello_verify_blocking(windows::Win32::Foundation::HWND(
-                hwnd_raw as *mut std::ffi::c_void,
-            ))
+            hello_verify_blocking(
+                windows::Win32::Foundation::HWND(hwnd_raw as *mut std::ffi::c_void),
+                english,
+            )
         })
         .unwrap_or(false);
         if !verified {
@@ -9687,7 +9695,7 @@ pub fn run() {
             let (gx, gy, gw, gh, gmax) =
                 open_geometry(open_mode, saved.as_ref(), &areas, primary);
             let win_builder = tauri::window::WindowBuilder::new(app, "main")
-                .title("Sodium")
+                .title("Sodium Dev")
                 .inner_size(gw, gh)
                 .position(gx, gy)
                 .min_inner_size(900.0_f64.min(gw), 600.0_f64.min(gh))
