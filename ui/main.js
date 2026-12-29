@@ -649,7 +649,7 @@ function validateCustomTheme(obj) {
   if (obj.schemaVersion === 1 && obj.stickers !== undefined) fail(t("theme.packageSchema"));
   const stickers = validateThemeStickers(obj.stickers);
   const tok = obj.tokens;
-  if (!tok || typeof tok !== "object" || Array.isArray(t)) fail(t("theme.tokensMissing"));
+  if (!tok || typeof tok !== "object" || Array.isArray(tok)) fail(t("theme.tokensMissing"));
   const allowed = new Set([...Object.keys(CUSTOM_THEME_COLOR_TOKENS), ...Object.keys(CUSTOM_THEME_RADIUS), "blur", "shadow"]);
   for (const k of Object.keys(tok)) {
     if (["__proto__","constructor","prototype"].includes(k)) fail(t("pattern.themeDangerousTokenKey", { name: k }));
@@ -1858,9 +1858,9 @@ function resyncMute() {
 
 function muteNextMorning() {
   const n = new Date();
-  const t = new Date(n.getFullYear(), n.getMonth(), n.getDate(), 7, 0, 0, 0);
-  if (t.getTime() <= n.getTime()) t.setDate(t.getDate() + 1);
-  return t.getTime();
+  const morning = new Date(n.getFullYear(), n.getMonth(), n.getDate(), 7, 0, 0, 0);
+  if (morning.getTime() <= n.getTime()) morning.setDate(morning.getDate() + 1);
+  return morning.getTime();
 }
 // Start (or replace) the manual silence from a duration key:
 // "30" | "60" | "120" | "morning" | "on".
@@ -2190,10 +2190,10 @@ function renderSplitPicker() {
   grid.innerHTML = "";
   for (const s of services) {
     if (s.id === activeId || disabled.has(s.id)) continue;
-    const t = document.createElement("button");
-    t.type = "button";
-    t.className = "tile";
-    t.title = window.SodiumI18n.t("pattern.makeCompanion", { name: s.name });
+    const tile = document.createElement("button");
+    tile.type = "button";
+    tile.className = "tile";
+    tile.title = t("pattern.makeCompanion", { name: s.name });
     const ic = document.createElement("span");
     ic.className = "tileIcon";
     if (s.img) {
@@ -2209,13 +2209,13 @@ function renderSplitPicker() {
     const nm = document.createElement("span");
     nm.className = "tileName"; nm.textContent = s.name;
     tile.append(ic, nm);
-    t.addEventListener("click", () => {
+    tile.addEventListener("click", () => {
       // In replace mode, picking the service that already is
       // the companion changes nothing: it is the Batal path.
       if (splitPicking && s.id === companionId) { cancelSplitPick(); return; }
       setCompanion(s);
     });
-    grid.appendChild(t);
+    grid.appendChild(tile);
   }
   if (!grid.children.length) {
     const d = document.createElement("div");
@@ -3773,7 +3773,7 @@ function renderPicker() {
     ic.appendChild(iconVisual({ brand: cat.slug, glyph: cat.glyph, icon: cat.name.slice(0, 2), name: cat.name, iconColor: "#ffffff" }, 28));
     const nm = document.createElement("span");
     nm.className = "tileName"; nm.textContent = cat.name;
-    t.append(ic, nm);
+    tile.append(ic, nm);
     const badge = document.createElement("span");
     badge.className = "tileBadge";
     const n0 = instanceCount(cat);
@@ -6881,9 +6881,9 @@ function inboxFilterMatch(n, svcName, q, hideContent) {
 // focus, and the search word are all undisturbed.
 function refreshInboxTimes(now) {
   if (inboxPanel.hidden) return;
-  for (const t of inboxPanel.querySelectorAll(".inboxTime[data-at-ms]")) {
-    const label = relTimeNotif(Number(t.dataset.atMs), now);
-    if (t.textContent !== label) t.textContent = label;
+  for (const timeEl of inboxPanel.querySelectorAll(".inboxTime[data-at-ms]")) {
+    const label = relTimeNotif(Number(timeEl.dataset.atMs), now);
+    if (timeEl.textContent !== label) timeEl.textContent = label;
   }
 }
 setInterval(() => refreshInboxTimes(), 30000);
@@ -7051,10 +7051,10 @@ function renderInbox() {
       // The owning service was deleted after the notification
       // arrived: the entry stays readable, just without a
       // live icon or a click target.
-      const t = document.createElement("span");
-      t.className = "txtIcon";
-      t.textContent = n.service_id.slice(0, 2);
-      ic.appendChild(t);
+      const txtIcon = document.createElement("span");
+      txtIcon.className = "txtIcon";
+      txtIcon.textContent = n.service_id.slice(0, 2);
+      ic.appendChild(txtIcon);
     }
     const main = document.createElement("div");
     main.className = "inboxMain";
@@ -7379,7 +7379,7 @@ function loadVisualFor(id) {
   return v;
 }
 function clearLoadTimers(v) {
-  for (const t of v.timers) clearTimeout(t);
+  for (const timer of v.timers) clearTimeout(timer);
   v.timers = [];
 }
 function loadNavKey(st) {
