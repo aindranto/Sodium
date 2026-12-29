@@ -2208,7 +2208,7 @@ function renderSplitPicker() {
     }
     const nm = document.createElement("span");
     nm.className = "tileName"; nm.textContent = s.name;
-    t.append(ic, nm);
+    tile.append(ic, nm);
     t.addEventListener("click", () => {
       // In replace mode, picking the service that already is
       // the companion changes nothing: it is the Batal path.
@@ -3311,11 +3311,11 @@ function renderParkedGrid() {
     for (const s of section.services) {
       const card = document.createElement("li");
       card.className = "parkedCard";
-      const t = document.createElement("button");
-      t.type = "button";
-      t.className = "parkedMain";
-      t.title = t("pattern.activateOpenService", { name: s.name });
-      t.setAttribute("aria-label", t.title);
+      const mainBtn = document.createElement("button");
+      mainBtn.type = "button";
+      mainBtn.className = "parkedMain";
+      mainBtn.title = t("pattern.activateOpenService", { name: s.name });
+      mainBtn.setAttribute("aria-label", mainBtn.title);
       const ic = document.createElement("span");
       ic.className = "parkedIcon";
       ic.setAttribute("aria-hidden", "true");
@@ -3341,8 +3341,8 @@ function renderParkedGrid() {
       // No unread badge and no pin dot here: a parked service
       // is not running, and its pin only matters again once it
       // is back on the rail.
-      t.append(ic, nm, on);
-      t.addEventListener("click", async () => {
+      mainBtn.append(ic, nm, on);
+      mainBtn.addEventListener("click", async () => {
         await setServiceDisabled(s, false);
         await closePanels();
         switchTo(s);
@@ -3361,10 +3361,10 @@ function renderParkedGrid() {
         await openCtx(s, true);
       };
       card.addEventListener("contextmenu", openMenu);
-      t.addEventListener("keydown", async (e) => {
+      mainBtn.addEventListener("keydown", async (e) => {
         if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) await openMenu(e);
       });
-      card.append(t, more);
+      card.append(mainBtn, more);
       list.appendChild(card);
     }
     wrap.appendChild(list);
@@ -3764,10 +3764,10 @@ function renderPicker() {
   grid.innerHTML = "";
   for (const cat of CATALOG) {
     if (q && !cat.name.toLowerCase().includes(q)) continue;
-    const t = document.createElement("button");
-    t.type = "button";
-    t.className = "tile";
-    t.title = t("pattern.clickAddService", { name: cat.name });
+    const tile = document.createElement("button");
+    tile.type = "button";
+    tile.className = "tile";
+    tile.title = t("pattern.clickAddService", { name: cat.name });
     const ic = document.createElement("span");
     ic.className = "tileIcon"; ic.style.background = cat.color;
     ic.appendChild(iconVisual({ brand: cat.slug, glyph: cat.glyph, icon: cat.name.slice(0, 2), name: cat.name, iconColor: "#ffffff" }, 28));
@@ -3779,11 +3779,11 @@ function renderPicker() {
     const n0 = instanceCount(cat);
     badge.textContent = n0 ? "\u00d7" + n0 : "";
     badge.hidden = !n0;
-    t.appendChild(badge);
+    tile.appendChild(badge);
     // Click = add right away; there is no select-then-confirm step.
     // Only this tile's badge is updated, the grid is not re-rendered,
     // so the panel stays open and the click target stays attached.
-    t.addEventListener("click", () => {
+    tile.addEventListener("click", () => {
       const n = addCatalogService(cat);
       badge.textContent = "\u00d7" + n;
       badge.hidden = false;
@@ -3791,7 +3791,7 @@ function renderPicker() {
       // open for adding more, but the click is no longer silent.
       showToast(t("pattern.addedNamed", { name: catalogAddedName(cat.name, n) }));
     });
-    grid.appendChild(t);
+    grid.appendChild(tile);
   }
   if (!grid.children.length) {
     const d = document.createElement("div");
@@ -6998,27 +6998,27 @@ function renderInbox() {
     const ic = document.createElement("span");
     ic.className = "inboxEmptyIcon";
     ic.innerHTML = '<svg viewBox="0 0 24 24" width="40" height="40" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>';
-    const t = document.createElement("div");
-    t.className = "inboxEmptyTitle";
-    t.textContent = t("inbox.emptyTitle");
+    const emptyTitle = document.createElement("div");
+    emptyTitle.className = "inboxEmptyTitle";
+    emptyTitle.textContent = t("inbox.emptyTitle");
     const sub = document.createElement("div");
     sub.className = "inboxEmptySub";
     sub.textContent = t("inbox.emptySub");
     const ny = themeEmptySticker("notifications");
-    if (ny) wrap.append(ny, t, sub); else wrap.append(ic, t, sub);
+    if (ny) wrap.append(ny, emptyTitle, sub); else wrap.append(ic, emptyTitle, sub);
     list.appendChild(wrap);
     return;
   }
   if (!shownItems.length) {
     const wrap = document.createElement("div");
     wrap.className = "inboxEmpty";
-    const t = document.createElement("div");
-    t.className = "inboxEmptyTitle";
-    t.textContent = t("inbox.noMatchTitle");
+    const emptyTitle = document.createElement("div");
+    emptyTitle.className = "inboxEmptyTitle";
+    emptyTitle.textContent = t("inbox.noMatchTitle");
     const sub = document.createElement("div");
     sub.className = "inboxEmptySub";
     sub.textContent = t("inbox.noMatchSub");
-    wrap.append(t, sub);
+    wrap.append(emptyTitle, sub);
     list.appendChild(wrap);
     return;
   }

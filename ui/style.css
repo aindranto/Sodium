@@ -952,3 +952,9 @@ body::after{content:"";position:fixed;left:0;right:0;top:43px;height:1px;backgro
 #winControls .winBtn svg{opacity:1}
 #topbar{padding-right:98px;border-bottom:0}
 .loadBar{z-index:13}
+
+/* Tombol bawah sidebar se gaya rel kanan: ikon garis,
+   transparan, hover sama, target klik 44px. */
+#addBtn,#parkedBtn{width:44px;height:44px;border:1px solid transparent;border-radius:12px;background:transparent;color:var(--muted)}
+#addBtn:hover,#addBtn:focus-visible,#parkedBtn:hover,#parkedBtn:focus-visible{background:var(--hover);color:var(--text);border-color:var(--border-strong)}
+#addBtn svg,#parkedBtn svg{width:18px;height:18px}
