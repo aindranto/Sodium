@@ -693,6 +693,11 @@ struct AppState {
     /// Serializes notification store load so a failed load
     /// can retry in the same session without double merge.
     notif_load_lock: Mutex<()>,
+    /// Load generation: Clear bumps it under the same load
+    /// lock, so a retry-load result captured before a Clear
+    /// is stale and must be discarded, never merged back
+    /// (history resurrecting after Clear).
+    notif_load_gen: std::sync::atomic::AtomicU64,
     /// Bridge liveness per service id (v0.10.1): how many RAW
     /// WebMessageReceived callbacks the service's webview has
     /// produced, and when the last one arrived. The counter is
@@ -6215,6 +6220,14 @@ fn merge_loaded_notifications(saved: Vec<PageNotification>, live: Vec<PageNotifi
 /// decrypting, only then delete plaintext and its .bak.
 /// Any failure blocks persisting (no silent overwrite, no
 /// new body saved) and is reported to the UI.
+/// A load result is only merged when no Clear happened
+/// since the load started (same generation). A stale result
+/// is discarded whole: merging it would resurrect history
+/// the user just cleared.
+fn merge_loaded_if_current(saved: Vec<PageNotification>, live: Vec<PageNotification>, gen_at_start: u64, gen_now: u64) -> Option<Vec<PageNotification>> {
+    if gen_at_start != gen_now { return None; }
+    Some(merge_loaded_notifications(saved, live))
+}
 fn load_notifications(app: &tauri::AppHandle) -> Result<Vec<PageNotification>, String> {
     match load_notifications_inner(app) {
         Ok(list) => Ok(list),
@@ -6227,11 +6240,23 @@ fn load_notifications(app: &tauri::AppHandle) -> Result<Vec<PageNotification>, S
             let stage = match e.as_str() {
                 "notification-plaintext-left" => "notifications_plaintext_remove_failed",
                 "notification-plaintext-corrupt" => "notifications_plaintext_corrupt",
+                "notification-plaintext-beside-encrypted" => "notifications_plaintext_beside_encrypted",
                 _ => "notifications_load_failed",
             };
             block_notif_store(app, stage);
             Err(e)
         }
+    }
+}
+/// Encrypted store unreadable: is old plaintext still beside
+/// it? Checked, never auto-deleted in that state: deleting
+/// the only readable copy while the encrypted store cannot
+/// be decrypted would destroy the recovery path. The banner
+/// names the plaintext files instead.
+fn plaintext_beside_encrypted(app: &tauri::AppHandle) -> bool {
+    match notifications_plain_path(app) {
+        Some(plain) => plain.exists() || plain.with_file_name("notifications.json.bak").exists(),
+        None => false,
     }
 }
 fn load_notifications_inner(app: &tauri::AppHandle) -> Result<Vec<PageNotification>, String> {
@@ -6250,7 +6275,13 @@ fn load_notifications_inner(app: &tauri::AppHandle) -> Result<Vec<PageNotificati
                 }
                 Err(_) => {
                     state.notif_store_blocked.store(true, Ordering::SeqCst);
-                    Err("notification-store-blocked".to_string())
+                    if plaintext_beside_encrypted(app) {
+                        *state.notif_store_blocked_reason.lock().unwrap() =
+                            "notifications_plaintext_beside_encrypted".to_string();
+                        Err("notification-plaintext-beside-encrypted".to_string())
+                    } else {
+                        Err("notification-store-blocked".to_string())
+                    }
                 }
             };
         }
@@ -6332,42 +6363,59 @@ fn load_notifications_inner(app: &tauri::AppHandle) -> Result<Vec<PageNotificati
     Ok(list)
 }
 
-fn persist_notifications(app: &tauri::AppHandle) {
+/// Persist now and report the outcome: true only when the
+/// store on disk matches memory. Blocked store or load not
+/// done yet is false, never a silent success, so delete,
+/// mark, and clear commands can answer honestly.
+fn persist_notifications(app: &tauri::AppHandle) -> bool {
     let state = app.state::<AppState>();
-    if state.notif_store_blocked.load(Ordering::SeqCst) { return; }
+    if state.notif_store_blocked.load(Ordering::SeqCst) { return false; }
     // Gate: until the saved store is loaded and merged, live
     // entries only queue in memory. Persisting now would
     // overwrite history still on disk (boot locked case).
-    if !state.notifications_load_done.load(Ordering::SeqCst) { return; }
+    if !state.notifications_load_done.load(Ordering::SeqCst) { return false; }
     let _guard = state.notif_persist_lock.lock().unwrap();
+    persist_notifications_locked(app)
+}
+/// Caller holds notif_persist_lock (Clear holds it across
+/// file removal plus the empty persist, so a debounced
+/// writer can never land an older snapshot afterwards).
+fn persist_notifications_locked(app: &tauri::AppHandle) -> bool {
+    let state = app.state::<AppState>();
+    if state.notif_store_blocked.load(Ordering::SeqCst) { return false; }
+    if !state.notifications_load_done.load(Ordering::SeqCst) { return false; }
     let mut list = state.page_notifications.lock().unwrap().clone();
     prune_notifications(&mut list, unix_ms());
     if cfg!(windows) {
         let Some(path) = notifications_encrypted_path(app) else {
             block_notif_store(app, "notifications_persist_failed");
-            return;
+            return false;
         };
         match encode_notifications(&list) {
             Ok(bytes) => {
                 if write_atomic(&path, &bytes, false).is_err() {
                     block_notif_store(app, "notifications_persist_failed");
+                    return false;
                 }
             }
             Err(_) => {
                 block_notif_store(app, "notifications_persist_failed");
+                return false;
             }
         }
     } else {
         let Some(path) = notifications_meta_path(app) else {
             block_notif_store(app, "notifications_persist_failed");
-            return;
+            return false;
         };
         let meta = metadata_only_notifications(&list);
         let text = serde_json::to_vec(&meta).unwrap_or_else(|_| b"[]".to_vec());
         if write_atomic(&path, &text, false).is_err() {
             block_notif_store(app, "notifications_persist_failed");
+            return false;
         }
     }
+    true
 }
 
 fn schedule_persist_notifications(app: &tauri::AppHandle) {
@@ -6383,7 +6431,7 @@ fn schedule_persist_notifications(app: &tauri::AppHandle) {
             std::thread::sleep(std::time::Duration::from_millis(400));
             if state.notif_save_gen.load(std::sync::atomic::Ordering::SeqCst) == gen {
                 state.notif_save_worker.store(false, std::sync::atomic::Ordering::SeqCst);
-                persist_notifications(&handle);
+                let _ = persist_notifications(&handle);
                 return;
             }
         }
@@ -6399,6 +6447,7 @@ async fn notifications_list(app: tauri::AppHandle, state: State<'_, AppState>) -
     // staying blocked until restart.
     let _load_guard = state.notif_load_lock.lock().unwrap();
     if !state.notifications_load_done.load(Ordering::SeqCst) {
+        let gen_at_start = state.notif_load_gen.load(Ordering::SeqCst);
         let started = Instant::now();
         let saved = load_notifications(&app)?;
         startup_log_metric("notifications_load_ms", started.elapsed().as_millis() as u64);
@@ -6407,7 +6456,14 @@ async fn notifications_list(app: tauri::AppHandle, state: State<'_, AppState>) -
             let mut list = state.page_notifications.lock().unwrap();
             let live = std::mem::take(&mut *list);
             let had_live = !live.is_empty();
-            *list = merge_loaded_notifications(saved, live);
+            // Clear bumps the generation under this same load
+            // lock; a result from before a Clear is discarded
+            // instead of resurrecting cleared history. Live
+            // entries queued meanwhile always survive.
+            match merge_loaded_if_current(saved, live.clone(), gen_at_start, state.notif_load_gen.load(Ordering::SeqCst)) {
+                Some(merged) => { *list = merged; }
+                None => { *list = live; }
+            }
             had_live
         };
         state.notifications_loaded.store(true, Ordering::SeqCst);
@@ -6416,7 +6472,7 @@ async fn notifications_list(app: tauri::AppHandle, state: State<'_, AppState>) -
         state.notif_store_blocked_reason.lock().unwrap().clear();
         // Queued live entries (boot locked) now persist merged
         // with saved history instead of overwriting it.
-        if had_live { persist_notifications(&app); }
+        if had_live { let _ = persist_notifications(&app); }
     }
     if state.notif_store_blocked.load(Ordering::SeqCst) {
         let reason = state.notif_store_blocked_reason.lock().unwrap().clone();
@@ -6428,7 +6484,17 @@ async fn notifications_list(app: tauri::AppHandle, state: State<'_, AppState>) -
 
 #[tauri::command]
 fn notifications_clear(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    // Same serial lock as load (and delete/mark): Clear can
+    // never interleave a retry load, so a load finishing
+    // after Clear cannot resurrect cleared history. The
+    // generation bump also discards any load result captured
+    // before this Clear. Persist lock is held across file
+    // removal and the empty persist, so a debounced writer
+    // cannot land an older snapshot after the clear.
+    let _serial = state.notif_load_lock.lock().unwrap();
+    state.notif_load_gen.fetch_add(1, Ordering::SeqCst);
     state.notif_save_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let _persist_guard = state.notif_persist_lock.lock().unwrap();
     // Clear is the recovery path for a blocked store too:
     // remove every history file, then persist empty. A file
     // that cannot be removed is a failed clear, reported
@@ -6442,16 +6508,18 @@ fn notifications_clear(app: tauri::AppHandle, state: State<'_, AppState>) -> Res
     }
     if !remove_history_files(&paths) {
         block_notif_store(&app, "notifications_clear_failed");
-        return Err("notification-store-blocked".to_string());
+        return Err("notifications_clear_failed".to_string());
     }
     state.page_notifications.lock().unwrap().clear();
     state.notif_store_blocked.store(false, Ordering::SeqCst);
     state.notif_store_blocked_reason.lock().unwrap().clear();
     state.notifications_loaded.store(true, Ordering::SeqCst);
     state.notifications_load_done.store(true, Ordering::SeqCst);
-    persist_notifications(&app);
-    if state.notif_store_blocked.load(Ordering::SeqCst) {
-        return Err("notification-store-blocked".to_string());
+    // Success is only reported once the empty store is
+    // persisted (store recovered); a persist failure after
+    // the files are gone is its own honest error.
+    if !persist_notifications_locked(&app) {
+        return Err("notifications_persist_failed".to_string());
     }
     Ok(())
 }
@@ -6480,48 +6548,62 @@ fn delete_group_notifications_by_ids(list: &mut Vec<PageNotification>, service_i
     before - list.len()
 }
 
+/// Run one in-memory mutation and persist it before
+/// reporting success. Serialized with load and Clear under
+/// the same lock. When persist fails (blocked store, disk
+/// error) the mutation is rolled back and the command
+/// errors, so the UI never shows a delete or mark that a
+/// restart would undo. Returns the mutation's own result.
+fn mutate_notifications<T>(app: &tauri::AppHandle, state: &AppState, changed: impl Fn(&T) -> bool, mutate: impl FnOnce(&mut Vec<PageNotification>) -> T) -> Result<T, String> {
+    let _serial = state.notif_load_lock.lock().unwrap();
+    let backup = state.page_notifications.lock().unwrap().clone();
+    let result = { let mut list = state.page_notifications.lock().unwrap(); mutate(&mut list) };
+    if !changed(&result) { return Ok(result); }
+    state.notif_save_gen.fetch_add(1, Ordering::SeqCst);
+    if persist_notifications(app) { return Ok(result); }
+    // Roll back only what this mutation touched: entries
+    // that arrived live meanwhile are not in the backup and
+    // must survive the rollback.
+    {
+        let mut list = state.page_notifications.lock().unwrap();
+        let live_new: Vec<PageNotification> = list.iter()
+            .filter(|n| !backup.iter().any(|b| b.id == n.id)).cloned().collect();
+        *list = backup;
+        for note in live_new { record_notification(&mut list, note); }
+    }
+    Err("notifications_persist_failed".to_string())
+}
+
 #[tauri::command]
-fn notifications_delete(app: tauri::AppHandle, state: State<'_, AppState>, service_id: String, at_ms: u64, tag: String, title: String, body: String) -> bool {
-    if !valid_id(&service_id) || tag.chars().count() > 200 || title.chars().count() > 300 || body.chars().count() > 1000 { return false; }
-    let removed = { let mut list = state.page_notifications.lock().unwrap(); delete_one_notification(&mut list, &service_id, at_ms, &tag, &title, &body) };
-    if removed { state.notif_save_gen.fetch_add(1, Ordering::SeqCst); persist_notifications(&app); }
-    removed
+fn notifications_delete(app: tauri::AppHandle, state: State<'_, AppState>, service_id: String, at_ms: u64, tag: String, title: String, body: String) -> Result<bool, String> {
+    if !valid_id(&service_id) || tag.chars().count() > 200 || title.chars().count() > 300 || body.chars().count() > 1000 { return Ok(false); }
+    mutate_notifications(&app, &state, |r: &bool| *r, |list| delete_one_notification(list, &service_id, at_ms, &tag, &title, &body))
 }
 #[tauri::command]
-fn notifications_delete_id(app: tauri::AppHandle, state: State<'_, AppState>, id: String) -> bool {
-    if id.is_empty() || id.len() > 200 { return false; }
-    let removed = { let mut list = state.page_notifications.lock().unwrap(); let b=list.len(); list.retain(|n| n.id != id); list.len()!=b };
-    if removed { state.notif_save_gen.fetch_add(1, Ordering::SeqCst); persist_notifications(&app); }
-    removed
+fn notifications_delete_id(app: tauri::AppHandle, state: State<'_, AppState>, id: String) -> Result<bool, String> {
+    if id.is_empty() || id.len() > 200 { return Ok(false); }
+    mutate_notifications(&app, &state, |r: &bool| *r, |list| { let b=list.len(); list.retain(|n| n.id != id); list.len()!=b })
 }
 #[tauri::command]
-fn notifications_delete_group(app: tauri::AppHandle, state: State<'_, AppState>, service_id: String, group_key: String, ids: Vec<String>) -> usize {
-    if !valid_id(&service_id) || group_key.len() > 500 { return 0; }
-    if ids.is_empty() || ids.len() > NOTIF_MAX_TOTAL || ids.iter().any(|i| i.is_empty() || i.len() > 200) { return 0; }
+fn notifications_delete_group(app: tauri::AppHandle, state: State<'_, AppState>, service_id: String, group_key: String, ids: Vec<String>) -> Result<usize, String> {
+    if !valid_id(&service_id) || group_key.len() > 500 { return Ok(0); }
+    if ids.is_empty() || ids.len() > NOTIF_MAX_TOTAL || ids.iter().any(|i| i.is_empty() || i.len() > 200) { return Ok(0); }
     let id_set: HashSet<String> = ids.into_iter().collect();
-    let removed = { let mut list = state.page_notifications.lock().unwrap(); delete_group_notifications_by_ids(&mut list, &service_id, &group_key, &id_set) };
-    if removed > 0 { state.notif_save_gen.fetch_add(1, Ordering::SeqCst); persist_notifications(&app); }
-    removed
+    mutate_notifications(&app, &state, |r: &usize| *r > 0, |list| delete_group_notifications_by_ids(list, &service_id, &group_key, &id_set))
 }
 #[tauri::command]
-fn notifications_delete_service(app: tauri::AppHandle, state: State<'_, AppState>, service_id: String) -> usize {
-    if !valid_id(&service_id) { return 0; }
-    let removed = { let mut list = state.page_notifications.lock().unwrap(); delete_service_notifications(&mut list, &service_id) };
-    if removed > 0 { state.notif_save_gen.fetch_add(1, Ordering::SeqCst); persist_notifications(&app); }
-    removed
+fn notifications_delete_service(app: tauri::AppHandle, state: State<'_, AppState>, service_id: String) -> Result<usize, String> {
+    if !valid_id(&service_id) { return Ok(0); }
+    mutate_notifications(&app, &state, |r: &usize| *r > 0, |list| delete_service_notifications(list, &service_id))
 }
 #[tauri::command]
-fn notifications_mark_read(app: tauri::AppHandle, state: State<'_, AppState>, id: String, read: bool) -> bool {
-    if id.is_empty() || id.len() > 200 { return false; }
-    let changed = { let mut list = state.page_notifications.lock().unwrap(); let mut c=false; for n in list.iter_mut() { if n.id==id && n.read!=read { n.read=read; c=true; } } c };
-    if changed { state.notif_save_gen.fetch_add(1, Ordering::SeqCst); persist_notifications(&app); }
-    changed
+fn notifications_mark_read(app: tauri::AppHandle, state: State<'_, AppState>, id: String, read: bool) -> Result<bool, String> {
+    if id.is_empty() || id.len() > 200 { return Ok(false); }
+    mutate_notifications(&app, &state, |r: &bool| *r, |list| { let mut c=false; for n in list.iter_mut() { if n.id==id && n.read!=read { n.read=read; c=true; } } c })
 }
 #[tauri::command]
-fn notifications_mark_all_read(app: tauri::AppHandle, state: State<'_, AppState>) -> usize {
-    let changed = { let mut list = state.page_notifications.lock().unwrap(); let mut c=0; for n in list.iter_mut() { if !n.read { n.read=true; c+=1; } } c };
-    if changed > 0 { state.notif_save_gen.fetch_add(1, Ordering::SeqCst); persist_notifications(&app); }
-    changed
+fn notifications_mark_all_read(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<usize, String> {
+    mutate_notifications(&app, &state, |r: &usize| *r > 0, |list| { let mut c=0; for n in list.iter_mut() { if !n.read { n.read=true; c+=1; } } c })
 }
 
 /// Forget a service's per-webview bridge state (its webview
@@ -10252,7 +10334,7 @@ mod tests {
         check_service_url, clamp_split_ratio, companion_rect, crash_action, installer_gate,
         is_loopback_host, layout_order, load_tick, load_transition, lock_verify_decision,
         main_pane_size, modal_park_active, pane_rect_for, parse_unread,
-        clamp_drawer_width, data_guard_allows, delete_group_notifications, delete_group_notifications_by_ids, delete_one_notification, delete_service_notifications, finish_loaded_notifications_at, merge_loaded_notifications, metadata_only_notifications, normalize_notification, remove_history_file, remove_history_files, prune_notifications, NOTIF_MAX_AGE_MS,
+        clamp_drawer_width, data_guard_allows, delete_group_notifications, delete_group_notifications_by_ids, delete_one_notification, delete_service_notifications, finish_loaded_notifications_at, merge_loaded_if_current, merge_loaded_notifications, metadata_only_notifications, normalize_notification, remove_history_file, remove_history_files, prune_notifications, NOTIF_MAX_AGE_MS,
         download_guard_decision, download_guard_should_arm, drawer_drag_next_width, media_permission_response, record_notification, record_session_download, split_swap_allowed, NotifRecord,
         merge_preserving_foreign_config, read_config_file, serialize_config_capped, stable_path_hash, session_download_allowed,
         startup_log_line, write_atomic, PageNotification, split_gate_decision, split_pane_widths,
@@ -11100,6 +11182,30 @@ mod tests {
         assert_eq!(merged.len(), 2);
         assert!(merged.iter().any(|n| n.body == "lama"));
         assert!(merged.iter().any(|n| n.quiet));
+    }
+    #[test]
+    fn clear_generation_discards_stale_retry_load() {
+        // Balapan Clear lawan retry load: hasil load yang
+        // dimulai sebelum Clear (generasi lama) dibuang utuh,
+        // history lama tidak hidup lagi. Entri live yang antre
+        // tetap selamat. Generasi sama: gabungan normal jalan.
+        let now = unix_ms_for_test();
+        let saved = vec![test_note("wa", now - 60_000, "a", "Chat", "lama")];
+        let live = vec![test_note("wa", now - 1_000, "b", "Chat", "baru")];
+        assert!(merge_loaded_if_current(saved.clone(), live.clone(), 3, 4).is_none());
+        let merged = merge_loaded_if_current(saved, live, 4, 4).unwrap();
+        assert_eq!(merged.len(), 2);
+        // Serial lock yang sama: Clear yang memegang kunci
+        // membuat retry load menunggu, lalu generasi berubah
+        // sebelum load membaca hasil lamanya.
+        let lock = std::sync::Mutex::new(());
+        let gen = std::sync::atomic::AtomicU64::new(0);
+        {
+            let _clear_guard = lock.lock().unwrap();
+            gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        let _load_guard = lock.lock().unwrap();
+        assert_eq!(gen.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
     fn unix_ms_for_test() -> u64 {
         std::time::SystemTime::now()

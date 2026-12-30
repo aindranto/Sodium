@@ -6871,11 +6871,19 @@ async function withInboxPending(fn) {
 // recovery choices in the banner text itself.
 function inboxBlockedKeyFor(reason) {
   const r = String(reason || "");
+  if (r.includes("plaintext_beside") || r.includes("plaintext-beside")) return "inbox.storePlaintextBeside";
   if (r.includes("plaintext_remove") || r.includes("plaintext-left")) return "inbox.storePlaintextLeft";
   if (r.includes("plaintext_corrupt") || r.includes("plaintext-corrupt")) return "inbox.storePlaintextCorrupt";
   if (r.includes("persist") || r.includes("clear_failed")) return "inbox.storeFailed";
   return "inbox.storeBlocked";
 }
+// Persist failure is its own toast: the change was rolled
+// back in Rust, so say it was not saved, not a vague fail.
+function inboxActionToast(e, fallbackKey, persistKey) {
+  showToast(t(String(e || "").includes("persist") ? persistKey : fallbackKey));
+}
+let inboxRefreshInFlight = false;
+let inboxLiveDuringRefresh = [];
 function inboxIsUnread(n) { return !n.read && n.at_ms > inboxSeenAt; }
 function inboxGroupKey(n) { return n.group_key || (n.service_id + "|title|" + (n.title || "").trim().toLowerCase()); }
 
@@ -7031,11 +7039,12 @@ el("inboxPeekDelete").addEventListener("click", () => withInboxPending(async () 
   const n = inboxPeekItem;
   if (!n) return;
   closeInboxPeek(false);
-  const ok = await invoke("notifications_delete_id", { id: n.id }).catch(() => false);
+  let err = null;
+  const ok = await invoke("notifications_delete_id", { id: n.id }).catch((e) => { err = e; return false; });
   if (ok) {
     inboxItems = inboxItems.filter(x => x.id !== n.id);
     renderInboxBadge(false); renderInbox(); showToast(t("inbox.deletedOne"));
-  } else { showToast(t("inbox.deleteFailed")); refreshInboxFromStore(); }
+  } else { inboxActionToast(err, "inbox.deleteFailed", "inbox.deletePersistFailed"); refreshInboxFromStore(); }
 }));
 
 function inboxHighlighted(text, q) {
@@ -7075,12 +7084,28 @@ async function openNotificationTarget(n, svc) {
   // marked read and its owning service opened; the site
   // itself decides which chat it shows.
   n.read = true;
-  invoke("notifications_mark_read", { id: n.id, read: true }).catch(() => {
-    showToast(t("inbox.markFailed")); refreshInboxFromStore();
+  invoke("notifications_mark_read", { id: n.id, read: true }).catch((e) => {
+    inboxActionToast(e, "inbox.markFailed", "inbox.markPersistFailed"); refreshInboxFromStore();
   });
   renderInboxBadge(false);
   if (svc && !disabled.has(svc.id)) switchTo(svc);
   renderInbox();
+}
+// Entries visible under the current search + filter. Buka
+// semua / Tutup semua and their aria state follow these
+// shown groups only, never hidden ones.
+function inboxShownItems(q) {
+  const query = q == null ? (el("inboxSearch") ? el("inboxSearch").value.trim().toLowerCase() : "") : q;
+  return inboxItems.filter(n => {
+    if (inboxFilter === "unread" && !inboxIsUnread(n)) return false;
+    if (inboxFilter === "today" && inboxDayDiff(n.at_ms) !== 0) return false;
+    if (inboxFilter === "yesterday" && inboxDayDiff(n.at_ms) !== 1) return false;
+    if (!query) return true;
+    const svc = services.find(x => x.id === n.service_id);
+    if (n.quiet || muteOnNow()) return (svc ? svc.name : n.service_id).toLowerCase().includes(query);
+    return inboxFilterMatch(n, svc ? svc.name : n.service_id, query, false)
+      || (n.group_name || "").toLowerCase().includes(query);
+  });
 }
 function renderInbox() {
   const list = el("inboxList");
@@ -7092,6 +7117,14 @@ function renderInbox() {
     if (keepFocus) {
       const target = list.querySelector('[data-inbox-focus="' + CSS.escape(keepFocus) + '"]');
       if (target) { target.focus({ preventScroll: true }); list.scrollTop = keepScroll; }
+      else if (!list.contains(document.activeElement)) {
+        // Focused row vanished (blocked / empty / deleted):
+        // land on the search box instead of dropping focus
+        // to the body, scroll position kept.
+        const search = el("inboxSearch");
+        if (search && !inboxPanel.hidden) search.focus({ preventScroll: true });
+        list.scrollTop = keepScroll;
+      }
     }
   };
   if (appLocked) { list.innerHTML = ""; return; }
@@ -7099,25 +7132,18 @@ function renderInbox() {
   const q = searchInput ? searchInput.value.trim().toLowerCase() : "";
   const clearBtn = el("inboxSearchClear");
   if (clearBtn) clearBtn.hidden = !(searchInput && searchInput.value);
-  let shownItems = inboxItems.filter(n => {
-    if (inboxFilter === "unread" && !inboxIsUnread(n)) return false;
-    if (inboxFilter === "today" && inboxDayDiff(n.at_ms) !== 0) return false;
-    if (inboxFilter === "yesterday" && inboxDayDiff(n.at_ms) !== 1) return false;
-    if (!q) return true;
-    const svc = services.find(x => x.id === n.service_id);
-    if (n.quiet || muteOnNow()) return (svc ? svc.name : n.service_id).toLowerCase().includes(q);
-    return inboxFilterMatch(n, svc ? svc.name : n.service_id, q, false)
-      || (n.group_name || "").toLowerCase().includes(q);
-  });
+  const shownItems = inboxShownItems(q);
   const count = el("inboxSearchCount");
   if (count) count.textContent = (q || inboxFilter !== "all")
     ? t(inboxItems.length === 1 ? "count.ofTotal.one" : "count.ofTotal.other", { shown: shownItems.length, total: inboxItems.length }) : "";
-  const allGroups = inboxGroups(inboxItems);
+  const shownGroups = inboxGroups(shownItems);
+  const groupOpen = (g) => q ? !inboxSearchCollapsed.has(g.key) : inboxExpanded.has(g.key);
   const expandBtn = el("inboxExpandAll");
   if (expandBtn) expandBtn.setAttribute("aria-expanded",
-    String(allGroups.length > 0 && allGroups.every(g => q
-      ? !inboxSearchCollapsed.has(g.key)
-      : inboxExpanded.has(g.key))));
+    String(shownGroups.length > 0 && shownGroups.every(groupOpen)));
+  const collapseBtn = el("inboxCollapseAll");
+  if (collapseBtn) collapseBtn.setAttribute("aria-expanded",
+    String(shownGroups.length > 0 && shownGroups.some(groupOpen)));
   list.innerHTML = "";
   if (inboxStoreBlocked) {
     const wrap = document.createElement("div"); wrap.className = "inboxEmpty";
@@ -7125,7 +7151,7 @@ function renderInbox() {
     title.textContent = t(inboxStoreBlockedKey);
     const sub = document.createElement("div"); sub.className = "inboxEmptySub";
     sub.textContent = t("inbox.storeRecovery");
-    wrap.append(title, sub); list.append(wrap); return;
+    wrap.append(title, sub); list.append(wrap); restoreFocusScroll(); return;
   }
   if (!inboxItems.length || !shownItems.length) {
     const wrap = document.createElement("div"); wrap.className = "inboxEmpty";
@@ -7133,7 +7159,7 @@ function renderInbox() {
     title.textContent = t(inboxItems.length ? "inbox.noMatchTitle" : "inbox.emptyTitle");
     const sub = document.createElement("div"); sub.className = "inboxEmptySub";
     sub.textContent = t(inboxItems.length ? "inbox.noMatchSub" : "inbox.emptySub");
-    wrap.append(title, sub); list.append(wrap); return;
+    wrap.append(title, sub); list.append(wrap); restoreFocusScroll(); return;
   }
   const quietNow = muteOnNow();
   for (const group of inboxGroups(shownItems)) {
@@ -7211,14 +7237,15 @@ function renderInbox() {
           onOk: () => withInboxPending(async () => {
             // Only the confirmed ids are deleted; an entry
             // arriving while the dialog was open survives.
-            const removed = await invoke("notifications_delete_group", { serviceId: latest.service_id, groupKey: group.key, ids: confirmedIds }).catch(() => 0);
+            let err = null;
+            const removed = await invoke("notifications_delete_group", { serviceId: latest.service_id, groupKey: group.key, ids: confirmedIds }).catch((e) => { err = e; return 0; });
             if (removed) {
               const gone = new Set(confirmedIds);
               inboxItems = inboxItems.filter(x => !gone.has(x.id));
               renderInboxBadge(false); renderInbox();
               if (removed !== confirmedIds.length) refreshInboxFromStore();
             } else {
-              showToast(t("inbox.deleteFailed")); refreshInboxFromStore();
+              inboxActionToast(err, "inbox.deleteFailed", "inbox.deletePersistFailed"); refreshInboxFromStore();
             }
           }),
         });
@@ -7269,9 +7296,10 @@ function renderInbox() {
         delBtn.addEventListener("click", (e) => {
           e.stopPropagation();
           withInboxPending(async () => {
-            const ok = await invoke("notifications_delete_id", { id: n.id }).catch(() => false);
+            let err = null;
+            const ok = await invoke("notifications_delete_id", { id: n.id }).catch((e) => { err = e; return false; });
             if (ok) { inboxItems = inboxItems.filter(x => x.id !== n.id); renderInboxBadge(false); renderInbox(); }
-            else { showToast(t("inbox.deleteFailed")); refreshInboxFromStore(); }
+            else { inboxActionToast(err, "inbox.deleteFailed", "inbox.deletePersistFailed"); refreshInboxFromStore(); }
           });
         });
         acts.append(delBtn); rowMain.append(acts); row.append(rowMain);
@@ -7288,13 +7316,18 @@ function renderInbox() {
 // panel can never sit on a stale copy. Search word and
 // scroll position survive; only the entries change.
 async function refreshInboxFromStore() {
+  inboxRefreshInFlight = true; inboxLiveDuringRefresh = [];
   try {
     const list = await invoke("notifications_list");
     inboxStoreBlocked = false; inboxStoreBlockedKey = "inbox.storeBlocked";
     if (!Array.isArray(list)) return;
     const scroller = el("inboxList");
     const top = scroller ? scroller.scrollTop : 0;
-    inboxItems = list;
+    // Entries that arrived live while the refresh was in
+    // flight are merged in, never overwritten by the older
+    // snapshot the refresh started from.
+    const known = new Set(list.map(x => x.id));
+    inboxItems = [...inboxLiveDuringRefresh.filter(x => !known.has(x.id)), ...list];
     if (inboxPeekItem) {
       const cur = inboxPeekItem;
       const fresh = list.find(x => x.id === cur.id);
@@ -7318,6 +7351,8 @@ async function refreshInboxFromStore() {
       inboxItems = []; renderInboxBadge(false);
       if (!inboxPanel.hidden) renderInbox();
     }
+  } finally {
+    inboxRefreshInFlight = false; inboxLiveDuringRefresh = [];
   }
 }
 
@@ -7373,14 +7408,16 @@ el("inboxSearchClear").addEventListener("click", () => {
 // temporary drawer that the next outside press dismisses.
 el("inboxExpandAll").addEventListener("click", () => {
   const searching = el("inboxSearch").value.trim();
-  if (searching) inboxSearchCollapsed.clear();
-  else for (const g of inboxGroups(inboxItems)) inboxExpanded.add(g.key);
+  const shown = inboxGroups(inboxShownItems());
+  if (searching) for (const g of shown) inboxSearchCollapsed.delete(g.key);
+  else for (const g of shown) inboxExpanded.add(g.key);
   renderInbox();
 });
 el("inboxCollapseAll").addEventListener("click", () => {
   const searching = el("inboxSearch").value.trim();
-  if (searching) for (const g of inboxGroups(inboxItems)) inboxSearchCollapsed.add(g.key);
-  else inboxExpanded.clear();
+  const shown = inboxGroups(inboxShownItems());
+  if (searching) for (const g of shown) inboxSearchCollapsed.add(g.key);
+  else for (const g of shown) inboxExpanded.delete(g.key);
   renderInbox();
 });
 el("inboxFilter").addEventListener("change", () => { inboxFilter = el("inboxFilter").value; renderInbox(); });
@@ -7415,7 +7452,7 @@ el("inboxMarkRead").addEventListener("click", () => withInboxPending(async () =>
   try {
     await invoke("notifications_mark_all_read");
   } catch (e) {
-    showToast(t("inbox.markFailed")); refreshInboxFromStore(); return;
+    inboxActionToast(e, "inbox.markFailed", "inbox.markPersistFailed"); refreshInboxFromStore(); return;
   }
   for (const n of inboxItems) n.read = true;
   if (inboxItems.length) inboxSeenAt = Math.max(inboxSeenAt, inboxItems[0].at_ms);
@@ -7439,7 +7476,7 @@ el("inboxClear").addEventListener("click", () => {
         // Clear did not finish on disk. Say so; do not
         // pretend history is gone.
         inboxStoreBlocked = true; inboxStoreBlockedKey = "inbox.storeFailed";
-        showToast(t("inbox.storeFailed"));
+        inboxActionToast(e, "inbox.storeFailed", "inbox.clearPersistFailed");
         renderInboxBadge(false); renderInbox();
         return;
       }
@@ -7464,6 +7501,7 @@ window.__TAURI__.event.listen("notif-store-blocked", (e) => {
 window.__TAURI__.event.listen("notif-added", (e) => {
   const n = e.payload;
   if (!n || typeof n.at_ms !== "number") return;
+  if (inboxRefreshInFlight) inboxLiveDuringRefresh.unshift(n);
   inboxItems.unshift(n);
   const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
   inboxItems = inboxItems.filter(x => x.at_ms >= cutoff);
@@ -8128,9 +8166,26 @@ async function unlockApp() {
   // Rust must know the app is unlocked before the inbox
   // refresh below, or notifications_list returns empty and
   // the panel looks wiped. Await it, retrying briefly.
+  let unlockSynced = false;
   for (let attempt = 0; attempt < 3; attempt++) {
-    try { await invoke("set_app_locked", { locked: false }); break; }
+    try { await invoke("set_app_locked", { locked: false }); unlockSynced = true; break; }
     catch { if (attempt < 2) await new Promise(r => setTimeout(r, 150)); }
+  }
+  if (!unlockSynced) {
+    // Rust still thinks the app is locked: refreshing now
+    // would return empty and look wiped. Say so honestly
+    // and retry the sync + refresh in the background.
+    showToast(t("inbox.unlockSyncFailed"));
+    setTimeout(async () => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          await invoke("set_app_locked", { locked: false });
+          await refreshInboxFromStore();
+          inboxBecameVisible();
+          return;
+        } catch { await new Promise(r => setTimeout(r, 500)); }
+      }
+    }, 1000);
   }
   if (lockWaitTimer) { clearInterval(lockWaitTimer); lockWaitTimer = null; }
   lockWaitUntil = 0;
@@ -8158,8 +8213,9 @@ async function unlockApp() {
   await syncDrawerStrip();
   paintLoadBars();
   // Store may not have loaded while locked: load and merge
-  // queued live entries now, pinned panel included.
-  await refreshInboxFromStore();
+  // queued live entries now, pinned panel included. Skipped
+  // when the unlock sync failed; the retry above refreshes.
+  if (unlockSynced) await refreshInboxFromStore();
   inboxBecameVisible();
   scheduleYtAdblockCheck();
   if (lockReturnFocus && document.contains(lockReturnFocus) && !lockReturnFocus.disabled) {
