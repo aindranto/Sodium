@@ -8068,6 +8068,35 @@ let appLocked = false;
 // (screen locked, Rust open, bodies readable as metadata
 // only would silently break).
 let lockGen = 0;
+// Serial queue for set_app_locked: calls reach Rust in the
+// exact order the UI decided them, each carrying its lock
+// generation. Rust rejects a generation older than the
+// newest applied, so no late retry can overwrite a newer
+// lock or unlock. Resolves true when Rust applied this
+// generation, false when a newer generation superseded it.
+let lockSyncQueue = Promise.resolve();
+function syncAppLocked(locked, gen) {
+  const run = lockSyncQueue.then(() => invoke("set_app_locked", { locked, gen }));
+  lockSyncQueue = run.catch(() => {});
+  return run;
+}
+// Retry one generation until Rust acknowledges it, the
+// generation is superseded, or attempts run out. A false
+// answer means a newer generation already won in Rust,
+// which is a settled state, not a failure to retry.
+async function syncAppLockedRetry(locked, gen, attempts, delayMs) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    if (gen !== lockGen) return false;
+    try {
+      const applied = await syncAppLocked(locked, gen);
+      if (applied || gen !== lockGen) return !!applied;
+      return false;
+    } catch {
+      if (attempt < attempts - 1) await new Promise(r => setTimeout(r, delayMs));
+    }
+  }
+  return false;
+}
 let lockConfigured = false;
 let lockHelloOn = false;
 let lockInvalid = false;
@@ -8138,7 +8167,7 @@ function paintLockNote() {
 
 async function lockApp() {
   if (!lockConfigured || appLocked) return;
-  lockGen++;
+  const gen = ++lockGen;
   lockReturnFocus = document.activeElement;
   appLocked = true;
   startupQueueGen++;
@@ -8156,7 +8185,23 @@ async function lockApp() {
   if (drawerState === "downloadsOverPin") drawerState = "inboxPinned";
   paintDrawer();
   syncDrawerStrip();
-  invoke("set_app_locked", { locked: true }).catch(() => {});
+  // Rust must acknowledge the relock: retry this
+  // generation, and if it still fails say so on the lock
+  // screen and keep retrying in the background while this
+  // lock cycle is current. The screen and inert shell
+  // below never wait for this.
+  const lockSync = syncAppLockedRetry(true, gen, 3, 150);
+  lockSync.then(async (ok) => {
+    if (ok || gen !== lockGen || !appLocked) return;
+    lockMsg(t("lock.syncFailed"));
+    while (gen === lockGen && appLocked) {
+      await new Promise(r => setTimeout(r, 1000));
+      if (await syncAppLockedRetry(true, gen, 1, 0)) {
+        if (gen === lockGen && appLocked) { if (lockInvalid) lockMsg(lockInvalidText()); else el("lockMsg").hidden = true; }
+        return;
+      }
+    }
+  });
   // The countdown painting from a previous lock cycle ends
   // here. The Rust counter itself survives relocking: the
   // next attempt is answered with the remaining wait.
@@ -8180,6 +8225,8 @@ async function lockApp() {
   const hideServices = invoke("set_services_visible", { visible: false }).catch(() => {});
   await closePanels().catch(() => {});
   await hideServices;
+  await lockSync;
+  if (gen !== lockGen || !appLocked) return;
   if (lockInvalid) el("lockForgot").focus();
   else el("lockPin").focus();
 }
@@ -8191,12 +8238,7 @@ async function unlockApp() {
   // Rust must know the app is unlocked before the inbox
   // refresh below, or notifications_list returns empty and
   // the panel looks wiped. Await it, retrying briefly.
-  let unlockSynced = false;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    if (gen !== lockGen || appLocked) return;
-    try { await invoke("set_app_locked", { locked: false }); unlockSynced = true; break; }
-    catch { if (attempt < 2) await new Promise(r => setTimeout(r, 150)); }
-  }
+  const unlockSynced = await syncAppLockedRetry(false, gen, 3, 150);
   if (gen !== lockGen || appLocked) return;
   if (!unlockSynced) {
     // Rust still thinks the app is locked: refreshing now
@@ -8210,14 +8252,16 @@ async function unlockApp() {
         // now would open Rust behind a locked screen.
         if (gen !== lockGen || appLocked) return;
         try {
-          await invoke("set_app_locked", { locked: false });
-          if (gen !== lockGen || appLocked) {
-            // Locked again while the call was in flight:
-            // put Rust back to locked to match the screen.
-            invoke("set_app_locked", { locked: true }).catch(() => {});
-            return;
-          }
+          // Serial queue + Rust generation gate: if a
+          // relock or a newer unlock superseded this
+          // generation, Rust rejects the call instead of
+          // opening behind a locked screen, and no
+          // corrective relock is sent that could close
+          // Rust behind a newer unlocked screen.
+          const applied = await syncAppLocked(false, gen);
+          if (!applied || gen !== lockGen || appLocked) return;
           await refreshInboxFromStore();
+          if (gen !== lockGen || appLocked) return;
           inboxBecameVisible();
           return;
         } catch { await new Promise(r => setTimeout(r, 500)); }
@@ -8238,21 +8282,25 @@ async function unlockApp() {
   } else if (bootLoadingDone) {
     await invoke("set_services_visible", { visible: true }).catch(() => {});
   }
+  if (gen !== lockGen || appLocked) return;
   if (deferredRestore) {
     const f = deferredRestore;
     deferredRestore = null;
     await f();
+    if (gen !== lockGen || appLocked) return;
   }
   // The pinned panel returns after unlock (v0.19.0), once any
   // deferred boot restore has had its say.
   drawerLocked = false;
   paintDrawer();
   await syncDrawerStrip();
+  if (gen !== lockGen || appLocked) return;
   paintLoadBars();
   // Store may not have loaded while locked: load and merge
   // queued live entries now, pinned panel included. Skipped
   // when the unlock sync failed; the retry above refreshes.
   if (unlockSynced) await refreshInboxFromStore();
+  if (gen !== lockGen || appLocked) return;
   inboxBecameVisible();
   scheduleYtAdblockCheck();
   if (lockReturnFocus && document.contains(lockReturnFocus) && !lockReturnFocus.disabled) {
@@ -8278,10 +8326,21 @@ async function initLockGate(prefetched) {
   // independent idle watcher above still follows its duration.
   // Invalid credential data still locks: never open silently.
   if (lockTriggerMode() !== "startup" && !lockInvalid) return;
-  lockGen++;
+  const gen = ++lockGen;
   appLocked = true;
   drawerLocked = true; // a pinned panel waits behind the lock
-  invoke("set_app_locked", { locked: true }).catch(() => {});
+  const lockSync = syncAppLockedRetry(true, gen, 3, 150);
+  lockSync.then(async (ok) => {
+    if (ok || gen !== lockGen || !appLocked) return;
+    lockMsg(t("lock.syncFailed"));
+    while (gen === lockGen && appLocked) {
+      await new Promise(r => setTimeout(r, 1000));
+      if (await syncAppLockedRetry(true, gen, 1, 0)) {
+        if (gen === lockGen && appLocked) { if (lockInvalid) lockMsg(lockInvalidText()); else el("lockMsg").hidden = true; }
+        return;
+      }
+    }
+  });
   lockMuteHold = true;
   evaluateMute();
   el("lockHelloBtn").hidden = !lockHelloOn || lockInvalid;
@@ -8291,6 +8350,8 @@ async function initLockGate(prefetched) {
   setShellInert(true);
   if (lockInvalid) lockMsg(lockInvalidText());
   await invoke("set_services_visible", { visible: false }).catch(() => {});
+  await lockSync;
+  if (gen !== lockGen || !appLocked) return;
   if (lockInvalid) el("lockForgot").focus();
   else el("lockPin").focus();
 }

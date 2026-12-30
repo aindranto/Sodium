@@ -661,6 +661,11 @@ struct AppState {
     /// idle watcher does not re-fire the lock event at a UI
     /// that is already showing the lock screen.
     app_locked: Mutex<bool>,
+    /// Newest UI lock generation applied to app_locked.
+    /// A set_app_locked call carrying an older generation
+    /// is rejected, so a slow unlock retry can never
+    /// overwrite a newer relock (or vice versa).
+    app_locked_gen: Mutex<u64>,
     /// Page notifications recorded by the bridge script
     /// (v0.10.0), surfaced by the v0.11.0 notification panel.
     /// Mirrored to notifications.json in the app data dir
@@ -9616,13 +9621,26 @@ fn set_lock_idle(state: State<'_, AppState>, minutes: u32) {
 /// The UI pushes its locked state so the idle watcher does
 /// not re-fire the lock event at a locked UI.
 #[tauri::command]
-fn set_app_locked(state: State<'_, AppState>, locked: bool) {
+fn set_app_locked(state: State<'_, AppState>, locked: bool, gen: u64) -> bool {
+    // Generation gate: only the newest lock/unlock cycle
+    // may move the flag. An older call arriving late (a
+    // background unlock retry, a relock correction) is
+    // rejected and reports false so the UI knows its
+    // generation was superseded, not applied.
+    {
+        let mut applied = state.app_locked_gen.lock().unwrap();
+        if gen < *applied {
+            return false;
+        }
+        *applied = gen;
+    }
     if locked {
         // Mengunci lagi membatalkan permit reset yang belum
         // dipakai: jalan Lupa PIN harus ditempuh ulang.
         *state.lock_reset_permit.lock().unwrap() = None;
     }
     *state.app_locked.lock().unwrap() = locked;
+    true
 }
 
 /// Lupa PIN lewat Windows Hello (tahap 7): verifikasi yang

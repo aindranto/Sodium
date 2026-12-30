@@ -466,6 +466,7 @@ window.SODIUM_LANG_EN = {
   "inbox.deletePersistFailed": "The notification was not deleted because history could not be saved. Try again, or use Clear in the panel menu.",
   "inbox.markPersistFailed": "The read mark was not saved because history could not be saved.",
   "inbox.clearPersistFailed": "History files were deleted, but the empty history could not be saved. The panel may not stay clean after a restart.",
+  "lock.syncFailed": "The screen is locked, but Sodium could not yet tell the inner app. It will keep retrying automatically. Do not leave this device until this message disappears.",
   "inbox.unlockSyncFailed": "The lock is open, but Sodium could not yet tell the inner app. The notification panel has not reloaded and will retry automatically.",
   "inbox.clearBlockedBody": "Notification history is damaged or could not be saved. Clearing deletes every notification history file so the panel can start again. Windows notifications from the services themselves are not affected.",
   "inbox.filterAria": "Notification filter",

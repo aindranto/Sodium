@@ -466,6 +466,7 @@ window.SODIUM_LANG_ID = {
   "inbox.deletePersistFailed": "Notifikasi belum terhapus karena riwayat gagal disimpan. Coba lagi, atau pakai Bersihkan di menu panel.",
   "inbox.markPersistFailed": "Tanda dibaca belum tersimpan karena riwayat gagal disimpan.",
   "inbox.clearPersistFailed": "Berkas riwayat sudah dihapus, tetapi riwayat kosong gagal disimpan. Panel belum tentu bersih sesudah restart.",
+  "lock.syncFailed": "Layar sudah terkunci, tetapi Sodium belum berhasil memberi tahu bagian dalam aplikasi. Pemberitahuan dicoba lagi otomatis. Jangan tinggalkan perangkat ini sebelum pesan ini hilang.",
   "inbox.unlockSyncFailed": "Kunci sudah dibuka, tetapi Sodium belum berhasil memberi tahu bagian dalam aplikasi. Panel notifikasi belum dimuat ulang dan akan dicoba lagi otomatis.",
   "inbox.clearBlockedBody": "Riwayat notifikasi rusak atau gagal disimpan. Menghapus akan membuang seluruh berkas riwayat notifikasi supaya panel bisa mulai lagi. Notifikasi Windows dari layanannya sendiri tidak terpengaruh.",
   "inbox.filterAria": "Filter notifikasi",
