@@ -398,6 +398,13 @@ let bootLoadingDone = false;
 let bootStageKey = "boot.preparing";
 let bootSoftTimer = null;
 let bootHardTimer = null;
+let bootFinishTimer = null;
+let bootShownAt = 0;
+// Minimum visible hold (Dev 0.27.10): restore can now finish
+// before the first frame is presented (history load is
+// deferred and spawn_blocking since 0.27.7), so without a
+// floor the overlay is never seen at all on cold open.
+const BOOT_MIN_VISIBLE_MS = 900;
 function setBootStage(key) {
   bootStageKey = key;
   const stageEl = el("bootStage");
@@ -414,6 +421,8 @@ function armBootTimers() {
 }
 function showBootLoading() {
   if (bootLoadingDone) return;
+  clearTimeout(bootFinishTimer);
+  bootShownAt = Date.now();
   const overlay = el("bootLoading");
   if (overlay) overlay.hidden = false;
   setBootStage(bootStageKey);
@@ -423,7 +432,17 @@ function showBootLoading() {
 }
 function finishBootLoading(reason) {
   if (bootLoadingDone) return;
+  // Hold the overlay briefly so a fast restore still shows
+  // it. The hard 8s timeout and the lock screen bypass the
+  // floor: PIN wins, loading never delays unlocking.
+  const elapsed = Date.now() - bootShownAt;
+  if (reason !== "timeout" && !appLocked && bootShownAt && elapsed < BOOT_MIN_VISIBLE_MS) {
+    clearTimeout(bootFinishTimer);
+    bootFinishTimer = setTimeout(() => finishBootLoading(reason), BOOT_MIN_VISIBLE_MS - elapsed);
+    return;
+  }
   bootLoadingDone = true;
+  clearTimeout(bootFinishTimer);
   clearTimeout(bootSoftTimer);
   clearTimeout(bootHardTimer);
   const overlay = el("bootLoading");

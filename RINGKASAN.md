@@ -1,10 +1,14 @@
-# Snapshot Sodium Dev 0.27.9
+# Snapshot Sodium Dev 0.27.10
 
-Cabang `test/base-v0.19.9-dev`. Basis Dev 0.27.6 commit `773a60cd31f17dae47bea62fe55e0fb85ed86b0d`. Main `744619fd6f8e566e57ede56c84bb95df4611b6f4` v0.25.0 tidak disentuh. Tidak publish, tidak merge, tidak tag, tidak rilis, website tidak diubah. Pengecekan hanya Floria. Tata letak panel tidak diubah, belum ada gas.
+Cabang `test/base-v0.19.9-dev`. Basis Dev 0.27.9 commit `d601c480465eaff472fe58382a6666eea6bdf3d4`. Main `744619fd6f8e566e57ede56c84bb95df4611b6f4` v0.25.0 tidak disentuh. Tidak publish, tidak merge, tidak tag, tidak rilis, website tidak diubah. Pengecekan hanya Floria. Panel rata tanpa grup dari 0.27.8 tetap.
 
-Identitas Dev: productName Sodium Dev, identifier `id.sodium.dev`, versi 0.27.9 di `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, dan paket sodium di `src-tauri/Cargo.lock`. README cabang menyebut Sodium Dev 0.27.9.
+Identitas Dev: productName Sodium Dev, identifier `id.sodium.dev`, versi 0.27.10 di `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, dan paket sodium di `src-tauri/Cargo.lock`. README cabang menyebut Sodium Dev 0.27.10.
 
 Keputusan Agung 30 Des 2026 yang diteruskan: history semua notifikasi, grup per chat, isi hanya sesudah enkripsi DPAPI di Windows (metadata saja non-Windows), batas awal 500 total dan 100 per layanan dan 7 hari, diganti 500 total, 250 per layanan, 14 hari, Senyap metadata saja, cari dan filter, Gmail apa adanya bukan inbox, klik membuka layanan saja cukup Dev pertama. Ekspor pengaturan tanpa history.
+
+## Perbaikan Dev 0.27.10
+
+Laporan lapangan Agung: loading overlay awal tidak muncul sama sekali di Dev 0.27.9. Sebab dari kode: overlay tidak punya minimum tampil, dan sejak 0.27.7 restore selesai cepat karena load history ditunda sampai overlay selesai dan jalan spawn_blocking, jadi finishBootLoading jalan sebelum frame pertama sempat terlihat. Patch: minimum tampil 900ms sejak overlay ditampilkan, tahap generik dwibahasa tetap, batas lunak 4 detik dan keras 8 detik tetap, timeout keras dan layar kunci melewati minimum (PIN menang). History tetap spawn_blocking dan ditunda sesudah overlay, jalur startup tidak ditambah kerja blokir.
 
 ## Perbaikan Dev 0.27.9
 
@@ -34,7 +38,7 @@ Perbaikan Dev 0.27.4 tetap: retry unlock batal sesudah relock, plaintext diperik
 
 ## Butir uji lapangan Agung
 
-1. Cold open Sodium Dev 0.27.9, panel notifikasi rata tampil semua, cari dan filter jalan.
+1. Cold open Sodium Dev 0.27.10: loading overlay tampil, lalu hilang, tanpa Not Responding. Panel notifikasi rata tampil semua, cari dan filter jalan.
 2. Unlock gagal sinkron lalu kunci lagi, lalu unlock cepat lagi: panel dan isi notifikasi mengikuti keadaan layar terakhir, tidak kosong fail-closed.
 3. Bersihkan saat panel terbuka: history lama tidak muncul lagi sesudah refresh.
 4. Hapus entri, hapus grup, tandai semua dibaca: restart tidak menghidupkan yang sudah dihapus.
