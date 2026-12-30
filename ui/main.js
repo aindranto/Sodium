@@ -430,6 +430,10 @@ function finishBootLoading(reason) {
   if (overlay) overlay.hidden = true;
   if (!appLocked) invoke("set_services_visible", { visible: true }).catch(() => {});
   startupLog("loading_hidden_" + reason);
+  // History load (DPAPI migration on first run) starts only
+  // after the shell and active service restore are done, so
+  // it never competes with first-open webview creation.
+  if (!appLocked) setTimeout(loadNotificationsDeferred, 0);
 }
 // Loading-bar state per service id (and "link-popup"), as
 // last reported by Rust's WebView2 navigation watchers
@@ -10664,7 +10668,6 @@ async function init() {
 
   // Pekerjaan latar fase 6, tidak menahan layanan aktif.
   setTimeout(() => {
-    loadNotificationsDeferred();
     refreshAliveMarkers();
     quickShortcut = storedQuickShortcut();
     paintQuickShortcut();

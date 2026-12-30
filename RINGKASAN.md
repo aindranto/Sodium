@@ -1,14 +1,14 @@
-# Snapshot Sodium Dev 0.27.6
+# Snapshot Sodium Dev 0.27.7
 
-Cabang `test/base-v0.19.9-dev`. Basis Dev 0.27.4 commit `75e80f40859c060ca1f3f426925ef1aef54805ad`, HEAD cabang live dicek sebelum patch dan sama dengan basis itu. Main `744619fd6f8e566e57ede56c84bb95df4611b6f4` v0.25.0 tidak disentuh. Tidak publish, tidak merge, tidak tag, tidak rilis, website tidak diubah. Installer ditahan sampai audit ulang tim dan gerbang Floria.
+Cabang `test/base-v0.19.9-dev`. Basis Dev 0.27.6 commit `773a60cd31f17dae47bea62fe55e0fb85ed86b0d`. Main `744619fd6f8e566e57ede56c84bb95df4611b6f4` v0.25.0 tidak disentuh. Tidak publish, tidak merge, tidak tag, tidak rilis, website tidak diubah. Pengecekan hanya Floria. Tata letak panel tidak diubah, belum ada gas.
 
-Identitas Dev: productName Sodium Dev, identifier `id.sodium.dev`, versi 0.27.6 di `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, dan paket sodium di `src-tauri/Cargo.lock`. README cabang menyebut Sodium Dev 0.27.6.
+Identitas Dev: productName Sodium Dev, identifier `id.sodium.dev`, versi 0.27.7 di `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, dan paket sodium di `src-tauri/Cargo.lock`. README cabang menyebut Sodium Dev 0.27.7.
 
 Keputusan Agung 30 Des 2026 yang diteruskan: history semua notifikasi, grup per chat, isi hanya sesudah enkripsi DPAPI di Windows (metadata saja non-Windows), batas 500 total dan 100 per layanan dan 7 hari, Senyap metadata saja, cari dan filter, Gmail apa adanya bukan inbox, klik membuka layanan saja cukup Dev pertama. Ekspor pengaturan tanpa history.
 
-## Perbaikan Dev 0.27.6
+## Perbaikan Dev 0.27.7
 
-Tes cap store besar diperbaiki: entri ketiga duplikat teknis kini 7 detik sesudah yang pertama, bukan timestamp masa depan yang di-clamp ke now lalu ikut jendela dedup 5 detik. Cap 500 total dan 100 per layanan tidak berubah. CI Windows 0.27.5 gagal tes ini 1 lawan 2, Linux dan macOS sukses.
+Laporan lapangan Dev 0.27.6: Not Responding saat awal buka, harus tutup paksa. Audit kode tidak menemukan deadlock kunci. Yang terbukti: load history dijadwalkan sebelum restore layanan aktif dan kerja blokirnya (baca berkas, DPAPI, migrasi dan persist dengan sync_data, di bawah mutex std) jalan di worker async; perintah hapus, tandai, dan bersihkan sinkron sehingga persist DPAPI jalan di thread utama. Patch: notifications_list, clear, delete, dan mark jalan lewat spawn_blocking; load history ditunda sampai overlay loading selesai dan tidak jalan saat terkunci.
 
 ## Warisan Dev 0.27.5
 
@@ -28,10 +28,10 @@ Perbaikan Dev 0.27.4 tetap: retry unlock batal sesudah relock, plaintext diperik
 
 ## Butir uji lapangan Agung
 
-1. Cold open Sodium Dev 0.27.6, panel notifikasi, grup per chat tampil semua, cari dan filter jalan.
+1. Cold open Sodium Dev 0.27.7, panel notifikasi, grup per chat tampil semua, cari dan filter jalan.
 2. Unlock gagal sinkron lalu kunci lagi, lalu unlock cepat lagi: panel dan isi notifikasi mengikuti keadaan layar terakhir, tidak kosong fail-closed.
 3. Bersihkan saat panel terbuka: history lama tidak muncul lagi sesudah refresh.
 4. Hapus entri, hapus grup, tandai semua dibaca: restart tidak menghidupkan yang sudah dihapus.
 5. Mode Senyap beruntun jumlah bertambah isi tidak tampil, Gmail apa adanya, bahasa Indonesia dan Inggris panel, banner, dan toast.
 
-Installer setup Dev diserahkan hanya sesudah audit ulang dan gerbang Floria. Publish hanya sesudah vonis lapangan Agung, cek issue GitHub open, dan persetujuan publish terpisah.
+Installer setup Dev diserahkan hanya sesudah CI dan gerbang Floria. Publish hanya sesudah vonis lapangan Agung, cek issue GitHub open, dan persetujuan publish terpisah.

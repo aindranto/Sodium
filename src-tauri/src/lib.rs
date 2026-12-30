@@ -6462,7 +6462,19 @@ fn schedule_persist_notifications(app: &tauri::AppHandle) {
 }
 
 #[tauri::command]
-async fn notifications_list(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<Vec<PageNotification>, String> {
+async fn notifications_list(app: tauri::AppHandle) -> Result<Vec<PageNotification>, String> {
+    // History load is blocking work: file read, DPAPI,
+    // migration write with sync_data, and a persist of queued
+    // live entries, all under std mutexes. Run it on the
+    // blocking pool so it can never occupy an async worker
+    // that startup service creation also needs (field report
+    // Dev 0.27.6: Not Responding at first open).
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        notifications_list_blocking(&app, &state)
+    }).await.map_err(|_| "notification-store-blocked".to_string())?
+}
+fn notifications_list_blocking(app: &tauri::AppHandle, state: &AppState) -> Result<Vec<PageNotification>, String> {
     if *state.app_locked.lock().unwrap() { return Ok(Vec::new()); }
     // Load under a lock, and only mark done after success:
     // a failed load (file locked, transient IO) can retry on
@@ -6472,7 +6484,7 @@ async fn notifications_list(app: tauri::AppHandle, state: State<'_, AppState>) -
     if !state.notifications_load_done.load(Ordering::SeqCst) {
         let gen_at_start = state.notif_load_gen.load(Ordering::SeqCst);
         let started = Instant::now();
-        let saved = load_notifications(&app)?;
+        let saved = load_notifications(app)?;
         startup_log_metric("notifications_load_ms", started.elapsed().as_millis() as u64);
         startup_log_metric("notifications_count", saved.len() as u64);
         let had_live = {
@@ -6495,7 +6507,7 @@ async fn notifications_list(app: tauri::AppHandle, state: State<'_, AppState>) -
         state.notif_store_blocked_reason.lock().unwrap().clear();
         // Queued live entries (boot locked) now persist merged
         // with saved history instead of overwriting it.
-        if had_live { let _ = persist_notifications(&app); }
+        if had_live { let _ = persist_notifications(app); }
     }
     if state.notif_store_blocked.load(Ordering::SeqCst) {
         let reason = state.notif_store_blocked_reason.lock().unwrap().clone();
@@ -6506,7 +6518,13 @@ async fn notifications_list(app: tauri::AppHandle, state: State<'_, AppState>) -
 }
 
 #[tauri::command]
-fn notifications_clear(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+async fn notifications_clear(app: tauri::AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        notifications_clear_blocking(&app, &state)
+    }).await.map_err(|_| "notifications_clear_failed".to_string())?
+}
+fn notifications_clear_blocking(app: &tauri::AppHandle, state: &AppState) -> Result<(), String> {
     // Same serial lock as load (and delete/mark): Clear can
     // never interleave a retry load, so a load finishing
     // after Clear cannot resurrect cleared history. The
@@ -6523,14 +6541,14 @@ fn notifications_clear(app: tauri::AppHandle, state: State<'_, AppState>) -> Res
     // that cannot be removed is a failed clear, reported
     // honestly; memory is only emptied once disk is clean.
     let mut paths: Vec<std::path::PathBuf> = Vec::new();
-    for p in [notifications_plain_path(&app), notifications_encrypted_path(&app), notifications_meta_path(&app)] {
+    for p in [notifications_plain_path(app), notifications_encrypted_path(app), notifications_meta_path(app)] {
         if let Some(p) = p {
             paths.push(p.with_file_name("notifications.json.bak"));
             paths.push(p);
         }
     }
     if !remove_history_files(&paths) {
-        block_notif_store(&app, "notifications_clear_failed");
+        block_notif_store(app, "notifications_clear_failed");
         return Err("notifications_clear_failed".to_string());
     }
     state.page_notifications.lock().unwrap().clear();
@@ -6541,7 +6559,7 @@ fn notifications_clear(app: tauri::AppHandle, state: State<'_, AppState>) -> Res
     // Success is only reported once the empty store is
     // persisted (store recovered); a persist failure after
     // the files are gone is its own honest error.
-    if !persist_notifications_locked(&app) {
+    if !persist_notifications_locked(app) {
         return Err("notifications_persist_failed".to_string());
     }
     Ok(())
@@ -6598,35 +6616,83 @@ fn mutate_notifications<T>(app: &tauri::AppHandle, state: &AppState, changed: im
 }
 
 #[tauri::command]
-fn notifications_delete(app: tauri::AppHandle, state: State<'_, AppState>, service_id: String, at_ms: u64, tag: String, title: String, body: String) -> Result<bool, String> {
+async fn notifications_delete(app: tauri::AppHandle, service_id: String, at_ms: u64, tag: String, title: String, body: String) -> Result<bool, String> {
+    // Persist is DPAPI plus sync_data write; a sync command
+    // would run it on the main thread and freeze the window.
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        notifications_delete_blocking(&app, &state, service_id, at_ms, tag, title, body)
+    }).await.map_err(|_| "notifications_persist_failed".to_string())?
+}
+fn notifications_delete_blocking(app: &tauri::AppHandle, state: &AppState, service_id: String, at_ms: u64, tag: String, title: String, body: String) -> Result<bool, String> {
     if !valid_id(&service_id) || tag.chars().count() > 200 || title.chars().count() > 300 || body.chars().count() > 1000 { return Ok(false); }
-    mutate_notifications(&app, &state, |r: &bool| *r, |list| delete_one_notification(list, &service_id, at_ms, &tag, &title, &body))
+    mutate_notifications(app, state, |r: &bool| *r, |list| delete_one_notification(list, &service_id, at_ms, &tag, &title, &body))
 }
 #[tauri::command]
-fn notifications_delete_id(app: tauri::AppHandle, state: State<'_, AppState>, id: String) -> Result<bool, String> {
+async fn notifications_delete_id(app: tauri::AppHandle, id: String) -> Result<bool, String> {
+    // Persist is DPAPI plus sync_data write; a sync command
+    // would run it on the main thread and freeze the window.
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        notifications_delete_id_blocking(&app, &state, id)
+    }).await.map_err(|_| "notifications_persist_failed".to_string())?
+}
+fn notifications_delete_id_blocking(app: &tauri::AppHandle, state: &AppState, id: String) -> Result<bool, String> {
     if id.is_empty() || id.len() > 200 { return Ok(false); }
-    mutate_notifications(&app, &state, |r: &bool| *r, |list| { let b=list.len(); list.retain(|n| n.id != id); list.len()!=b })
+    mutate_notifications(app, state, |r: &bool| *r, |list| { let b=list.len(); list.retain(|n| n.id != id); list.len()!=b })
 }
 #[tauri::command]
-fn notifications_delete_group(app: tauri::AppHandle, state: State<'_, AppState>, service_id: String, group_key: String, ids: Vec<String>) -> Result<usize, String> {
+async fn notifications_delete_group(app: tauri::AppHandle, service_id: String, group_key: String, ids: Vec<String>) -> Result<usize, String> {
+    // Persist is DPAPI plus sync_data write; a sync command
+    // would run it on the main thread and freeze the window.
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        notifications_delete_group_blocking(&app, &state, service_id, group_key, ids)
+    }).await.map_err(|_| "notifications_persist_failed".to_string())?
+}
+fn notifications_delete_group_blocking(app: &tauri::AppHandle, state: &AppState, service_id: String, group_key: String, ids: Vec<String>) -> Result<usize, String> {
     if !valid_id(&service_id) || group_key.len() > 500 { return Ok(0); }
     if ids.is_empty() || ids.len() > NOTIF_MAX_TOTAL || ids.iter().any(|i| i.is_empty() || i.len() > 200) { return Ok(0); }
     let id_set: HashSet<String> = ids.into_iter().collect();
-    mutate_notifications(&app, &state, |r: &usize| *r > 0, |list| delete_group_notifications_by_ids(list, &service_id, &group_key, &id_set))
+    mutate_notifications(app, state, |r: &usize| *r > 0, |list| delete_group_notifications_by_ids(list, &service_id, &group_key, &id_set))
 }
 #[tauri::command]
-fn notifications_delete_service(app: tauri::AppHandle, state: State<'_, AppState>, service_id: String) -> Result<usize, String> {
+async fn notifications_delete_service(app: tauri::AppHandle, service_id: String) -> Result<usize, String> {
+    // Persist is DPAPI plus sync_data write; a sync command
+    // would run it on the main thread and freeze the window.
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        notifications_delete_service_blocking(&app, &state, service_id)
+    }).await.map_err(|_| "notifications_persist_failed".to_string())?
+}
+fn notifications_delete_service_blocking(app: &tauri::AppHandle, state: &AppState, service_id: String) -> Result<usize, String> {
     if !valid_id(&service_id) { return Ok(0); }
-    mutate_notifications(&app, &state, |r: &usize| *r > 0, |list| delete_service_notifications(list, &service_id))
+    mutate_notifications(app, state, |r: &usize| *r > 0, |list| delete_service_notifications(list, &service_id))
 }
 #[tauri::command]
-fn notifications_mark_read(app: tauri::AppHandle, state: State<'_, AppState>, id: String, read: bool) -> Result<bool, String> {
+async fn notifications_mark_read(app: tauri::AppHandle, id: String, read: bool) -> Result<bool, String> {
+    // Persist is DPAPI plus sync_data write; a sync command
+    // would run it on the main thread and freeze the window.
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        notifications_mark_read_blocking(&app, &state, id, read)
+    }).await.map_err(|_| "notifications_persist_failed".to_string())?
+}
+fn notifications_mark_read_blocking(app: &tauri::AppHandle, state: &AppState, id: String, read: bool) -> Result<bool, String> {
     if id.is_empty() || id.len() > 200 { return Ok(false); }
-    mutate_notifications(&app, &state, |r: &bool| *r, |list| { let mut c=false; for n in list.iter_mut() { if n.id==id && n.read!=read { n.read=read; c=true; } } c })
+    mutate_notifications(app, state, |r: &bool| *r, |list| { let mut c=false; for n in list.iter_mut() { if n.id==id && n.read!=read { n.read=read; c=true; } } c })
 }
 #[tauri::command]
-fn notifications_mark_all_read(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<usize, String> {
-    mutate_notifications(&app, &state, |r: &usize| *r > 0, |list| { let mut c=0; for n in list.iter_mut() { if !n.read { n.read=true; c+=1; } } c })
+async fn notifications_mark_all_read(app: tauri::AppHandle) -> Result<usize, String> {
+    // Persist is DPAPI plus sync_data write; a sync command
+    // would run it on the main thread and freeze the window.
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        notifications_mark_all_read_blocking(&app, &state)
+    }).await.map_err(|_| "notifications_persist_failed".to_string())?
+}
+fn notifications_mark_all_read_blocking(app: &tauri::AppHandle, state: &AppState) -> Result<usize, String> {
+    mutate_notifications(app, state, |r: &usize| *r > 0, |list| { let mut c=0; for n in list.iter_mut() { if !n.read { n.read=true; c+=1; } } c })
 }
 
 /// Forget a service's per-webview bridge state (its webview
