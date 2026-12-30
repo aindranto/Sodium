@@ -6259,12 +6259,35 @@ fn plaintext_beside_encrypted(app: &tauri::AppHandle) -> bool {
         None => false,
     }
 }
+/// Every encrypted-store failure (read error, oversize, not a
+/// plain file, missing bytes, decode failure) goes through
+/// here: if plaintext still sits beside the unreadable
+/// encrypted store, the blocked reason names it so the banner
+/// can offer recovery. Plaintext is never auto-deleted in
+/// this state; it may be the only readable copy left.
+fn encrypted_store_unreadable(app: &tauri::AppHandle) -> String {
+    let state = app.state::<AppState>();
+    state.notif_store_blocked.store(true, Ordering::SeqCst);
+    if plaintext_beside_encrypted(app) {
+        *state.notif_store_blocked_reason.lock().unwrap() =
+            "notifications_plaintext_beside_encrypted".to_string();
+        "notification-plaintext-beside-encrypted".to_string()
+    } else {
+        "notification-store-blocked".to_string()
+    }
+}
 fn load_notifications_inner(app: &tauri::AppHandle) -> Result<Vec<PageNotification>, String> {
     let state = app.state::<AppState>();
     if let Some(path) = notifications_encrypted_path(app) {
         if path.exists() {
-            let bytes = read_capped_file(&path, DATA_MAX_BYTES)?
-                .ok_or_else(|| "notification-store-blocked".to_string())?;
+            // Read failure (permission, oversize, not a plain
+            // file) is checked for plaintext beside it exactly
+            // like a decode failure, never a generic block that
+            // hides leftover plaintext from the banner.
+            let bytes = match read_capped_file(&path, DATA_MAX_BYTES) {
+                Ok(Some(b)) => b,
+                _ => return Err(encrypted_store_unreadable(app)),
+            };
             // Decryption proven first; only then may leftover
             // plaintext from a crashed migration be removed.
             // Removal failure blocks, never silently remains.
@@ -6273,16 +6296,7 @@ fn load_notifications_inner(app: &tauri::AppHandle) -> Result<Vec<PageNotificati
                     ensure_plaintext_removed(app)?;
                     Ok(finish_loaded_notifications(raw))
                 }
-                Err(_) => {
-                    state.notif_store_blocked.store(true, Ordering::SeqCst);
-                    if plaintext_beside_encrypted(app) {
-                        *state.notif_store_blocked_reason.lock().unwrap() =
-                            "notifications_plaintext_beside_encrypted".to_string();
-                        Err("notification-plaintext-beside-encrypted".to_string())
-                    } else {
-                        Err("notification-store-blocked".to_string())
-                    }
-                }
+                Err(_) => Err(encrypted_store_unreadable(app)),
             };
         }
     }
@@ -6290,10 +6304,14 @@ fn load_notifications_inner(app: &tauri::AppHandle) -> Result<Vec<PageNotificati
     if cfg!(not(windows)) {
         if let Some(path) = notifications_meta_path(app) {
             if path.exists() {
-                let bytes = read_capped_file(&path, DATA_MAX_BYTES)?
-                    .ok_or_else(|| "notification-store-blocked".to_string())?;
-                let raw: Vec<PageNotification> = serde_json::from_slice(&bytes)
-                    .map_err(|_| "notification-store-blocked".to_string())?;
+                let bytes = match read_capped_file(&path, DATA_MAX_BYTES) {
+                    Ok(Some(b)) => b,
+                    _ => return Err(encrypted_store_unreadable(app)),
+                };
+                let raw: Vec<PageNotification> = match serde_json::from_slice(&bytes) {
+                    Ok(v) => v,
+                    Err(_) => return Err(encrypted_store_unreadable(app)),
+                };
                 ensure_plaintext_removed(app)?;
                 return Ok(finish_loaded_notifications(raw));
             }

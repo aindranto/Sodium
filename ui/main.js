@@ -6884,6 +6884,14 @@ function inboxActionToast(e, fallbackKey, persistKey) {
 }
 let inboxRefreshInFlight = false;
 let inboxLiveDuringRefresh = [];
+// Refresh generation: a refresh that started before a Clear
+// must never paint its older snapshot afterwards (cleared
+// history would reappear in the panel). Clear bumps the
+// generation; stale refresh answers, success or error, are
+// discarded whole. The sequence also drops an older refresh
+// finishing after a newer one.
+let inboxClearGen = 0;
+let inboxRefreshSeq = 0;
 function inboxIsUnread(n) { return !n.read && n.at_ms > inboxSeenAt; }
 function inboxGroupKey(n) { return n.group_key || (n.service_id + "|title|" + (n.title || "").trim().toLowerCase()); }
 
@@ -7316,9 +7324,12 @@ function renderInbox() {
 // panel can never sit on a stale copy. Search word and
 // scroll position survive; only the entries change.
 async function refreshInboxFromStore() {
+  const gen = inboxClearGen;
+  const seq = ++inboxRefreshSeq;
   inboxRefreshInFlight = true; inboxLiveDuringRefresh = [];
   try {
     const list = await invoke("notifications_list");
+    if (gen !== inboxClearGen || seq !== inboxRefreshSeq) return;
     inboxStoreBlocked = false; inboxStoreBlockedKey = "inbox.storeBlocked";
     if (!Array.isArray(list)) return;
     const scroller = el("inboxList");
@@ -7346,13 +7357,16 @@ async function refreshInboxFromStore() {
     }
     renderInboxBadge(false);
   } catch (e) {
+    if (gen !== inboxClearGen || seq !== inboxRefreshSeq) return;
     if (String(e).includes("notification") || String(e).includes("plaintext")) {
       inboxStoreBlocked = true; inboxStoreBlockedKey = inboxBlockedKeyFor(e);
       inboxItems = []; renderInboxBadge(false);
       if (!inboxPanel.hidden) renderInbox();
     }
   } finally {
-    inboxRefreshInFlight = false; inboxLiveDuringRefresh = [];
+    // Only the latest refresh owns the live-merge buffer; a
+    // stale one finishing late must not wipe a newer buffer.
+    if (seq === inboxRefreshSeq) { inboxRefreshInFlight = false; inboxLiveDuringRefresh = []; }
   }
 }
 
@@ -7480,6 +7494,7 @@ el("inboxClear").addEventListener("click", () => {
         renderInboxBadge(false); renderInbox();
         return;
       }
+      inboxClearGen++;
       inboxItems = []; inboxStoreBlocked = false; inboxStoreBlockedKey = "inbox.storeBlocked";
       inboxExpanded.clear(); inboxSearchCollapsed.clear();
       renderInboxBadge(false);
@@ -7529,7 +7544,9 @@ let notificationsLoadStarted = false;
 function loadNotificationsDeferred() {
   if (notificationsLoadStarted) return;
   notificationsLoadStarted = true;
+  const gen = inboxClearGen;
   invoke("notifications_list").then((list) => {
+    if (gen !== inboxClearGen) return;
     inboxItems = Array.isArray(list) ? list : [];
     renderInboxBadge(false);
     if (!inboxPanel.hidden) inboxBecameVisible();
@@ -8045,6 +8062,12 @@ for (const c of el("muteSchedCustom").querySelectorAll("input[data-mute-day]")) 
 // ignored below. Closing the window to the tray stays allowed;
 // reopening it lands on this same screen.
 let appLocked = false;
+// Lock generation: every lock and unlock bumps it, so a
+// background unlock-sync retry from an older unlock can
+// never set Rust unlocked after the user locked again
+// (screen locked, Rust open, bodies readable as metadata
+// only would silently break).
+let lockGen = 0;
 let lockConfigured = false;
 let lockHelloOn = false;
 let lockInvalid = false;
@@ -8115,6 +8138,7 @@ function paintLockNote() {
 
 async function lockApp() {
   if (!lockConfigured || appLocked) return;
+  lockGen++;
   lockReturnFocus = document.activeElement;
   appLocked = true;
   startupQueueGen++;
@@ -8162,15 +8186,18 @@ async function lockApp() {
 
 async function unlockApp() {
   if (!appLocked) return;
+  const gen = ++lockGen;
   appLocked = false;
   // Rust must know the app is unlocked before the inbox
   // refresh below, or notifications_list returns empty and
   // the panel looks wiped. Await it, retrying briefly.
   let unlockSynced = false;
   for (let attempt = 0; attempt < 3; attempt++) {
+    if (gen !== lockGen || appLocked) return;
     try { await invoke("set_app_locked", { locked: false }); unlockSynced = true; break; }
     catch { if (attempt < 2) await new Promise(r => setTimeout(r, 150)); }
   }
+  if (gen !== lockGen || appLocked) return;
   if (!unlockSynced) {
     // Rust still thinks the app is locked: refreshing now
     // would return empty and look wiped. Say so honestly
@@ -8178,8 +8205,18 @@ async function unlockApp() {
     showToast(t("inbox.unlockSyncFailed"));
     setTimeout(async () => {
       for (let attempt = 0; attempt < 3; attempt++) {
+        // Relocked (or unlocked again) since this retry was
+        // scheduled: abandon it. Calling set_app_locked false
+        // now would open Rust behind a locked screen.
+        if (gen !== lockGen || appLocked) return;
         try {
           await invoke("set_app_locked", { locked: false });
+          if (gen !== lockGen || appLocked) {
+            // Locked again while the call was in flight:
+            // put Rust back to locked to match the screen.
+            invoke("set_app_locked", { locked: true }).catch(() => {});
+            return;
+          }
           await refreshInboxFromStore();
           inboxBecameVisible();
           return;
@@ -8241,6 +8278,7 @@ async function initLockGate(prefetched) {
   // independent idle watcher above still follows its duration.
   // Invalid credential data still locks: never open silently.
   if (lockTriggerMode() !== "startup" && !lockInvalid) return;
+  lockGen++;
   appLocked = true;
   drawerLocked = true; // a pinned panel waits behind the lock
   invoke("set_app_locked", { locked: true }).catch(() => {});

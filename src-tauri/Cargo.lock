@@ -3237,7 +3237,7 @@ dependencies = [
 
 [[package]]
 name = "sodium"
-version = "0.27.3"
+version = "0.27.4"
 dependencies = [
  "rfd",
  "serde",
