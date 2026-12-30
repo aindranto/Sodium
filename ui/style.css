@@ -975,8 +975,7 @@ body::after{content:"";position:fixed;left:0;right:0;top:43px;height:1px;backgro
 
 .inboxTools{display:flex;gap:6px;align-items:center;padding:8px 12px;border-bottom:1px solid var(--border);flex:none}
 .inboxToolBtn,.inboxFilter{font:inherit;font-size:12px;padding:5px 9px;border-radius:99px;border:1px solid var(--border-strong);background:transparent;color:var(--text-2);cursor:pointer}
-.inboxFilter{margin-left:auto;background:var(--bg)}
-.inboxHistoryNote{font-size:11px;color:var(--muted);padding:7px 12px;border-bottom:1px solid var(--border);line-height:1.45;flex:none}
+.inboxFilter{flex:none;width:104px;max-width:104px;text-overflow:ellipsis;background:var(--bg)}
 .inboxChatGroup{display:flex;flex-direction:column;gap:6px}
 .inboxChatHead{display:flex;gap:9px;align-items:flex-start;width:100%;text-align:left;background:var(--raised);border:1px solid var(--border-strong);border-radius:12px;padding:10px;color:var(--text);font:inherit;cursor:pointer}
 .inboxChatHead:hover{border-color:var(--muted)}
@@ -991,3 +990,19 @@ body::after{content:"";position:fixed;left:0;right:0;top:43px;height:1px;backgro
 .inboxEntryActions{display:flex;gap:6px;margin-top:6px}
 .inboxRow{margin-left:14px}
 mark.inboxMark{background:var(--accent-dim);color:inherit;border-radius:3px;padding:0 1px}
+
+/* Dev 0.27.11 pagination panel notifikasi */
+.inboxNewMarker{flex:none;margin:8px 12px 0;padding:6px 10px;border-radius:99px;border:1px solid var(--accent);background:var(--accent-dim);color:var(--text);font:inherit;font-size:12px;cursor:pointer}
+.inboxLoading{flex:none;display:flex;align-items:center;gap:8px;padding:7px 12px;font-size:12px;color:var(--muted)}
+.inboxLoading[hidden]{display:none}
+.inboxSpinner{width:14px;height:14px;flex:none;border-radius:50%;border:2px solid var(--border-strong);border-top-color:var(--accent);animation:inboxSpin .8s linear infinite}
+@keyframes inboxSpin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion: reduce){.inboxSpinner{animation:none}}
+#inboxList.inboxDim{opacity:.55}
+.inboxFoot{flex:none;display:flex;align-items:center;gap:8px;padding:8px 12px;border-top:1px solid var(--border)}
+.inboxFoot[hidden]{display:none}
+.inboxFoot .inboxSearchCount{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.inboxPages{display:flex;gap:4px;flex:none}
+.inboxPageBtn{font:inherit;font-size:12px;min-width:28px;height:28px;padding:0 6px;border-radius:8px;border:1px solid var(--border-strong);background:transparent;color:var(--text-2);cursor:pointer}
+.inboxPageBtn[aria-current="page"]{background:var(--accent-dim);color:var(--text);border-color:var(--accent);font-weight:700}
+.inboxPageBtn:disabled{opacity:.4;cursor:default}

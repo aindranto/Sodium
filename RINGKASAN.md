@@ -1,10 +1,16 @@
-# Snapshot Sodium Dev 0.27.10
+# Snapshot Sodium Dev 0.27.11
 
-Cabang `test/base-v0.19.9-dev`. Basis Dev 0.27.9 commit `d601c480465eaff472fe58382a6666eea6bdf3d4`. Main `744619fd6f8e566e57ede56c84bb95df4611b6f4` v0.25.0 tidak disentuh. Tidak publish, tidak merge, tidak tag, tidak rilis, website tidak diubah. Pengecekan hanya Floria. Panel rata tanpa grup dari 0.27.8 tetap.
+Cabang `test/base-v0.19.9-dev`. Basis Dev 0.27.10 commit `130b5dd22d96c94cb63febbda1f99a7cce4305fe`. Main `744619fd6f8e566e57ede56c84bb95df4611b6f4` v0.25.0 tidak disentuh. Tidak publish, tidak merge, tidak tag, tidak rilis, website tidak diubah. Pengecekan hanya Floria. Panel rata tanpa grup dari 0.27.8 tetap.
 
-Identitas Dev: productName Sodium Dev, identifier `id.sodium.dev`, versi 0.27.10 di `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, dan paket sodium di `src-tauri/Cargo.lock`. README cabang menyebut Sodium Dev 0.27.10.
+Identitas Dev: productName Sodium Dev, identifier `id.sodium.dev`, versi 0.27.11 di `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, dan paket sodium di `src-tauri/Cargo.lock`. README cabang menyebut Sodium Dev 0.27.11.
 
 Keputusan Agung 30 Des 2026 yang diteruskan: history semua notifikasi, grup per chat, isi hanya sesudah enkripsi DPAPI di Windows (metadata saja non-Windows), batas awal 500 total dan 100 per layanan dan 7 hari, diganti 500 total, 250 per layanan, 14 hari, Senyap metadata saja, cari dan filter, Gmail apa adanya bukan inbox, klik membuka layanan saja cukup Dev pertama. Ekspor pengaturan tanpa history.
+
+## Dev 0.27.11 pagination panel notifikasi
+
+Sesuai analisa dan mitigasi risiko 31 Des 2026, gas Agung. Info riwayat hilang dari panel (detail dan kejujuran Gmail tetap README, kunci bahasa dibersihkan). Filter sebaris sebelah search, hitungan hasil di kaki panel. Pagination 100 per halaman maks 5 dari potret beku selama panel terbuka; notifikasi baru hanya penanda kecil, klik menyegarkan ke halaman 1, halaman tidak bergeser dobel atau terlewat. Spinner CSS plus teks Memuat dwibahasa hanya kerja nyata, hasil lama redup, gagal muat pesan jujur hasil lama tetap. Search debounce 300ms memuat ulang seluruh 500 tersimpan, saring seluruhnya sebelum pagination, hasil mulai halaman 1, hitungan hasil dari total dan halaman. Filter sama memuat ulang. PIN terkunci daftar hitungan kontrol kosong nol petunjuk kata search dibersihkan. Senyap search hanya nama layanan. Keyboard aria-current halaman, aria-live loading, fokus tombol halaman aktif. Panel 280/340/360 susunan sama filter kompak 104px.
+
+Uji VM: node --check, check-t-shadow OK, paritas kamus 930/930, harness sintetis 500 halaman 1-5 tanpa dobel, search entri 499 ketemu, filter sebelum pagination, hapus halaman terakhir clamp, potret tidak bergeser notifikasi baru. Render visual klik nyata cold open RAM belum terbukti VM, vonis lapangan Agung penentu. Audit hanya Floria estafet sesudah CI artefak.
 
 ## Perbaikan Dev 0.27.10
 

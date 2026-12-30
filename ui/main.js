@@ -2662,6 +2662,7 @@ function inboxBecameVisible() {
   if (!drawerVisible()) return;
   if (drawerState !== "inbox" && drawerState !== "inboxPinned") return;
   inboxUnreadSnapshot = new Set(inboxItems.filter(x => x.at_ms > inboxSeenAt));
+  inboxFreezeSnapshot(); inboxPage = 1;
   renderInbox();
   if (inboxItems.length) inboxSeenAt = Math.max(inboxSeenAt, inboxItems[0].at_ms);
   saveInboxSeenAt();
@@ -2700,6 +2701,8 @@ async function showDrawer(state, opts) {
 // clears it: reopening always starts from the full list,
 // never a list silently narrowed by an old word.
 function clearInboxSearch() {
+  if (typeof inboxSearchTimer !== "undefined" && inboxSearchTimer) { clearTimeout(inboxSearchTimer); inboxSearchTimer = null; }
+  if (typeof inboxSnapshot !== "undefined") { inboxSnapshot = null; inboxPage = 1; inboxNewCount = 0; }
   const input = el("inboxSearch");
   if (input) input.value = "";
   const clear = el("inboxSearchClear");
@@ -2754,6 +2757,7 @@ async function applyInboxPinnedPref() {
   if (inboxPinnedPref) {
     if (drawerState === "closed" || drawerState === "inbox" || drawerState === "downloads") {
       inboxUnreadSnapshot = new Set(inboxItems.filter(x => x.at_ms > inboxSeenAt));
+      inboxFreezeSnapshot(); inboxPage = 1;
       renderInbox();
       await showDrawer("inboxPinned", { noAnim: true });
       if (drawerVisible() && inboxItems.length) {
@@ -4181,7 +4185,7 @@ async function deleteService(id) {
   // seperti janji teks hapus.
   if (inboxPeekItem && inboxPeekItem.service_id === id) closeInboxPeek(false);
   await invoke("notifications_delete_service", { serviceId: id }).catch(() => {});
-  inboxItems = inboxItems.filter(x => x.service_id !== id);
+  inboxItems = inboxItems.filter(x => x.service_id !== id); if (inboxSnapshot) inboxSnapshot = inboxSnapshot.filter(x => x.service_id !== id);
   renderInboxBadge(false);
   if (!inboxPanel.hidden) renderInbox();
   render();
@@ -6877,6 +6881,22 @@ let inboxItems = [];
 let inboxSeenAt = parseInt(localStorage.getItem("sodium.notifSeenAt") || "0", 10) || 0;
 let inboxUnreadSnapshot = new Set();
 let inboxFilter = "all";
+// Dev 0.27.11: potret beku selama panel terbuka.
+const INBOX_PAGE_SIZE = 100;
+let inboxSnapshot = null;
+let inboxPage = 1;
+let inboxNewCount = 0;
+let inboxLoading = false;
+let inboxSearchTimer = null;
+let inboxSearchSeq = 0;
+function inboxSource() { return inboxSnapshot || inboxItems; }
+function inboxFreezeSnapshot() { inboxSnapshot = [...inboxItems]; inboxNewCount = 0; }
+function inboxSetLoading(on) {
+  inboxLoading = on;
+  const box = el("inboxLoading");
+  if (box) { box.hidden = !on; el("inboxLoadingText").textContent = on ? t("inbox.loading") : ""; }
+  const list = el("inboxList"); if (list) list.classList.toggle("inboxDim", on);
+}
 let inboxExpanded = new Set();
 let inboxSearchCollapsed = new Set();
 let inboxStoreBlocked = false;
@@ -7073,7 +7093,7 @@ el("inboxPeekDelete").addEventListener("click", () => withInboxPending(async () 
   let err = null;
   const ok = await invoke("notifications_delete_id", { id: n.id }).catch((e) => { err = e; return false; });
   if (ok) {
-    inboxItems = inboxItems.filter(x => x.id !== n.id);
+    inboxItems = inboxItems.filter(x => x.id !== n.id); if (inboxSnapshot) inboxSnapshot = inboxSnapshot.filter(x => x.id !== n.id);
     renderInboxBadge(false); renderInbox(); showToast(t("inbox.deletedOne"));
   } else { inboxActionToast(err, "inbox.deleteFailed", "inbox.deletePersistFailed"); refreshInboxFromStore(); }
 }));
@@ -7127,7 +7147,7 @@ async function openNotificationTarget(n, svc) {
 // shown groups only, never hidden ones.
 function inboxShownItems(q) {
   const query = q == null ? (el("inboxSearch") ? el("inboxSearch").value.trim().toLowerCase() : "") : q;
-  return inboxItems.filter(n => {
+  return inboxSource().filter(n => {
     if (inboxFilter === "unread" && !inboxIsUnread(n)) return false;
     if (inboxFilter === "today" && inboxDayDiff(n.at_ms) !== 0) return false;
     if (inboxFilter === "yesterday" && inboxDayDiff(n.at_ms) !== 1) return false;
@@ -7137,6 +7157,28 @@ function inboxShownItems(q) {
     return inboxFilterMatch(n, svc ? svc.name : n.service_id, query, false)
       || (n.group_name || "").toLowerCase().includes(query);
   });
+}
+async function inboxGoPage(page) {
+  if (appLocked || inboxLoading) return;
+  inboxSetLoading(true);
+  await new Promise(r => requestAnimationFrame(() => setTimeout(r, 0)));
+  inboxPage = page;
+  renderInbox();
+  const list = el("inboxList"); if (list) list.scrollTop = 0;
+  inboxSetLoading(false);
+  const cur = el("inboxPages") && el("inboxPages").querySelector('[aria-current="page"]');
+  if (cur) cur.focus({ preventScroll: true });
+}
+async function inboxReloadSnapshot() {
+  const seq = ++inboxSearchSeq;
+  inboxSetLoading(true);
+  const ok = await refreshInboxFromStore();
+  if (seq !== inboxSearchSeq) return;
+  inboxSetLoading(false);
+  if (ok === false && !inboxStoreBlocked) showToast(t("inbox.loadFailed"));
+  inboxPage = 1;
+  renderInbox();
+  const list = el("inboxList"); if (list) list.scrollTop = 0;
 }
 function renderInbox() {
   const list = el("inboxList");
@@ -7158,15 +7200,51 @@ function renderInbox() {
       }
     }
   };
-  if (appLocked) { list.innerHTML = ""; return; }
+  if (appLocked) {
+    list.innerHTML = "";
+    const si = el("inboxSearch"); if (si) si.value = "";
+    const foot = el("inboxFoot"); if (foot) foot.hidden = true;
+    const marker = el("inboxNewMarker"); if (marker) marker.hidden = true;
+    const cnt = el("inboxSearchCount"); if (cnt) cnt.textContent = "";
+    inboxSetLoading(false);
+    return;
+  }
   const searchInput = el("inboxSearch");
-  const q = searchInput ? searchInput.value.trim().toLowerCase() : "";
+  const q = searchInput ? searchInput.value.trim().toLowerCase().slice(0, 100) : "";
   const clearBtn = el("inboxSearchClear");
   if (clearBtn) clearBtn.hidden = !(searchInput && searchInput.value);
-  const shownItems = inboxShownItems(q);
+  const shownAll = inboxShownItems(q);
+  const totalStored = inboxSource().length;
+  const totalPages = Math.max(1, Math.min(5, Math.ceil(shownAll.length / INBOX_PAGE_SIZE)));
+  if (inboxPage > totalPages) inboxPage = totalPages;
+  if (inboxPage < 1) inboxPage = 1;
+  const shownItems = shownAll.slice((inboxPage - 1) * INBOX_PAGE_SIZE, inboxPage * INBOX_PAGE_SIZE);
+  const marker = el("inboxNewMarker");
+  if (marker) {
+    marker.hidden = !(inboxNewCount > 0 && inboxSnapshot);
+    marker.textContent = marker.hidden ? "" : t(inboxNewCount === 1 ? "inbox.newMarker.one" : "inbox.newMarker.other", { count: inboxNewCount });
+  }
+  const foot = el("inboxFoot");
+  if (foot) foot.hidden = inboxStoreBlocked || totalStored === 0;
   const count = el("inboxSearchCount");
-  if (count) count.textContent = (q || inboxFilter !== "all")
-    ? t(inboxItems.length === 1 ? "count.ofTotal.one" : "count.ofTotal.other", { shown: shownItems.length, total: inboxItems.length }) : "";
+  if (count) count.textContent = totalStored === 0 ? "" :
+    t(totalStored === 1 ? "count.ofTotal.one" : "count.ofTotal.other", { shown: shownAll.length, total: totalStored })
+    + " • " + t("inbox.pageOf", { page: inboxPage, pages: totalPages });
+  const pagesBox = el("inboxPages");
+  if (pagesBox) {
+    pagesBox.innerHTML = "";
+    const mkBtn = (label, aria, page, disabled, current) => {
+      const b = document.createElement("button"); b.type = "button"; b.className = "inboxPageBtn";
+      b.textContent = label; b.setAttribute("aria-label", aria); b.disabled = !!disabled;
+      if (current) b.setAttribute("aria-current", "page");
+      b.dataset.inboxPage = String(page);
+      b.addEventListener("click", () => inboxGoPage(page));
+      pagesBox.append(b);
+    };
+    mkBtn("‹", t("inbox.pagePrev"), inboxPage - 1, inboxPage <= 1, false);
+    for (let pg = 1; pg <= totalPages; pg++) mkBtn(String(pg), t("inbox.pageLabel", { page: pg }), pg, false, pg === inboxPage);
+    mkBtn("›", t("inbox.pageNext"), inboxPage + 1, inboxPage >= totalPages, false);
+  }
   list.innerHTML = "";
   if (inboxStoreBlocked) {
     const wrap = document.createElement("div"); wrap.className = "inboxEmpty";
@@ -7176,12 +7254,12 @@ function renderInbox() {
     sub.textContent = t("inbox.storeRecovery");
     wrap.append(title, sub); list.append(wrap); restoreFocusScroll(); return;
   }
-  if (!inboxItems.length || !shownItems.length) {
+  if (!totalStored || !shownAll.length) {
     const wrap = document.createElement("div"); wrap.className = "inboxEmpty";
     const title = document.createElement("div"); title.className = "inboxEmptyTitle";
-    title.textContent = t(inboxItems.length ? "inbox.noMatchTitle" : "inbox.emptyTitle");
+    title.textContent = t(totalStored ? "inbox.noMatchTitle" : "inbox.emptyTitle");
     const sub = document.createElement("div"); sub.className = "inboxEmptySub";
-    sub.textContent = t(inboxItems.length ? "inbox.noMatchSub" : "inbox.emptySub");
+    sub.textContent = t(totalStored ? "inbox.noMatchSub" : "inbox.emptySub");
     wrap.append(title, sub); list.append(wrap); restoreFocusScroll(); return;
   }
   const quietNow = muteOnNow();
@@ -7242,7 +7320,7 @@ function renderInbox() {
       withInboxPending(async () => {
         let err = null;
         const ok = await invoke("notifications_delete_id", { id: n.id }).catch((e) => { err = e; return false; });
-        if (ok) { inboxItems = inboxItems.filter(x => x.id !== n.id); renderInboxBadge(false); renderInbox(); }
+        if (ok) { inboxItems = inboxItems.filter(x => x.id !== n.id); if (inboxSnapshot) inboxSnapshot = inboxSnapshot.filter(x => x.id !== n.id); renderInboxBadge(false); renderInbox(); }
         else { inboxActionToast(err, "inbox.deleteFailed", "inbox.deletePersistFailed"); refreshInboxFromStore(); }
       });
     });
@@ -7273,6 +7351,7 @@ async function refreshInboxFromStore() {
     // snapshot the refresh started from.
     const known = new Set(list.map(x => x.id));
     inboxItems = [...inboxLiveDuringRefresh.filter(x => !known.has(x.id)), ...list];
+    if (!inboxPanel.hidden) inboxFreezeSnapshot();
     if (inboxPeekItem) {
       const cur = inboxPeekItem;
       const fresh = list.find(x => x.id === cur.id);
@@ -7290,6 +7369,7 @@ async function refreshInboxFromStore() {
       if (scroller) scroller.scrollTop = top;
     }
     renderInboxBadge(false);
+    return true;
   } catch (e) {
     if (gen !== inboxClearGen || seq !== inboxRefreshSeq) return;
     if (String(e).includes("notification") || String(e).includes("plaintext")) {
@@ -7297,6 +7377,7 @@ async function refreshInboxFromStore() {
       inboxItems = []; renderInboxBadge(false);
       if (!inboxPanel.hidden) renderInbox();
     }
+    return false;
   } finally {
     // Only the latest refresh owns the live-merge buffer; a
     // stale one finishing late must not wipe a newer buffer.
@@ -7305,7 +7386,9 @@ async function refreshInboxFromStore() {
 }
 
 async function openInbox() {
+  inboxPage = 1;
   await refreshInboxFromStore();
+  inboxFreezeSnapshot();
   inboxUnreadSnapshot = new Set(inboxItems.filter(inboxIsUnread));
   renderInbox();
   await showDrawer(inboxPinnedPref ? "inboxPinned" : "inbox", { focus: true });
@@ -7337,24 +7420,30 @@ el("inboxClose").addEventListener("click", () => {
 // closes a temporary drawer as before (the pin ignores it).
 // Typing must not reset groups the user closed during
 // search; collapsed state survives keystrokes.
-el("inboxSearch").addEventListener("input", () => { renderInbox(); });
+el("inboxSearch").addEventListener("input", () => {
+  const clearBtn = el("inboxSearchClear");
+  if (clearBtn) clearBtn.hidden = !el("inboxSearch").value;
+  if (inboxSearchTimer) clearTimeout(inboxSearchTimer);
+  inboxSearchTimer = setTimeout(() => { inboxSearchTimer = null; inboxReloadSnapshot(); }, 300);
+});
 el("inboxSearch").addEventListener("keydown", (e) => {
   if (e.key === "Escape" && el("inboxSearch").value) {
     e.preventDefault();
     e.stopPropagation();
     clearInboxSearch();
-    renderInbox();
+    inboxReloadSnapshot();
   }
 });
 el("inboxSearchClear").addEventListener("click", () => {
-  clearInboxSearch();
-  renderInbox();
+  const v = el("inboxSearch").value; clearInboxSearch(); el("inboxSearch").value = "";
+  inboxReloadSnapshot();
   el("inboxSearch").focus();
 });
 // The pin button itself only toggles the preference: pinning
 // keeps the panel where it is; unpinning leaves it open as a
 // temporary drawer that the next outside press dismisses.
-el("inboxFilter").addEventListener("change", () => { inboxFilter = el("inboxFilter").value; renderInbox(); });
+el("inboxFilter").addEventListener("change", () => { inboxFilter = el("inboxFilter").value; inboxReloadSnapshot(); });
+el("inboxNewMarker").addEventListener("click", () => inboxReloadSnapshot());
 el("inboxPinBtn").addEventListener("click", async () => {
   inboxPinnedPref = !inboxPinnedPref;
   saveInboxPinnedPref();
@@ -7415,7 +7504,7 @@ el("inboxClear").addEventListener("click", () => {
         return;
       }
       inboxClearGen++;
-      inboxItems = []; inboxStoreBlocked = false; inboxStoreBlockedKey = "inbox.storeBlocked";
+      inboxItems = []; inboxSnapshot = []; inboxPage = 1; inboxNewCount = 0; inboxStoreBlocked = false; inboxStoreBlockedKey = "inbox.storeBlocked";
       inboxExpanded.clear(); inboxSearchCollapsed.clear();
       renderInboxBadge(false);
       await openInbox();
@@ -7443,7 +7532,7 @@ window.__TAURI__.event.listen("notif-added", (e) => {
   const perSvc = new Map();
   inboxItems = inboxItems.filter(x => { const c = (perSvc.get(x.service_id) || 0) + 1; perSvc.set(x.service_id, c); return c <= 250; });
   if (inboxItems.length > 500) inboxItems.length = 500;
-  if (!inboxPanel.hidden && !appLocked) renderInbox();
+  if (!inboxPanel.hidden && !appLocked) { if (inboxSnapshot) inboxNewCount++; renderInbox(); }
   renderInboxBadge(true);
 });
 
