@@ -683,6 +683,10 @@ struct AppState {
     /// writer can never land an older snapshot after a delete
     /// or clear already persisted the newer store.
     notif_persist_lock: Mutex<()>,
+    /// Dev 0.27.0: encrypted history could not be read or
+    /// migrated. Persisting is blocked so a damaged store is
+    /// never overwritten silently and no new body is saved.
+    notif_store_blocked: std::sync::atomic::AtomicBool,
     /// Bridge liveness per service id (v0.10.1): how many RAW
     /// WebMessageReceived callbacks the service's webview has
     /// produced, and when the last one arrived. The counter is
@@ -1667,30 +1671,28 @@ struct DownloadProgress {
     reason: String,
 }
 
-/// One page notification the bridge script recorded (v0.10.0),
-/// listed by the v0.11.0 notification panel and persisted to
-/// notifications.json. `at_ms` is Sodium's own receive time:
-/// the page's clock is not trusted. `tag` is the page's own
-/// notification tag (v0.14.1) when it set one — the
-/// Notification API treats a repeated tag as the same
-/// notification updated, and the store mirrors that (see
-/// record_notification). Serde-defaulted so stores written
-/// before v0.14.1 (no tag field) still load.
+/// One recorded notification (Dev 0.27.0 history). `tag`
+/// is a grouping key only: a new message with the same tag
+/// is a new entry. Quiet entries are metadata only, with
+/// title, body, tag and group name empty by construction.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct PageNotification {
+    #[serde(default)]
+    id: String,
     service_id: String,
     title: String,
     body: String,
     at_ms: u64,
     #[serde(default)]
     tag: String,
-    /// Which door recorded this entry (v0.19.5 proof
-    /// period): "hook" for the page bridge report,
-    /// "native" for the WebView2 NotificationReceived
-    /// observation. Since v0.19.6 native is the only
-    /// recording door and the mark is no longer shown;
-    /// the field stays so old stores keep loading
-    /// unchanged, with no destructive migration.
+    #[serde(default)]
+    group_key: String,
+    #[serde(default)]
+    group_name: String,
+    #[serde(default)]
+    read: bool,
+    #[serde(default)]
+    quiet: bool,
     #[serde(default = "default_notif_source")]
     source: String,
 }
@@ -4173,31 +4175,51 @@ fn attach_bridge(app: &tauri::AppHandle, wv: &tauri::Webview, id: &str) {
                         let clamp = |text: String, max: usize| {
                             text.chars().take(max).collect::<String>()
                         };
-                        let note = PageNotification {
+                        let quiet = {
+                            let state = native_app.state::<AppState>();
+                            *state.global_mute.lock().unwrap()
+                                || *state.app_locked.lock().unwrap()
+                        };
+                        // Quiet/locked: do not even read title,
+                        // body or tag into the store. Metadata
+                        // is service, time and count only.
+                        let (title, body, tag) = if quiet {
+                            (String::new(), String::new(), String::new())
+                        } else {
+                            (
+                                clamp(read(&|p| unsafe { notif.Title(p) }), 300),
+                                clamp(read(&|p| unsafe { notif.Body(p) }), 1000),
+                                clamp(read(&|p| unsafe { notif.Tag(p) }), 200),
+                            )
+                        };
+                        static NOTIF_SEQ: std::sync::atomic::AtomicU64 =
+                            std::sync::atomic::AtomicU64::new(1);
+                        let at_ms = unix_ms();
+                        let seq = NOTIF_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let mut note = PageNotification {
+                            id: format!("{}-{}-{}", native_id, at_ms, seq),
                             service_id: native_id.clone(),
-                            title: clamp(read(&|p| unsafe { notif.Title(p) }), 300),
-                            body: clamp(read(&|p| unsafe { notif.Body(p) }), 1000),
-                            at_ms: unix_ms(),
-                            tag: clamp(read(&|p| unsafe { notif.Tag(p) }), 200),
+                            title,
+                            body,
+                            at_ms,
+                            tag,
+                            group_key: String::new(),
+                            group_name: String::new(),
+                            read: false,
+                            quiet,
                             source: "native".to_string(),
                         };
+                        normalize_notification(&mut note);
                         let outcome = {
                             let state = native_app.state::<AppState>();
                             let mut list = state.page_notifications.lock().unwrap();
                             let outcome = record_notification(&mut list, note.clone());
-                            if list.len() > 200 {
-                                let excess = list.len() - 200;
-                                list.drain(..excess);
-                            }
+                            prune_notifications(&mut list, at_ms);
                             outcome
                         };
                         match outcome {
                             NotifRecord::Added => {
                                 let _ = native_app.emit_to(UI_LABEL, "notif-added", note);
-                                schedule_persist_notifications(&native_app);
-                            }
-                            NotifRecord::Replaced => {
-                                let _ = native_app.emit_to(UI_LABEL, "notif-replaced", note);
                                 schedule_persist_notifications(&native_app);
                             }
                             NotifRecord::Dropped => {}
@@ -5780,61 +5802,54 @@ fn files_exist(paths: Vec<String>) -> Vec<bool> {
         .collect()
 }
 
-/// What record_notification did with one report (v0.14.1).
+/// What record_notification did with one report.
 enum NotifRecord {
-    /// A genuinely new entry was appended.
     Added,
-    /// A tagged entry was replaced by its update.
-    Replaced,
-    /// A duplicate report was refused; the store is unchanged.
     Dropped,
 }
 
-/// Insert one recorded notification into the store,
-/// applying the v0.14.1 dedupe rules, and report what
-/// happened. Live reports and the startup load both go
-/// through here, so a store already holding doubled
-/// entries cleans itself on the first start after the
-/// update.
-///
-/// Why this exists: v0.14.0 and earlier could record one
-/// visible notification twice — the root cause was double
-/// handler registration (see attach_bridge), fixed there,
-/// but the store takes no chances: a duplicate is refused
-/// here however it arrived twice (double delivery, two
-/// frames reporting the same event, a page calling both
-/// hooked doors for one event).
-///
-/// Rules, in order:
-/// - Tag (Notification API semantics): a report with a
-///   non-empty tag whose tag matches the most recent entry
-///   from the same service REPLACES that entry — contents
-///   and time refreshed, the entry moves to the newest
-///   position, the count is unchanged.
-/// - Identical repeat: a report identical to one already
-///   stored (same service, tag, title and body) whose
-///   stored time is within the last 5 s is dropped. The
-///   tag is part of the identity: the same text under a
-///   different tag is a different notification (two chats
-///   both saying "OK" seconds apart), never a duplicate.
-///   A genuinely repeated message after the window is a
-///   new entry, as it should be.
-fn record_notification(list: &mut Vec<PageNotification>, note: PageNotification) -> NotifRecord {
-    if !note.tag.is_empty() {
-        if let Some(pos) = list
-            .iter()
-            .rposition(|n| n.service_id == note.service_id && n.tag == note.tag)
-        {
-            list.remove(pos);
-            list.push(note);
-            return NotifRecord::Replaced;
-        }
+const NOTIF_MAX_TOTAL: usize = 500;
+const NOTIF_MAX_PER_SERVICE: usize = 100;
+const NOTIF_MAX_AGE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+fn normalize_notification(note: &mut PageNotification) {
+    if note.id.is_empty() {
+        note.id = format!("{}-{}-legacy", note.service_id, note.at_ms);
     }
+    note.title = note.title.chars().take(300).collect();
+    note.body = note.body.chars().take(1000).collect();
+    note.tag = note.tag.chars().take(200).collect();
+    if note.quiet {
+        note.title.clear();
+        note.body.clear();
+        note.tag.clear();
+        note.group_name.clear();
+        note.group_key = format!("{}|quiet", note.service_id);
+        return;
+    }
+    note.group_name = if note.title.trim().is_empty() {
+        note.service_id.clone()
+    } else {
+        note.title.clone()
+    };
+    note.group_key = if !note.tag.is_empty() {
+        format!("{}|tag|{}", note.service_id, note.tag)
+    } else {
+        format!("{}|title|{}", note.service_id, note.title.trim().to_lowercase())
+    };
+}
+
+/// Tag is only a group key (Dev 0.27.0). Only a technical
+/// duplicate inside 5 seconds is dropped; the same text
+/// later, or a new message under the same tag, is kept.
+fn record_notification(list: &mut Vec<PageNotification>, mut note: PageNotification) -> NotifRecord {
+    normalize_notification(&mut note);
     let duplicate = list.iter().any(|n| {
         n.service_id == note.service_id
             && n.tag == note.tag
             && n.title == note.title
             && n.body == note.body
+            && n.quiet == note.quiet
             && note.at_ms >= n.at_ms
             && note.at_ms - n.at_ms <= 5_000
     });
@@ -5843,6 +5858,25 @@ fn record_notification(list: &mut Vec<PageNotification>, note: PageNotification)
     }
     list.push(note);
     NotifRecord::Added
+}
+
+fn prune_notifications(list: &mut Vec<PageNotification>, now_ms: u64) {
+    let cutoff = now_ms.saturating_sub(NOTIF_MAX_AGE_MS);
+    list.retain(|n| n.at_ms >= cutoff || n.at_ms > now_ms);
+    // Per-service cap, keeping newest (list is chronological).
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut keep = vec![true; list.len()];
+    for i in (0..list.len()).rev() {
+        let c = counts.entry(list[i].service_id.clone()).or_insert(0);
+        *c += 1;
+        if *c > NOTIF_MAX_PER_SERVICE { keep[i] = false; }
+    }
+    let mut idx = 0;
+    list.retain(|_| { let k = keep[idx]; idx += 1; k });
+    if list.len() > NOTIF_MAX_TOTAL {
+        let excess = list.len() - NOTIF_MAX_TOTAL;
+        list.drain(..excess);
+    }
 }
 
 /// Pure decision for the shared data guard (v0.19.5): the
@@ -6032,110 +6066,163 @@ fn handle_bridge_message(app: &tauri::AppHandle, id: &str, text: &str) {
     }
 }
 
-/// Path of the durable notification store (v0.11.0): its own
-/// file next to config.json, so the panel's history survives
-/// restarts (and a config reset does not take it along).
-fn notifications_path(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
-    app.path()
-        .app_data_dir()
-        .ok()
-        .map(|d| d.join("notifications.json"))
+fn notifications_plain_path(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
+    app.path().app_data_dir().ok().map(|d| d.join("notifications.json"))
+}
+fn notifications_encrypted_path(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
+    app.path().app_data_dir().ok().map(|d| d.join("notifications.dpapi"))
 }
 
-/// Load the persisted notification store at startup. A missing
-/// or damaged file is not an error: the panel simply starts
-/// empty. The in-memory cap is re-applied, keeping the newest.
-fn load_notifications(app: &tauri::AppHandle) -> Vec<PageNotification> {
-    let Some(path) = notifications_path(app) else {
-        return Vec::new();
-    };
-    let read = |p: &Path| -> Option<Vec<PageNotification>> {
-        let bytes = read_capped_file(p, DATA_MAX_BYTES).ok()??;
-        serde_json::from_slice(&bytes).ok()
-    };
-    let bak = path.with_file_name("notifications.json.bak");
-    let Some(raw) = read(&path).or_else(|| read(&bak)) else {
-        return Vec::new();
-    };
-    // v0.14.1: stores written by older versions can hold
-    // the doubled entries the duplicate bug produced. Run
-    // them through the same dedupe as live reports (the
-    // file is chronological, as written) so the panel
-    // cleans itself on the first start after the update.
+/// Serialize for disk. Windows: DPAPI CurrentUser blob of
+/// the JSON, no key file beside it. Non-Windows: honest
+/// metadata-only JSON in the .dpapi-named file is avoided;
+/// callers get an error and bodies are stripped by
+/// metadata_only_notifications before a plain fallback in
+/// notifications.meta.json (see persist_notifications).
+fn encode_notifications(list: &[PageNotification]) -> Result<Vec<u8>, String> {
+    let json = serde_json::to_vec(list).map_err(|e| e.to_string())?;
+    dpapi_protect(&json, None)
+}
+fn decode_notifications(bytes: &[u8]) -> Result<Vec<PageNotification>, String> {
+    let json = dpapi_unprotect(bytes, None)?;
+    serde_json::from_slice(&json).map_err(|e| e.to_string())
+}
+fn metadata_only_notifications(list: &[PageNotification]) -> Vec<PageNotification> {
+    list.iter().map(|n| {
+        let mut m = n.clone();
+        m.title.clear(); m.body.clear(); m.tag.clear(); m.group_name.clear();
+        m.group_key = format!("{}|metadata", m.service_id);
+        m
+    }).collect()
+}
+fn notifications_meta_path(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
+    app.path().app_data_dir().ok().map(|d| d.join("notifications.meta.json"))
+}
+
+fn finish_loaded_notifications(raw: Vec<PageNotification>) -> Vec<PageNotification> {
     let mut list = Vec::with_capacity(raw.len());
-    for note in raw {
-        record_notification(&mut list, note);
-    }
-    if list.len() > 200 {
-        let excess = list.len() - 200;
-        list.drain(..excess);
-    }
+    for note in raw { record_notification(&mut list, note); }
+    prune_notifications(&mut list, unix_ms());
     list
 }
 
-/// Write the notification store atomically (temp file +
-/// rename), the same pattern as save_config.
-fn persist_notifications(app: &tauri::AppHandle) {
-    let Some(path) = notifications_path(app) else {
-        return;
-    };
+/// Load encrypted history, migrating the old plaintext
+/// notifications.json once: read, encrypt, verify by
+/// decrypting, only then delete plaintext and its .bak.
+/// Any failure blocks persisting (no silent overwrite, no
+/// new body saved) and is reported to the UI.
+fn load_notifications(app: &tauri::AppHandle) -> Result<Vec<PageNotification>, String> {
     let state = app.state::<AppState>();
-    // Snapshot and atomic rename under one lock: whichever
-    // writer runs second snapshots the newer store, so a
-    // debounced write can never resurrect entries a delete
-    // or clear already removed.
-    let _guard = state.notif_persist_lock.lock().unwrap();
-    let text = {
-        let list = state.page_notifications.lock().unwrap();
-        // The store is capped at 200 on record and load;
-        // cap the snapshot too so the file stays bounded
-        // however the in-memory list got there.
-        let start = list.len().saturating_sub(200);
-        serde_json::to_string(&list[start..]).unwrap_or_else(|_| "[]".to_string())
+    if let Some(path) = notifications_encrypted_path(app) {
+        if path.exists() {
+            let bytes = read_capped_file(&path, DATA_MAX_BYTES)?
+                .ok_or_else(|| "notification-store-blocked".to_string())?;
+            return match decode_notifications(&bytes) {
+                Ok(raw) => Ok(finish_loaded_notifications(raw)),
+                Err(_) => {
+                    state.notif_store_blocked.store(true, Ordering::SeqCst);
+                    Err("notification-store-blocked".to_string())
+                }
+            };
+        }
+    }
+    // Non-Windows metadata fallback from a previous run.
+    if cfg!(not(windows)) {
+        if let Some(path) = notifications_meta_path(app) {
+            if path.exists() {
+                let bytes = read_capped_file(&path, DATA_MAX_BYTES)?
+                    .ok_or_else(|| "notification-store-blocked".to_string())?;
+                let raw: Vec<PageNotification> = serde_json::from_slice(&bytes)
+                    .map_err(|_| "notification-store-blocked".to_string())?;
+                return Ok(finish_loaded_notifications(raw));
+            }
+        }
+    }
+    let Some(plain) = notifications_plain_path(app) else { return Ok(Vec::new()) };
+    let bak = plain.with_file_name("notifications.json.bak");
+    let raw_bytes = match read_capped_file(&plain, DATA_MAX_BYTES) {
+        Ok(Some(b)) => Some(b),
+        _ => match read_capped_file(&bak, DATA_MAX_BYTES) { Ok(b) => b, Err(_) => None },
     };
-    let _ = write_atomic(&path, text.as_bytes(), true);
+    let Some(raw_bytes) = raw_bytes else { return Ok(Vec::new()) };
+    let raw: Vec<PageNotification> = match serde_json::from_slice(&raw_bytes) {
+        Ok(v) => v,
+        Err(_) => {
+            state.notif_store_blocked.store(true, Ordering::SeqCst);
+            return Err("notification-store-blocked".to_string());
+        }
+    };
+    let list = finish_loaded_notifications(raw);
+    if cfg!(windows) {
+        let encoded = encode_notifications(&list).map_err(|_| {
+            state.notif_store_blocked.store(true, Ordering::SeqCst);
+            "notification-store-blocked".to_string()
+        })?;
+        // Verify before deleting plaintext.
+        let verified = decode_notifications(&encoded)
+            .map(|v| v.len() == list.len()).unwrap_or(false);
+        if !verified {
+            state.notif_store_blocked.store(true, Ordering::SeqCst);
+            return Err("notification-store-blocked".to_string());
+        }
+        let enc_path = notifications_encrypted_path(app)
+            .ok_or_else(|| "notification-store-blocked".to_string())?;
+        write_atomic(&enc_path, &encoded, false).map_err(|_| {
+            state.notif_store_blocked.store(true, Ordering::SeqCst);
+            "notification-store-blocked".to_string()
+        })?;
+        let _ = std::fs::remove_file(&plain);
+        let _ = std::fs::remove_file(&bak);
+    } else {
+        // Honest fallback: keep metadata only, drop bodies,
+        // remove plaintext after the metadata file lands.
+        let meta = metadata_only_notifications(&list);
+        let text = serde_json::to_vec(&meta).unwrap_or_else(|_| b"[]".to_vec());
+        if let Some(mp) = notifications_meta_path(app) {
+            write_atomic(&mp, &text, false).map_err(|_| "notification-store-blocked".to_string())?;
+        }
+        let _ = std::fs::remove_file(&plain);
+        let _ = std::fs::remove_file(&bak);
+        return Ok(meta);
+    }
+    Ok(list)
 }
 
-/// Debounced persist (v0.11.0): notifications can arrive in
-/// bursts (a chatty group chat), so each new entry only bumps
-/// the generation and arms a single worker thread; the worker
-/// snapshots whatever the store holds once the generation has
-/// stayed quiet for a full debounce window (~400 ms). One
-/// worker per burst, never one thread per entry (one-worker
-/// pattern adopted from PR #2; same shape as
-/// schedule_gate_check).
+fn persist_notifications(app: &tauri::AppHandle) {
+    let state = app.state::<AppState>();
+    if state.notif_store_blocked.load(Ordering::SeqCst) { return; }
+    let _guard = state.notif_persist_lock.lock().unwrap();
+    let mut list = state.page_notifications.lock().unwrap().clone();
+    prune_notifications(&mut list, unix_ms());
+    if cfg!(windows) {
+        let Some(path) = notifications_encrypted_path(app) else { return };
+        match encode_notifications(&list) {
+            Ok(bytes) => { let _ = write_atomic(&path, &bytes, false); }
+            Err(_) => {
+                state.notif_store_blocked.store(true, Ordering::SeqCst);
+            }
+        }
+    } else {
+        let Some(path) = notifications_meta_path(app) else { return };
+        let meta = metadata_only_notifications(&list);
+        let text = serde_json::to_vec(&meta).unwrap_or_else(|_| b"[]".to_vec());
+        let _ = write_atomic(&path, &text, false);
+    }
+}
+
 fn schedule_persist_notifications(app: &tauri::AppHandle) {
     let state = app.state::<AppState>();
-    state
-        .notif_save_gen
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    if state
-        .notif_save_worker
-        .swap(true, std::sync::atomic::Ordering::SeqCst)
-    {
-        return;
-    }
+    state.notif_save_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if state.notif_save_worker.swap(true, std::sync::atomic::Ordering::SeqCst) { return; }
     let handle = app.clone();
     std::thread::spawn(move || {
         let state = handle.state::<AppState>();
         loop {
             std::thread::sleep(std::time::Duration::from_millis(400));
-            let gen = state
-                .notif_save_gen
-                .load(std::sync::atomic::Ordering::SeqCst);
+            let gen = state.notif_save_gen.load(std::sync::atomic::Ordering::SeqCst);
             std::thread::sleep(std::time::Duration::from_millis(400));
-            if state
-                .notif_save_gen
-                .load(std::sync::atomic::Ordering::SeqCst)
-                == gen
-            {
-                // Release the worker slot BEFORE writing, so
-                // the flag can never wedge shut if the write
-                // panics; a later entry simply arms a fresh
-                // worker.
-                state
-                    .notif_save_worker
-                    .store(false, std::sync::atomic::Ordering::SeqCst);
+            if state.notif_save_gen.load(std::sync::atomic::Ordering::SeqCst) == gen {
+                state.notif_save_worker.store(false, std::sync::atomic::Ordering::SeqCst);
                 persist_notifications(&handle);
                 return;
             }
@@ -6143,137 +6230,101 @@ fn schedule_persist_notifications(app: &tauri::AppHandle) {
     });
 }
 
-/// The notification panel's snapshot (v0.11.0): newest first,
-/// the order the panel renders.
 #[tauri::command]
 async fn notifications_list(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<Vec<PageNotification>, String> {
+    if *state.app_locked.lock().unwrap() { return Ok(Vec::new()); }
     if !state.notifications_loaded.swap(true, Ordering::SeqCst) {
         let started = Instant::now();
-        let saved = load_notifications(&app);
+        let saved = load_notifications(&app)?;
         startup_log_metric("notifications_load_ms", started.elapsed().as_millis() as u64);
         startup_log_metric("notifications_count", saved.len() as u64);
         if !saved.is_empty() {
             let mut list = state.page_notifications.lock().unwrap();
-            if list.is_empty() {
-                *list = saved;
-            } else {
+            if list.is_empty() { *list = saved; } else {
                 let live = std::mem::take(&mut *list);
                 *list = saved;
                 for note in live { record_notification(&mut list, note); }
+                prune_notifications(&mut list, unix_ms());
             }
         }
+    }
+    if state.notif_store_blocked.load(Ordering::SeqCst) {
+        return Err("notification-store-blocked".to_string());
     }
     let list = state.page_notifications.lock().unwrap();
     Ok(list.iter().rev().cloned().collect())
 }
 
-/// Empty the notification store (v0.11.0) and its file. The
-/// write goes out immediately, not on the debounce, so a
-/// restart right after clearing cannot resurrect the list;
-/// bumping the generation first retires any debounced writer
-/// still in flight.
 #[tauri::command]
 fn notifications_clear(app: tauri::AppHandle, state: State<'_, AppState>) {
     state.page_notifications.lock().unwrap().clear();
-    state
-        .notif_save_gen
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    state.notif_save_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    // Clear is the recovery path for a blocked store too:
+    // remove every history file, then persist empty.
+    for p in [notifications_plain_path(&app), notifications_encrypted_path(&app), notifications_meta_path(&app)] {
+        if let Some(p) = p {
+            let _ = std::fs::remove_file(p.with_file_name("notifications.json.bak"));
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    state.notif_store_blocked.store(false, Ordering::SeqCst);
     persist_notifications(&app);
 }
 
-/// Remove the newest entry exactly matching the identity
-/// the peek showed. Pure, so the delete rules are testable
-/// without a window.
-fn delete_one_notification(
-    list: &mut Vec<PageNotification>,
-    service_id: &str,
-    at_ms: u64,
-    tag: &str,
-    title: &str,
-    body: &str,
-) -> bool {
-    let pos = list.iter().rposition(|n| {
-        n.service_id == service_id
-            && n.at_ms == at_ms
-            && n.tag == tag
-            && n.title == title
-            && n.body == body
-    });
-    match pos {
-        Some(i) => {
-            list.remove(i);
-            true
-        }
-        None => false,
-    }
+fn delete_one_notification(list: &mut Vec<PageNotification>, service_id: &str, at_ms: u64, tag: &str, title: &str, body: &str) -> bool {
+    let pos = list.iter().rposition(|n| n.service_id == service_id && n.at_ms == at_ms && n.tag == tag && n.title == title && n.body == body);
+    match pos { Some(i) => { list.remove(i); true } None => false }
 }
-
-/// Remove every entry of one service; returns how many.
 fn delete_service_notifications(list: &mut Vec<PageNotification>, service_id: &str) -> usize {
     let before = list.len();
     list.retain(|n| n.service_id != service_id);
     before - list.len()
 }
-
-/// Delete one stored notification (peek Hapus). Identity
-/// fields are capped at the sizes the recorder itself
-/// stores (title 300, body 1000, tag 200 chars); anything
-/// larger cannot match a stored entry and is refused
-/// without touching the store. Persists immediately and
-/// atomically like clear, so a restart cannot resurrect it.
-#[tauri::command]
-fn notifications_delete(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    service_id: String,
-    at_ms: u64,
-    tag: String,
-    title: String,
-    body: String,
-) -> bool {
-    if !valid_id(&service_id)
-        || tag.chars().count() > 200
-        || title.chars().count() > 300
-        || body.chars().count() > 1000
-    {
-        return false;
-    }
-    let removed = {
-        let mut list = state.page_notifications.lock().unwrap();
-        delete_one_notification(&mut list, &service_id, at_ms, &tag, &title, &body)
-    };
-    if removed {
-        state
-            .notif_save_gen
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        persist_notifications(&app);
-    }
-    removed
+fn delete_group_notifications(list: &mut Vec<PageNotification>, service_id: &str, group_key: &str) -> usize {
+    let before = list.len();
+    list.retain(|n| !(n.service_id == service_id && n.group_key == group_key));
+    before - list.len()
 }
 
-/// Delete every stored notification of one service (the
-/// service was deleted in the UI; privacy). Persists
-/// immediately and atomically like clear.
 #[tauri::command]
-fn notifications_delete_service(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    service_id: String,
-) -> usize {
-    if !valid_id(&service_id) {
-        return 0;
-    }
-    let removed = {
-        let mut list = state.page_notifications.lock().unwrap();
-        delete_service_notifications(&mut list, &service_id)
-    };
-    if removed > 0 {
-        state
-            .notif_save_gen
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        persist_notifications(&app);
-    }
+fn notifications_delete(app: tauri::AppHandle, state: State<'_, AppState>, service_id: String, at_ms: u64, tag: String, title: String, body: String) -> bool {
+    if !valid_id(&service_id) || tag.chars().count() > 200 || title.chars().count() > 300 || body.chars().count() > 1000 { return false; }
+    let removed = { let mut list = state.page_notifications.lock().unwrap(); delete_one_notification(&mut list, &service_id, at_ms, &tag, &title, &body) };
+    if removed { state.notif_save_gen.fetch_add(1, Ordering::SeqCst); persist_notifications(&app); }
     removed
+}
+#[tauri::command]
+fn notifications_delete_id(app: tauri::AppHandle, state: State<'_, AppState>, id: String) -> bool {
+    if id.is_empty() || id.len() > 200 { return false; }
+    let removed = { let mut list = state.page_notifications.lock().unwrap(); let b=list.len(); list.retain(|n| n.id != id); list.len()!=b };
+    if removed { state.notif_save_gen.fetch_add(1, Ordering::SeqCst); persist_notifications(&app); }
+    removed
+}
+#[tauri::command]
+fn notifications_delete_group(app: tauri::AppHandle, state: State<'_, AppState>, service_id: String, group_key: String) -> usize {
+    if !valid_id(&service_id) || group_key.len() > 500 { return 0; }
+    let removed = { let mut list = state.page_notifications.lock().unwrap(); delete_group_notifications(&mut list, &service_id, &group_key) };
+    if removed > 0 { state.notif_save_gen.fetch_add(1, Ordering::SeqCst); persist_notifications(&app); }
+    removed
+}
+#[tauri::command]
+fn notifications_delete_service(app: tauri::AppHandle, state: State<'_, AppState>, service_id: String) -> usize {
+    if !valid_id(&service_id) { return 0; }
+    let removed = { let mut list = state.page_notifications.lock().unwrap(); delete_service_notifications(&mut list, &service_id) };
+    if removed > 0 { state.notif_save_gen.fetch_add(1, Ordering::SeqCst); persist_notifications(&app); }
+    removed
+}
+#[tauri::command]
+fn notifications_mark_read(app: tauri::AppHandle, state: State<'_, AppState>, id: String, read: bool) -> bool {
+    let changed = { let mut list = state.page_notifications.lock().unwrap(); let mut c=false; for n in list.iter_mut() { if n.id==id && n.read!=read { n.read=read; c=true; } } c };
+    if changed { state.notif_save_gen.fetch_add(1, Ordering::SeqCst); persist_notifications(&app); }
+    changed
+}
+#[tauri::command]
+fn notifications_mark_all_read(app: tauri::AppHandle, state: State<'_, AppState>) -> usize {
+    let changed = { let mut list = state.page_notifications.lock().unwrap(); let mut c=0; for n in list.iter_mut() { if !n.read { n.read=true; c+=1; } } c };
+    if changed > 0 { state.notif_save_gen.fetch_add(1, Ordering::SeqCst); persist_notifications(&app); }
+    changed
 }
 
 /// Forget a service's per-webview bridge state (its webview
@@ -9858,6 +9909,10 @@ pub fn run() {
             notifications_clear,
             notifications_delete,
             notifications_delete_service,
+            notifications_delete_id,
+            notifications_delete_group,
+            notifications_mark_read,
+            notifications_mark_all_read,
             lock_status,
             lock_setup,
             lock_verify,
@@ -10000,7 +10055,7 @@ mod tests {
         check_service_url, clamp_split_ratio, companion_rect, crash_action, installer_gate,
         is_loopback_host, layout_order, load_tick, load_transition, lock_verify_decision,
         main_pane_size, modal_park_active, pane_rect_for, parse_unread,
-        clamp_drawer_width, data_guard_allows, delete_one_notification, delete_service_notifications,
+        clamp_drawer_width, data_guard_allows, delete_group_notifications, delete_one_notification, delete_service_notifications, metadata_only_notifications, normalize_notification, prune_notifications, NOTIF_MAX_AGE_MS,
         download_guard_decision, download_guard_should_arm, drawer_drag_next_width, media_permission_response, record_notification, record_session_download, split_swap_allowed, NotifRecord,
         merge_preserving_foreign_config, read_config_file, serialize_config_capped, stable_path_hash, session_download_allowed,
         startup_log_line, write_atomic, PageNotification, split_gate_decision, split_pane_widths,
@@ -10752,44 +10807,45 @@ mod tests {
         assert!(!data_guard_allows(true));
     }
 
+    fn test_note(svc: &str, at: u64, tag: &str, title: &str, body: &str) -> PageNotification {
+        let mut n = PageNotification { id: format!("{svc}-{at}-{tag}-{body}"), service_id: svc.into(), title: title.into(), body: body.into(), at_ms: at, tag: tag.into(), group_key: String::new(), group_name: String::new(), read: false, quiet: false, source: "native".into() };
+        normalize_notification(&mut n); n
+    }
+
     #[test]
-    fn native_record_dedupes_and_replaces_tag() {
-        let note = |at: u64, tag: &str| PageNotification {
-            service_id: "wa".to_string(),
-            title: "Rizqi".to_string(),
-            body: "dimatiin".to_string(),
-            at_ms: at,
-            tag: tag.to_string(),
-            source: "native".to_string(),
-        };
+    fn history_tag_same_keeps_every_message() {
+        // WhatsApp synthetic: chat A 3 same tag, group B 2, chat C 1.
         let mut list = Vec::new();
-        assert!(matches!(
-            record_notification(&mut list, note(1000, "")),
-            NotifRecord::Added
-        ));
-        // Identical repeat inside the dedupe window drops.
-        assert!(matches!(
-            record_notification(&mut list, note(2000, "")),
-            NotifRecord::Dropped
-        ));
-        assert_eq!(list.len(), 1);
-        // Same tag replaces instead of adding.
-        assert!(matches!(
-            record_notification(&mut list, note(3000, "chat-1")),
-            NotifRecord::Added
-        ));
-        assert!(matches!(
-            record_notification(&mut list, note(4000, "chat-1")),
-            NotifRecord::Replaced
-        ));
-        assert_eq!(list.len(), 2);
-        // Same text under a different tag is a different
-        // notification, even inside the dedupe window.
-        assert!(matches!(
-            record_notification(&mut list, note(4500, "chat-2")),
-            NotifRecord::Added
-        ));
-        assert_eq!(list.len(), 3);
+        for (at, tag, body) in [(1000,"a","satu"),(2000,"a","dua"),(3000,"a","tiga"),(4000,"b","grup1"),(5000,"b","grup2"),(6000,"c","sendiri")] {
+            assert!(matches!(record_notification(&mut list, test_note("wa", at, tag, "Chat", body)), NotifRecord::Added));
+        }
+        assert_eq!(list.len(), 6);
+        assert_eq!(list.iter().filter(|n| n.group_key=="wa|tag|a").count(), 3);
+        assert_eq!(list.iter().filter(|n| n.group_key=="wa|tag|b").count(), 2);
+        // Technical duplicate inside 5s drops; same text later keeps.
+        assert!(matches!(record_notification(&mut list, test_note("wa", 6500, "c", "Chat", "sendiri")), NotifRecord::Dropped));
+        assert!(matches!(record_notification(&mut list, test_note("wa", 12000, "c", "Chat", "sendiri")), NotifRecord::Added));
+        // No tag / empty tag groups by title, still kept.
+        assert!(matches!(record_notification(&mut list, test_note("gmail", 13000, "", "Pengirim", "ringkasan 5 email")), NotifRecord::Added));
+        assert!(matches!(record_notification(&mut list, test_note("gmail", 20000, "", "Pengirim", "ringkasan 6 email")), NotifRecord::Added));
+    }
+
+    #[test]
+    fn history_limits_and_quiet_metadata() {
+        let now = 100 * 24 * 60 * 60 * 1000u64;
+        let mut list = Vec::new();
+        for i in 0..150u64 { list.push(test_note("wa", now - i*1000, "a", "Chat", &format!("m{i}"))); }
+        list.reverse();
+        list.push(test_note("wa", now - NOTIF_MAX_AGE_MS - 1, "old", "Chat", "lama"));
+        prune_notifications(&mut list, now);
+        assert_eq!(list.iter().filter(|n| n.service_id=="wa").count(), 100);
+        assert!(list.iter().all(|n| n.body != "lama"));
+        let mut q = test_note("wa", now, "secret-tag", "Nama Rahasia", "isi rahasia");
+        q.quiet = true; normalize_notification(&mut q);
+        assert!(q.title.is_empty() && q.body.is_empty() && q.tag.is_empty() && q.group_name.is_empty());
+        assert_eq!(q.group_key, "wa|quiet");
+        let meta = metadata_only_notifications(&[test_note("gmail", now, "t", "Subjek", "badan")]);
+        assert!(meta[0].title.is_empty() && meta[0].body.is_empty() && meta[0].tag.is_empty());
     }
 
     #[test]
@@ -10809,24 +10865,12 @@ mod tests {
     }
 
     #[test]
-    fn notification_delete_one_and_service() {
-        let note = |svc: &str, at: u64, body: &str| PageNotification {
-            service_id: svc.to_string(),
-            title: "Judul".to_string(),
-            body: body.to_string(),
-            at_ms: at,
-            tag: String::new(),
-            source: "native".to_string(),
-        };
-        let mut list = vec![note("wa", 1000, "a"), note("tg", 2000, "b"), note("wa", 3000, "c")];
-        assert!(!delete_one_notification(&mut list, "wa", 1000, "", "Judul", "x"));
-        assert_eq!(list.len(), 3);
-        assert!(delete_one_notification(&mut list, "wa", 1000, "", "Judul", "a"));
-        assert_eq!(list.len(), 2);
-        assert_eq!(delete_service_notifications(&mut list, "wa"), 1);
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].service_id, "tg");
-        assert_eq!(delete_service_notifications(&mut list, "wa"), 0);
+    fn notification_delete_one_group_and_service() {
+        let mut list = vec![test_note("wa",1000,"a","Judul","a"), test_note("tg",2000,"b","Judul","b"), test_note("wa",3000,"a","Judul","c")];
+        assert!(delete_one_notification(&mut list, "wa", 1000, "a", "Judul", "a"));
+        assert_eq!(delete_group_notifications(&mut list, "wa", "wa|tag|a"), 1);
+        assert_eq!(delete_service_notifications(&mut list, "tg"), 1);
+        assert!(list.is_empty());
     }
 
     #[test]

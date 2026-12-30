@@ -6853,6 +6853,11 @@ el("dlClearDone").addEventListener("click", () => {
 let inboxItems = [];
 let inboxSeenAt = parseInt(localStorage.getItem("sodium.notifSeenAt") || "0", 10) || 0;
 let inboxUnreadSnapshot = new Set();
+let inboxFilter = "all";
+let inboxExpanded = new Set();
+let inboxStoreBlocked = false;
+function inboxIsUnread(n) { return !n.read && n.at_ms > inboxSeenAt; }
+function inboxGroupKey(n) { return n.group_key || (n.service_id + "|title|" + (n.title || "").trim().toLowerCase()); }
 
 function hideInboxMenu() {
   inboxMenu.hidden = true;
@@ -6860,14 +6865,14 @@ function hideInboxMenu() {
 }
 
 function inboxUnreadCount() {
-  return inboxItems.reduce((n, x) => n + (x.at_ms > inboxSeenAt ? 1 : 0), 0);
+  return inboxItems.reduce((n, x) => n + (inboxIsUnread(x) ? 1 : 0), 0);
 }
 function renderInboxBadge(popped) {
   const bd = el("inboxBadge");
   // Mode Senyap (v0.13.0): the badge is not drawn while
   // silence is effective; the count and the watermark keep
   // running underneath and it reappears as it was.
-  if (muteOnNow()) { bd.hidden = true; return; }
+  if (muteOnNow() || appLocked) { bd.hidden = true; return; }
   const n = inboxUnreadCount();
   if (!n) { bd.hidden = true; return; }
   bd.hidden = false;
@@ -7006,165 +7011,189 @@ el("inboxPeekDelete").addEventListener("click", async () => {
   const n = inboxPeekItem;
   if (!n) return;
   closeInboxPeek(false);
-  const ok = await invoke("notifications_delete", {
-    serviceId: n.service_id, atMs: n.at_ms, tag: n.tag || "",
-    title: n.title || "", body: n.body || "",
-  }).catch(() => false);
+  const ok = await invoke("notifications_delete_id", { id: n.id }).catch(() => false);
   if (ok) {
-    inboxItems = inboxItems.filter(x => !(x.service_id === n.service_id && x.at_ms === n.at_ms
-      && (x.tag || "") === (n.tag || "") && (x.title || "") === (n.title || "")
-      && (x.body || "") === (n.body || "")));
-    renderInboxBadge(false);
-    renderInbox();
-    showToast(t("inbox.deletedOne"));
-  } else {
-    showToast(t("inbox.deleteFailed"));
-    refreshInboxFromStore();
-  }
+    inboxItems = inboxItems.filter(x => x.id !== n.id);
+    renderInboxBadge(false); renderInbox(); showToast(t("inbox.deletedOne"));
+  } else { showToast(t("inbox.deleteFailed")); refreshInboxFromStore(); }
 });
 
+function inboxHighlighted(text, q) {
+  const frag = document.createDocumentFragment();
+  const raw = String(text || "");
+  if (!q) { frag.append(document.createTextNode(raw)); return frag; }
+  const low = raw.toLowerCase();
+  let pos = 0;
+  while (true) {
+    const i = low.indexOf(q, pos);
+    if (i < 0) { frag.append(document.createTextNode(raw.slice(pos))); break; }
+    if (i > pos) frag.append(document.createTextNode(raw.slice(pos, i)));
+    const m = document.createElement("mark"); m.className = "inboxMark";
+    m.textContent = raw.slice(i, i + q.length); frag.append(m);
+    pos = i + q.length;
+  }
+  return frag;
+}
+function inboxDayDiff(ms) {
+  const startOf = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  return Math.round((startOf(new Date()) - startOf(new Date(ms))) / 86400000);
+}
+function inboxGroups(items) {
+  const map = new Map();
+  for (const n of items) {
+    const key = inboxGroupKey(n);
+    if (!map.has(key)) map.set(key, []);
+    map.get(key).push(n);
+  }
+  return [...map.entries()].map(([key, entries]) => ({ key, entries }))
+    .sort((a, b) => b.entries[0].at_ms - a.entries[0].at_ms);
+}
+async function openNotificationTarget(n, svc) {
+  // Native WebView2 notifications carry title/body/tag only,
+  // no click target or chat URL. The exact stored group is
+  // marked read and its owning service opened; the site
+  // itself decides which chat it shows.
+  n.read = true;
+  invoke("notifications_mark_read", { id: n.id, read: true }).catch(() => {});
+  renderInboxBadge(false);
+  if (svc && !disabled.has(svc.id)) switchTo(svc);
+  renderInbox();
+}
 function renderInbox() {
   const list = el("inboxList");
+  if (appLocked) { list.innerHTML = ""; return; }
   const searchInput = el("inboxSearch");
   const q = searchInput ? searchInput.value.trim().toLowerCase() : "";
-  const filtering = q.length > 0;
   const clearBtn = el("inboxSearchClear");
   if (clearBtn) clearBtn.hidden = !(searchInput && searchInput.value);
-  const shownItems = filtering
-    ? inboxItems.filter(n => {
-        const s = services.find(x => x.id === n.service_id);
-        return inboxFilterMatch(n, s ? s.name : n.service_id, q, muteOnNow());
-      })
-    : inboxItems;
+  let shownItems = inboxItems.filter(n => {
+    if (inboxFilter === "unread" && !inboxIsUnread(n)) return false;
+    if (inboxFilter === "today" && inboxDayDiff(n.at_ms) !== 0) return false;
+    if (inboxFilter === "yesterday" && inboxDayDiff(n.at_ms) !== 1) return false;
+    if (!q) return true;
+    const svc = services.find(x => x.id === n.service_id);
+    if (n.quiet || muteOnNow()) return (svc ? svc.name : n.service_id).toLowerCase().includes(q);
+    return inboxFilterMatch(n, svc ? svc.name : n.service_id, q, false)
+      || (n.group_name || "").toLowerCase().includes(q);
+  });
   const count = el("inboxSearchCount");
-  if (count) count.textContent = filtering ? t(inboxItems.length === 1 ? "count.ofTotal.one" : "count.ofTotal.other", { shown: shownItems.length, total: inboxItems.length }) : "";
+  if (count) count.textContent = (q || inboxFilter !== "all")
+    ? t(inboxItems.length === 1 ? "count.ofTotal.one" : "count.ofTotal.other", { shown: shownItems.length, total: inboxItems.length }) : "";
   list.innerHTML = "";
-  if (!inboxItems.length) {
-    const wrap = document.createElement("div");
-    wrap.className = "inboxEmpty";
-    const ic = document.createElement("span");
-    ic.className = "inboxEmptyIcon";
-    ic.innerHTML = '<svg viewBox="0 0 24 24" width="40" height="40" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>';
-    const emptyTitle = document.createElement("div");
-    emptyTitle.className = "inboxEmptyTitle";
-    emptyTitle.textContent = t("inbox.emptyTitle");
-    const sub = document.createElement("div");
-    sub.className = "inboxEmptySub";
-    sub.textContent = t("inbox.emptySub");
-    const ny = themeEmptySticker("notifications");
-    if (ny) wrap.append(ny, emptyTitle, sub); else wrap.append(ic, emptyTitle, sub);
-    list.appendChild(wrap);
-    return;
+  if (inboxStoreBlocked) {
+    const wrap = document.createElement("div"); wrap.className = "inboxEmpty";
+    const title = document.createElement("div"); title.className = "inboxEmptyTitle";
+    title.textContent = t("inbox.storeBlocked"); wrap.append(title); list.append(wrap); return;
   }
-  if (!shownItems.length) {
-    const wrap = document.createElement("div");
-    wrap.className = "inboxEmpty";
-    const emptyTitle = document.createElement("div");
-    emptyTitle.className = "inboxEmptyTitle";
-    emptyTitle.textContent = t("inbox.noMatchTitle");
-    const sub = document.createElement("div");
-    sub.className = "inboxEmptySub";
-    sub.textContent = t("inbox.noMatchSub");
-    wrap.append(emptyTitle, sub);
-    list.appendChild(wrap);
-    return;
+  if (!inboxItems.length || !shownItems.length) {
+    const wrap = document.createElement("div"); wrap.className = "inboxEmpty";
+    const title = document.createElement("div"); title.className = "inboxEmptyTitle";
+    title.textContent = t(inboxItems.length ? "inbox.noMatchTitle" : "inbox.emptyTitle");
+    const sub = document.createElement("div"); sub.className = "inboxEmptySub";
+    sub.textContent = t(inboxItems.length ? "inbox.noMatchSub" : "inbox.emptySub");
+    wrap.append(title, sub); list.append(wrap); return;
   }
-  let lastDay = null;
-  for (const n of shownItems) {
-    const key = inboxDayKey(n.at_ms);
-    if (key !== lastDay) {
-      lastDay = key;
-      const h = document.createElement("div");
-      h.className = "inboxGroupHead";
-      h.textContent = inboxDayLabel(n.at_ms);
-      list.appendChild(h);
+  const quietNow = muteOnNow();
+  for (const group of inboxGroups(shownItems)) {
+    const entries = group.entries;
+    const latest = entries[0];
+    const svc = services.find(x => x.id === latest.service_id);
+    const svcName = svc ? svc.name : latest.service_id;
+    const unread = entries.filter(inboxIsUnread).length;
+    const svcUnread = inboxItems.filter(x => x.service_id === latest.service_id && inboxIsUnread(x)).length;
+    const expanded = !!q || inboxExpanded.has(group.key);
+    const wrap = document.createElement("section"); wrap.className = "inboxChatGroup";
+    const head = document.createElement("button"); head.type = "button"; head.className = "inboxChatHead";
+    head.setAttribute("aria-expanded", String(expanded));
+    head.title = t("inbox.serviceUnread", { name: svcName, count: svcUnread });
+    const ic = document.createElement("span"); ic.className = "inboxIcon";
+    if (svc && svc.img) {
+      const im = document.createElement("img"); im.src = svc.img; im.alt = "";
+      const f = imgFilter(svc); if (f) im.style.filter = f;
+      im.onerror = () => { im.replaceWith(iconVisual(svc, 16)); if (svc.color) ic.style.background = svc.color; };
+      ic.append(im);
+    } else if (svc) { ic.append(iconVisual(svc, 16)); if (svc.color) ic.style.background = svc.color; }
+    else { const tx = document.createElement("span"); tx.className = "txtIcon"; tx.textContent = latest.service_id.slice(0,2); ic.append(tx); }
+    const main = document.createElement("span"); main.className = "inboxGroupMain";
+    const name = document.createElement("span"); name.className = "inboxGroupName";
+    name.append(inboxHighlighted(latest.quiet || quietNow ? t("inbox.quietGroup") : (latest.group_name || latest.title || svcName), q));
+    const svcLine = document.createElement("span"); svcLine.className = "inboxGroupSvc";
+    svcLine.append(inboxHighlighted(svcName, q));
+    main.append(name, document.createElement("br"), svcLine);
+    if (!latest.quiet && !quietNow && (latest.body || latest.title)) {
+      const snip = document.createElement("span"); snip.className = "inboxGroupSnippet";
+      snip.append(inboxHighlighted(latest.body || latest.title, q)); main.append(snip);
     }
-    const s = services.find(x => x.id === n.service_id);
-    const unread = inboxUnreadSnapshot.has(n);
-    const row = document.createElement("div");
-    row.className = "inboxRow" + (unread ? " unread" : "");
-    const ic = document.createElement("span");
-    ic.className = "inboxIcon";
-    if (s && s.img) {
-      const im = document.createElement("img");
-      im.src = s.img; im.alt = "";
-      const f = imgFilter(s); if (f) im.style.filter = f;
-      im.onerror = () => { im.replaceWith(iconVisual(s, 16)); if (s.color) ic.style.background = s.color; };
-      ic.appendChild(im);
-    } else if (s) {
-      ic.appendChild(iconVisual(s, 16));
-      if (s.color) ic.style.background = s.color;
-    } else {
-      // The owning service was deleted after the notification
-      // arrived: the entry stays readable, just without a
-      // live icon or a click target.
-      const txtIcon = document.createElement("span");
-      txtIcon.className = "txtIcon";
-      txtIcon.textContent = n.service_id.slice(0, 2);
-      ic.appendChild(txtIcon);
-    }
-    const main = document.createElement("div");
-    main.className = "inboxMain";
-    const head = document.createElement("div");
-    head.className = "inboxHead";
-    const canOpen = !!(s && !disabled.has(s.id));
-    const quiet = muteOnNow();
-    // Nama layanan tombol buka tersendiri, saudara tombol
-    // Baca: baris klik membuka peek, nama membuka layanan
-    // (lewat switchTo, jadi pendamping kena panel Tukar
-    // peran). Labelnya tidak pernah memuat judul notifikasi.
-    const svc = document.createElement(canOpen ? "button" : "span");
-    svc.className = "inboxSvc" + (canOpen ? " inboxSvcBtn" : "");
-    svc.textContent = s ? s.name : n.service_id;
-    if (canOpen) {
-      svc.type = "button";
-      svc.title = t("pattern.openService", { name: s.name });
-      svc.setAttribute("aria-label", t("pattern.openService", { name: s.name }));
-      svc.addEventListener("click", (e) => { e.stopPropagation(); switchTo(s); });
-    }
-    const time = document.createElement("span");
-    time.className = "inboxTime";
-    time.dataset.atMs = String(n.at_ms);
-    time.textContent = relTimeNotif(n.at_ms);
-    head.append(svc, time);
+    const time = document.createElement("span"); time.className = "inboxTime";
+    time.dataset.atMs = String(latest.at_ms); time.textContent = relTimeNotif(latest.at_ms);
+    head.append(ic, main, time);
     if (unread) {
-      const dot = document.createElement("span");
-      dot.className = "inboxDot";
-      dot.title = t("inbox.unread");
-      head.appendChild(dot);
+      const badge = document.createElement("span"); badge.className = "inboxCountBadge";
+      badge.textContent = unread > 99 ? "99+" : String(unread);
+      badge.title = t("inbox.groupUnread", { count: unread }); head.append(badge);
     }
-    const title = document.createElement("div");
-    title.className = "inboxTitle" + (quiet ? " inboxBodyHidden" : "");
-    // Senyap menyembunyikan judul juga, bukan hanya isi:
-    // judul chat sering memuat pengirim dan pesannya.
-    title.textContent = quiet ? t("inbox.hiddenQuiet") : (n.title || t("inbox.noTitle"));
-    main.append(head, title);
-    let readBtn = null;
-    if (!quiet) {
-      if (n.body) {
-        const body = document.createElement("div");
-        body.className = "inboxBody";
-        body.textContent = n.body;
-        main.appendChild(body);
+    const chev = document.createElement("span"); chev.className = "inboxChevron";
+    chev.textContent = expanded ? "▾" : "▸"; head.append(chev);
+    head.addEventListener("click", () => {
+      if (inboxExpanded.has(group.key)) inboxExpanded.delete(group.key); else inboxExpanded.add(group.key);
+      renderInbox();
+    });
+    wrap.append(head);
+    if (expanded) {
+      const actions = document.createElement("div"); actions.className = "inboxGroupActions";
+      const delGroup = document.createElement("button"); delGroup.type = "button"; delGroup.className = "inboxDeleteBtn";
+      delGroup.textContent = t("inbox.deleteGroup");
+      delGroup.addEventListener("click", () => openConfirm({
+        title: t("inbox.deleteGroupTitle", { count: entries.length }),
+        body: t("inbox.clearAllCount", { count: inboxItems.length }), okLabel: t("common.delete"), returnTo: inboxPanel,
+        onOk: async () => {
+          const removed = await invoke("notifications_delete_group", { serviceId: latest.service_id, groupKey: group.key }).catch(() => 0);
+          if (removed) { inboxItems = inboxItems.filter(x => inboxGroupKey(x) !== group.key); renderInboxBadge(false); renderInbox(); }
+        },
+      }));
+      actions.append(delGroup); wrap.append(actions);
+      let lastDay = null;
+      for (const n of entries) {
+        const day = inboxDayKey(n.at_ms);
+        if (day !== lastDay) {
+          lastDay = day;
+          const h = document.createElement("div"); h.className = "inboxGroupHead";
+          h.textContent = inboxDayLabel(n.at_ms); wrap.append(h);
+        }
+        const row = document.createElement("div");
+        row.className = "inboxRow clickable" + (inboxIsUnread(n) ? " unread" : "");
+        const rowMain = document.createElement("div"); rowMain.className = "inboxMain";
+        const title = document.createElement("div"); title.className = "inboxTitle";
+        title.append(inboxHighlighted(n.quiet || quietNow ? t("inbox.hiddenQuiet") : (n.title || t("inbox.noTitle")), q));
+        const meta = document.createElement("div"); meta.className = "inboxHead";
+        const tm = document.createElement("span"); tm.className = "inboxTime";
+        tm.dataset.atMs = String(n.at_ms); tm.textContent = relTimeNotif(n.at_ms); meta.append(tm);
+        if (inboxIsUnread(n)) { const dot = document.createElement("span"); dot.className = "inboxDot"; dot.title = t("inbox.unread"); meta.append(dot); }
+        rowMain.append(meta, title);
+        if (!n.quiet && !quietNow && n.body) {
+          const body = document.createElement("div"); body.className = "inboxBody";
+          body.append(inboxHighlighted(n.body, q)); rowMain.append(body);
+        }
+        const acts = document.createElement("div"); acts.className = "inboxEntryActions";
+        if (!n.quiet && !quietNow) {
+          const readBtn = document.createElement("button"); readBtn.type = "button"; readBtn.className = "inboxReadBtn";
+          readBtn.textContent = t("inbox.readBtn");
+          readBtn.addEventListener("click", (e) => { e.stopPropagation(); openInboxPeek(n, svc, readBtn); });
+          acts.append(readBtn);
+        }
+        const delBtn = document.createElement("button"); delBtn.type = "button"; delBtn.className = "inboxDeleteBtn";
+        delBtn.textContent = t("common.delete"); delBtn.setAttribute("aria-label", t("inbox.deleteEntry"));
+        delBtn.addEventListener("click", async (e) => {
+          e.stopPropagation();
+          const ok = await invoke("notifications_delete_id", { id: n.id }).catch(() => false);
+          if (ok) { inboxItems = inboxItems.filter(x => x.id !== n.id); renderInboxBadge(false); renderInbox(); }
+        });
+        acts.append(delBtn); rowMain.append(acts); row.append(rowMain);
+        row.addEventListener("click", () => openNotificationTarget(n, svc));
+        wrap.append(row);
       }
-      readBtn = document.createElement("button");
-      readBtn.type = "button";
-      readBtn.className = "inboxReadBtn";
-      readBtn.textContent = t("inbox.readBtn");
-      readBtn.setAttribute("aria-label", t("inbox.readFrom", { name: s ? s.name : n.service_id }));
-      readBtn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        openInboxPeek(n, s, readBtn);
-      });
-      main.appendChild(readBtn);
     }
-    row.append(ic, main);
-    if (!quiet) {
-      row.classList.add("clickable");
-      row.title = t("inbox.read");
-      row.addEventListener("click", () => openInboxPeek(n, s, readBtn));
-    }
-    list.appendChild(row);
+    list.append(wrap);
   }
 }
 
@@ -7174,15 +7203,14 @@ function renderInbox() {
 async function refreshInboxFromStore() {
   try {
     const list = await invoke("notifications_list");
+    inboxStoreBlocked = false;
     if (!Array.isArray(list)) return;
     const scroller = el("inboxList");
     const top = scroller ? scroller.scrollTop : 0;
     inboxItems = list;
     if (inboxPeekItem) {
       const cur = inboxPeekItem;
-      const fresh = list.find(x => x.service_id === cur.service_id
-        && ((cur.tag && x.tag === cur.tag)
-          || (x.at_ms === cur.at_ms && x.title === cur.title && x.body === cur.body)));
+      const fresh = list.find(x => x.id === cur.id);
       if (fresh) {
         inboxPeekItem = fresh;
         el("inboxPeekTime").textContent = relTimeNotif(fresh.at_ms);
@@ -7197,27 +7225,19 @@ async function refreshInboxFromStore() {
       if (scroller) scroller.scrollTop = top;
     }
     renderInboxBadge(false);
-  } catch (_) {}
+  } catch (e) {
+    if (String(e).includes("notification-store-blocked")) {
+      inboxStoreBlocked = true; inboxItems = []; renderInboxBadge(false);
+      if (!inboxPanel.hidden) renderInbox();
+    }
+  }
 }
 
 async function openInbox() {
   await refreshInboxFromStore();
-  // Snapshot the unread set BEFORE the watermark moves: the
-  // badge clears as soon as the drawer opens (as before), but
-  // these entries keep their dot + tint for the whole open
-  // session and only lose them on the NEXT open (v0.11.1,
-  // research decision D3). Entries arriving while the drawer
-  // is open are never in the snapshot, so they get no dot.
-  inboxUnreadSnapshot = new Set(inboxItems.filter(x => x.at_ms > inboxSeenAt));
+  inboxUnreadSnapshot = new Set(inboxItems.filter(inboxIsUnread));
   renderInbox();
   await showDrawer(inboxPinnedPref ? "inboxPinned" : "inbox", { focus: true });
-  // Opening the drawer reads everything in it: the watermark
-  // moves to the newest entry and the badge clears. A pin
-  // suspended by a narrow window shows nothing, so it reads
-  // nothing either (v0.19.0) — the badge stays honest until
-  // the panel is actually on screen.
-  if (drawerVisible() && inboxItems.length) inboxSeenAt = Math.max(inboxSeenAt, inboxItems[0].at_ms);
-  saveInboxSeenAt();
   renderInboxBadge(false);
 }
 
@@ -7261,6 +7281,12 @@ el("inboxSearchClear").addEventListener("click", () => {
 // The pin button itself only toggles the preference: pinning
 // keeps the panel where it is; unpinning leaves it open as a
 // temporary drawer that the next outside press dismisses.
+el("inboxExpandAll").addEventListener("click", () => {
+  for (const g of inboxGroups(inboxItems)) inboxExpanded.add(g.key);
+  renderInbox();
+});
+el("inboxCollapseAll").addEventListener("click", () => { inboxExpanded.clear(); renderInbox(); });
+el("inboxFilter").addEventListener("change", () => { inboxFilter = el("inboxFilter").value; renderInbox(); });
 el("inboxPinBtn").addEventListener("click", async () => {
   inboxPinnedPref = !inboxPinnedPref;
   saveInboxPinnedPref();
@@ -7287,8 +7313,10 @@ el("inboxMenuBtn").addEventListener("click", () => {
 });
 // "Tandai semua dibaca": moves the watermark and drops the
 // dots in the open drawer — the entries themselves stay.
-el("inboxMarkRead").addEventListener("click", () => {
+el("inboxMarkRead").addEventListener("click", async () => {
   hideInboxMenu();
+  await invoke("notifications_mark_all_read").catch(() => 0);
+  for (const n of inboxItems) n.read = true;
   if (inboxItems.length) inboxSeenAt = Math.max(inboxSeenAt, inboxItems[0].at_ms);
   inboxUnreadSnapshot = new Set();
   saveInboxSeenAt();
@@ -7305,7 +7333,7 @@ el("inboxClear").addEventListener("click", () => {
     returnTo: inboxPanel,
     onOk: async () => {
       await invoke("notifications_clear").catch(() => {});
-      inboxItems = [];
+      inboxItems = []; inboxStoreBlocked = false; inboxExpanded.clear();
       renderInboxBadge(false);
       await openInbox();
     },
@@ -7320,12 +7348,12 @@ window.__TAURI__.event.listen("notif-added", (e) => {
   const n = e.payload;
   if (!n || typeof n.at_ms !== "number") return;
   inboxItems.unshift(n);
-  if (inboxItems.length > 200) inboxItems.length = 200;
-  if (!inboxPanel.hidden) {
-    inboxSeenAt = Math.max(inboxSeenAt, n.at_ms);
-    saveInboxSeenAt();
-    renderInbox();
-  }
+  const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+  inboxItems = inboxItems.filter(x => x.at_ms >= cutoff);
+  const perSvc = new Map();
+  inboxItems = inboxItems.filter(x => { const c = (perSvc.get(x.service_id) || 0) + 1; perSvc.set(x.service_id, c); return c <= 100; });
+  if (inboxItems.length > 500) inboxItems.length = 500;
+  if (!inboxPanel.hidden && !appLocked) renderInbox();
   renderInboxBadge(true);
 });
 
@@ -7338,10 +7366,6 @@ window.__TAURI__.event.listen("notif-added", (e) => {
 // drawer closes, and the pinned panel itself ignores it.
 // A tag replacement changed the store (v0.19.5): refresh
 // the mirror instead of waiting for a restart.
-window.__TAURI__.event.listen("notif-replaced", () => {
-  refreshInboxFromStore();
-});
-
 window.__TAURI__.event.listen("page-pointer", () => {
   drawerOutsidePress();
 });
@@ -7354,7 +7378,9 @@ function loadNotificationsDeferred() {
     inboxItems = Array.isArray(list) ? list : [];
     renderInboxBadge(false);
     if (!inboxPanel.hidden) inboxBecameVisible();
-  }).catch(() => {});
+  }).catch((e) => {
+    if (String(e).includes("notification-store-blocked")) inboxStoreBlocked = true;
+  });
 }
 // A fresh UI always starts with the drawer strip free: reset
 // the Rust flag so a UI reload mid-drawer cannot strand the
@@ -7944,6 +7970,9 @@ async function lockApp() {
   // with its preference untouched.
   drawerLocked = true;
   closeInboxPeek(false);
+  el("inboxList").innerHTML = "";
+  el("inboxSearch").value = "";
+  el("inboxBadge").hidden = true;
   if (drawerState === "inbox" || drawerState === "downloads") drawerState = "closed";
   if (drawerState === "downloadsOverPin") drawerState = "inboxPinned";
   paintDrawer();
