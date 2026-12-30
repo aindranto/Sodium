@@ -5830,8 +5830,8 @@ enum NotifRecord {
 }
 
 const NOTIF_MAX_TOTAL: usize = 500;
-const NOTIF_MAX_PER_SERVICE: usize = 100;
-const NOTIF_MAX_AGE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+const NOTIF_MAX_PER_SERVICE: usize = 250;
+const NOTIF_MAX_AGE_MS: u64 = 14 * 24 * 60 * 60 * 1000;
 
 fn normalize_notification(note: &mut PageNotification) {
     // Bound every stored string, not only content: a crafted
@@ -5896,7 +5896,7 @@ fn record_notification(list: &mut Vec<PageNotification>, mut note: PageNotificat
 
 fn prune_notifications(list: &mut Vec<PageNotification>, now_ms: u64) {
     // A future timestamp (clock skew, crafted store) must
-    // not defeat the 7-day retention forever: clamp it to
+    // not defeat the 14-day retention forever: clamp it to
     // now, so it ages out like any other entry.
     for n in list.iter_mut() { if n.at_ms > now_ms { n.at_ms = now_ms; } }
     let cutoff = now_ms.saturating_sub(NOTIF_MAX_AGE_MS);
@@ -11243,11 +11243,11 @@ mod tests {
     fn history_limits_and_quiet_metadata() {
         let now = 100 * 24 * 60 * 60 * 1000u64;
         let mut list = Vec::new();
-        for i in 0..150u64 { list.push(test_note("wa", now - i*1000, "a", "Chat", &format!("m{i}"))); }
+        for i in 0..300u64 { list.push(test_note("wa", now - i*1000, "a", "Chat", &format!("m{i}"))); }
         list.reverse();
         list.push(test_note("wa", now - NOTIF_MAX_AGE_MS - 1, "old", "Chat", "lama"));
         prune_notifications(&mut list, now);
-        assert_eq!(list.iter().filter(|n| n.service_id=="wa").count(), 100);
+        assert_eq!(list.iter().filter(|n| n.service_id=="wa").count(), 250);
         assert!(list.iter().all(|n| n.body != "lama"));
         let mut q = test_note("wa", now, "secret-tag", "Nama Rahasia", "isi rahasia");
         q.quiet = true; normalize_notification(&mut q);
@@ -11320,7 +11320,7 @@ mod tests {
     fn finish_loaded_large_store_caps_without_quadratic_dedup() {
         // Store besar sintetis: 20000 entri kecil, banyak
         // duplikat teknis dan Senyap beruntun. Hasil wajib
-        // kena batas total 500 dan per layanan 100.
+        // kena batas total 500 dan per layanan 250.
         let now = 100 * 24 * 60 * 60 * 1000u64;
         let mut raw = Vec::new();
         for i in 0..20_000u64 {

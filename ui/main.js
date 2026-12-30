@@ -7148,14 +7148,6 @@ function renderInbox() {
   const count = el("inboxSearchCount");
   if (count) count.textContent = (q || inboxFilter !== "all")
     ? t(inboxItems.length === 1 ? "count.ofTotal.one" : "count.ofTotal.other", { shown: shownItems.length, total: inboxItems.length }) : "";
-  const shownGroups = inboxGroups(shownItems);
-  const groupOpen = (g) => q ? !inboxSearchCollapsed.has(g.key) : inboxExpanded.has(g.key);
-  const expandBtn = el("inboxExpandAll");
-  if (expandBtn) expandBtn.setAttribute("aria-expanded",
-    String(shownGroups.length > 0 && shownGroups.every(groupOpen)));
-  const collapseBtn = el("inboxCollapseAll");
-  if (collapseBtn) collapseBtn.setAttribute("aria-expanded",
-    String(shownGroups.length > 0 && shownGroups.some(groupOpen)));
   list.innerHTML = "";
   if (inboxStoreBlocked) {
     const wrap = document.createElement("div"); wrap.className = "inboxEmpty";
@@ -7174,19 +7166,25 @@ function renderInbox() {
     wrap.append(title, sub); list.append(wrap); restoreFocusScroll(); return;
   }
   const quietNow = muteOnNow();
-  for (const group of inboxGroups(shownItems)) {
-    const entries = group.entries;
-    const latest = entries[0];
-    const svc = services.find(x => x.id === latest.service_id);
-    const svcName = svc ? svc.name : latest.service_id;
-    const unread = entries.filter(inboxIsUnread).length;
-    const svcUnread = inboxItems.filter(x => x.service_id === latest.service_id && inboxIsUnread(x)).length;
-    const expanded = q ? !inboxSearchCollapsed.has(group.key) : inboxExpanded.has(group.key);
-    const wrap = document.createElement("section"); wrap.className = "inboxChatGroup";
-    const head = document.createElement("button"); head.type = "button"; head.className = "inboxChatHead";
-    head.setAttribute("aria-expanded", String(expanded));
-    head.dataset.inboxFocus = "group:" + group.key;
-    head.title = t("inbox.serviceUnread", { name: svcName, count: svcUnread });
+  let lastDay = null;
+  for (const n of shownItems) {
+    const svc = services.find(x => x.id === n.service_id);
+    const svcName = svc ? svc.name : n.service_id;
+    const day = inboxDayKey(n.at_ms);
+    if (day !== lastDay) {
+      lastDay = day;
+      const h = document.createElement("div"); h.className = "inboxGroupHead";
+      h.textContent = inboxDayLabel(n.at_ms); list.append(h);
+    }
+    const row = document.createElement("div");
+    row.className = "inboxRow clickable" + (inboxIsUnread(n) ? " unread" : "");
+    row.tabIndex = 0; row.setAttribute("role", "button");
+    row.setAttribute("aria-label", t("pattern.openService", { name: svcName }));
+    row.dataset.inboxFocus = "entry:" + n.id;
+    row.addEventListener("keydown", (e) => {
+      if (e.target !== row) return;
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openNotificationTarget(n, svc); }
+    });
     const ic = document.createElement("span"); ic.className = "inboxIcon";
     if (svc && svc.img) {
       const im = document.createElement("img"); im.src = svc.img; im.alt = "";
@@ -7194,132 +7192,45 @@ function renderInbox() {
       im.onerror = () => { im.replaceWith(iconVisual(svc, 16)); if (svc.color) ic.style.background = svc.color; };
       ic.append(im);
     } else if (svc) { ic.append(iconVisual(svc, 16)); if (svc.color) ic.style.background = svc.color; }
-    else { const tx = document.createElement("span"); tx.className = "txtIcon"; tx.textContent = latest.service_id.slice(0,2); ic.append(tx); }
-    const main = document.createElement("span"); main.className = "inboxGroupMain";
-    const name = document.createElement("span"); name.className = "inboxGroupName";
-    name.append(inboxHighlighted(latest.quiet || quietNow ? t("inbox.quietGroup") : (latest.group_name || latest.title || svcName), q));
-    const svcLine = document.createElement("span"); svcLine.className = "inboxGroupSvc";
-    svcLine.append(inboxHighlighted(
-      latest.quiet || quietNow
-        ? svcName + " · " + t("inbox.quietGroupMeta", { count: entries.length })
-        : svcName, q));
-    main.append(name, document.createElement("br"), svcLine);
-    if (!latest.quiet && !quietNow && (latest.body || latest.title)) {
-      const snip = document.createElement("span"); snip.className = "inboxGroupSnippet";
-      snip.append(inboxHighlighted(latest.body || latest.title, q)); main.append(snip);
+    else { const tx = document.createElement("span"); tx.className = "txtIcon"; tx.textContent = n.service_id.slice(0,2); ic.append(tx); }
+    const rowMain = document.createElement("div"); rowMain.className = "inboxMain";
+    const head = document.createElement("div"); head.className = "inboxHead";
+    const title = document.createElement("div"); title.className = "inboxTitle";
+    title.append(inboxHighlighted(n.quiet || quietNow ? t("inbox.quietGroup") : (n.group_name || n.title || svcName), q));
+    const tm = document.createElement("span"); tm.className = "inboxTime";
+    tm.dataset.atMs = String(n.at_ms); tm.textContent = relTimeNotif(n.at_ms);
+    head.append(title, tm);
+    if (inboxIsUnread(n)) { const dot = document.createElement("span"); dot.className = "inboxDot"; dot.title = t("inbox.unread"); head.append(dot); }
+    const svcLine = document.createElement("div"); svcLine.className = "inboxSvc";
+    svcLine.append(inboxHighlighted(svcName, q));
+    rowMain.append(head, svcLine);
+    if (!n.quiet && !quietNow && n.body) {
+      const body = document.createElement("div"); body.className = "inboxBody";
+      body.append(inboxHighlighted(n.body, q)); rowMain.append(body);
     }
-    const time = document.createElement("span"); time.className = "inboxTime";
-    time.dataset.atMs = String(latest.at_ms); time.textContent = relTimeNotif(latest.at_ms);
-    head.append(ic, main, time);
-    if (unread) {
-      const badge = document.createElement("span"); badge.className = "inboxCountBadge";
-      badge.textContent = unread > 99 ? "99+" : String(unread);
-      badge.title = t("inbox.groupUnread", { count: unread }); head.append(badge);
+    const acts = document.createElement("div"); acts.className = "inboxEntryActions";
+    if (!n.quiet && !quietNow) {
+      const readBtn = document.createElement("button"); readBtn.type = "button"; readBtn.className = "inboxReadBtn";
+      readBtn.textContent = t("inbox.readBtn"); readBtn.dataset.inboxFocus = "read:" + n.id;
+      readBtn.addEventListener("click", (e) => { e.stopPropagation(); openInboxPeek(n, svc, readBtn); });
+      acts.append(readBtn);
     }
-    const chev = document.createElement("span"); chev.className = "inboxChevron";
-    chev.textContent = expanded ? "▾" : "▸"; head.append(chev);
-    head.addEventListener("click", () => {
-      if (q) {
-        if (inboxSearchCollapsed.has(group.key)) inboxSearchCollapsed.delete(group.key);
-        else inboxSearchCollapsed.add(group.key);
-      } else if (inboxExpanded.has(group.key)) inboxExpanded.delete(group.key);
-      else inboxExpanded.add(group.key);
-      renderInbox();
-    });
-    wrap.append(head);
-    if (expanded) {
-      const actions = document.createElement("div"); actions.className = "inboxGroupActions";
-      const delGroup = document.createElement("button"); delGroup.type = "button"; delGroup.className = "inboxDeleteBtn";
-      delGroup.textContent = t("inbox.deleteGroup");
-      delGroup.dataset.inboxFocus = "delgroup:" + group.key;
-      delGroup.addEventListener("click", () => {
-        // Rust deletes the whole group, so confirmation must
-        // count every entry in it, including ones hidden by
-        // search or filter right now. Never delete more than
-        // the number confirmed.
-        const confirmedIds = inboxItems.filter(x => inboxGroupKey(x) === group.key).map(x => x.id);
-        const totalInGroup = confirmedIds.length;
-        const hidden = totalInGroup - entries.length;
-        openConfirm({
-          title: t("inbox.deleteGroupTitle", { count: totalInGroup }),
-          body: hidden > 0
-            ? t("inbox.deleteGroupBodyHidden", { count: totalInGroup, hidden })
-            : t("inbox.deleteGroupBody", { count: totalInGroup }),
-          okLabel: t("common.delete"), returnTo: inboxPanel,
-          onOk: () => withInboxPending(async () => {
-            // Only the confirmed ids are deleted; an entry
-            // arriving while the dialog was open survives.
-            let err = null;
-            const removed = await invoke("notifications_delete_group", { serviceId: latest.service_id, groupKey: group.key, ids: confirmedIds }).catch((e) => { err = e; return 0; });
-            if (removed) {
-              const gone = new Set(confirmedIds);
-              inboxItems = inboxItems.filter(x => !gone.has(x.id));
-              renderInboxBadge(false); renderInbox();
-              if (removed !== confirmedIds.length) refreshInboxFromStore();
-            } else {
-              inboxActionToast(err, "inbox.deleteFailed", "inbox.deletePersistFailed"); refreshInboxFromStore();
-            }
-          }),
-        });
+    const delBtn = document.createElement("button"); delBtn.type = "button"; delBtn.className = "inboxDeleteBtn";
+    delBtn.textContent = t("common.delete"); delBtn.setAttribute("aria-label", t("inbox.deleteEntry"));
+    delBtn.dataset.inboxFocus = "del:" + n.id;
+    delBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      withInboxPending(async () => {
+        let err = null;
+        const ok = await invoke("notifications_delete_id", { id: n.id }).catch((e) => { err = e; return false; });
+        if (ok) { inboxItems = inboxItems.filter(x => x.id !== n.id); renderInboxBadge(false); renderInbox(); }
+        else { inboxActionToast(err, "inbox.deleteFailed", "inbox.deletePersistFailed"); refreshInboxFromStore(); }
       });
-      actions.append(delGroup); wrap.append(actions);
-      let lastDay = null;
-      for (const n of entries) {
-        const day = inboxDayKey(n.at_ms);
-        if (day !== lastDay) {
-          lastDay = day;
-          const h = document.createElement("div"); h.className = "inboxGroupHead";
-          h.textContent = inboxDayLabel(n.at_ms); wrap.append(h);
-        }
-        const row = document.createElement("div");
-        row.className = "inboxRow clickable" + (inboxIsUnread(n) ? " unread" : "");
-        row.tabIndex = 0; row.setAttribute("role", "button");
-        row.setAttribute("aria-label", t("pattern.openService", { name: svcName }));
-        row.dataset.inboxFocus = "entry:" + n.id;
-        row.addEventListener("keydown", (e) => {
-          if (e.target !== row) return;
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault(); openNotificationTarget(n, svc);
-          }
-        });
-        const rowMain = document.createElement("div"); rowMain.className = "inboxMain";
-        const title = document.createElement("div"); title.className = "inboxTitle";
-        title.append(inboxHighlighted(n.quiet || quietNow ? t("inbox.hiddenQuiet") : (n.title || t("inbox.noTitle")), q));
-        const meta = document.createElement("div"); meta.className = "inboxHead";
-        const tm = document.createElement("span"); tm.className = "inboxTime";
-        tm.dataset.atMs = String(n.at_ms); tm.textContent = relTimeNotif(n.at_ms); meta.append(tm);
-        if (inboxIsUnread(n)) { const dot = document.createElement("span"); dot.className = "inboxDot"; dot.title = t("inbox.unread"); meta.append(dot); }
-        rowMain.append(meta, title);
-        if (!n.quiet && !quietNow && n.body) {
-          const body = document.createElement("div"); body.className = "inboxBody";
-          body.append(inboxHighlighted(n.body, q)); rowMain.append(body);
-        }
-        const acts = document.createElement("div"); acts.className = "inboxEntryActions";
-        if (!n.quiet && !quietNow) {
-          const readBtn = document.createElement("button"); readBtn.type = "button"; readBtn.className = "inboxReadBtn";
-          readBtn.textContent = t("inbox.readBtn");
-          readBtn.dataset.inboxFocus = "read:" + n.id;
-          readBtn.addEventListener("click", (e) => { e.stopPropagation(); openInboxPeek(n, svc, readBtn); });
-          acts.append(readBtn);
-        }
-        const delBtn = document.createElement("button"); delBtn.type = "button"; delBtn.className = "inboxDeleteBtn";
-        delBtn.textContent = t("common.delete"); delBtn.setAttribute("aria-label", t("inbox.deleteEntry"));
-        delBtn.dataset.inboxFocus = "del:" + n.id;
-        delBtn.addEventListener("click", (e) => {
-          e.stopPropagation();
-          withInboxPending(async () => {
-            let err = null;
-            const ok = await invoke("notifications_delete_id", { id: n.id }).catch((e) => { err = e; return false; });
-            if (ok) { inboxItems = inboxItems.filter(x => x.id !== n.id); renderInboxBadge(false); renderInbox(); }
-            else { inboxActionToast(err, "inbox.deleteFailed", "inbox.deletePersistFailed"); refreshInboxFromStore(); }
-          });
-        });
-        acts.append(delBtn); rowMain.append(acts); row.append(rowMain);
-        row.addEventListener("click", () => openNotificationTarget(n, svc));
-        wrap.append(row);
-      }
-    }
-    list.append(wrap);
+    });
+    acts.append(delBtn); rowMain.append(acts);
+    row.append(ic, rowMain);
+    row.addEventListener("click", () => openNotificationTarget(n, svc));
+    list.append(row);
   }
   restoreFocusScroll();
 }
@@ -7424,20 +7335,6 @@ el("inboxSearchClear").addEventListener("click", () => {
 // The pin button itself only toggles the preference: pinning
 // keeps the panel where it is; unpinning leaves it open as a
 // temporary drawer that the next outside press dismisses.
-el("inboxExpandAll").addEventListener("click", () => {
-  const searching = el("inboxSearch").value.trim();
-  const shown = inboxGroups(inboxShownItems());
-  if (searching) for (const g of shown) inboxSearchCollapsed.delete(g.key);
-  else for (const g of shown) inboxExpanded.add(g.key);
-  renderInbox();
-});
-el("inboxCollapseAll").addEventListener("click", () => {
-  const searching = el("inboxSearch").value.trim();
-  const shown = inboxGroups(inboxShownItems());
-  if (searching) for (const g of shown) inboxSearchCollapsed.add(g.key);
-  else for (const g of shown) inboxExpanded.delete(g.key);
-  renderInbox();
-});
 el("inboxFilter").addEventListener("change", () => { inboxFilter = el("inboxFilter").value; renderInbox(); });
 el("inboxPinBtn").addEventListener("click", async () => {
   inboxPinnedPref = !inboxPinnedPref;
@@ -7522,10 +7419,10 @@ window.__TAURI__.event.listen("notif-added", (e) => {
   if (!n || typeof n.at_ms !== "number") return;
   if (inboxRefreshInFlight) inboxLiveDuringRefresh.unshift(n);
   inboxItems.unshift(n);
-  const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+  const cutoff = Date.now() - 14 * 24 * 60 * 60 * 1000;
   inboxItems = inboxItems.filter(x => x.at_ms >= cutoff);
   const perSvc = new Map();
-  inboxItems = inboxItems.filter(x => { const c = (perSvc.get(x.service_id) || 0) + 1; perSvc.set(x.service_id, c); return c <= 100; });
+  inboxItems = inboxItems.filter(x => { const c = (perSvc.get(x.service_id) || 0) + 1; perSvc.set(x.service_id, c); return c <= 250; });
   if (inboxItems.length > 500) inboxItems.length = 500;
   if (!inboxPanel.hidden && !appLocked) renderInbox();
   renderInboxBadge(true);
