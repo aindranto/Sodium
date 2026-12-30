@@ -1,44 +1,38 @@
-# Snapshot Sodium Dev 0.27.1
+# Snapshot Sodium Dev 0.27.2
 
-Cabang `test/base-v0.19.9-dev`. Basis history Dev 0.27.0 commit `c01fe52c272b954572f83658b4db3e3fb6c0fe01`, patch pertama 0.27.1 commit `8bf5c6721158834730835356838ba27242212b6e`. Commit snapshot final dicatat di laporan penyerahan dan manifest zip dari Vega, karena berkas ini ikut di dalam snapshot itu. Main tidak disentuh. Tidak publish, tidak merge, tidak tag, tidak rilis, website tidak diubah. Installer ditahan sampai audit ulang tim dan gerbang Floria.
+Cabang `test/base-v0.19.9-dev`. Basis Dev 0.27.1 commit `4a37d0d69b10f03155700b7d933515a93ceed604` (history notifikasi Dev 0.27.0 commit `c01fe52c272b954572f83658b4db3e3fb6c0fe01`, patch 0.27.1 `8bf5c6721158834730835356838ba27242212b6e` dan `4a37d0d`). Commit snapshot 0.27.2 dicatat di laporan penyerahan, karena berkas ini ikut di dalam snapshot itu. Main tidak disentuh. Tidak publish, tidak merge, tidak tag, tidak rilis, website tidak diubah. Installer ditahan sampai audit ulang tim dan gerbang Floria.
 
-Identitas Dev: productName Sodium Dev, identifier `id.sodium.dev`, versi 0.27.1 di `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, dan paket sodium di `src-tauri/Cargo.lock`. README cabang menyebut Sodium Dev 0.27.1.
+Identitas Dev: productName Sodium Dev, identifier `id.sodium.dev`, versi 0.27.2 di `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, dan paket sodium di `src-tauri/Cargo.lock`. README cabang menyebut Sodium Dev 0.27.2.
 
-## History notifikasi Dev 0.27.0 yang diteruskan
+Keputusan Agung 30 Des 2026 yang diteruskan: history semua notifikasi, grup per chat, isi hanya sesudah enkripsi DPAPI di Windows (metadata saja non-Windows), batas 500 total dan 100 per layanan dan 7 hari, Senyap metadata saja, cari dan filter, Gmail apa adanya bukan inbox, klik membuka layanan saja cukup Dev pertama. Ekspor pengaturan tanpa history.
 
-Keputusan Agung 30 Des 2026: history semua notifikasi, grup per chat, isi hanya sesudah enkripsi, batas 500 total dan 100 per layanan dan 7 hari, Senyap metadata saja, cari dan filter masuk, Gmail apa adanya, enkripsi Dev pertama, klik membuka layanan saja cukup untuk Dev pertama.
+## Perbaikan Dev 0.27.2
 
-Panel mengelompokkan per chat atau pengirim, header nama layanan jumlah belum dibaca waktu terbaru, buka tutup grup, Buka semua dan Tutup semua, filter Belum dibaca Semua Hari ini Kemarin, cari nama layanan nama chat isi yang boleh disimpan. Tag hanya kunci grup, pesan baru tag sama tetap masuk. Gmail menampilkan notifikasi yang dikirim Gmail, bukan seluruh inbox. Riwayat terenkripsi DPAPI CurrentUser di Windows, metadata saja di non-Windows, Senyap dan terkunci tidak menyimpan judul isi tag nama grup. Ekspor pengaturan tanpa history.
-
-## Perbaikan Dev 0.27.1
-
-1. Dialog Hapus grup jujur jumlah. Judul dan isi memakai jumlah grup sebenarnya, termasuk entri tersembunyi oleh pencarian atau filter, dengan kalimat khusus dwibahasa bila ada yang tersembunyi. Tidak menghapus lebih dari yang dikonfirmasi.
-2. Gagal simpan dan hapus terlihat. Kegagalan `remove_file` plaintext sesudah migrasi, kegagalan clear, dan kegagalan `write_atomic` persist biasa menjadi store blocked, log stage tanpa isi, event UI, banner dan toast dwibahasa. Clear yang gagal tidak mengosongkan UI seolah bersih. Panel blocked tetap bisa memakai Bersihkan dengan konfirmasi khusus riwayat rusak, termasuk daftar kosong.
-3. Persist tidak menimpa history lama. Boot terkunci atau panel belum dibuka, notif live antre di memori dan persist digerbang sampai store selesai dimuat dan digabung. Sesudah unlock panel pinned dan store di-refresh. Gagal baca store menjadi blocked dan persist tetap tertahan.
-4. Migrasi plaintext aman. Load menemukan `notifications.dpapi`, dekripsi dibuktikan dulu, baru `notifications.json` dan `.bak` dibersihkan. Hapus gagal berarti blocked. Verifikasi migrasi membandingkan isi hasil dekripsi, bukan hanya jumlah.
-5. Store besar tidak hang kuadratik. Load menormalkan, menyaring umur, mengurutkan sekali, dedup lewat hash map, lalu prune batas total 500 dan per layanan 100. Senyap beruntun di dalam 5 detik semua dihitung, tidak gabung hilang.
-6. Aksi panel gagal jujur. Hapus entri, hapus grup, tandai dibaca, tandai semua dibaca, bersihkan, dan persist yang gagal menampilkan toast dan refresh dari store. UI tidak dikosongkan bila invoke gagal.
-7. Akses keyboard dan aria. Baris notifikasi bisa difokus, role button, Enter dan Space membuka layanan, label Baca notifikasi dari nama layanan. Aria-label filter benar, Buka semua membawa `aria-expanded` dan `aria-controls`, pencarian mengontrol daftar, grup saat pencarian bisa ditutup dan aria-expanded mengikuti tampilan. Grup Senyap dibedakan nama layanan, jumlah Senyap, dan waktu terbaru. Render ulang menjaga fokus dan posisi scroll sebisa mungkin.
+1. Hapus grup hanya ID terkonfirmasi. Dialog menangkap daftar ID grup saat dibuka, Rust `notifications_delete_group` hanya menghapus ID itu di layanan dan grup yang sama. Entri baru yang datang saat dialog terbuka tidak ikut terhapus, jumlah dialog tidak pernah menutupi lebih dari yang ditampilkan.
+2. Banner blocked menyebut plaintext. Alasan blocked disimpan Rust dan diteruskan ke UI. Plaintext tertinggal dan plaintext rusak punya kalimat dwibahasa sendiri yang menyebut `notifications.json` dan `notifications.json.bak` serta pilihan pemulihan: Bersihkan di menu panel, atau tutup Sodium lalu hapus atau periksa berkas manual di folder data. Banner blocked selalu menampilkan baris pilihan pemulihan.
+3. Unlock menunggu Rust. `unlockApp` meng-await `set_app_locked` false dengan retry singkat sebelum refresh inbox, jadi panel tidak tampak kosong karena Rust masih menganggap terkunci.
+4. Pending guard aksi panel. Hapus entri, hapus grup, hapus dari peek, tandai semua dibaca, dan Bersihkan berjalan satu per satu; klik ganda tidak mengirim perintah dua kali. Klik baris saat aksi berjalan diabaikan.
+5. Buka semua dan Tutup semua mengikuti state pencarian. Saat mencari, keduanya bekerja pada grup hasil pencarian; mengetik tidak lagi mereset grup yang ditutup pengguna selama pencarian. `aria-expanded` Buka semua mengikuti state yang sedang tampil.
+6. Aria-label baris notifikasi menjadi Buka layanan nama layanan dwibahasa (`pattern.openService`), sesuai aksi klik baris. Tombol Baca tetap jalur peek.
+7. P2 Aurum. Panjang `service_id` maks 64, `id` maks 200, `source` maks 32 dibatasi di normalisasi, selain judul isi tag yang sudah dibatasi. Timestamp masa depan di-clamp ke sekarang di prune dan load, jadi tidak mengalahkan retensi 7 hari selamanya. Load store yang gagal bisa retry sesi yang sama pada buka panel berikutnya, load diserialkan kunci khusus dan tanda selesai hanya sesudah sukses. Plaintext rusak jatuh ke `.bak`, `.bak` saja bermigrasi, keduanya rusak menjadi blocked plaintext-rusak dengan jalur pemulihan jujur di banner.
 
 ## Hasil uji yang sudah jalan di VM
 
 - `node --check ui/main.js` lolos.
 - `node scripts/check-t-shadow.js` lolos, tidak ada shadow `t`.
-- Paritas kamus ID dan EN sama jumlah kunci dan placeholder. Angka final dicatat di laporan penyerahan sesudah uji ulang.
-- Harness dialog dua grup jumlah grup beda dari total panel, judul dan isi ID dan EN memakai jumlah grup. Harness tambahan jalur pencarian dan filter memakai jumlah total grup termasuk tersembunyi.
-- Tes Rust sintetis ditulis untuk Senyap beruntun, gabung saved dengan live antre boot terkunci, store besar 20000 entri kena batas, duplikat teknis, dan `remove_history_file` berkas hilang berkas ada dan direktori penghalang. Cargo tidak tersedia di VM ini, jadi tes Rust pertama kali jalan di CI. Jangan klaim tes Rust lolos sebelum CI hijau dibaca lognya.
-- Render visual aplikasi berjalan, klik nyata, DPAPI Windows, migrasi berkas asli, dan cold open profil nyata belum terbukti dari VM.
+- Harness paritas kamus ID dan EN 925 kunci, placeholder sepasang, kunci banner plaintext ada dwibahasa.
+- Harness logika: pemetaan alasan blocked ke banner, pending guard klik ganda hanya jalan sekali, ID terkonfirmasi menyisakan entri baru, ketikan tidak reset grup tertutup, Buka/Tutup semua state pencarian, aria Buka layanan, unlock await.
+- Tes Rust sintetis baru ditulis: hapus grup per ID terkonfirmasi menyisakan entri baru, timestamp masa depan ter-clamp lalu kedaluwarsa sesudah 7 hari, batas panjang service_id id source. Cargo tidak tersedia di VM ini, tes Rust pertama kali jalan di CI. Jangan klaim tes Rust lolos sebelum log CI hijau dibaca.
+- Render visual, klik nyata, DPAPI Windows, migrasi berkas asli, cold open profil nyata belum terbukti dari VM.
 
 ## Butir uji lapangan Agung
 
-1. Cold open Sodium Dev 0.27.1, panel notifikasi, WhatsApp satu chat beberapa pesan tampil semua dalam grup, grup lain terpisah.
-2. Cari atau filter sampai sebagian grup tersembunyi, Hapus grup ini, angka konfirmasi sama jumlah sebenarnya termasuk tersembunyi.
-3. Gmail beberapa notifikasi tampil apa adanya, tidak diklaim inbox lengkap.
-4. Mode Senyap beberapa notifikasi beruntun, jumlah Senyap bertambah, isi tidak tampil.
-5. Kunci aplikasi, notifikasi masuk, unlock, history lama tetap ada dan notif saat terkunci tampil metadata saja.
-6. Panel pinned sesudah unlock refresh isinya.
-7. Keyboard Tab ke baris notifikasi, Enter dan Space membuka layanan, fokus dan scroll tidak lompat sesudah render ulang.
-8. Hapus entri, hapus grup, tandai dibaca, Bersihkan, restart Sodium, hasil tetap.
-9. Bahasa Indonesia dan Inggris panel, dialog hapus grup, filter, banner gagal bila muncul.
+1. Cold open Sodium Dev 0.27.2, panel notifikasi, grup per chat tampil semua, cari dan filter jalan.
+2. Buka dialog Hapus grup, kirim notifikasi baru ke grup sama selagi dialog terbuka, konfirmasi: entri baru tetap ada, yang terkonfirmasi hilang.
+3. Cari, tutup satu grup hasil, lanjut mengetik: grup tetap tertutup. Buka semua dan Tutup semua saat mencari bekerja pada hasil pencarian.
+4. Klik ganda cepat Hapus, Tandai semua dibaca, Bersihkan: tidak ada aksi dobel atau toast aneh.
+5. Kunci aplikasi, notifikasi masuk, unlock: panel pinned langsung berisi history, tidak kosong sesaat.
+6. Keyboard Tab ke baris notifikasi, label pembaca layar Buka layanan, Enter membuka layanan.
+7. Mode Senyap beruntun jumlah bertambah isi tidak tampil, Gmail apa adanya, restart history tetap, bahasa Indonesia dan Inggris panel dan banner.
 
 Installer setup Dev diserahkan hanya sesudah audit ulang dan gerbang Floria. Publish hanya sesudah vonis lapangan Agung, cek issue GitHub open, dan persetujuan publish terpisah.

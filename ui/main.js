@@ -6858,6 +6858,24 @@ let inboxExpanded = new Set();
 let inboxSearchCollapsed = new Set();
 let inboxStoreBlocked = false;
 let inboxStoreBlockedKey = "inbox.storeBlocked";
+// One inbox mutation at a time: double clicks on delete,
+// mark-read, or clear must not fire the command twice.
+let inboxActionPending = false;
+async function withInboxPending(fn) {
+  if (inboxActionPending) return;
+  inboxActionPending = true;
+  try { await fn(); } finally { inboxActionPending = false; }
+}
+// Rust stage/reason -> banner wording. Plaintext left behind
+// and plaintext corrupt are named as plaintext, with the
+// recovery choices in the banner text itself.
+function inboxBlockedKeyFor(reason) {
+  const r = String(reason || "");
+  if (r.includes("plaintext_remove") || r.includes("plaintext-left")) return "inbox.storePlaintextLeft";
+  if (r.includes("plaintext_corrupt") || r.includes("plaintext-corrupt")) return "inbox.storePlaintextCorrupt";
+  if (r.includes("persist") || r.includes("clear_failed")) return "inbox.storeFailed";
+  return "inbox.storeBlocked";
+}
 function inboxIsUnread(n) { return !n.read && n.at_ms > inboxSeenAt; }
 function inboxGroupKey(n) { return n.group_key || (n.service_id + "|title|" + (n.title || "").trim().toLowerCase()); }
 
@@ -7009,7 +7027,7 @@ el("inboxPeekOpen").addEventListener("click", async () => {
   closeInboxPeek(false);
   if (svc && !disabled.has(svc.id)) switchTo(svc);
 });
-el("inboxPeekDelete").addEventListener("click", async () => {
+el("inboxPeekDelete").addEventListener("click", () => withInboxPending(async () => {
   const n = inboxPeekItem;
   if (!n) return;
   closeInboxPeek(false);
@@ -7018,7 +7036,7 @@ el("inboxPeekDelete").addEventListener("click", async () => {
     inboxItems = inboxItems.filter(x => x.id !== n.id);
     renderInboxBadge(false); renderInbox(); showToast(t("inbox.deletedOne"));
   } else { showToast(t("inbox.deleteFailed")); refreshInboxFromStore(); }
-});
+}));
 
 function inboxHighlighted(text, q) {
   const frag = document.createDocumentFragment();
@@ -7051,6 +7069,7 @@ function inboxGroups(items) {
     .sort((a, b) => b.entries[0].at_ms - a.entries[0].at_ms);
 }
 async function openNotificationTarget(n, svc) {
+  if (inboxActionPending) return;
   // Native WebView2 notifications carry title/body/tag only,
   // no click target or chat URL. The exact stored group is
   // marked read and its owning service opened; the site
@@ -7096,12 +7115,17 @@ function renderInbox() {
   const allGroups = inboxGroups(inboxItems);
   const expandBtn = el("inboxExpandAll");
   if (expandBtn) expandBtn.setAttribute("aria-expanded",
-    String(allGroups.length > 0 && allGroups.every(g => inboxExpanded.has(g.key))));
+    String(allGroups.length > 0 && allGroups.every(g => q
+      ? !inboxSearchCollapsed.has(g.key)
+      : inboxExpanded.has(g.key))));
   list.innerHTML = "";
   if (inboxStoreBlocked) {
     const wrap = document.createElement("div"); wrap.className = "inboxEmpty";
     const title = document.createElement("div"); title.className = "inboxEmptyTitle";
-    title.textContent = t(inboxStoreBlockedKey); wrap.append(title); list.append(wrap); return;
+    title.textContent = t(inboxStoreBlockedKey);
+    const sub = document.createElement("div"); sub.className = "inboxEmptySub";
+    sub.textContent = t("inbox.storeRecovery");
+    wrap.append(title, sub); list.append(wrap); return;
   }
   if (!inboxItems.length || !shownItems.length) {
     const wrap = document.createElement("div"); wrap.className = "inboxEmpty";
@@ -7175,7 +7199,8 @@ function renderInbox() {
         // count every entry in it, including ones hidden by
         // search or filter right now. Never delete more than
         // the number confirmed.
-        const totalInGroup = inboxItems.filter(x => inboxGroupKey(x) === group.key).length;
+        const confirmedIds = inboxItems.filter(x => inboxGroupKey(x) === group.key).map(x => x.id);
+        const totalInGroup = confirmedIds.length;
         const hidden = totalInGroup - entries.length;
         openConfirm({
           title: t("inbox.deleteGroupTitle", { count: totalInGroup }),
@@ -7183,15 +7208,19 @@ function renderInbox() {
             ? t("inbox.deleteGroupBodyHidden", { count: totalInGroup, hidden })
             : t("inbox.deleteGroupBody", { count: totalInGroup }),
           okLabel: t("common.delete"), returnTo: inboxPanel,
-          onOk: async () => {
-            const removed = await invoke("notifications_delete_group", { serviceId: latest.service_id, groupKey: group.key }).catch(() => 0);
+          onOk: () => withInboxPending(async () => {
+            // Only the confirmed ids are deleted; an entry
+            // arriving while the dialog was open survives.
+            const removed = await invoke("notifications_delete_group", { serviceId: latest.service_id, groupKey: group.key, ids: confirmedIds }).catch(() => 0);
             if (removed) {
-              inboxItems = inboxItems.filter(x => inboxGroupKey(x) !== group.key);
+              const gone = new Set(confirmedIds);
+              inboxItems = inboxItems.filter(x => !gone.has(x.id));
               renderInboxBadge(false); renderInbox();
+              if (removed !== confirmedIds.length) refreshInboxFromStore();
             } else {
               showToast(t("inbox.deleteFailed")); refreshInboxFromStore();
             }
-          },
+          }),
         });
       });
       actions.append(delGroup); wrap.append(actions);
@@ -7206,7 +7235,7 @@ function renderInbox() {
         const row = document.createElement("div");
         row.className = "inboxRow clickable" + (inboxIsUnread(n) ? " unread" : "");
         row.tabIndex = 0; row.setAttribute("role", "button");
-        row.setAttribute("aria-label", t("inbox.readFrom", { name: svcName }));
+        row.setAttribute("aria-label", t("pattern.openService", { name: svcName }));
         row.dataset.inboxFocus = "entry:" + n.id;
         row.addEventListener("keydown", (e) => {
           if (e.target !== row) return;
@@ -7237,11 +7266,13 @@ function renderInbox() {
         const delBtn = document.createElement("button"); delBtn.type = "button"; delBtn.className = "inboxDeleteBtn";
         delBtn.textContent = t("common.delete"); delBtn.setAttribute("aria-label", t("inbox.deleteEntry"));
         delBtn.dataset.inboxFocus = "del:" + n.id;
-        delBtn.addEventListener("click", async (e) => {
+        delBtn.addEventListener("click", (e) => {
           e.stopPropagation();
-          const ok = await invoke("notifications_delete_id", { id: n.id }).catch(() => false);
-          if (ok) { inboxItems = inboxItems.filter(x => x.id !== n.id); renderInboxBadge(false); renderInbox(); }
-          else { showToast(t("inbox.deleteFailed")); refreshInboxFromStore(); }
+          withInboxPending(async () => {
+            const ok = await invoke("notifications_delete_id", { id: n.id }).catch(() => false);
+            if (ok) { inboxItems = inboxItems.filter(x => x.id !== n.id); renderInboxBadge(false); renderInbox(); }
+            else { showToast(t("inbox.deleteFailed")); refreshInboxFromStore(); }
+          });
         });
         acts.append(delBtn); rowMain.append(acts); row.append(rowMain);
         row.addEventListener("click", () => openNotificationTarget(n, svc));
@@ -7282,8 +7313,8 @@ async function refreshInboxFromStore() {
     }
     renderInboxBadge(false);
   } catch (e) {
-    if (String(e).includes("notification-store-blocked")) {
-      inboxStoreBlocked = true; inboxStoreBlockedKey = "inbox.storeBlocked";
+    if (String(e).includes("notification") || String(e).includes("plaintext")) {
+      inboxStoreBlocked = true; inboxStoreBlockedKey = inboxBlockedKeyFor(e);
       inboxItems = []; renderInboxBadge(false);
       if (!inboxPanel.hidden) renderInbox();
     }
@@ -7321,7 +7352,9 @@ el("inboxClose").addEventListener("click", () => {
 // beside it. Escape with a word clears the word first and
 // stops there; a second Escape reaches the global handler and
 // closes a temporary drawer as before (the pin ignores it).
-el("inboxSearch").addEventListener("input", () => { inboxSearchCollapsed.clear(); renderInbox(); });
+// Typing must not reset groups the user closed during
+// search; collapsed state survives keystrokes.
+el("inboxSearch").addEventListener("input", () => { renderInbox(); });
 el("inboxSearch").addEventListener("keydown", (e) => {
   if (e.key === "Escape" && el("inboxSearch").value) {
     e.preventDefault();
@@ -7339,10 +7372,17 @@ el("inboxSearchClear").addEventListener("click", () => {
 // keeps the panel where it is; unpinning leaves it open as a
 // temporary drawer that the next outside press dismisses.
 el("inboxExpandAll").addEventListener("click", () => {
-  for (const g of inboxGroups(inboxItems)) inboxExpanded.add(g.key);
+  const searching = el("inboxSearch").value.trim();
+  if (searching) inboxSearchCollapsed.clear();
+  else for (const g of inboxGroups(inboxItems)) inboxExpanded.add(g.key);
   renderInbox();
 });
-el("inboxCollapseAll").addEventListener("click", () => { inboxExpanded.clear(); renderInbox(); });
+el("inboxCollapseAll").addEventListener("click", () => {
+  const searching = el("inboxSearch").value.trim();
+  if (searching) for (const g of inboxGroups(inboxItems)) inboxSearchCollapsed.add(g.key);
+  else inboxExpanded.clear();
+  renderInbox();
+});
 el("inboxFilter").addEventListener("change", () => { inboxFilter = el("inboxFilter").value; renderInbox(); });
 el("inboxPinBtn").addEventListener("click", async () => {
   inboxPinnedPref = !inboxPinnedPref;
@@ -7370,7 +7410,7 @@ el("inboxMenuBtn").addEventListener("click", () => {
 });
 // "Tandai semua dibaca": moves the watermark and drops the
 // dots in the open drawer — the entries themselves stay.
-el("inboxMarkRead").addEventListener("click", async () => {
+el("inboxMarkRead").addEventListener("click", () => withInboxPending(async () => {
   hideInboxMenu();
   try {
     await invoke("notifications_mark_all_read");
@@ -7383,7 +7423,7 @@ el("inboxMarkRead").addEventListener("click", async () => {
   saveInboxSeenAt();
   renderInboxBadge(false);
   renderInbox();
-});
+}));
 el("inboxClear").addEventListener("click", () => {
   hideInboxMenu();
   if (!inboxItems.length && !inboxStoreBlocked) return;
@@ -7392,7 +7432,7 @@ el("inboxClear").addEventListener("click", () => {
     body: t(inboxStoreBlocked ? "inbox.clearBlockedBody" : "inbox.clearAllBody"),
     okLabel: t("inbox.clear"),
     returnTo: inboxPanel,
-    onOk: async () => {
+    onOk: () => withInboxPending(async () => {
       try {
         await invoke("notifications_clear");
       } catch (e) {
@@ -7404,10 +7444,10 @@ el("inboxClear").addEventListener("click", () => {
         return;
       }
       inboxItems = []; inboxStoreBlocked = false; inboxStoreBlockedKey = "inbox.storeBlocked";
-      inboxExpanded.clear();
+      inboxExpanded.clear(); inboxSearchCollapsed.clear();
       renderInboxBadge(false);
       await openInbox();
-    },
+    }),
   });
 });
 
@@ -7415,9 +7455,9 @@ el("inboxClear").addEventListener("click", () => {
 // an open drawer re-renders (its entries are read by
 // definition, so the watermark follows along; the new entry
 // is not in the unread snapshot, so it gets no dot).
-window.__TAURI__.event.listen("notif-store-blocked", () => {
-  inboxStoreBlocked = true; inboxStoreBlockedKey = "inbox.storeFailed";
-  showToast(t("inbox.storeFailed"));
+window.__TAURI__.event.listen("notif-store-blocked", (e) => {
+  inboxStoreBlocked = true; inboxStoreBlockedKey = inboxBlockedKeyFor(e && e.payload);
+  showToast(t(inboxStoreBlockedKey));
   renderInboxBadge(false);
   if (!inboxPanel.hidden && !appLocked) renderInbox();
 });
@@ -8085,7 +8125,13 @@ async function lockApp() {
 async function unlockApp() {
   if (!appLocked) return;
   appLocked = false;
-  invoke("set_app_locked", { locked: false }).catch(() => {});
+  // Rust must know the app is unlocked before the inbox
+  // refresh below, or notifications_list returns empty and
+  // the panel looks wiped. Await it, retrying briefly.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try { await invoke("set_app_locked", { locked: false }); break; }
+    catch { if (attempt < 2) await new Promise(r => setTimeout(r, 150)); }
+  }
   if (lockWaitTimer) { clearInterval(lockWaitTimer); lockWaitTimer = null; }
   lockWaitUntil = 0;
   lockMuteHold = false;

@@ -687,6 +687,12 @@ struct AppState {
     /// migrated. Persisting is blocked so a damaged store is
     /// never overwritten silently and no new body is saved.
     notif_store_blocked: std::sync::atomic::AtomicBool,
+    /// Stage name behind the blocked flag, so the UI banner
+    /// can say plaintext is left behind vs encrypted unreadable.
+    notif_store_blocked_reason: Mutex<String>,
+    /// Serializes notification store load so a failed load
+    /// can retry in the same session without double merge.
+    notif_load_lock: Mutex<()>,
     /// Bridge liveness per service id (v0.10.1): how many RAW
     /// WebMessageReceived callbacks the service's webview has
     /// produced, and when the last one arrived. The counter is
@@ -5818,6 +5824,12 @@ const NOTIF_MAX_PER_SERVICE: usize = 100;
 const NOTIF_MAX_AGE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
 fn normalize_notification(note: &mut PageNotification) {
+    // Bound every stored string, not only content: a crafted
+    // or corrupt store must not bloat memory or the panel.
+    note.service_id = note.service_id.chars().take(64).collect();
+    note.id = note.id.chars().take(200).collect();
+    note.source = note.source.chars().take(32).collect();
+    if note.source.is_empty() { note.source = "hook".to_string(); }
     if note.id.is_empty() {
         note.id = format!("{}-{}-legacy", note.service_id, note.at_ms);
     }
@@ -5873,8 +5885,12 @@ fn record_notification(list: &mut Vec<PageNotification>, mut note: PageNotificat
 }
 
 fn prune_notifications(list: &mut Vec<PageNotification>, now_ms: u64) {
+    // A future timestamp (clock skew, crafted store) must
+    // not defeat the 7-day retention forever: clamp it to
+    // now, so it ages out like any other entry.
+    for n in list.iter_mut() { if n.at_ms > now_ms { n.at_ms = now_ms; } }
     let cutoff = now_ms.saturating_sub(NOTIF_MAX_AGE_MS);
-    list.retain(|n| n.at_ms >= cutoff || n.at_ms > now_ms);
+    list.retain(|n| n.at_ms >= cutoff);
     // Per-service cap, keeping newest (list is chronological).
     let mut counts: HashMap<String, usize> = HashMap::new();
     let mut keep = vec![true; list.len()];
@@ -6135,7 +6151,9 @@ fn remove_history_files(paths: &[std::path::PathBuf]) -> bool {
 /// only (no content), and tell the UI so the panel shows
 /// the failure instead of pretending history saved.
 fn block_notif_store(app: &tauri::AppHandle, stage: &'static str) {
-    app.state::<AppState>().notif_store_blocked.store(true, Ordering::SeqCst);
+    let state = app.state::<AppState>();
+    state.notif_store_blocked.store(true, Ordering::SeqCst);
+    *state.notif_store_blocked_reason.lock().unwrap() = stage.to_string();
     startup_log(stage);
     let _ = app.emit_to(UI_LABEL, "notif-store-blocked", stage);
 }
@@ -6147,7 +6165,7 @@ fn ensure_plaintext_removed(app: &tauri::AppHandle) -> Result<(), String> {
     let bak = plain.with_file_name("notifications.json.bak");
     if remove_history_files(&[plain, bak]) { Ok(()) } else {
         block_notif_store(app, "notifications_plaintext_remove_failed");
-        Err("notification-store-blocked".to_string())
+        Err("notification-plaintext-left".to_string())
     }
 }
 
@@ -6163,7 +6181,8 @@ fn finish_loaded_notifications_at(raw: Vec<PageNotification>, now_ms: u64) -> Ve
     let cutoff = now_ms.saturating_sub(NOTIF_MAX_AGE_MS);
     let mut notes: Vec<PageNotification> = raw.into_iter().filter_map(|mut note| {
         normalize_notification(&mut note);
-        if note.at_ms >= cutoff || note.at_ms > now_ms { Some(note) } else { None }
+        if note.at_ms > now_ms { note.at_ms = now_ms; }
+        if note.at_ms >= cutoff { Some(note) } else { None }
     }).collect();
     notes.sort_by_key(|n| n.at_ms);
     let mut last_kept: HashMap<(String, String, String, String), u64> = HashMap::new();
@@ -6202,8 +6221,15 @@ fn load_notifications(app: &tauri::AppHandle) -> Result<Vec<PageNotification>, S
         Err(e) => {
             // Every read/migrate failure blocks persisting, so
             // queued live entries can never overwrite a store
-            // that could not be read.
-            block_notif_store(app, "notifications_load_failed");
+            // that could not be read. Keep a specific reason
+            // (plaintext left / plaintext corrupt) for the UI
+            // banner instead of flattening it to load failed.
+            let stage = match e.as_str() {
+                "notification-plaintext-left" => "notifications_plaintext_remove_failed",
+                "notification-plaintext-corrupt" => "notifications_plaintext_corrupt",
+                _ => "notifications_load_failed",
+            };
+            block_notif_store(app, stage);
             Err(e)
         }
     }
@@ -6244,16 +6270,25 @@ fn load_notifications_inner(app: &tauri::AppHandle) -> Result<Vec<PageNotificati
     }
     let Some(plain) = notifications_plain_path(app) else { return Ok(Vec::new()) };
     let bak = plain.with_file_name("notifications.json.bak");
-    let raw_bytes = match read_capped_file(&plain, DATA_MAX_BYTES) {
-        Ok(Some(b)) => Some(b),
-        _ => match read_capped_file(&bak, DATA_MAX_BYTES) { Ok(b) => b, Err(_) => None },
+    // Plaintext recovery, honestly: a corrupt notifications.json
+    // falls back to its .bak; a .bak alone (crash mid-write)
+    // migrates the same way. Only when neither parses is the
+    // store blocked as plaintext-corrupt, and the banner then
+    // names the plaintext files and the recovery choices.
+    let parse_file = |path: &Path| -> Option<Vec<PageNotification>> {
+        match read_capped_file(path, DATA_MAX_BYTES) {
+            Ok(Some(b)) => serde_json::from_slice(&b).ok(),
+            _ => None,
+        }
     };
-    let Some(raw_bytes) = raw_bytes else { return Ok(Vec::new()) };
-    let raw: Vec<PageNotification> = match serde_json::from_slice(&raw_bytes) {
-        Ok(v) => v,
-        Err(_) => {
+    let plain_exists = plain.exists();
+    let bak_exists = bak.exists();
+    let raw: Vec<PageNotification> = match parse_file(&plain).or_else(|| parse_file(&bak)) {
+        Some(v) => v,
+        None if !plain_exists && !bak_exists => return Ok(Vec::new()),
+        None => {
             state.notif_store_blocked.store(true, Ordering::SeqCst);
-            return Err("notification-store-blocked".to_string());
+            return Err("notification-plaintext-corrupt".to_string());
         }
     };
     let list = finish_loaded_notifications(raw);
@@ -6358,7 +6393,12 @@ fn schedule_persist_notifications(app: &tauri::AppHandle) {
 #[tauri::command]
 async fn notifications_list(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<Vec<PageNotification>, String> {
     if *state.app_locked.lock().unwrap() { return Ok(Vec::new()); }
-    if !state.notifications_loaded.swap(true, Ordering::SeqCst) {
+    // Load under a lock, and only mark done after success:
+    // a failed load (file locked, transient IO) can retry on
+    // the next panel open in the same session instead of
+    // staying blocked until restart.
+    let _load_guard = state.notif_load_lock.lock().unwrap();
+    if !state.notifications_load_done.load(Ordering::SeqCst) {
         let started = Instant::now();
         let saved = load_notifications(&app)?;
         startup_log_metric("notifications_load_ms", started.elapsed().as_millis() as u64);
@@ -6370,13 +6410,17 @@ async fn notifications_list(app: tauri::AppHandle, state: State<'_, AppState>) -
             *list = merge_loaded_notifications(saved, live);
             had_live
         };
+        state.notifications_loaded.store(true, Ordering::SeqCst);
         state.notifications_load_done.store(true, Ordering::SeqCst);
+        state.notif_store_blocked.store(false, Ordering::SeqCst);
+        state.notif_store_blocked_reason.lock().unwrap().clear();
         // Queued live entries (boot locked) now persist merged
         // with saved history instead of overwriting it.
         if had_live { persist_notifications(&app); }
     }
     if state.notif_store_blocked.load(Ordering::SeqCst) {
-        return Err("notification-store-blocked".to_string());
+        let reason = state.notif_store_blocked_reason.lock().unwrap().clone();
+        return Err(if reason.is_empty() { "notification-store-blocked".to_string() } else { reason });
     }
     let list = state.page_notifications.lock().unwrap();
     Ok(list.iter().rev().cloned().collect())
@@ -6402,6 +6446,8 @@ fn notifications_clear(app: tauri::AppHandle, state: State<'_, AppState>) -> Res
     }
     state.page_notifications.lock().unwrap().clear();
     state.notif_store_blocked.store(false, Ordering::SeqCst);
+    state.notif_store_blocked_reason.lock().unwrap().clear();
+    state.notifications_loaded.store(true, Ordering::SeqCst);
     state.notifications_load_done.store(true, Ordering::SeqCst);
     persist_notifications(&app);
     if state.notif_store_blocked.load(Ordering::SeqCst) {
@@ -6424,6 +6470,15 @@ fn delete_group_notifications(list: &mut Vec<PageNotification>, service_id: &str
     list.retain(|n| !(n.service_id == service_id && n.group_key == group_key));
     before - list.len()
 }
+/// Delete only the entries the user confirmed by id. A new
+/// entry arriving while the confirm dialog is open is not
+/// in the confirmed set and survives, so the dialog count
+/// can never silently cover more than it showed.
+fn delete_group_notifications_by_ids(list: &mut Vec<PageNotification>, service_id: &str, group_key: &str, ids: &HashSet<String>) -> usize {
+    let before = list.len();
+    list.retain(|n| !(n.service_id == service_id && n.group_key == group_key && ids.contains(&n.id)));
+    before - list.len()
+}
 
 #[tauri::command]
 fn notifications_delete(app: tauri::AppHandle, state: State<'_, AppState>, service_id: String, at_ms: u64, tag: String, title: String, body: String) -> bool {
@@ -6440,9 +6495,11 @@ fn notifications_delete_id(app: tauri::AppHandle, state: State<'_, AppState>, id
     removed
 }
 #[tauri::command]
-fn notifications_delete_group(app: tauri::AppHandle, state: State<'_, AppState>, service_id: String, group_key: String) -> usize {
+fn notifications_delete_group(app: tauri::AppHandle, state: State<'_, AppState>, service_id: String, group_key: String, ids: Vec<String>) -> usize {
     if !valid_id(&service_id) || group_key.len() > 500 { return 0; }
-    let removed = { let mut list = state.page_notifications.lock().unwrap(); delete_group_notifications(&mut list, &service_id, &group_key) };
+    if ids.is_empty() || ids.len() > NOTIF_MAX_TOTAL || ids.iter().any(|i| i.is_empty() || i.len() > 200) { return 0; }
+    let id_set: HashSet<String> = ids.into_iter().collect();
+    let removed = { let mut list = state.page_notifications.lock().unwrap(); delete_group_notifications_by_ids(&mut list, &service_id, &group_key, &id_set) };
     if removed > 0 { state.notif_save_gen.fetch_add(1, Ordering::SeqCst); persist_notifications(&app); }
     removed
 }
@@ -6455,6 +6512,7 @@ fn notifications_delete_service(app: tauri::AppHandle, state: State<'_, AppState
 }
 #[tauri::command]
 fn notifications_mark_read(app: tauri::AppHandle, state: State<'_, AppState>, id: String, read: bool) -> bool {
+    if id.is_empty() || id.len() > 200 { return false; }
     let changed = { let mut list = state.page_notifications.lock().unwrap(); let mut c=false; for n in list.iter_mut() { if n.id==id && n.read!=read { n.read=read; c=true; } } c };
     if changed { state.notif_save_gen.fetch_add(1, Ordering::SeqCst); persist_notifications(&app); }
     changed
@@ -10194,7 +10252,7 @@ mod tests {
         check_service_url, clamp_split_ratio, companion_rect, crash_action, installer_gate,
         is_loopback_host, layout_order, load_tick, load_transition, lock_verify_decision,
         main_pane_size, modal_park_active, pane_rect_for, parse_unread,
-        clamp_drawer_width, data_guard_allows, delete_group_notifications, delete_one_notification, delete_service_notifications, finish_loaded_notifications_at, merge_loaded_notifications, metadata_only_notifications, normalize_notification, remove_history_file, remove_history_files, prune_notifications, NOTIF_MAX_AGE_MS,
+        clamp_drawer_width, data_guard_allows, delete_group_notifications, delete_group_notifications_by_ids, delete_one_notification, delete_service_notifications, finish_loaded_notifications_at, merge_loaded_notifications, metadata_only_notifications, normalize_notification, remove_history_file, remove_history_files, prune_notifications, NOTIF_MAX_AGE_MS,
         download_guard_decision, download_guard_should_arm, drawer_drag_next_width, media_permission_response, record_notification, record_session_download, split_swap_allowed, NotifRecord,
         merge_preserving_foreign_config, read_config_file, serialize_config_capped, stable_path_hash, session_download_allowed,
         startup_log_line, write_atomic, PageNotification, split_gate_decision, split_pane_widths,
@@ -11092,6 +11150,35 @@ mod tests {
         assert_eq!(drawer_drag_next_width(300.0, 1600.0, 1240.0, 4.0), Some(312.0));
         assert_eq!(drawer_drag_next_width(300.0, 1600.0, 100.0, 0.0), Some(360.0));
         assert_eq!(drawer_drag_next_width(300.0, 1600.0, 1500.0, 0.0), Some(280.0));
+    }
+
+    #[test]
+    fn delete_group_by_confirmed_ids_keeps_new_arrival() {
+        // Dialog confirmed 2 ids; a third entry in the same
+        // group arrived while it was open and must survive.
+        let mut list = vec![test_note("wa",1000,"a","Chat","satu"), test_note("wa",2000,"a","Chat","dua"), test_note("wa",3000,"a","Chat","baru")];
+        let ids: HashSet<String> = list[..2].iter().map(|n| n.id.clone()).collect();
+        assert_eq!(delete_group_notifications_by_ids(&mut list, "wa", "wa|tag|a", &ids), 2);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].body, "baru");
+    }
+
+    #[test]
+    fn future_timestamp_clamped_and_fields_bounded() {
+        let now = 100 * 24 * 60 * 60 * 1000u64;
+        let mut list = vec![test_note("wa", now + 365 * 24 * 60 * 60 * 1000, "a", "Chat", "masa depan")];
+        prune_notifications(&mut list, now);
+        assert_eq!(list[0].at_ms, now);
+        // Eight days later it ages out like everything else.
+        prune_notifications(&mut list, now + NOTIF_MAX_AGE_MS + 1);
+        assert!(list.is_empty());
+        let mut n = test_note(&"s".repeat(200), now, "a", "Chat", "isi");
+        n.id = "i".repeat(500);
+        n.source = "x".repeat(200);
+        normalize_notification(&mut n);
+        assert!(n.service_id.chars().count() <= 64);
+        assert!(n.id.chars().count() <= 200);
+        assert!(n.source.chars().count() <= 32);
     }
 
     #[test]
