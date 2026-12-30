@@ -6099,6 +6099,46 @@ fn notifications_meta_path(app: &tauri::AppHandle) -> Option<std::path::PathBuf>
     app.path().app_data_dir().ok().map(|d| d.join("notifications.meta.json"))
 }
 
+/// Remove one history file. Already gone is success; any
+/// other failure is real and must surface, never be
+/// swallowed (plaintext left behind, clear that did not
+/// clear). No path or content is logged.
+fn remove_history_file(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err("notification-store-blocked".to_string()),
+    }
+}
+fn remove_history_files(paths: &[std::path::PathBuf]) -> bool {
+    // Try every file even when one fails, so a clear removes
+    // as much as it can; report whether all are gone.
+    let mut all_gone = true;
+    for path in paths {
+        if remove_history_file(path).is_err() { all_gone = false; }
+    }
+    all_gone
+}
+/// Block the notification store honestly: flag, log stage
+/// only (no content), and tell the UI so the panel shows
+/// the failure instead of pretending history saved.
+fn block_notif_store(app: &tauri::AppHandle, stage: &'static str) {
+    app.state::<AppState>().notif_store_blocked.store(true, Ordering::SeqCst);
+    startup_log(stage);
+    let _ = app.emit_to(UI_LABEL, "notif-store-blocked", stage);
+}
+/// Plaintext notifications.json and its .bak must not
+/// survive migration or sit beside the encrypted store.
+/// Failure blocks the store and is reported, not ignored.
+fn ensure_plaintext_removed(app: &tauri::AppHandle) -> Result<(), String> {
+    let Some(plain) = notifications_plain_path(app) else { return Ok(()) };
+    let bak = plain.with_file_name("notifications.json.bak");
+    if remove_history_files(&[plain, bak]) { Ok(()) } else {
+        block_notif_store(app, "notifications_plaintext_remove_failed");
+        Err("notification-store-blocked".to_string())
+    }
+}
+
 fn finish_loaded_notifications(raw: Vec<PageNotification>) -> Vec<PageNotification> {
     let mut list = Vec::with_capacity(raw.len());
     for note in raw { record_notification(&mut list, note); }
@@ -6115,6 +6155,7 @@ fn load_notifications(app: &tauri::AppHandle) -> Result<Vec<PageNotification>, S
     let state = app.state::<AppState>();
     if let Some(path) = notifications_encrypted_path(app) {
         if path.exists() {
+            ensure_plaintext_removed(app)?;
             let bytes = read_capped_file(&path, DATA_MAX_BYTES)?
                 .ok_or_else(|| "notification-store-blocked".to_string())?;
             return match decode_notifications(&bytes) {
@@ -6130,6 +6171,7 @@ fn load_notifications(app: &tauri::AppHandle) -> Result<Vec<PageNotification>, S
     if cfg!(not(windows)) {
         if let Some(path) = notifications_meta_path(app) {
             if path.exists() {
+                ensure_plaintext_removed(app)?;
                 let bytes = read_capped_file(&path, DATA_MAX_BYTES)?
                     .ok_or_else(|| "notification-store-blocked".to_string())?;
                 let raw: Vec<PageNotification> = serde_json::from_slice(&bytes)
@@ -6171,18 +6213,19 @@ fn load_notifications(app: &tauri::AppHandle) -> Result<Vec<PageNotification>, S
             state.notif_store_blocked.store(true, Ordering::SeqCst);
             "notification-store-blocked".to_string()
         })?;
-        let _ = std::fs::remove_file(&plain);
-        let _ = std::fs::remove_file(&bak);
+        ensure_plaintext_removed(app)?;
     } else {
         // Honest fallback: keep metadata only, drop bodies,
         // remove plaintext after the metadata file lands.
         let meta = metadata_only_notifications(&list);
         let text = serde_json::to_vec(&meta).unwrap_or_else(|_| b"[]".to_vec());
         if let Some(mp) = notifications_meta_path(app) {
-            write_atomic(&mp, &text, false).map_err(|_| "notification-store-blocked".to_string())?;
+            write_atomic(&mp, &text, false).map_err(|_| {
+                block_notif_store(app, "notifications_persist_failed");
+                "notification-store-blocked".to_string()
+            })?;
         }
-        let _ = std::fs::remove_file(&plain);
-        let _ = std::fs::remove_file(&bak);
+        ensure_plaintext_removed(app)?;
         return Ok(meta);
     }
     Ok(list)
@@ -6195,18 +6238,30 @@ fn persist_notifications(app: &tauri::AppHandle) {
     let mut list = state.page_notifications.lock().unwrap().clone();
     prune_notifications(&mut list, unix_ms());
     if cfg!(windows) {
-        let Some(path) = notifications_encrypted_path(app) else { return };
+        let Some(path) = notifications_encrypted_path(app) else {
+            block_notif_store(app, "notifications_persist_failed");
+            return;
+        };
         match encode_notifications(&list) {
-            Ok(bytes) => { let _ = write_atomic(&path, &bytes, false); }
+            Ok(bytes) => {
+                if write_atomic(&path, &bytes, false).is_err() {
+                    block_notif_store(app, "notifications_persist_failed");
+                }
+            }
             Err(_) => {
-                state.notif_store_blocked.store(true, Ordering::SeqCst);
+                block_notif_store(app, "notifications_persist_failed");
             }
         }
     } else {
-        let Some(path) = notifications_meta_path(app) else { return };
+        let Some(path) = notifications_meta_path(app) else {
+            block_notif_store(app, "notifications_persist_failed");
+            return;
+        };
         let meta = metadata_only_notifications(&list);
         let text = serde_json::to_vec(&meta).unwrap_or_else(|_| b"[]".to_vec());
-        let _ = write_atomic(&path, &text, false);
+        if write_atomic(&path, &text, false).is_err() {
+            block_notif_store(app, "notifications_persist_failed");
+        }
     }
 }
 
@@ -6256,19 +6311,30 @@ async fn notifications_list(app: tauri::AppHandle, state: State<'_, AppState>) -
 }
 
 #[tauri::command]
-fn notifications_clear(app: tauri::AppHandle, state: State<'_, AppState>) {
-    state.page_notifications.lock().unwrap().clear();
+fn notifications_clear(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     state.notif_save_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     // Clear is the recovery path for a blocked store too:
-    // remove every history file, then persist empty.
+    // remove every history file, then persist empty. A file
+    // that cannot be removed is a failed clear, reported
+    // honestly; memory is only emptied once disk is clean.
+    let mut paths: Vec<std::path::PathBuf> = Vec::new();
     for p in [notifications_plain_path(&app), notifications_encrypted_path(&app), notifications_meta_path(&app)] {
         if let Some(p) = p {
-            let _ = std::fs::remove_file(p.with_file_name("notifications.json.bak"));
-            let _ = std::fs::remove_file(&p);
+            paths.push(p.with_file_name("notifications.json.bak"));
+            paths.push(p);
         }
     }
+    if !remove_history_files(&paths) {
+        block_notif_store(&app, "notifications_clear_failed");
+        return Err("notification-store-blocked".to_string());
+    }
+    state.page_notifications.lock().unwrap().clear();
     state.notif_store_blocked.store(false, Ordering::SeqCst);
     persist_notifications(&app);
+    if state.notif_store_blocked.load(Ordering::SeqCst) {
+        return Err("notification-store-blocked".to_string());
+    }
+    Ok(())
 }
 
 fn delete_one_notification(list: &mut Vec<PageNotification>, service_id: &str, at_ms: u64, tag: &str, title: &str, body: &str) -> bool {
@@ -10055,7 +10121,7 @@ mod tests {
         check_service_url, clamp_split_ratio, companion_rect, crash_action, installer_gate,
         is_loopback_host, layout_order, load_tick, load_transition, lock_verify_decision,
         main_pane_size, modal_park_active, pane_rect_for, parse_unread,
-        clamp_drawer_width, data_guard_allows, delete_group_notifications, delete_one_notification, delete_service_notifications, metadata_only_notifications, normalize_notification, prune_notifications, NOTIF_MAX_AGE_MS,
+        clamp_drawer_width, data_guard_allows, delete_group_notifications, delete_one_notification, delete_service_notifications, metadata_only_notifications, normalize_notification, remove_history_file, remove_history_files, prune_notifications, NOTIF_MAX_AGE_MS,
         download_guard_decision, download_guard_should_arm, drawer_drag_next_width, media_permission_response, record_notification, record_session_download, split_swap_allowed, NotifRecord,
         merge_preserving_foreign_config, read_config_file, serialize_config_capped, stable_path_hash, session_download_allowed,
         startup_log_line, write_atomic, PageNotification, split_gate_decision, split_pane_widths,
@@ -10230,6 +10296,34 @@ mod tests {
         let merged = merge_preserving_foreign_config(Some(&existing), incoming).unwrap();
         assert_eq!(merged["schemaVersion"], 2);
         assert_eq!(merged["rev"], 50);
+    }
+
+    #[test]
+    fn remove_history_file_missing_ok_directory_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "sodium-notif-remove-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Already gone is success (clear and migration rely
+        // on it), a real file is removed, and a directory in
+        // place of the file is a failure that must surface.
+        assert!(remove_history_file(&dir.join("notifications.json")).is_ok());
+        let plain = dir.join("notifications.json");
+        std::fs::write(&plain, b"[]").unwrap();
+        assert!(remove_history_file(&plain).is_ok());
+        assert!(!plain.exists());
+        let stuck = dir.join("notifications.dpapi");
+        std::fs::create_dir_all(&stuck).unwrap();
+        assert!(remove_history_file(&stuck).is_err());
+        // Clear helper tries every path and reports not-all-gone.
+        let other = dir.join("notifications.meta.json");
+        std::fs::write(&other, b"[]").unwrap();
+        assert!(!remove_history_files(&[stuck.clone(), other.clone()]));
+        assert!(!other.exists());
+        assert!(stuck.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

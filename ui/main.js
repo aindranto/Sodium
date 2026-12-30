@@ -6856,6 +6856,7 @@ let inboxUnreadSnapshot = new Set();
 let inboxFilter = "all";
 let inboxExpanded = new Set();
 let inboxStoreBlocked = false;
+let inboxStoreBlockedKey = "inbox.storeBlocked";
 function inboxIsUnread(n) { return !n.read && n.at_ms > inboxSeenAt; }
 function inboxGroupKey(n) { return n.group_key || (n.service_id + "|title|" + (n.title || "").trim().toLowerCase()); }
 
@@ -7083,7 +7084,7 @@ function renderInbox() {
   if (inboxStoreBlocked) {
     const wrap = document.createElement("div"); wrap.className = "inboxEmpty";
     const title = document.createElement("div"); title.className = "inboxEmptyTitle";
-    title.textContent = t("inbox.storeBlocked"); wrap.append(title); list.append(wrap); return;
+    title.textContent = t(inboxStoreBlockedKey); wrap.append(title); list.append(wrap); return;
   }
   if (!inboxItems.length || !shownItems.length) {
     const wrap = document.createElement("div"); wrap.className = "inboxEmpty";
@@ -7145,7 +7146,7 @@ function renderInbox() {
       delGroup.textContent = t("inbox.deleteGroup");
       delGroup.addEventListener("click", () => openConfirm({
         title: t("inbox.deleteGroupTitle", { count: entries.length }),
-        body: t("inbox.clearAllCount", { count: inboxItems.length }), okLabel: t("common.delete"), returnTo: inboxPanel,
+        body: t("inbox.deleteGroupBody", { count: entries.length }), okLabel: t("common.delete"), returnTo: inboxPanel,
         onOk: async () => {
           const removed = await invoke("notifications_delete_group", { serviceId: latest.service_id, groupKey: group.key }).catch(() => 0);
           if (removed) { inboxItems = inboxItems.filter(x => inboxGroupKey(x) !== group.key); renderInboxBadge(false); renderInbox(); }
@@ -7203,7 +7204,7 @@ function renderInbox() {
 async function refreshInboxFromStore() {
   try {
     const list = await invoke("notifications_list");
-    inboxStoreBlocked = false;
+    inboxStoreBlocked = false; inboxStoreBlockedKey = "inbox.storeBlocked";
     if (!Array.isArray(list)) return;
     const scroller = el("inboxList");
     const top = scroller ? scroller.scrollTop : 0;
@@ -7227,7 +7228,8 @@ async function refreshInboxFromStore() {
     renderInboxBadge(false);
   } catch (e) {
     if (String(e).includes("notification-store-blocked")) {
-      inboxStoreBlocked = true; inboxItems = []; renderInboxBadge(false);
+      inboxStoreBlocked = true; inboxStoreBlockedKey = "inbox.storeBlocked";
+      inboxItems = []; renderInboxBadge(false);
       if (!inboxPanel.hidden) renderInbox();
     }
   }
@@ -7325,15 +7327,24 @@ el("inboxMarkRead").addEventListener("click", async () => {
 });
 el("inboxClear").addEventListener("click", () => {
   hideInboxMenu();
-  if (!inboxItems.length) return;
+  if (!inboxItems.length && !inboxStoreBlocked) return;
   openConfirm({
     title: t("inbox.clearAllTitle"),
     body: t("inbox.clearAllBody"),
     okLabel: t("inbox.clear"),
     returnTo: inboxPanel,
     onOk: async () => {
-      await invoke("notifications_clear").catch(() => {});
-      inboxItems = []; inboxStoreBlocked = false; inboxExpanded.clear();
+      try {
+        await invoke("notifications_clear");
+      } catch (e) {
+        // Clear did not finish on disk. Say so; do not
+        // pretend history is gone.
+        inboxStoreBlocked = true; inboxStoreBlockedKey = "inbox.storeFailed";
+        inboxItems = []; renderInboxBadge(false); renderInbox();
+        return;
+      }
+      inboxItems = []; inboxStoreBlocked = false; inboxStoreBlockedKey = "inbox.storeBlocked";
+      inboxExpanded.clear();
       renderInboxBadge(false);
       await openInbox();
     },
@@ -7344,6 +7355,11 @@ el("inboxClear").addEventListener("click", () => {
 // an open drawer re-renders (its entries are read by
 // definition, so the watermark follows along; the new entry
 // is not in the unread snapshot, so it gets no dot).
+window.__TAURI__.event.listen("notif-store-blocked", () => {
+  inboxStoreBlocked = true; inboxStoreBlockedKey = "inbox.storeFailed";
+  inboxItems = []; renderInboxBadge(false);
+  if (!inboxPanel.hidden && !appLocked) renderInbox();
+});
 window.__TAURI__.event.listen("notif-added", (e) => {
   const n = e.payload;
   if (!n || typeof n.at_ms !== "number") return;
