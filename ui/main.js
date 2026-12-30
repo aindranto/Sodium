@@ -6855,6 +6855,7 @@ let inboxSeenAt = parseInt(localStorage.getItem("sodium.notifSeenAt") || "0", 10
 let inboxUnreadSnapshot = new Set();
 let inboxFilter = "all";
 let inboxExpanded = new Set();
+let inboxSearchCollapsed = new Set();
 let inboxStoreBlocked = false;
 let inboxStoreBlockedKey = "inbox.storeBlocked";
 function inboxIsUnread(n) { return !n.read && n.at_ms > inboxSeenAt; }
@@ -7055,13 +7056,25 @@ async function openNotificationTarget(n, svc) {
   // marked read and its owning service opened; the site
   // itself decides which chat it shows.
   n.read = true;
-  invoke("notifications_mark_read", { id: n.id, read: true }).catch(() => {});
+  invoke("notifications_mark_read", { id: n.id, read: true }).catch(() => {
+    showToast(t("inbox.markFailed")); refreshInboxFromStore();
+  });
   renderInboxBadge(false);
   if (svc && !disabled.has(svc.id)) switchTo(svc);
   renderInbox();
 }
 function renderInbox() {
   const list = el("inboxList");
+  const keepScroll = list.scrollTop;
+  const active = document.activeElement;
+  const keepFocus = active && list.contains(active) ? active.dataset.inboxFocus : null;
+  const restoreFocusScroll = () => {
+    list.scrollTop = keepScroll;
+    if (keepFocus) {
+      const target = list.querySelector('[data-inbox-focus="' + CSS.escape(keepFocus) + '"]');
+      if (target) { target.focus({ preventScroll: true }); list.scrollTop = keepScroll; }
+    }
+  };
   if (appLocked) { list.innerHTML = ""; return; }
   const searchInput = el("inboxSearch");
   const q = searchInput ? searchInput.value.trim().toLowerCase() : "";
@@ -7080,6 +7093,10 @@ function renderInbox() {
   const count = el("inboxSearchCount");
   if (count) count.textContent = (q || inboxFilter !== "all")
     ? t(inboxItems.length === 1 ? "count.ofTotal.one" : "count.ofTotal.other", { shown: shownItems.length, total: inboxItems.length }) : "";
+  const allGroups = inboxGroups(inboxItems);
+  const expandBtn = el("inboxExpandAll");
+  if (expandBtn) expandBtn.setAttribute("aria-expanded",
+    String(allGroups.length > 0 && allGroups.every(g => inboxExpanded.has(g.key))));
   list.innerHTML = "";
   if (inboxStoreBlocked) {
     const wrap = document.createElement("div"); wrap.className = "inboxEmpty";
@@ -7102,10 +7119,11 @@ function renderInbox() {
     const svcName = svc ? svc.name : latest.service_id;
     const unread = entries.filter(inboxIsUnread).length;
     const svcUnread = inboxItems.filter(x => x.service_id === latest.service_id && inboxIsUnread(x)).length;
-    const expanded = !!q || inboxExpanded.has(group.key);
+    const expanded = q ? !inboxSearchCollapsed.has(group.key) : inboxExpanded.has(group.key);
     const wrap = document.createElement("section"); wrap.className = "inboxChatGroup";
     const head = document.createElement("button"); head.type = "button"; head.className = "inboxChatHead";
     head.setAttribute("aria-expanded", String(expanded));
+    head.dataset.inboxFocus = "group:" + group.key;
     head.title = t("inbox.serviceUnread", { name: svcName, count: svcUnread });
     const ic = document.createElement("span"); ic.className = "inboxIcon";
     if (svc && svc.img) {
@@ -7119,7 +7137,10 @@ function renderInbox() {
     const name = document.createElement("span"); name.className = "inboxGroupName";
     name.append(inboxHighlighted(latest.quiet || quietNow ? t("inbox.quietGroup") : (latest.group_name || latest.title || svcName), q));
     const svcLine = document.createElement("span"); svcLine.className = "inboxGroupSvc";
-    svcLine.append(inboxHighlighted(svcName, q));
+    svcLine.append(inboxHighlighted(
+      latest.quiet || quietNow
+        ? svcName + " · " + t("inbox.quietGroupMeta", { count: entries.length })
+        : svcName, q));
     main.append(name, document.createElement("br"), svcLine);
     if (!latest.quiet && !quietNow && (latest.body || latest.title)) {
       const snip = document.createElement("span"); snip.className = "inboxGroupSnippet";
@@ -7136,7 +7157,11 @@ function renderInbox() {
     const chev = document.createElement("span"); chev.className = "inboxChevron";
     chev.textContent = expanded ? "▾" : "▸"; head.append(chev);
     head.addEventListener("click", () => {
-      if (inboxExpanded.has(group.key)) inboxExpanded.delete(group.key); else inboxExpanded.add(group.key);
+      if (q) {
+        if (inboxSearchCollapsed.has(group.key)) inboxSearchCollapsed.delete(group.key);
+        else inboxSearchCollapsed.add(group.key);
+      } else if (inboxExpanded.has(group.key)) inboxExpanded.delete(group.key);
+      else inboxExpanded.add(group.key);
       renderInbox();
     });
     wrap.append(head);
@@ -7144,14 +7169,31 @@ function renderInbox() {
       const actions = document.createElement("div"); actions.className = "inboxGroupActions";
       const delGroup = document.createElement("button"); delGroup.type = "button"; delGroup.className = "inboxDeleteBtn";
       delGroup.textContent = t("inbox.deleteGroup");
-      delGroup.addEventListener("click", () => openConfirm({
-        title: t("inbox.deleteGroupTitle", { count: entries.length }),
-        body: t("inbox.deleteGroupBody", { count: entries.length }), okLabel: t("common.delete"), returnTo: inboxPanel,
-        onOk: async () => {
-          const removed = await invoke("notifications_delete_group", { serviceId: latest.service_id, groupKey: group.key }).catch(() => 0);
-          if (removed) { inboxItems = inboxItems.filter(x => inboxGroupKey(x) !== group.key); renderInboxBadge(false); renderInbox(); }
-        },
-      }));
+      delGroup.dataset.inboxFocus = "delgroup:" + group.key;
+      delGroup.addEventListener("click", () => {
+        // Rust deletes the whole group, so confirmation must
+        // count every entry in it, including ones hidden by
+        // search or filter right now. Never delete more than
+        // the number confirmed.
+        const totalInGroup = inboxItems.filter(x => inboxGroupKey(x) === group.key).length;
+        const hidden = totalInGroup - entries.length;
+        openConfirm({
+          title: t("inbox.deleteGroupTitle", { count: totalInGroup }),
+          body: hidden > 0
+            ? t("inbox.deleteGroupBodyHidden", { count: totalInGroup, hidden })
+            : t("inbox.deleteGroupBody", { count: totalInGroup }),
+          okLabel: t("common.delete"), returnTo: inboxPanel,
+          onOk: async () => {
+            const removed = await invoke("notifications_delete_group", { serviceId: latest.service_id, groupKey: group.key }).catch(() => 0);
+            if (removed) {
+              inboxItems = inboxItems.filter(x => inboxGroupKey(x) !== group.key);
+              renderInboxBadge(false); renderInbox();
+            } else {
+              showToast(t("inbox.deleteFailed")); refreshInboxFromStore();
+            }
+          },
+        });
+      });
       actions.append(delGroup); wrap.append(actions);
       let lastDay = null;
       for (const n of entries) {
@@ -7163,6 +7205,15 @@ function renderInbox() {
         }
         const row = document.createElement("div");
         row.className = "inboxRow clickable" + (inboxIsUnread(n) ? " unread" : "");
+        row.tabIndex = 0; row.setAttribute("role", "button");
+        row.setAttribute("aria-label", t("inbox.readFrom", { name: svcName }));
+        row.dataset.inboxFocus = "entry:" + n.id;
+        row.addEventListener("keydown", (e) => {
+          if (e.target !== row) return;
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault(); openNotificationTarget(n, svc);
+          }
+        });
         const rowMain = document.createElement("div"); rowMain.className = "inboxMain";
         const title = document.createElement("div"); title.className = "inboxTitle";
         title.append(inboxHighlighted(n.quiet || quietNow ? t("inbox.hiddenQuiet") : (n.title || t("inbox.noTitle")), q));
@@ -7179,15 +7230,18 @@ function renderInbox() {
         if (!n.quiet && !quietNow) {
           const readBtn = document.createElement("button"); readBtn.type = "button"; readBtn.className = "inboxReadBtn";
           readBtn.textContent = t("inbox.readBtn");
+          readBtn.dataset.inboxFocus = "read:" + n.id;
           readBtn.addEventListener("click", (e) => { e.stopPropagation(); openInboxPeek(n, svc, readBtn); });
           acts.append(readBtn);
         }
         const delBtn = document.createElement("button"); delBtn.type = "button"; delBtn.className = "inboxDeleteBtn";
         delBtn.textContent = t("common.delete"); delBtn.setAttribute("aria-label", t("inbox.deleteEntry"));
+        delBtn.dataset.inboxFocus = "del:" + n.id;
         delBtn.addEventListener("click", async (e) => {
           e.stopPropagation();
           const ok = await invoke("notifications_delete_id", { id: n.id }).catch(() => false);
           if (ok) { inboxItems = inboxItems.filter(x => x.id !== n.id); renderInboxBadge(false); renderInbox(); }
+          else { showToast(t("inbox.deleteFailed")); refreshInboxFromStore(); }
         });
         acts.append(delBtn); rowMain.append(acts); row.append(rowMain);
         row.addEventListener("click", () => openNotificationTarget(n, svc));
@@ -7196,6 +7250,7 @@ function renderInbox() {
     }
     list.append(wrap);
   }
+  restoreFocusScroll();
 }
 
 // Mirror refresh (v0.19.5): re-read the store so the
@@ -7266,7 +7321,7 @@ el("inboxClose").addEventListener("click", () => {
 // beside it. Escape with a word clears the word first and
 // stops there; a second Escape reaches the global handler and
 // closes a temporary drawer as before (the pin ignores it).
-el("inboxSearch").addEventListener("input", () => renderInbox());
+el("inboxSearch").addEventListener("input", () => { inboxSearchCollapsed.clear(); renderInbox(); });
 el("inboxSearch").addEventListener("keydown", (e) => {
   if (e.key === "Escape" && el("inboxSearch").value) {
     e.preventDefault();
@@ -7317,7 +7372,11 @@ el("inboxMenuBtn").addEventListener("click", () => {
 // dots in the open drawer — the entries themselves stay.
 el("inboxMarkRead").addEventListener("click", async () => {
   hideInboxMenu();
-  await invoke("notifications_mark_all_read").catch(() => 0);
+  try {
+    await invoke("notifications_mark_all_read");
+  } catch (e) {
+    showToast(t("inbox.markFailed")); refreshInboxFromStore(); return;
+  }
   for (const n of inboxItems) n.read = true;
   if (inboxItems.length) inboxSeenAt = Math.max(inboxSeenAt, inboxItems[0].at_ms);
   inboxUnreadSnapshot = new Set();
@@ -7330,7 +7389,7 @@ el("inboxClear").addEventListener("click", () => {
   if (!inboxItems.length && !inboxStoreBlocked) return;
   openConfirm({
     title: t("inbox.clearAllTitle"),
-    body: t("inbox.clearAllBody"),
+    body: t(inboxStoreBlocked ? "inbox.clearBlockedBody" : "inbox.clearAllBody"),
     okLabel: t("inbox.clear"),
     returnTo: inboxPanel,
     onOk: async () => {
@@ -7340,7 +7399,8 @@ el("inboxClear").addEventListener("click", () => {
         // Clear did not finish on disk. Say so; do not
         // pretend history is gone.
         inboxStoreBlocked = true; inboxStoreBlockedKey = "inbox.storeFailed";
-        inboxItems = []; renderInboxBadge(false); renderInbox();
+        showToast(t("inbox.storeFailed"));
+        renderInboxBadge(false); renderInbox();
         return;
       }
       inboxItems = []; inboxStoreBlocked = false; inboxStoreBlockedKey = "inbox.storeBlocked";
@@ -7357,7 +7417,8 @@ el("inboxClear").addEventListener("click", () => {
 // is not in the unread snapshot, so it gets no dot).
 window.__TAURI__.event.listen("notif-store-blocked", () => {
   inboxStoreBlocked = true; inboxStoreBlockedKey = "inbox.storeFailed";
-  inboxItems = []; renderInboxBadge(false);
+  showToast(t("inbox.storeFailed"));
+  renderInboxBadge(false);
   if (!inboxPanel.hidden && !appLocked) renderInbox();
 });
 window.__TAURI__.event.listen("notif-added", (e) => {
@@ -8050,6 +8111,9 @@ async function unlockApp() {
   paintDrawer();
   await syncDrawerStrip();
   paintLoadBars();
+  // Store may not have loaded while locked: load and merge
+  // queued live entries now, pinned panel included.
+  await refreshInboxFromStore();
   inboxBecameVisible();
   scheduleYtAdblockCheck();
   if (lockReturnFocus && document.contains(lockReturnFocus) && !lockReturnFocus.disabled) {

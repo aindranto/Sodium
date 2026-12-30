@@ -612,14 +612,14 @@
       </div>
     </div>
     <div class="inboxSearch">
-      <input id="inboxSearch" placeholder="Cari notifikasi…" aria-label="Cari notifikasi" data-i18n-aria-label="inbox.searchAria" data-i18n-placeholder="inbox.searchPlaceholder"/>
+      <input id="inboxSearch" aria-controls="inboxList" placeholder="Cari notifikasi…" aria-label="Cari notifikasi" data-i18n-aria-label="inbox.searchAria" data-i18n-placeholder="inbox.searchPlaceholder"/>
       <span id="inboxSearchCount" class="inboxSearchCount" aria-live="polite"></span>
       <button id="inboxSearchClear" class="toolBtn" title="Bersihkan pencarian" aria-label="Bersihkan pencarian notifikasi" hidden data-i18n-title="settings.clearSearch" data-i18n-aria-label="inbox.clearSearchAria"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
     </div>
     <div class="inboxTools">
-      <button id="inboxExpandAll" class="inboxToolBtn" data-i18n="inbox.expandAll">Buka semua</button>
+      <button id="inboxExpandAll" class="inboxToolBtn" aria-expanded="false" aria-controls="inboxList" data-i18n="inbox.expandAll">Buka semua</button>
       <button id="inboxCollapseAll" class="inboxToolBtn" data-i18n="inbox.collapseAll">Tutup semua</button>
-      <select id="inboxFilter" class="inboxFilter" aria-label="Filter notifikasi" data-i18n-aria-label="inbox.filterAll">
+      <select id="inboxFilter" class="inboxFilter" aria-label="Filter notifikasi" data-i18n-aria-label="inbox.filterAria">
         <option value="all" data-i18n="inbox.filterAll">Semua</option>
         <option value="unread" data-i18n="inbox.filterUnread">Belum dibaca</option>
         <option value="today" data-i18n="inbox.filterToday">Hari ini</option>
