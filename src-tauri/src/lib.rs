@@ -11269,11 +11269,14 @@ mod tests {
             let svc = format!("svc{s}");
             assert!(list.iter().filter(|n| n.service_id == svc).count() <= 100);
         }
-        // Duplikat teknis persis di dalam 5 detik terbuang.
+        // Duplikat teknis persis di dalam 5 detik terbuang;
+        // yang ketiga 7 detik sesudah yang pertama tetap
+        // baris sendiri. Timestamp masa depan tidak dipakai
+        // di sini karena di-clamp ke now dan ikut jendela.
         let dup = vec![
-            test_note("wa", now - 3000, "a", "Chat", "sama"),
+            test_note("wa", now - 9000, "a", "Chat", "sama"),
+            test_note("wa", now - 8000, "a", "Chat", "sama"),
             test_note("wa", now - 2000, "a", "Chat", "sama"),
-            test_note("wa", now + 4000, "a", "Chat", "sama"),
         ];
         assert_eq!(finish_loaded_notifications_at(dup, now).len(), 2);
     }
