@@ -11333,7 +11333,7 @@ mod tests {
         assert!(list.len() <= 500, "total {}", list.len());
         for s in 0..20 {
             let svc = format!("svc{s}");
-            assert!(list.iter().filter(|n| n.service_id == svc).count() <= 100);
+            assert!(list.iter().filter(|n| n.service_id == svc).count() <= 250);
         }
         // Duplikat teknis persis di dalam 5 detik terbuang;
         // yang ketiga 7 detik sesudah yang pertama tetap

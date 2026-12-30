@@ -1,12 +1,14 @@
-# Snapshot Sodium Dev 0.27.8
+# Snapshot Sodium Dev 0.27.9
 
 Cabang `test/base-v0.19.9-dev`. Basis Dev 0.27.6 commit `773a60cd31f17dae47bea62fe55e0fb85ed86b0d`. Main `744619fd6f8e566e57ede56c84bb95df4611b6f4` v0.25.0 tidak disentuh. Tidak publish, tidak merge, tidak tag, tidak rilis, website tidak diubah. Pengecekan hanya Floria. Tata letak panel tidak diubah, belum ada gas.
 
-Identitas Dev: productName Sodium Dev, identifier `id.sodium.dev`, versi 0.27.8 di `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, dan paket sodium di `src-tauri/Cargo.lock`. README cabang menyebut Sodium Dev 0.27.8.
+Identitas Dev: productName Sodium Dev, identifier `id.sodium.dev`, versi 0.27.9 di `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, dan paket sodium di `src-tauri/Cargo.lock`. README cabang menyebut Sodium Dev 0.27.9.
 
-Keputusan Agung 30 Des 2026 yang diteruskan: history semua notifikasi, grup per chat, isi hanya sesudah enkripsi DPAPI di Windows (metadata saja non-Windows), batas 500 total dan 100 per layanan dan 7 hari, Senyap metadata saja, cari dan filter, Gmail apa adanya bukan inbox, klik membuka layanan saja cukup Dev pertama. Ekspor pengaturan tanpa history.
+Keputusan Agung 30 Des 2026 yang diteruskan: history semua notifikasi, grup per chat, isi hanya sesudah enkripsi DPAPI di Windows (metadata saja non-Windows), batas awal 500 total dan 100 per layanan dan 7 hari, diganti 500 total, 250 per layanan, 14 hari, Senyap metadata saja, cari dan filter, Gmail apa adanya bukan inbox, klik membuka layanan saja cukup Dev pertama. Ekspor pengaturan tanpa history.
 
-## Perbaikan Dev 0.27.8
+## Perbaikan Dev 0.27.9
+
+Tes store besar diperbaiki dari batas lama 100 menjadi 250 per layanan. Audit sisa batas lama 100 per layanan dan 7 hari bersih di kode, bahasa, dan README.
 
 Panel notifikasi rata tanpa grup, urut terbaru, pemisah hari sekali. Batas 500 total, 250 per layanan, 14 hari, enkripsi DPAPI tetap. Expand, Collapse, Delete group hilang.
 
@@ -32,7 +34,7 @@ Perbaikan Dev 0.27.4 tetap: retry unlock batal sesudah relock, plaintext diperik
 
 ## Butir uji lapangan Agung
 
-1. Cold open Sodium Dev 0.27.8, panel notifikasi rata tampil semua, cari dan filter jalan.
+1. Cold open Sodium Dev 0.27.9, panel notifikasi rata tampil semua, cari dan filter jalan.
 2. Unlock gagal sinkron lalu kunci lagi, lalu unlock cepat lagi: panel dan isi notifikasi mengikuti keadaan layar terakhir, tidak kosong fail-closed.
 3. Bersihkan saat panel terbuka: history lama tidak muncul lagi sesudah refresh.
 4. Hapus entri, hapus grup, tandai semua dibaca: restart tidak menghidupkan yang sudah dihapus.
