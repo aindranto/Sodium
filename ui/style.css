@@ -1007,3 +1007,22 @@ mark.inboxMark{background:var(--accent-dim);color:inherit;border-radius:3px;padd
 .inboxPageBtn{font:inherit;font-size:12px;min-width:28px;height:28px;padding:0 6px;border-radius:8px;border:1px solid var(--border-strong);background:transparent;color:var(--text-2);cursor:pointer}
 .inboxPageBtn[aria-current="page"]{background:var(--accent-dim);color:var(--text);border-color:var(--accent);font-weight:700}
 .inboxPageBtn:disabled{opacity:.4;cursor:default}
+
+/* Dev 0.27.14 resize handles varian B: pojok 16x16 kiri
+   atas, kiri bawah, kanan bawah; tepi 8px atas, kiri,
+   kanan; bawah hanya segmen sidebar dan rel kanan karena
+   tengah tertutup webview layanan native. Pojok kanan
+   atas tanpa handle, close aman: tepi atas berhenti
+   sebelum caption 138px, tepi kanan mulai di bawah
+   caption 44px. Mati saat maximized. */
+.winResize{position:fixed;z-index:95;touch-action:none;background:transparent}
+body.winMaximized .winResize{display:none}
+.rzNW{left:0;top:0;width:16px;height:16px;cursor:nwse-resize}
+.rzSW{left:0;bottom:0;width:16px;height:16px;cursor:nesw-resize}
+.rzSE{right:0;bottom:0;width:16px;height:16px;cursor:nwse-resize}
+.rzN{left:16px;right:138px;top:0;height:8px;cursor:ns-resize}
+.rzW{left:0;top:16px;bottom:16px;width:8px;cursor:ew-resize}
+.rzE{right:0;top:44px;bottom:16px;width:8px;cursor:ew-resize}
+.rzS{bottom:0;height:8px;cursor:ns-resize}
+.rzSLeft{left:16px;width:calc(var(--rail-w) - 16px)}
+.rzSRight{right:16px;width:calc(var(--right-rail-w) - 16px)}

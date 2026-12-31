@@ -3816,6 +3816,35 @@ fn window_drag_start(state: State<'_, AppState>) {
     }
 }
 
+/// Resize handles (Dev 0.27.14, varian B): invisible HTML
+/// grips at three corners and the UI-open edges call this;
+/// the OS owns the drag, minimum size, and snapping.
+/// NorthEast is deliberately not accepted: the top-right
+/// corner belongs to the close button. Maximized and
+/// fullscreen windows refuse, unknown directions refuse.
+#[tauri::command]
+fn window_resize_start(state: State<'_, AppState>, direction: String) {
+    use tauri_runtime::ResizeDirection;
+    let dir = match direction.as_str() {
+        "North" => ResizeDirection::North,
+        "South" => ResizeDirection::South,
+        "East" => ResizeDirection::East,
+        "West" => ResizeDirection::West,
+        "NorthWest" => ResizeDirection::NorthWest,
+        "SouthEast" => ResizeDirection::SouthEast,
+        "SouthWest" => ResizeDirection::SouthWest,
+        _ => return,
+    };
+    if let Some(window) = state.main_window.lock().unwrap().clone() {
+        if window.is_maximized().unwrap_or(false)
+            || window.is_fullscreen().unwrap_or(false)
+        {
+            return;
+        }
+        let _ = window.start_resize_dragging(dir);
+    }
+}
+
 /// Bounds for the link popup: floating over the content area with a
 /// margin on every side, below the top bar and the UI's link bar.
 /// While a right-side drawer is open (v0.18.2) the popup shrinks by
@@ -10311,6 +10340,7 @@ pub fn run() {
             window_control,
             window_is_maximized,
             window_drag_start,
+            window_resize_start,
             set_app_language,
             set_sidebar_width,
             autostart_status,

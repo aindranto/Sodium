@@ -10852,6 +10852,7 @@ el("infoBtn").addEventListener("click", () => openSettings("data"));
     const maxIcon = el("winMaxIcon"), restoreIcon = el("winRestoreIcon");
     if (maximized) { maxIcon.setAttribute("hidden", ""); restoreIcon.removeAttribute("hidden"); }
     else { restoreIcon.setAttribute("hidden", ""); maxIcon.removeAttribute("hidden"); }
+    document.body.classList.toggle("winMaximized", !!maximized);
     const label = t(maximized ? "topbar.restoreWindow" : "topbar.maximizeWindow");
     maxBtn.title = label; maxBtn.setAttribute("aria-label", label);
   }
@@ -10879,6 +10880,15 @@ el("infoBtn").addEventListener("click", () => openSettings("data"));
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => invoke("window_is_maximized").then(paintMaximized).catch(() => {}), 120);
   });
+  for (const grip of document.querySelectorAll(".winResize")) {
+    grip.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      invoke("window_resize_start", { direction: grip.dataset.resize }).catch(() => {});
+    });
+    grip.addEventListener("dblclick", (e) => e.stopPropagation());
+  }
   for (const zone of [el("topbar"), el("brand")]) {
     if (!zone) continue;
     zone.addEventListener("mousedown", (e) => {

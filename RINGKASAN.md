@@ -1,10 +1,14 @@
-# Snapshot Sodium Dev 0.27.13
+# Snapshot Sodium Dev 0.27.14
 
-Cabang `test/base-v0.19.9-dev`. Basis Dev 0.27.12 commit `6adac1f8831208293e67641ced1110145a632d95`. Main `744619fd6f8e566e57ede56c84bb95df4611b6f4` v0.25.0 tidak disentuh. Tidak publish, tidak merge, tidak tag, tidak rilis, website tidak diubah. Pengecekan hanya Floria. Panel rata tanpa grup dari 0.27.8 tetap.
+Cabang `test/base-v0.19.9-dev`. Basis Dev 0.27.13 commit `418fcb9`. Main `744619fd6f8e566e57ede56c84bb95df4611b6f4` v0.25.0 tidak disentuh. Tidak publish, tidak merge, tidak tag, tidak rilis, website tidak diubah. Pengecekan hanya Floria. Panel rata tanpa grup dari 0.27.8 tetap.
 
-Identitas Dev: productName Sodium Dev, identifier `id.sodium.dev`, versi 0.27.13 di `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, dan paket sodium di `src-tauri/Cargo.lock`. README cabang menyebut Sodium Dev 0.27.13.
+Identitas Dev: productName Sodium Dev, identifier `id.sodium.dev`, versi 0.27.14 di `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, dan paket sodium di `src-tauri/Cargo.lock`. README cabang menyebut Sodium Dev 0.27.14.
 
 Keputusan Agung 30 Des 2026 yang diteruskan: history semua notifikasi, grup per chat, isi hanya sesudah enkripsi DPAPI di Windows (metadata saja non-Windows), batas awal 500 total dan 100 per layanan dan 7 hari, diganti 500 total, 250 per layanan, 14 hari, Senyap metadata saja, cari dan filter, Gmail apa adanya bukan inbox, klik membuka layanan saja cukup Dev pertama. Ekspor pengaturan tanpa history.
+
+## Dev 0.27.14 resize handle varian B
+
+Keputusan Agung 31 Des 2026 gas resize B sesudah ikon. Handle tak terlihat pojok kiri atas, kiri bawah, kanan bawah 16x16 px logis, tepi atas kiri kanan 8px, tepi bawah hanya segmen sidebar dan rel kanan karena tengah tertutup webview layanan native. Pojok kanan atas tanpa handle supaya close aman, tepi atas berhenti sebelum caption 138px, tepi kanan mulai di bawah caption 44px. Kursor diagonal dan tepi sesuai arah, pointerdown tombol kiri memanggil command Rust window_resize_start, arah NorthEast ditolak Rust, maximized dan fullscreen ditolak dan handle disembunyikan saat maximized, touch-action none. Drag resize diserahkan ke OS, ukuran minimum dan snap tetap milik OS. tauri-runtime 2.13.0 dinamai langsung di Cargo.toml untuk tipe ResizeDirection, sudah ada di Cargo.lock sebagai transitif tauri, bukan paket baru.
 
 ## Dev 0.27.13 ikon aksi notifikasi
 
