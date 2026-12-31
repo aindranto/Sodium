@@ -1,10 +1,14 @@
-# Snapshot Sodium Dev 0.27.14
+# Snapshot Sodium Dev 0.27.15
 
-Cabang `test/base-v0.19.9-dev`. Basis Dev 0.27.13 commit `418fcb9`. Main `744619fd6f8e566e57ede56c84bb95df4611b6f4` v0.25.0 tidak disentuh. Tidak publish, tidak merge, tidak tag, tidak rilis, website tidak diubah. Pengecekan hanya Floria. Panel rata tanpa grup dari 0.27.8 tetap.
+Cabang `test/base-v0.19.9-dev`. Basis Dev 0.27.14 commit `da3c6b5`. Main `744619fd6f8e566e57ede56c84bb95df4611b6f4` v0.25.0 tidak disentuh. Tidak publish, tidak merge, tidak tag, tidak rilis, website tidak diubah. Pengecekan hanya Floria. Panel rata tanpa grup dari 0.27.8 tetap.
 
-Identitas Dev: productName Sodium Dev, identifier `id.sodium.dev`, versi 0.27.14 di `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, dan paket sodium di `src-tauri/Cargo.lock`. README cabang menyebut Sodium Dev 0.27.14.
+Identitas Dev: productName Sodium Dev, identifier `id.sodium.dev`, versi 0.27.15 di `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, dan paket sodium di `src-tauri/Cargo.lock`. README cabang menyebut Sodium Dev 0.27.15.
 
 Keputusan Agung 30 Des 2026 yang diteruskan: history semua notifikasi, grup per chat, isi hanya sesudah enkripsi DPAPI di Windows (metadata saja non-Windows), batas awal 500 total dan 100 per layanan dan 7 hari, diganti 500 total, 250 per layanan, 14 hari, Senyap metadata saja, cari dan filter, Gmail apa adanya bukan inbox, klik membuka layanan saja cukup Dev pertama. Ekspor pengaturan tanpa history.
+
+## Dev 0.27.15 perbaikan resize pojok kiri atas
+
+Laporan lapangan Agung 31 Des 2026: resize pojok kiri atas tidak bisa, pojok lain bisa. Akar: div handle resize diletakkan sesudah tag script di ui/index.html, jadi main.js berjalan sebelum handle ter-parse dan querySelectorAll .winResize kosong, listener pointerdown tidak pernah terpasang. Pojok lain terasa bisa dari hit-test native tepi frameless, NW tertutup handle mati di atas area brand. Patch minimal: delapan div handle dipindah sebelum script, geometri dan Rust tidak berubah. NW 16x16 z-index 95 di atas brand z-index 12, sisa brand sesudah 16px tetap drag.
 
 ## Dev 0.27.14 resize handle varian B
 
