@@ -49,6 +49,14 @@ const TOPBAR_H: f64 = 44.0;
 /// Pengaturan, Kunci) rendered by Sodium's own UI.
 const RIGHT_RAIL_W: f64 = 52.0;
 
+/// Height of the chrome frame below the service area
+/// (Dev 0.28.1, varian A): the native service webview
+/// stops 6 logical px above the window bottom so it
+/// never sits flush against the Windows taskbar. The
+/// UI paints the strip in the theme chrome colour;
+/// maximized windows keep the same frame.
+const BOTTOM_FRAME_H: f64 = 6.0;
+
 /// Height of the link bar the UI shows above the link popup.
 const LINKBAR_H: f64 = 40.0;
 
@@ -2221,15 +2229,27 @@ fn full_bounds(window: &tauri::Window) -> (LogicalPosition<f64>, LogicalSize<f64
     (LogicalPosition::new(0.0, 0.0), logical_inner_size(window))
 }
 
+/// Pure service-area size for a window size: right of
+/// the sidebar, below the top bar, above the 6px
+/// bottom frame. Split panes, the companion, parked
+/// panes, and drawer-pushed panes all derive from
+/// this content size, so the frame applies to every
+/// service rect at once.
+fn service_content_size(window: LogicalSize<f64>, rail_w: f64) -> LogicalSize<f64> {
+    let w = window.width.max(rail_w + 100.0);
+    let h = window.height.max(TOPBAR_H + BOTTOM_FRAME_H + 100.0);
+    LogicalSize::new(
+        (w - rail_w - RIGHT_RAIL_W).max(0.0),
+        h - TOPBAR_H - BOTTOM_FRAME_H,
+    )
+}
+
 /// Bounds for a service webview: right of the sidebar, below the top
-/// bar.
+/// bar, above the bottom frame.
 fn service_bounds(window: &tauri::Window, rail_w: f64) -> (LogicalPosition<f64>, LogicalSize<f64>) {
-    let size = logical_inner_size(window);
-    let w = size.width.max(rail_w + 100.0);
-    let h = size.height.max(TOPBAR_H + 100.0);
     (
         LogicalPosition::new(rail_w, TOPBAR_H),
-        LogicalSize::new((w - rail_w - RIGHT_RAIL_W).max(0.0), h - TOPBAR_H),
+        service_content_size(logical_inner_size(window), rail_w),
     )
 }
 
@@ -10466,7 +10486,7 @@ mod tests {
     use super::{
         check_service_url, clamp_split_ratio, companion_rect, crash_action, installer_gate,
         is_loopback_host, layout_order, load_tick, load_transition, lock_verify_decision,
-        main_pane_size, modal_park_active, pane_rect_for, parse_unread,
+        main_pane_size, modal_park_active, pane_rect_for, parse_unread, service_content_size,
         clamp_drawer_width, data_guard_allows, delete_group_notifications, delete_group_notifications_by_ids, delete_one_notification, delete_service_notifications, finish_loaded_notifications_at, merge_loaded_if_current, merge_loaded_notifications, metadata_only_notifications, normalize_notification, remove_history_file, remove_history_files, prune_notifications, NOTIF_MAX_AGE_MS,
         download_guard_decision, download_guard_should_arm, drawer_drag_next_width, media_permission_response, record_notification, record_session_download, split_swap_allowed, NotifRecord,
         merge_preserving_foreign_config, read_config_file, serialize_config_capped, stable_path_hash, session_download_allowed,
@@ -10774,6 +10794,35 @@ mod tests {
         assert_eq!(
             rect,
             PaneRect { x: 651.0, y: 76.0, w: 569.0, h: 768.0 }
+        );
+    }
+
+    #[test]
+    fn bottom_frame_shortens_every_service_pane() {
+        // 1920x1080 window, 76px sidebar: content stops
+        // 6px above the bottom (1080 - 44 topbar - 6
+        // frame = 1030), maximized or not; the geometry
+        // has no maximized branch.
+        let content = service_content_size(LogicalSize::new(1920.0, 1080.0), 76.0);
+        assert_eq!(content, LogicalSize::new(1792.0, 1030.0));
+        // Main pane, drawer-pushed pane, and parked pane
+        // all keep the framed height.
+        assert_eq!(main_pane_size(content, false, 0.0, 0.5).height, 1030.0);
+        assert_eq!(main_pane_size(content, false, 360.0, 0.5).height, 1030.0);
+        assert_eq!(main_pane_size(content, true, 360.0, 0.5).height, 1030.0);
+        // Companion ends at the same framed bottom:
+        // y 44 + 32 strip + h = 1080 - 6.
+        let rect = companion_rect(LogicalPosition::new(76.0, 44.0), content, 360.0, 0.5);
+        assert_eq!(rect.y + rect.h, 1074.0);
+        // Small sidebar and a short window keep the
+        // 100px service floor above the frame.
+        assert_eq!(
+            service_content_size(LogicalSize::new(900.0, 600.0), 60.0),
+            LogicalSize::new(788.0, 550.0)
+        );
+        assert_eq!(
+            service_content_size(LogicalSize::new(900.0, 120.0), 76.0).height,
+            100.0
         );
     }
 

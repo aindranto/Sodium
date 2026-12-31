@@ -1051,3 +1051,22 @@ body.winMaximized .winResize{display:none}
 @keyframes nyBurst{from{transform:translate(0,0) rotate(0deg);opacity:1}to{transform:translate(var(--dx,0),var(--dy,0)) rotate(160deg);opacity:.15}}
 .nyCountdown{color:var(--accent-text);font-weight:600}
 @media (prefers-reduced-motion:reduce){.nyParticle{animation:none}}
+
+/* Dev 0.28.1 frame bawah varian A: strip chrome 6px
+   di bawah area layanan, supaya webview layanan tidak
+   mentok tepi bawah window dan taskbar Windows.
+   Geometri native di Rust (BOTTOM_FRAME_H) mengakhiri
+   layanan utama, companion split, dan pane parkir 6px
+   di atas bawah; strip ini hanya mengecat celahnya
+   dengan --chrome tema aktif (Obsidian, Graphite,
+   Glass, custom, Midnight New Year). Drawer berhenti
+   di atas frame yang sama. Resize tepi bawah tengah
+   kini hidup karena celah UI terbuka; pojok tetap.
+   Maximized tetap berframe. */
+:root{--bottom-frame-h:6px}
+#bottomFrame{position:fixed;left:var(--rail-w);right:var(--right-rail-w);bottom:0;height:var(--bottom-frame-h);background:var(--chrome);border-top:1px solid var(--border);z-index:8;pointer-events:none}
+.drawer{bottom:var(--bottom-frame-h)}
+#welcome{min-height:calc(100vh - 44px - var(--bottom-frame-h))}
+#crashPanel{bottom:var(--bottom-frame-h)}
+#peekScrim{bottom:var(--bottom-frame-h)}
+.rzSMiddle{left:var(--rail-w);right:var(--right-rail-w)}
