@@ -1,6 +1,6 @@
 [package]
 name = "sodium"
-version = "0.19.8"
+version = "0.28.1"
 description = "Sodium - lightweight social aggregator inspired by Ferdium"
 authors = ["Agung Indra Oktoverianto"]
 edition = "2021"
@@ -24,6 +24,10 @@ tauri-plugin-global-shortcut = "2"
 # dependency. R39: the lock now lists sha2 as a direct
 # dependency of sodium, so --locked builds work.
 sha2 = "=0.11.2"
+# ResizeDirection for start_resize_dragging (Dev 0.27.15):
+# already in Cargo.lock as tauri transitive at this exact
+# version; naming it only makes it direct, no new package.
+tauri-runtime = "=2.13.0"
 
 # Media bridge (v0.10.0): the WebView2 host-message receiver is
 # attached through the raw CoreWebView2 object behind Tauri's
@@ -39,6 +43,6 @@ sha2 = "=0.11.2"
 # operation's type can be named.
 [target.'cfg(target_os = "windows")'.dependencies]
 webview2-com = "0.39"
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Com", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_System_SystemInformation", "Win32_System_WinRT", "Win32_UI_Input_KeyboardAndMouse", "Security_Credentials_UI"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Com", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_System_SystemInformation", "Win32_System_WinRT", "Win32_UI_Input_KeyboardAndMouse", "Security_Credentials_UI"] }
 windows-future = "0.3"
 

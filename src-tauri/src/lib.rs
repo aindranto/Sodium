@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::webview::{
     DownloadEvent, NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse,
@@ -8,12 +10,52 @@ use tauri::webview::{
 };
 use tauri::{Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewUrl, WindowEvent};
 
-/// Width of the sidebar rendered by Sodium's own UI (ui/index.html).
+mod autostart;
+
+/// Width of the sidebar rendered by Sodium's own UI
+/// (ui/index.html): 76 normally, 60 with the extra-small
+/// icon size (tahap 6). The UI pushes the live value
+/// through set_sidebar_width; sidebar_w normalizes it.
 const SIDEBAR_W: f64 = 76.0;
+const SIDEBAR_W_SMALL: f64 = 60.0;
+fn sidebar_w(state: &AppState) -> f64 {
+    if (*state.sidebar_w.lock().unwrap() - SIDEBAR_W_SMALL).abs() < 0.5 {
+        SIDEBAR_W_SMALL
+    } else {
+        SIDEBAR_W
+    }
+}
+#[tauri::command]
+fn set_sidebar_width(app: tauri::AppHandle, state: State<'_, AppState>, width: f64) {
+    let next = if (width - SIDEBAR_W_SMALL).abs() < 0.5 { SIDEBAR_W_SMALL } else { SIDEBAR_W };
+    let changed = {
+        let mut slot = state.sidebar_w.lock().unwrap();
+        let changed = (*slot - next).abs() >= 0.5;
+        *slot = next;
+        changed
+    };
+    if changed {
+        if let Some(window) = state.main_window.lock().unwrap().clone() {
+            layout_services(&app, &state, &window);
+        }
+    }
+}
 
 /// Height of the top bar rendered by Sodium's own UI (ui/index.html):
 /// active service name, zoom controls and the "Hidup bareng" setting.
 const TOPBAR_H: f64 = 44.0;
+
+/// Width of the right rail (Info, Notifikasi, Unduhan, Senyap,
+/// Pengaturan, Kunci) rendered by Sodium's own UI.
+const RIGHT_RAIL_W: f64 = 52.0;
+
+/// Height of the chrome frame below the service area
+/// (Dev 0.28.1, varian A): the native service webview
+/// stops 6 logical px above the window bottom so it
+/// never sits flush against the Windows taskbar. The
+/// UI paints the strip in the theme chrome colour;
+/// maximized windows keep the same frame.
+const BOTTOM_FRAME_H: f64 = 6.0;
 
 /// Height of the link bar the UI shows above the link popup.
 const LINKBAR_H: f64 = 40.0;
@@ -41,6 +83,532 @@ const MIN_PANE_W: f64 = 400.0;
 /// by the same amount, so the strip (companion name + Ganti /
 /// Tutup buttons) is never covered by the native webview.
 const COMPANION_STRIP_H: f64 = 32.0;
+
+/// Startup log (base v0.19.9 Dev stage 1): callers only enqueue
+/// an allowlisted stage name. One writer thread owns all file
+/// IO, so setup, window events, and UI invokes never wait on
+/// disk. Lines carry timestamps and stage names only: no
+/// config, PIN, token, cookie, service name, or URL.
+enum StartupLogMsg {
+    Init(PathBuf),
+    Line(String),
+}
+
+static STARTUP_LOG_TX: OnceLock<mpsc::SyncSender<StartupLogMsg>> = OnceLock::new();
+static PROCESS_START: OnceLock<Instant> = OnceLock::new();
+static MAIN_HEARTBEAT_MS: AtomicU64 = AtomicU64::new(0);
+static HEARTBEAT_STALE: AtomicBool = AtomicBool::new(false);
+static FIRST_FOCUSED_LOGGED: AtomicBool = AtomicBool::new(false);
+static FIRST_RESIZED_LOGGED: AtomicBool = AtomicBool::new(false);
+
+fn process_start() -> Instant {
+    *PROCESS_START.get_or_init(Instant::now)
+}
+
+fn elapsed_ms() -> u64 {
+    process_start().elapsed().as_millis() as u64
+}
+
+fn startup_log_line(stage: &str, detail_ms: Option<u64>) -> String {
+    match detail_ms {
+        Some(ms) => format!(
+            "t_ms={} mono_ms={} stage={} detail_ms={}\n",
+            unix_ms(),
+            elapsed_ms(),
+            stage,
+            ms
+        ),
+        None => format!(
+            "t_ms={} mono_ms={} stage={}\n",
+            unix_ms(),
+            elapsed_ms(),
+            stage
+        ),
+    }
+}
+
+fn startup_log(stage: &'static str) {
+    startup_log_detail(stage, None);
+}
+
+fn startup_log_metric(stage: &'static str, value: u64) {
+    startup_log_detail(stage, Some(value));
+}
+fn startup_log_detail(stage: &'static str, detail_ms: Option<u64>) {
+    let tx = STARTUP_LOG_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<StartupLogMsg>(512);
+        let _ = std::thread::Builder::new()
+            .name("sodium-startup-log".to_string())
+            .spawn(move || startup_log_writer(rx));
+        tx
+    });
+    let _ = tx.try_send(StartupLogMsg::Line(startup_log_line(stage, detail_ms)));
+}
+
+fn startup_log_init(dir: PathBuf) {
+    startup_log("startup_log_init");
+    if let Some(tx) = STARTUP_LOG_TX.get() {
+        let _ = tx.try_send(StartupLogMsg::Init(dir));
+    }
+}
+
+fn path_is_symlink(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    // Windows junctions and other reparse points are not
+    // always reported as symlinks by file_type. The reparse
+    // attribute is the durable-data refusal signal.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn file_has_multiple_links(file: &std::fs::File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    #[derive(Default)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: [u32; 2],
+        last_access_time: [u32; 2],
+        last_write_time: [u32; 2],
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+    extern "system" {
+        fn GetFileInformationByHandle(
+            handle: *mut core::ffi::c_void,
+            info: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+    let mut info = ByHandleFileInformation::default();
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) != 0 };
+    ok && info.number_of_links > 1
+}
+
+#[cfg(not(windows))]
+fn file_has_multiple_links(_file: &std::fs::File) -> bool {
+    false
+}
+
+fn open_startup_log(dir: &Path) -> Option<(std::fs::File, u64)> {
+    if std::fs::create_dir_all(dir).is_err() {
+        return None;
+    }
+    let path = dir.join("startup.log");
+    let old = dir.join("startup.log.old");
+    if path_is_symlink(&path) {
+        return None;
+    }
+    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    if size > 256 * 1024 {
+        if path_is_symlink(&old) {
+            // Never follow a planted link. Bound the live log
+            // by truncating the regular file itself.
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&path);
+        } else {
+            let _ = std::fs::remove_file(&old);
+            let _ = std::fs::rename(&path, &old);
+        }
+    }
+    if path_is_symlink(&path) {
+        return None;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()?;
+    // A hard link is not a symlink: appending would write into
+    // the other name too. Refuse; the writer retries later.
+    if file_has_multiple_links(&file) {
+        return None;
+    }
+    let existing = file.metadata().map(|m| m.len()).unwrap_or(0);
+    Some((file, existing))
+}
+
+fn startup_log_writer(rx: mpsc::Receiver<StartupLogMsg>) {
+    let mut pending: VecDeque<String> = VecDeque::new();
+    let mut file: Option<std::fs::File> = None;
+    let mut dir: Option<PathBuf> = None;
+    let mut last_open_try: Option<Instant> = None;
+    let mut written_since_rotate: u64 = 0;
+    while let Ok(msg) = rx.recv() {
+        let mut msgs = vec![msg];
+        while let Ok(m) = rx.try_recv() {
+            msgs.push(m);
+        }
+        for msg in msgs {
+            match msg {
+                StartupLogMsg::Init(d) => dir = Some(d),
+                StartupLogMsg::Line(line) => {
+                    if pending.len() >= 512 {
+                        pending.pop_front();
+                    }
+                    pending.push_back(line);
+                }
+            }
+        }
+        if file.is_none() {
+            if let Some(d) = dir.as_ref() {
+                let retry_ok = last_open_try
+                    .map(|t| t.elapsed() >= Duration::from_secs(5))
+                    .unwrap_or(true);
+                if retry_ok {
+                    last_open_try = Some(Instant::now());
+                    if let Some((opened, existing)) = open_startup_log(d) {
+                        file = Some(opened);
+                        // Count bytes already in the file, or a
+                        // near-cap log grows another full cap
+                        // before the in-run rotation fires.
+                        written_since_rotate = existing;
+                        pending.push_back(startup_log_line("startup_log_ready", None));
+                    }
+                }
+            }
+        }
+        if let Some(f) = file.as_mut() {
+            let mut ok = true;
+            while let Some(line) = pending.pop_front() {
+                if f.write_all(line.as_bytes()).is_err() {
+                    pending.push_front(line);
+                    ok = false;
+                    break;
+                }
+                written_since_rotate += line.len() as u64;
+            }
+            if ok {
+                ok = f.flush().is_ok() && f.sync_data().is_ok();
+            }
+            if !ok {
+                file = None;
+                last_open_try = Some(Instant::now());
+            } else if written_since_rotate > 256 * 1024 {
+                // Rotate during a long run too, not only at open.
+                file = None;
+                last_open_try = None;
+            }
+        }
+    }
+}
+
+fn touch_main_heartbeat() {
+    MAIN_HEARTBEAT_MS.store(elapsed_ms(), Ordering::Relaxed);
+}
+
+fn spawn_heartbeat_watchdog() {
+    let _ = std::thread::Builder::new()
+        .name("sodium-heartbeat".to_string())
+        .spawn(|| loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let last = MAIN_HEARTBEAT_MS.load(Ordering::Relaxed);
+            let stale_ms = elapsed_ms().saturating_sub(last);
+            if stale_ms > 5_000 {
+                if !HEARTBEAT_STALE.swap(true, Ordering::Relaxed) {
+                    startup_log_detail("main_heartbeat_stale", Some(stale_ms));
+                }
+            } else if HEARTBEAT_STALE.swap(false, Ordering::Relaxed) {
+                startup_log_detail("main_heartbeat_recovered", Some(stale_ms));
+            }
+        });
+}
+
+#[tauri::command]
+fn startup_log_stage(stage: String) {
+    match stage.as_str() {
+        "ui_init" => startup_log("ui_init"),
+        "ui_render" => startup_log("ui_render"),
+        "ui_config_done" => startup_log("ui_config_done"),
+        "ui_lock_done" => startup_log("ui_lock_done"),
+        "ui_restore_done" => startup_log("ui_restore_done"),
+        "shell_first_frame" => startup_log("shell_first_frame"),
+        "shell_ready" => startup_log("shell_ready"),
+        "service_queue_start" => startup_log("service_queue_start"),
+        "service_first_ready" => startup_log("service_first_ready"),
+        "service_queue_done" => startup_log("service_queue_done"),
+        "phase_shell" => startup_log("phase_shell"),
+        "phase_config_lock" => startup_log("phase_config_lock"),
+        "phase_render" => startup_log("phase_render"),
+        "phase_active" => startup_log("phase_active"),
+        "phase_pinned" => startup_log("phase_pinned"),
+        "phase_background" => startup_log("phase_background"),
+        _ => {}
+    }
+    touch_main_heartbeat();
+}
+
+/// Refuse symlink or reparse-point files for durable app data.
+/// The app data directory itself may be the user's junction
+/// between Dev and standard data; files inside it may not be
+/// links planted to redirect a write elsewhere.
+fn refuse_symlink(path: &Path) -> Result<(), String> {
+    if path_is_symlink(path) {
+        Err("berkas data adalah tautan dan ditolak".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+fn sync_dir(dir: &Path) {
+    // Best effort: flush the directory entry after rename so a
+    // power loss does not resurrect the old name. Windows needs
+    // FILE_FLAG_BACKUP_SEMANTICS to open a directory handle.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        if let Ok(f) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0x0200_0000)
+            .open(dir)
+        {
+            let _ = f.sync_all();
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(f) = std::fs::File::open(dir) {
+            let _ = f.sync_all();
+        }
+    }
+}
+
+const DATA_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Read a durable data file with a hard cap from the handle
+/// itself, refusing links. Missing is None. A file that grows
+/// past the cap between metadata and read is still refused:
+/// the take limit, not the metadata, is the bound.
+fn read_capped_file(path: &Path, cap: u64) -> Result<Option<Vec<u8>>, String> {
+    use std::io::Read;
+    refuse_symlink(path)?;
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.len() > cap {
+        return Err("berkas data tidak valid atau terlalu besar".to_string());
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::by_ref(&mut file)
+        .take(cap + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > cap {
+        return Err("berkas data tidak valid atau terlalu besar".to_string());
+    }
+    Ok(Some(bytes))
+}
+
+fn write_atomic(path: &Path, bytes: &[u8], backup: bool) -> Result<(), String> {
+    let dir = path.parent().ok_or("folder data tidak valid")?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    refuse_symlink(path)?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("nama berkas data tidak valid")?;
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let unique = format!(
+        "{}.{}.{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed),
+        elapsed_ms()
+    );
+    let tmp = dir.join(format!("{file_name}.{unique}.tmp"));
+    let write_new = |target: &Path, data: &[u8]| -> Result<(), String> {
+        // create_new refuses an existing symlink or hard link
+        // planted at the temp name instead of following it.
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(target)
+            .map_err(|e| e.to_string())?;
+        f.write_all(data).map_err(|e| e.to_string())?;
+        f.flush().map_err(|e| e.to_string())?;
+        f.sync_data().map_err(|e| e.to_string())
+    };
+    if backup && path.exists() {
+        let bak = dir.join(format!("{file_name}.bak"));
+        let bak_tmp = dir.join(format!("{file_name}.{unique}.bak.tmp"));
+        refuse_symlink(&bak)?;
+        let previous = read_capped_file(path, DATA_MAX_BYTES)?
+            .ok_or("berkas data hilang saat dicadangkan")?;
+        if let Err(e) = write_new(&bak_tmp, &previous) {
+            let _ = std::fs::remove_file(&bak_tmp);
+            return Err(e);
+        }
+        refuse_symlink(&bak)?;
+        std::fs::rename(&bak_tmp, &bak).map_err(|e| e.to_string())?;
+        sync_dir(dir);
+    }
+    if let Err(e) = write_new(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    refuse_symlink(path)?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    sync_dir(dir);
+    Ok(())
+}
+
+const CONFIG_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const KNOWN_CFG_KEYS: &[&str] = &[
+    "sodium.services",
+    "sodium.pinned",
+    "sodium.disabled",
+    "sodium.groups",
+    "sodium.showNames",
+    "sodium.lastActive",
+    "sodium.onboarded",
+    "sodium.zoom",
+    "sodium.zoomByService",
+    "sodium.maxAlive",
+    "sodium.downloads",
+    "sodium.dlSeenAt",
+    "sodium.lastUpdateCheck",
+    "sodium.iconSize",
+    "sodium.ytAdblock",
+    "sodium.ytAdblockInfo",
+    "sodium.splitRatio",
+    "sodium.splitCompanion",
+    "sodium.splitOn",
+    "sodium.notifSeenAt",
+    "sodium.inboxPinned",
+    "sodium.drawerWidth",
+    "sodium.mute",
+    "sodium.lockAuto",
+    "sodium.lockTrigger",
+    "sodium.theme",
+    "sodium.customTheme",
+    "sodium.newYearStickers",
+    "sodium.newYearEffects",
+    "sodium.quickShortcut",
+    "sodium.language",
+    "sodium.windowOpenMode",
+];
+
+fn read_config_file(path: &Path) -> Result<Option<serde_json::Value>, String> {
+    let Some(bytes) = read_capped_file(path, CONFIG_MAX_BYTES)
+        .map_err(|_| "config.json tidak valid atau terlalu besar".to_string())?
+    else {
+        return Ok(None);
+    };
+    let text = String::from_utf8(bytes).map_err(|_| "config.json rusak".to_string())?;
+    let value: serde_json::Value =
+        serde_json::from_str(&text).map_err(|_| "config.json rusak".to_string())?;
+    if !value.is_object() {
+        return Err("config.json rusak".to_string());
+    }
+    Ok(Some(value))
+}
+
+/// Preserve settings written by a newer Sodium build. Known
+/// v0.19.9 keys follow the incoming snapshot, including
+/// deletion. Unknown top-level and data keys are carried
+/// verbatim. A lock key in an incoming UI snapshot is never
+/// trusted; only the on-disk credential survives.
+fn merge_preserving_foreign_config(
+    existing: Option<&serde_json::Value>,
+    incoming: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let mut incoming = incoming;
+    let obj = incoming.as_object_mut().ok_or("config tidak valid")?;
+    obj.remove("sodium.lock");
+    if let Some(data) = obj.get_mut("data").and_then(|v| v.as_object_mut()) {
+        data.remove("sodium.lock");
+    }
+    if let Some(existing_obj) = existing.and_then(|v| v.as_object()) {
+        // Never downgrade the on-disk schema or revision: a
+        // stale UI snapshot must not rewind a newer config.
+        // A non-numeric schema/rev on disk belongs to a build
+        // this one does not understand: carry it verbatim
+        // instead of letting a stale snapshot delete or
+        // overwrite it. Numeric disk values win when higher;
+        // a non-numeric incoming value never wins.
+        if let Some(existing_schema) = existing_obj.get("schemaVersion") {
+            let incoming_schema = obj.get("schemaVersion").and_then(|v| v.as_u64());
+            let keep_disk = match (existing_schema.as_u64(), incoming_schema) {
+                (Some(disk), Some(incoming)) => disk > incoming,
+                (Some(_), None) => true,
+                (None, _) => true,
+            };
+            if keep_disk {
+                obj.insert("schemaVersion".to_string(), existing_schema.clone());
+            }
+        }
+        if let Some(existing_rev) = existing_obj.get("rev") {
+            let incoming_rev = obj
+                .get("rev")
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite());
+            let disk_rev = existing_rev.as_f64().filter(|v| v.is_finite());
+            let keep_disk = match (disk_rev, incoming_rev) {
+                (Some(disk), Some(incoming)) => disk > incoming,
+                (Some(_), None) => true,
+                (None, _) => true,
+            };
+            if keep_disk {
+                obj.insert("rev".to_string(), existing_rev.clone());
+            }
+        }
+        for (key, value) in existing_obj {
+            if key == "sodium.lock" {
+                obj.insert(key.clone(), value.clone());
+            } else if !matches!(key.as_str(), "schemaVersion" | "rev" | "data") {
+                // Foreign top-level keys belong to the disk
+                // copy; an incoming snapshot never overwrites
+                // or deletes them.
+                obj.insert(key.clone(), value.clone());
+            }
+        }
+        if let Some(existing_data) = existing_obj.get("data").and_then(|v| v.as_object()) {
+            let data = obj
+                .entry("data".to_string())
+                .or_insert_with(|| serde_json::json!({}));
+            if let Some(data_obj) = data.as_object_mut() {
+                for (key, value) in existing_data {
+                    if key != "sodium.lock" && !KNOWN_CFG_KEYS.contains(&key.as_str()) {
+                        data_obj.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+        }
+    }
+    Ok(incoming)
+}
+
+fn serialize_config_capped(value: &serde_json::Value) -> Result<String, String> {
+    let text = serde_json::to_string(value).map_err(|e| e.to_string())?;
+    // Merge can combine a near-cap incoming snapshot with
+    // near-cap foreign keys from disk. Writing that result
+    // would create a config the next load refuses as
+    // oversize, including its lock credential.
+    if text.len() as u64 > CONFIG_MAX_BYTES {
+        return Err("config hasil gabungan terlalu besar".to_string());
+    }
+    Ok(text)
+}
 
 #[derive(Default)]
 struct AppState {
@@ -102,6 +670,11 @@ struct AppState {
     /// idle watcher does not re-fire the lock event at a UI
     /// that is already showing the lock screen.
     app_locked: Mutex<bool>,
+    /// Newest UI lock generation applied to app_locked.
+    /// A set_app_locked call carrying an older generation
+    /// is rejected, so a slow unlock retry can never
+    /// overwrite a newer relock (or vice versa).
+    app_locked_gen: Mutex<u64>,
     /// Page notifications recorded by the bridge script
     /// (v0.10.0), surfaced by the v0.11.0 notification panel.
     /// Mirrored to notifications.json in the app data dir
@@ -119,6 +692,26 @@ struct AppState {
     /// a burst of notifications arms one worker thread, not one
     /// thread per entry. Same pattern as gate_check_worker.
     notif_save_worker: std::sync::atomic::AtomicBool,
+    /// Serializes notification-store file writes: snapshot and
+    /// atomic rename happen under this lock, so a debounced
+    /// writer can never land an older snapshot after a delete
+    /// or clear already persisted the newer store.
+    notif_persist_lock: Mutex<()>,
+    /// Dev 0.27.0: encrypted history could not be read or
+    /// migrated. Persisting is blocked so a damaged store is
+    /// never overwritten silently and no new body is saved.
+    notif_store_blocked: std::sync::atomic::AtomicBool,
+    /// Stage name behind the blocked flag, so the UI banner
+    /// can say plaintext is left behind vs encrypted unreadable.
+    notif_store_blocked_reason: Mutex<String>,
+    /// Serializes notification store load so a failed load
+    /// can retry in the same session without double merge.
+    notif_load_lock: Mutex<()>,
+    /// Load generation: Clear bumps it under the same load
+    /// lock, so a retry-load result captured before a Clear
+    /// is stale and must be discarded, never merged back
+    /// (history resurrecting after Clear).
+    notif_load_gen: std::sync::atomic::AtomicU64,
     /// Bridge liveness per service id (v0.10.1): how many RAW
     /// WebMessageReceived callbacks the service's webview has
     /// produced, and when the last one arrived. The counter is
@@ -234,6 +827,17 @@ struct AppState {
     /// drawer — a UI reload resets it. One flag for both
     /// drawers: the UI never shows two at once.
     drawer_open: Mutex<bool>,
+    /// Shared drawer strip width preference (280-360), pushed
+    /// by the UI from sodium.drawerWidth and owned by the
+    /// drawer drag session while it runs.
+    drawer_w: Mutex<f64>,
+    /// True while a drawer resize drag session is polling.
+    drawer_dragging: std::sync::atomic::AtomicBool,
+    /// Width at drawer drag start, restored on cancel.
+    drawer_drag_start_w: Mutex<f64>,
+    /// Set by drawer_drag_stop(cancel=true); the polling
+    /// thread restores drawer_drag_start_w before ending.
+    drawer_drag_cancel: std::sync::atomic::AtomicBool,
     /// True while a divider drag session is polling the cursor.
     split_dragging: std::sync::atomic::AtomicBool,
     /// Folder the Save As dialog starts in: the user's Downloads folder
@@ -417,6 +1021,45 @@ struct AppState {
     /// persisted counter would not stop anyone who can
     /// already edit config.json as this Windows user.
     lock_attempts: Mutex<LockAttempts>,
+    /// Bahasa aktif hasil akhir UI ("id" | "en", tahap 5):
+    /// tray mengikuti ini. Kosong berarti Indonesia.
+    language: Mutex<String>,
+    /// Lebar rel kiri (tahap 6): 60 untuk ikon Sangat kecil,
+    /// selain itu 76. Helper sidebar_w menormalkan nilai liar.
+    sidebar_w: Mutex<f64>,
+    /// Bawaan ukuran buka yang diputuskan setup (tahap 6):
+    /// "remember" pengguna lama, "center" instalasi baru.
+    open_mode_default: Mutex<String>,
+    /// Combo ganti cepat efektif (tahap 7). Kosong berarti
+    /// Alt+Space. Tidak didaftarkan sebelum UI init memanggil
+    /// set_quick_shortcut; tidak ada boot gate.
+    quick_shortcut: Mutex<String>,
+    /// Seq tertinggi yang sudah diklaim UI untuk combo.
+    /// Invoke lebih tua ditolak sebagai stale.
+    quick_shortcut_seq: Mutex<u64>,
+    /// Combo yang terbukti terdaftar di plugin sekarang.
+    quick_shortcut_registered: Mutex<Option<String>>,
+    /// Jendela sedang fokus menurut event terakhir.
+    quick_shortcut_focused: Mutex<bool>,
+    /// UI sudah init dan meminta combo pertama.
+    quick_shortcut_ui_ready: Mutex<bool>,
+    /// Serialisasi register/unregister combo: worker fokus
+    /// dan command swap tidak balapan di plugin.
+    quick_shortcut_ops: Mutex<()>,
+    /// Permit reset PIN satu kali sesudah Hello Lupa PIN
+    /// berhasil (tahap 7). Hanya memori, TTL 10 menit,
+    /// habis pada percobaan reset pertama.
+    lock_reset_permit: Mutex<Option<Instant>>,
+    focus_shortcuts_registered: std::sync::atomic::AtomicBool,
+    focus_shortcut_ops: Mutex<()>,
+    tray_menu_key: Mutex<Option<(bool, bool, bool)>>,
+    startup_config: Mutex<Option<Result<Option<serde_json::Value>, String>>>,
+    notifications_loaded: std::sync::atomic::AtomicBool,
+    /// True only after the saved store was loaded and merged
+    /// with any live entries queued before that (boot locked,
+    /// panel not opened yet). Persist is gated on this so a
+    /// live entry can never overwrite history still on disk.
+    notifications_load_done: std::sync::atomic::AtomicBool,
 }
 
 /// The YouTube adblock script bundled with the app: the fallback
@@ -1058,30 +1701,28 @@ struct DownloadProgress {
     reason: String,
 }
 
-/// One page notification the bridge script recorded (v0.10.0),
-/// listed by the v0.11.0 notification panel and persisted to
-/// notifications.json. `at_ms` is Sodium's own receive time:
-/// the page's clock is not trusted. `tag` is the page's own
-/// notification tag (v0.14.1) when it set one — the
-/// Notification API treats a repeated tag as the same
-/// notification updated, and the store mirrors that (see
-/// record_notification). Serde-defaulted so stores written
-/// before v0.14.1 (no tag field) still load.
+/// One recorded notification (Dev 0.27.0 history). `tag`
+/// is a grouping key only: a new message with the same tag
+/// is a new entry. Quiet entries are metadata only, with
+/// title, body, tag and group name empty by construction.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct PageNotification {
+    #[serde(default)]
+    id: String,
     service_id: String,
     title: String,
     body: String,
     at_ms: u64,
     #[serde(default)]
     tag: String,
-    /// Which door recorded this entry (v0.19.5 proof
-    /// period): "hook" for the page bridge report,
-    /// "native" for the WebView2 NotificationReceived
-    /// observation. Since v0.19.6 native is the only
-    /// recording door and the mark is no longer shown;
-    /// the field stays so old stores keep loading
-    /// unchanged, with no destructive migration.
+    #[serde(default)]
+    group_key: String,
+    #[serde(default)]
+    group_name: String,
+    #[serde(default)]
+    read: bool,
+    #[serde(default)]
+    quiet: bool,
     #[serde(default = "default_notif_source")]
     source: String,
 }
@@ -1588,15 +2229,27 @@ fn full_bounds(window: &tauri::Window) -> (LogicalPosition<f64>, LogicalSize<f64
     (LogicalPosition::new(0.0, 0.0), logical_inner_size(window))
 }
 
+/// Pure service-area size for a window size: right of
+/// the sidebar, below the top bar, above the 6px
+/// bottom frame. Split panes, the companion, parked
+/// panes, and drawer-pushed panes all derive from
+/// this content size, so the frame applies to every
+/// service rect at once.
+fn service_content_size(window: LogicalSize<f64>, rail_w: f64) -> LogicalSize<f64> {
+    let w = window.width.max(rail_w + 100.0);
+    let h = window.height.max(TOPBAR_H + BOTTOM_FRAME_H + 100.0);
+    LogicalSize::new(
+        (w - rail_w - RIGHT_RAIL_W).max(0.0),
+        h - TOPBAR_H - BOTTOM_FRAME_H,
+    )
+}
+
 /// Bounds for a service webview: right of the sidebar, below the top
-/// bar.
-fn service_bounds(window: &tauri::Window) -> (LogicalPosition<f64>, LogicalSize<f64>) {
-    let size = logical_inner_size(window);
-    let w = size.width.max(SIDEBAR_W + 100.0);
-    let h = size.height.max(TOPBAR_H + 100.0);
+/// bar, above the bottom frame.
+fn service_bounds(window: &tauri::Window, rail_w: f64) -> (LogicalPosition<f64>, LogicalSize<f64>) {
     (
-        LogicalPosition::new(SIDEBAR_W, TOPBAR_H),
-        LogicalSize::new(w - SIDEBAR_W, h - TOPBAR_H),
+        LogicalPosition::new(rail_w, TOPBAR_H),
+        service_content_size(logical_inner_size(window), rail_w),
     )
 }
 
@@ -1752,10 +2405,10 @@ fn initial_service_size(
     window: &tauri::Window,
     role: InitialRole,
 ) -> LogicalSize<f64> {
-    let (cpos, csize) = service_bounds(window);
+    let (cpos, csize) = service_bounds(window, sidebar_w(state));
     let split = *state.split_mode.lock().unwrap() && *state.gate_ok.lock().unwrap();
     let drawer_w = if *state.drawer_open.lock().unwrap() {
-        drawer_width(window)
+        drawer_width(window, sidebar_w(state), *state.drawer_w.lock().unwrap())
     } else {
         0.0
     };
@@ -1837,18 +2490,31 @@ fn layout_order(
     (parked_first, panes, parked_last)
 }
 
-/// Width of a right-side drawer (v0.11.1 for the
+/// Width of a right-side drawer strip (v0.11.1 for the
 /// notification drawer; shared with the downloads drawer
-/// since v0.14.0): mirrors the CSS `min(380px, 100vw -
-/// 108px)` on .drawer, computed from the window's logical
-/// inner width (the UI webview spans the whole window, so
-/// its 100vw is the inner width). The layout pass shrinks
-/// the active service by exactly this much while a drawer
-/// is open, so the HTML drawer and the native service never
-/// overlap.
-fn drawer_width(window: &tauri::Window) -> f64 {
-    (380.0f64)
-        .min(logical_inner_size(window).width - 108.0)
+/// since v0.14.0): the user's stored preference clamped to
+/// 280-360, mirroring the CSS `min(var(--drawer-w), 100vw -
+/// 160px)` strip, computed from the window's logical inner
+/// width (the UI webview spans the whole window, so its
+/// 100vw is the inner width). The layout pass shrinks the
+/// active service by exactly this much while a drawer is
+/// open, so the HTML drawer and the native service never
+/// overlap. The flat Obsidian drawer fills the strip.
+const DRAWER_W_MIN: f64 = 280.0;
+const DRAWER_W_MAX: f64 = 360.0;
+fn clamp_drawer_width(w: f64) -> f64 {
+    if w.is_finite() { w.clamp(DRAWER_W_MIN, DRAWER_W_MAX) } else { DRAWER_W_MAX }
+}
+/// Next drag width from the cursor position, rounded to a
+/// whole logical pixel; None when unchanged, so polling a
+/// still cursor never triggers a layout.
+fn drawer_drag_next_width(current: f64, window_w: f64, cursor_x: f64, grab: f64) -> Option<f64> {
+    let w = clamp_drawer_width(window_w - RIGHT_RAIL_W - cursor_x + grab).round();
+    if (w - current).abs() > 0.5 { Some(w) } else { None }
+}
+fn drawer_width(window: &tauri::Window, rail_w: f64, pref_w: f64) -> f64 {
+    clamp_drawer_width(pref_w)
+        .min(logical_inner_size(window).width - rail_w - RIGHT_RAIL_W - 32.0)
         .max(0.0)
 }
 
@@ -1883,13 +2549,57 @@ fn layout_is_degenerate(window: &tauri::Window) -> bool {
 /// on focus regain, so a restore that first reports a tiny size
 /// and only later the real one can no longer strand the
 /// webviews small.
+
+// Resize coalescing: a drag fires Resized far faster than the
+// main thread can lay out every webview. Running the full pass
+// synchronously per event queues stale bounds behind each
+// other, so panes trail the frame and ghost. Coalesce to one
+// pass per frame-ish tick, always with the latest size, plus a
+// trailing pass so the final size is never dropped.
+static LAYOUT_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static LAYOUT_DIRTY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+fn schedule_window_layout(app: &tauri::AppHandle) {
+    use std::sync::atomic::Ordering::SeqCst;
+    if LAYOUT_PENDING.swap(true, SeqCst) {
+        LAYOUT_DIRTY.store(true, SeqCst);
+        return;
+    }
+    let handle = app.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(16));
+        LAYOUT_DIRTY.store(false, SeqCst);
+        let h = handle.clone();
+        let _ = handle.run_on_main_thread(move || {
+            if let Some(window) = h.get_window("main") {
+                apply_window_layout(&h, &window);
+            }
+        });
+        if !LAYOUT_DIRTY.load(SeqCst) {
+            LAYOUT_PENDING.store(false, SeqCst);
+            // A resize that landed between the check and the
+            // release re-arms instead of being lost.
+            if LAYOUT_DIRTY.swap(false, SeqCst) {
+                schedule_window_layout(&handle);
+            }
+            return;
+        }
+    });
+}
 fn apply_window_layout(app: &tauri::AppHandle, window: &tauri::Window) {
+    let layout_started = Instant::now();
     if layout_is_degenerate(window) {
         return;
     }
     let (ui_pos, ui_size) = full_bounds(window);
-    if let Some(wv) = app.get_webview(UI_LABEL) {
-        set_bounds_logical(&wv, ui_pos, ui_size);
+    static UI_RECT: Mutex<Option<PaneRect>> = Mutex::new(None);
+    let ui_rect = PaneRect { x: ui_pos.x, y: ui_pos.y, w: ui_size.width, h: ui_size.height };
+    if *UI_RECT.lock().unwrap() != Some(ui_rect) {
+        if let Some(wv) = app.get_webview(UI_LABEL) {
+            set_bounds_logical(&wv, ui_pos, ui_size);
+        }
+        *UI_RECT.lock().unwrap() = Some(ui_rect);
     }
     // Service webviews follow the one layout pass:
     // the active service (and a split companion) get
@@ -1899,6 +2609,10 @@ fn apply_window_layout(app: &tauri::AppHandle, window: &tauri::Window) {
     let state = app.state::<AppState>();
     layout_services(app, &state, window);
     schedule_gate_check(app);
+    let layout_ms = layout_started.elapsed().as_millis() as u64;
+    if layout_ms >= 16 {
+        startup_log_metric("layout_slow_ms", layout_ms);
+    }
 }
 
 /// The one layout pass for service webviews: who sits where.
@@ -1940,7 +2654,7 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
     if layout_is_degenerate(window) {
         return;
     }
-    let (cpos, csize) = service_bounds(window);
+    let (cpos, csize) = service_bounds(window, sidebar_w(state));
     let active = state.active.lock().unwrap().clone();
     let companion = state.companion.lock().unwrap().clone();
     let split = *state.split_mode.lock().unwrap() && *state.gate_ok.lock().unwrap();
@@ -1958,15 +2672,22 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
     // whatever slot they hold: the UI's recovery panel owns
     // their pane until a reload succeeds.
     let crashed = state.crashed.lock().unwrap().clone();
-    let drawer_w = if drawer { drawer_width(window) } else { 0.0 };
+    let drawer_w = if drawer { drawer_width(window, sidebar_w(state), *state.drawer_w.lock().unwrap()) } else { 0.0 };
     let ratio = *state.split_ratio.lock().unwrap();
     // The link popup is sized here, in the same pass the
     // drawer toggle reaches through set_drawer_open
     // (v0.18.2): bounds only, never hidden or shown, and
     // one set_bounds so it cannot flash at a half size.
-    if let Some(wv) = app.get_webview(POPUP_LABEL) {
-        let (ppos, psize) = popup_bounds(window, drawer);
-        set_bounds_logical(&wv, ppos, psize);
+    {
+        let (ppos, psize) = popup_bounds(window, drawer, sidebar_w(state), *state.drawer_w.lock().unwrap());
+        static POPUP_RECT: Mutex<Option<PaneRect>> = Mutex::new(None);
+        let rect = PaneRect { x: ppos.x, y: ppos.y, w: psize.width, h: psize.height };
+        if *POPUP_RECT.lock().unwrap() != Some(rect) {
+            if let Some(wv) = app.get_webview(POPUP_LABEL) {
+                set_bounds_logical(&wv, ppos, psize);
+            }
+            *POPUP_RECT.lock().unwrap() = Some(rect);
+        }
     }
     // Final rects for the visible panes. A drawer pushes
     // the single-mode service (v0.11.1); in split mode both
@@ -2023,7 +2744,22 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
     };
     let mut applied: HashMap<String, PaneRect> = HashMap::new();
     let park = |label: &str, move_first: bool, applied: &mut HashMap<String, PaneRect>| {
+        // Unchanged parked webviews stay untouched during a
+        // resize drag: re-setting identical bounds on every
+        // background service is what made panes trail.
+        if !blocked && !move_first
+            && last_rects.get(label) == Some(&park_rect)
+            && !was_visible.contains(label) {
+            applied.insert(label.to_string(), park_rect);
+            return;
+        }
         if let Some(wv) = webviews.get(label) {
+            if blocked {
+                // Hide before any bounds change: a pane must
+                // never flash over the lock or popup while
+                // layout is moving it.
+                let _ = wv.hide();
+            }
             if move_first {
                 // The outgoing service: leave the screen at
                 // its current size first, resize only once
@@ -2032,9 +2768,7 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
                 let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
             }
             set_bounds_logical(wv, park_rect.pos(), park_rect.size());
-            if blocked {
-                let _ = wv.hide();
-            } else {
+            if !blocked {
                 let _ = wv.show();
             }
             applied.insert(label.to_string(), park_rect);
@@ -2049,10 +2783,16 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
             // final size (v0.19.2); the move back on close
             // changes position only.
             let rect = pane_rect_for(*rect, park_blocked);
-            set_bounds_logical(wv, rect.pos(), rect.size());
+            if !blocked && last_rects.get(label) == Some(&rect)
+                && was_visible.contains(label) {
+                applied.insert(label.clone(), rect);
+                continue;
+            }
             if blocked {
                 let _ = wv.hide();
-            } else {
+            }
+            set_bounds_logical(wv, rect.pos(), rect.size());
+            if !blocked {
                 let _ = wv.show();
             }
             applied.insert(label.clone(), rect);
@@ -2087,34 +2827,77 @@ fn compute_split_gate(window: &tauri::Window) -> bool {
     }
 }
 
+/// Pure split-gate decision. A degenerate window (minimized,
+/// or reporting a transient tiny size during a taskbar
+/// minimize/restore) must never change gate state: the size it
+/// reports is not the size the user chose, and judging the
+/// gate there used to collapse Split view permanently on
+/// every taskbar minimize. Only a healthy window may move
+/// the gate, and only a healthy pass-to-fail transition while
+/// split is on collapses it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SplitGateDecision {
+    Keep,
+    Update(bool),
+    Collapse,
+}
+fn split_gate_decision(
+    degenerate: bool,
+    previous_ok: bool,
+    computed_ok: bool,
+    split_mode: bool,
+) -> SplitGateDecision {
+    if degenerate || previous_ok == computed_ok {
+        return SplitGateDecision::Keep;
+    }
+    if !computed_ok && split_mode {
+        SplitGateDecision::Collapse
+    } else {
+        SplitGateDecision::Update(computed_ok)
+    }
+}
+
 /// Recompute the gate (called debounced after resize / move /
-/// scale changes). On a pass-to-fail transition while split is
-/// on, split collapses safely: split mode turns off and the
-/// layout pass parks the companion — the choice itself is kept,
-/// in Rust's companion slot and in the UI's stored preference,
-/// for the next entry. The UI is told through "split-gate".
+/// scale changes and on focus regain). On a healthy
+/// pass-to-fail transition while split is on, split collapses
+/// safely: split mode turns off and the layout pass parks the
+/// companion — the choice itself is kept, in Rust's companion
+/// slot and in the UI's stored preference, for the next entry.
+/// The UI is told through "split-gate". While the window is
+/// degenerate (minimized / transient tiny size) nothing
+/// changes at all: no gate flip, no split_mode change, no
+/// event, so a taskbar minimize/restore keeps Split view.
 fn refresh_split_gate(app: &tauri::AppHandle) {
     let state = app.state::<AppState>();
     let window = match state.main_window.lock().unwrap().clone() {
         Some(w) => w,
         None => return,
     };
-    let ok = compute_split_gate(&window);
-    let changed = {
-        let mut g = state.gate_ok.lock().unwrap();
-        let changed = *g != ok;
-        *g = ok;
-        changed
-    };
-    if !changed {
+    if layout_is_degenerate(&window) {
         return;
     }
-    if !ok && *state.split_mode.lock().unwrap() {
-        *state.split_mode.lock().unwrap() = false;
-        *state.companion_picking.lock().unwrap() = false;
-        layout_services(app, &state, &window);
+    let ok = compute_split_gate(&window);
+    let split_mode = *state.split_mode.lock().unwrap();
+    let decision = {
+        let mut g = state.gate_ok.lock().unwrap();
+        let decision = split_gate_decision(false, *g, ok, split_mode);
+        if decision != SplitGateDecision::Keep {
+            *g = ok;
+        }
+        decision
+    };
+    match decision {
+        SplitGateDecision::Keep => {}
+        SplitGateDecision::Update(ok) => {
+            let _ = app.emit_to(UI_LABEL, "split-gate", ok);
+        }
+        SplitGateDecision::Collapse => {
+            *state.split_mode.lock().unwrap() = false;
+            *state.companion_picking.lock().unwrap() = false;
+            layout_services(app, &state, &window);
+            let _ = app.emit_to(UI_LABEL, "split-gate", false);
+        }
     }
-    let _ = app.emit_to(UI_LABEL, "split-gate", ok);
 }
 
 /// Debounced gate recheck (~150ms): dragging the window between
@@ -2248,6 +3031,310 @@ fn make_download_handler(
     }
 }
 
+/// Combo ganti cepat custom (tahap 7): UI memilih, Rust
+/// mendaftarkan hanya sesudah UI init dan hanya selagi
+/// jendela fokus. Tidak ada boot gate dan tidak ada
+/// pendaftaran di setup. Swap diserialisasi quick_shortcut_ops
+/// dan dijaga seq: invoke lama yang mendarat belakangan
+/// ditolak stale dan tidak menimpa pilihan terbaru.
+fn parse_quick_shortcut(
+    combo: &str,
+) -> Option<tauri_plugin_global_shortcut::Shortcut> {
+    use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut};
+    if combo == "off" {
+        return None;
+    }
+    let parts: Vec<&str> = combo.split('+').collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let (key, mods) = parts.split_last()?;
+    let mut modifiers = Modifiers::empty();
+    for m in mods {
+        let flag = match *m {
+            "Ctrl" => Modifiers::CONTROL,
+            "Alt" => Modifiers::ALT,
+            "Shift" => Modifiers::SHIFT,
+            _ => return None,
+        };
+        // Modifier duplikat (Alt+Alt+Space) tidak sah:
+        // UI menolaknya, Rust tidak boleh mendaftarkannya
+        // lalu label UI tampil failed padahal aktif.
+        if modifiers.contains(flag) {
+            return None;
+        }
+        modifiers |= flag;
+    }
+    if modifiers.is_empty() {
+        return None;
+    }
+    let code = match *key {
+        "Space" => Code::Space,
+        "Comma" => Code::Comma,
+        "Period" => Code::Period,
+        "Slash" => Code::Slash,
+        "Semicolon" => Code::Semicolon,
+        "Quote" => Code::Quote,
+        "BracketLeft" => Code::BracketLeft,
+        "BracketRight" => Code::BracketRight,
+        "Minus" => Code::Minus,
+        "Equal" => Code::Equal,
+        "Backslash" => Code::Backslash,
+        "Backquote" => Code::Backquote,
+        "Tab" => Code::Tab,
+        "Enter" => Code::Enter,
+        "A" => Code::KeyA, "B" => Code::KeyB, "C" => Code::KeyC,
+        "D" => Code::KeyD, "E" => Code::KeyE, "F" => Code::KeyF,
+        "G" => Code::KeyG, "H" => Code::KeyH, "I" => Code::KeyI,
+        "J" => Code::KeyJ, "K" => Code::KeyK, "L" => Code::KeyL,
+        "M" => Code::KeyM, "N" => Code::KeyN, "O" => Code::KeyO,
+        "P" => Code::KeyP, "Q" => Code::KeyQ, "R" => Code::KeyR,
+        "S" => Code::KeyS, "T" => Code::KeyT, "U" => Code::KeyU,
+        "V" => Code::KeyV, "W" => Code::KeyW, "X" => Code::KeyX,
+        "Y" => Code::KeyY, "Z" => Code::KeyZ,
+        "0" => Code::Digit0, "1" => Code::Digit1, "2" => Code::Digit2,
+        "3" => Code::Digit3, "4" => Code::Digit4, "5" => Code::Digit5,
+        "6" => Code::Digit6, "7" => Code::Digit7, "8" => Code::Digit8,
+        "9" => Code::Digit9,
+        "F1" => Code::F1, "F2" => Code::F2, "F3" => Code::F3,
+        "F4" => Code::F4, "F5" => Code::F5, "F6" => Code::F6,
+        "F7" => Code::F7, "F8" => Code::F8, "F9" => Code::F9,
+        "F10" => Code::F10, "F11" => Code::F11, "F12" => Code::F12,
+        _ => return None,
+    };
+    let reserved = (modifiers == Modifiers::CONTROL
+        && matches!(code, Code::Digit1 | Code::Digit2 | Code::Digit3
+            | Code::Digit4 | Code::Digit5 | Code::Digit6 | Code::Digit7
+            | Code::Digit8 | Code::Digit9 | Code::Tab | Code::Comma))
+        || (modifiers == (Modifiers::CONTROL | Modifiers::SHIFT) && code == Code::Tab)
+        || (modifiers == (Modifiers::ALT | Modifiers::SHIFT) && code == Code::KeyL);
+    if reserved {
+        return None;
+    }
+    Some(Shortcut::new(Some(modifiers), code))
+}
+
+/// Bentuk kanonik combo (Ctrl, Alt, Shift, lalu tombol)
+/// sama seperti normalizeQuickShortcut UI. Combo config
+/// nonkanonik sah (Shift+Alt+K) menjadi Alt+Shift+K di
+/// semua tempat: effective Rust, label UI, perbandingan
+/// swap, dan simpanan berikutnya tidak berbeda string
+/// untuk shortcut yang sama. Duplikat/reserved None.
+fn canonical_quick_shortcut(combo: &str) -> Option<String> {
+    if combo == "off" {
+        return Some("off".to_string());
+    }
+    parse_quick_shortcut(combo)?;
+    let parts: Vec<&str> = combo.split('+').collect();
+    let (key, mods) = parts.split_last()?;
+    let mut out: Vec<&str> = ["Ctrl", "Alt", "Shift"]
+        .into_iter()
+        .filter(|m| mods.contains(m))
+        .collect();
+    out.push(key);
+    Some(out.join("+"))
+}
+
+
+fn current_quick_shortcut(state: &AppState) -> String {
+    let combo = state.quick_shortcut.lock().unwrap().clone();
+    if combo.is_empty() { "Alt+Space".to_string() } else { combo }
+}
+
+#[derive(serde::Serialize)]
+struct QuickShortcutOutcome {
+    status: String,
+}
+
+#[derive(serde::Serialize)]
+struct QuickShortcutState {
+    combo: String,
+    display: String,
+    invalid: bool,
+    status: String,
+}
+
+#[tauri::command]
+fn quick_shortcut_state(state: State<'_, AppState>) -> QuickShortcutState {
+    let combo = current_quick_shortcut(&state);
+    let registered = state.quick_shortcut_registered.lock().unwrap().clone();
+    let focused = *state.quick_shortcut_focused.lock().unwrap();
+    let ready = *state.quick_shortcut_ui_ready.lock().unwrap();
+    let status = if registered.as_deref() == Some(combo.as_str()) && focused {
+        "registered"
+    } else if ready {
+        "stored"
+    } else {
+        "pending"
+    };
+    QuickShortcutState {
+        display: combo.clone(),
+        combo,
+        invalid: false,
+        status: status.to_string(),
+    }
+}
+
+/// Lepas combo yang terbukti terdaftar. Pemanggil memegang
+/// quick_shortcut_ops. Gagal berarti slot registered tetap
+/// terisi: combo lama tidak diklaim sudah lepas.
+fn unregister_registered_quick(app: &tauri::AppHandle, state: &AppState) -> Result<(), ()> {
+    use tauri_plugin_global_shortcut::GlobalShortcutExt;
+    let registered = state.quick_shortcut_registered.lock().unwrap().clone();
+    let Some(combo) = registered else { return Ok(()) };
+    let Some(shortcut) = parse_quick_shortcut(&combo) else {
+        *state.quick_shortcut_registered.lock().unwrap() = None;
+        return Ok(());
+    };
+    match app.global_shortcut().unregister(shortcut) {
+        Ok(()) => {
+            *state.quick_shortcut_registered.lock().unwrap() = None;
+            Ok(())
+        }
+        Err(_) => Err(()),
+    }
+}
+
+fn register_quick(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    combo: &str,
+) -> Result<(), ()> {
+    use tauri_plugin_global_shortcut::GlobalShortcutExt;
+    let shortcut = parse_quick_shortcut(combo).ok_or(())?;
+    app.global_shortcut().register(shortcut).map_err(|_| ())?;
+    *state.quick_shortcut_registered.lock().unwrap() = Some(combo.to_string());
+    Ok(())
+}
+
+fn emit_quick_worker(app: &tauri::AppHandle, state: &AppState, focused: bool, ok: bool) {
+    let _ = app.emit_to(
+        UI_LABEL,
+        "quick-shortcut-worker",
+        serde_json::json!({
+            "combo": current_quick_shortcut(state),
+            "seq": *state.quick_shortcut_seq.lock().unwrap(),
+            "focused": focused,
+            "ok": ok,
+        }),
+    );
+}
+
+/// Worker fokus: register saat fokus, unregister saat blur,
+/// di thread sendiri supaya plugin yang hang tidak
+/// memblokir event jendela. Keadaan dibaca segar sesudah
+/// ops lock didapat.
+fn schedule_quick_shortcut_worker(app: &tauri::AppHandle) {
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        let state = handle.state::<AppState>();
+        let _ops = state.quick_shortcut_ops.lock().unwrap();
+        if !*state.quick_shortcut_ui_ready.lock().unwrap() {
+            return;
+        }
+        let focused = *state.quick_shortcut_focused.lock().unwrap();
+        let combo = current_quick_shortcut(&state);
+        if focused && combo != "off" {
+            let registered = state.quick_shortcut_registered.lock().unwrap().clone();
+            if registered.as_deref() == Some(combo.as_str()) {
+                emit_quick_worker(&handle, &state, true, true);
+                return;
+            }
+            if unregister_registered_quick(&handle, &state).is_err() {
+                emit_quick_worker(&handle, &state, true, false);
+                return;
+            }
+            // Blur bisa datang selagi unregister berjalan.
+            if !*state.quick_shortcut_focused.lock().unwrap() {
+                emit_quick_worker(&handle, &state, false, true);
+                return;
+            }
+            let ok = register_quick(&handle, &state, &combo).is_ok();
+            emit_quick_worker(&handle, &state, true, ok);
+        } else {
+            let ok = unregister_registered_quick(&handle, &state).is_ok();
+            emit_quick_worker(&handle, &state, false, ok);
+        }
+    });
+}
+
+#[tauri::command]
+async fn set_quick_shortcut(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    combo: String,
+    seq: u64,
+) -> Result<QuickShortcutOutcome, String> {
+    {
+        let mut slot = state.quick_shortcut_seq.lock().unwrap();
+        if seq < *slot {
+            return Ok(QuickShortcutOutcome { status: "stale".to_string() });
+        }
+        *slot = seq;
+    }
+    let clean = canonical_quick_shortcut(&combo)
+        .ok_or_else(|| "quick-shortcut-invalid".to_string())?;
+    *state.quick_shortcut_ui_ready.lock().unwrap() = true;
+    let _ops = state.quick_shortcut_ops.lock().unwrap();
+    if seq < *state.quick_shortcut_seq.lock().unwrap() {
+        return Ok(QuickShortcutOutcome { status: "stale".to_string() });
+    }
+    let prev = current_quick_shortcut(&state);
+    let focused = *state.quick_shortcut_focused.lock().unwrap();
+    if !focused {
+        *state.quick_shortcut.lock().unwrap() = clean;
+        return Ok(QuickShortcutOutcome {
+            status: if unregister_registered_quick(&app, &state).is_ok() {
+                "stored".to_string()
+            } else {
+                "pending".to_string()
+            },
+        });
+    }
+    if clean == "off" {
+        *state.quick_shortcut.lock().unwrap() = clean;
+        return match unregister_registered_quick(&app, &state) {
+            Ok(()) => Ok(QuickShortcutOutcome { status: "stored".to_string() }),
+            Err(()) => Err("quick-shortcut-old-still-registered".to_string()),
+        };
+    }
+    let registered = state.quick_shortcut_registered.lock().unwrap().clone();
+    if registered.as_deref() == Some(clean.as_str()) {
+        *state.quick_shortcut.lock().unwrap() = clean;
+        return Ok(QuickShortcutOutcome { status: "registered".to_string() });
+    }
+    if unregister_registered_quick(&app, &state).is_err() {
+        return Err("quick-shortcut-old-still-registered".to_string());
+    }
+    // Pilihan lebih baru atau blur selagi unregister: jangan
+    // daftarkan combo ini ke aplikasi lain.
+    if seq < *state.quick_shortcut_seq.lock().unwrap() {
+        return Ok(QuickShortcutOutcome { status: "stale".to_string() });
+    }
+    if !*state.quick_shortcut_focused.lock().unwrap() {
+        *state.quick_shortcut.lock().unwrap() = clean;
+        return Ok(QuickShortcutOutcome { status: "stored".to_string() });
+    }
+    match register_quick(&app, &state, &clean) {
+        Ok(()) => {
+            *state.quick_shortcut.lock().unwrap() = clean;
+            Ok(QuickShortcutOutcome { status: "registered".to_string() })
+        }
+        Err(()) => {
+            // Pulihkan combo lama bila masih ada dan jendela
+            // masih fokus; status jujur mengikuti buktinya.
+            if prev != "off" && *state.quick_shortcut_focused.lock().unwrap() {
+                if register_quick(&app, &state, &prev).is_ok() {
+                    *state.quick_shortcut.lock().unwrap() = prev;
+                    return Err("quick-shortcut-swap-failed-restored".to_string());
+                }
+            }
+            *state.quick_shortcut.lock().unwrap() = clean;
+            Err("quick-shortcut-swap-failed-unrestored".to_string())
+        }
+    }
+}
+
 /// Global shortcuts owned by Sodium: Ctrl+1..9 (switch service),
 /// Ctrl+Tab / Ctrl+Shift+Tab (step through services in sidebar
 /// order, v0.18.0), Alt+Space (quick switcher), Ctrl+, (settings
@@ -2257,6 +3344,34 @@ fn make_download_handler(
 /// their keys): keydown events inside a service webview never reach
 /// Sodium's own UI, so without this the shortcuts would be dead
 /// exactly while the user is chatting.
+/// Patch 2: register/unregister shortcut fokus hanya saat
+/// keadaan berubah, di worker sendiri. Event jendela tidak
+/// menunggu plugin global shortcut.
+fn schedule_focus_shortcuts(app: &tauri::AppHandle, focused: bool) {
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        use tauri_plugin_global_shortcut::GlobalShortcutExt;
+        let state = handle.state::<AppState>();
+        let _ops = state.focus_shortcut_ops.lock().unwrap();
+        let registered = state.focus_shortcuts_registered.load(Ordering::SeqCst);
+        if registered == focused {
+            return;
+        }
+        let started = Instant::now();
+        let result = if focused {
+            handle.global_shortcut().register_multiple(focus_shortcuts())
+        } else {
+            handle.global_shortcut().unregister_multiple(focus_shortcuts())
+        };
+        if result.is_ok() {
+            state.focus_shortcuts_registered.store(focused, Ordering::SeqCst);
+        }
+        startup_log_metric(
+            if focused { "shortcut_register_ms" } else { "shortcut_unregister_ms" },
+            started.elapsed().as_millis() as u64,
+        );
+    });
+}
 fn focus_shortcuts() -> Vec<tauri_plugin_global_shortcut::Shortcut> {
     use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut};
     let mut list: Vec<Shortcut> = [
@@ -2273,7 +3388,6 @@ fn focus_shortcuts() -> Vec<tauri_plugin_global_shortcut::Shortcut> {
     .iter()
     .map(|c| Shortcut::new(Some(Modifiers::CONTROL), *c))
     .collect();
-    list.push(Shortcut::new(Some(Modifiers::ALT), Code::Space));
     list.push(Shortcut::new(Some(Modifiers::CONTROL), Code::Comma));
     // Ctrl+Tab steps forward, Ctrl+Shift+Tab steps back through
     // the services in sidebar order (v0.18.0 — the order set in
@@ -2329,40 +3443,426 @@ struct WindowStateFile {
     height: f64,
     x: Option<f64>,
     y: Option<f64>,
+    #[serde(default)]
+    maximized: bool,
+}
+
+/// One monitor work area in logical pixels (taskbar excluded).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WorkArea {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+/// Cara jendela dibuka. Pilihan di Pengaturan, Umum, Jendela.
+/// Mengganti pilihan berlaku pada buka berikut; geometri tetap
+/// disimpan seperti biasa pada semua mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowOpenMode {
+    Remember,
+    Center50,
+    Full,
+}
+
+impl WindowOpenMode {
+    fn parse(raw: Option<&str>) -> Option<Self> {
+        match raw {
+            Some("remember") => Some(Self::Remember),
+            Some("center") => Some(Self::Center50),
+            Some("full") => Some(Self::Full),
+            _ => None,
+        }
+    }
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Remember => "remember",
+            Self::Center50 => "center",
+            Self::Full => "full",
+        }
+    }
+}
+
+/// Bawaan tanpa pilihan eksplisit: pengguna lama tetap ingat
+/// terakhir, instalasi baru mulai tengah 50%.
+fn default_open_mode(has_existing_data: bool) -> WindowOpenMode {
+    if has_existing_data {
+        WindowOpenMode::Remember
+    } else {
+        WindowOpenMode::Center50
+    }
+}
+
+/// Tengah 50% area kerja: lebar dan tinggi separuh area,
+/// posisi tengah. Minimum aman 900x600 menang bila area
+/// mampu menampungnya, jadi layar kecil atau skala besar
+/// dapat menghasilkan jendela lebih besar dari 50%.
+/// Ukuran tidak pernah melewati area dikurangi margin 8px
+/// tiap sisi, jadi taskbar tidak tertutup.
+fn center50_geometry(area: WorkArea) -> (f64, f64, f64, f64) {
+    let max_w = (area.width - 16.0).max(320.0);
+    let max_h = (area.height - 16.0).max(240.0);
+    let w = (area.width * 0.5).max(900.0_f64.min(max_w)).min(max_w);
+    let h = (area.height * 0.5).max(600.0_f64.min(max_h)).min(max_h);
+    (
+        area.x + ((area.width - w) / 2.0).max(0.0),
+        area.y + ((area.height - h) / 2.0).max(0.0),
+        w,
+        h,
+    )
+}
+
+/// Geometri buka untuk satu mode: (x, y, lebar, tinggi,
+/// maximized). Full adalah maximized normal, bukan
+/// fullscreen; bounds normalnya tetap geometri tersimpan
+/// yang dijepit, atau tengah 50% bila belum ada, supaya
+/// restore mendarat di jendela yang masuk akal.
+fn open_geometry(
+    mode: WindowOpenMode,
+    saved: Option<&WindowStateFile>,
+    areas: &[WorkArea],
+    primary: usize,
+) -> (f64, f64, f64, f64, bool) {
+    let primary_area = areas
+        .get(primary)
+        .or_else(|| areas.first())
+        .copied()
+        .unwrap_or(WorkArea { x: 0.0, y: 0.0, width: 1920.0, height: 1040.0 });
+    match mode {
+        WindowOpenMode::Center50 => {
+            let (x, y, w, h) = center50_geometry(primary_area);
+            (x, y, w, h, false)
+        }
+        WindowOpenMode::Full => {
+            let (x, y, w, h) = match saved {
+                Some(_) => clamp_window_geometry(saved, areas, primary),
+                None => center50_geometry(primary_area),
+            };
+            (x, y, w, h, true)
+        }
+        WindowOpenMode::Remember => {
+            let (x, y, w, h) = clamp_window_geometry(saved, areas, primary);
+            (x, y, w, h, saved.map(|s| s.maximized).unwrap_or(false))
+        }
+    }
+}
+
+/// Perbaikan geometri sebelum window ditampilkan dari tray,
+/// menu Buka, taskbar, atau peluncuran kedua. None berarti
+/// geometri sehat dan tidak perlu disentuh. Di luar layar
+/// atau irisan terlihat terlalu kecil jatuh ke tengah 50%
+/// area utama. Irisan besar cukup dijepit masuk area dengan
+/// ukuran dipertahankan sebisa mungkin.
+fn repair_show_geometry(
+    rect: (f64, f64, f64, f64),
+    areas: &[WorkArea],
+    primary: usize,
+) -> Option<(f64, f64, f64, f64)> {
+    let primary_area = areas.get(primary).or_else(|| areas.first()).copied()?;
+    let (x, y, w, h) = rect;
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w < 200.0 || h < 200.0 {
+        return Some(center50_geometry(primary_area));
+    }
+    let mut best: Option<(WorkArea, f64, f64)> = None;
+    for area in areas {
+        let ox = (x + w).min(area.x + area.width) - x.max(area.x);
+        let oy = (y + h).min(area.y + area.height) - y.max(area.y);
+        if ox > 0.0 && oy > 0.0 {
+            let better = best
+                .map(|(_, bw, bh)| ox * oy > bw * bh)
+                .unwrap_or(true);
+            if better {
+                best = Some((*area, ox, oy));
+            }
+        }
+    }
+    let Some((area, ox, oy)) = best else {
+        return Some(center50_geometry(primary_area));
+    };
+    if ox < 160.0 || oy < 80.0 {
+        return Some(center50_geometry(primary_area));
+    }
+    let max_w = (area.width - 16.0).max(320.0);
+    let max_h = (area.height - 16.0).max(240.0);
+    let nw = w.min(max_w);
+    let nh = h.min(max_h);
+    let nx = x.clamp(area.x + 8.0, (area.x + area.width - nw - 8.0).max(area.x + 8.0));
+    let ny = y.clamp(area.y + 8.0, (area.y + area.height - nh - 8.0).max(area.y + 8.0));
+    if (nx - x).abs() <= 1.0 && (ny - y).abs() <= 1.0 && (nw - w).abs() <= 1.0 && (nh - h).abs() <= 1.0 {
+        None
+    } else {
+        Some((nx, ny, nw, nh))
+    }
+}
+
+/// Clamp saved geometry into a real work area. Pure, so the unit
+/// tests cover the off-screen cases without a window.
+///
+/// Rules: pick the work area the saved rectangle overlaps most
+/// (second monitor included). No overlap at all, or damaged numbers,
+/// fall back to centre 50% of the primary area. Size is capped
+/// to the area minus an 8px margin each side; the 900x600 minimum
+/// only applies when the area can hold it, a small screen never gets
+/// a window forced off its edges. Position is clamped so the whole
+/// title bar, close button included, stays inside the area.
+fn clamp_window_geometry(
+    saved: Option<&WindowStateFile>,
+    areas: &[WorkArea],
+    primary: usize,
+) -> (f64, f64, f64, f64) {
+    let fallback_area = areas.get(primary).or_else(|| areas.first()).copied();
+    let Some(primary_area) = fallback_area else {
+        return (0.0, 0.0, 1280.0, 800.0);
+    };
+    let centred = |area: WorkArea, w: f64, h: f64| {
+        let w = w.min((area.width - 16.0).max(320.0));
+        let h = h.min((area.height - 16.0).max(240.0));
+        (
+            area.x + ((area.width - w) / 2.0).max(0.0),
+            area.y + ((area.height - h) / 2.0).max(0.0),
+            w,
+            h,
+        )
+    };
+    let Some(saved) = saved else {
+        return center50_geometry(primary_area);
+    };
+    let (sx, sy) = (saved.x.unwrap_or(f64::NAN), saved.y.unwrap_or(f64::NAN));
+    if !saved.width.is_finite()
+        || !saved.height.is_finite()
+        || saved.width < 300.0
+        || saved.height < 200.0
+        || saved.width > 10000.0
+        || saved.height > 10000.0
+    {
+        return center50_geometry(primary_area);
+    }
+    if !sx.is_finite() || !sy.is_finite() {
+        // Size without a position: keep the size, centre it.
+        return centred(primary_area, saved.width, saved.height);
+    }
+    // The work area with the largest overlap wins; a saved rectangle
+    // that touches no current monitor is stale (monitor unplugged,
+    // resolution or scale changed) and falls back to centred.
+    let mut best: Option<(WorkArea, f64)> = None;
+    for area in areas {
+        let ox = (sx + saved.width).min(area.x + area.width) - sx.max(area.x);
+        let oy = (sy + saved.height).min(area.y + area.height) - sy.max(area.y);
+        if ox > 0.0 && oy > 0.0 {
+            let overlap = ox * oy;
+            if best.map(|(_, b)| overlap > b).unwrap_or(true) {
+                best = Some((*area, overlap));
+            }
+        }
+    }
+    let Some((area, _)) = best else {
+        return center50_geometry(primary_area);
+    };
+    let max_w = (area.width - 16.0).max(320.0);
+    let max_h = (area.height - 16.0).max(240.0);
+    let w = saved.width.clamp(900.0_f64.min(max_w), max_w);
+    let h = saved.height.clamp(600.0_f64.min(max_h), max_h);
+    let x = sx.clamp(area.x + 8.0, (area.x + area.width - w - 8.0).max(area.x + 8.0));
+    let y = sy.clamp(area.y + 8.0, (area.y + area.height - h - 8.0).max(area.y + 8.0));
+    (x, y, w, h)
+}
+
+/// Logical work areas of every monitor plus the primary index.
+/// Physical rects are divided by each monitor's own scale factor,
+/// so a 150% laptop panel next to a 100% external monitor clamps in
+/// the right units on both.
+fn monitor_work_areas(app: &tauri::AppHandle) -> (Vec<WorkArea>, usize) {
+    let monitors = app.available_monitors().unwrap_or_default();
+    let primary_pos = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| (m.position().x, m.position().y));
+    let mut primary = 0usize;
+    let areas: Vec<WorkArea> = monitors
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            if primary_pos == Some((m.position().x, m.position().y)) {
+                primary = i;
+            }
+            let scale = if m.scale_factor() > 0.0 { m.scale_factor() } else { 1.0 };
+            let wa = m.work_area();
+            WorkArea {
+                x: wa.position.x as f64 / scale,
+                y: wa.position.y as f64 / scale,
+                width: wa.size.width as f64 / scale,
+                height: wa.size.height as f64 / scale,
+            }
+        })
+        .collect();
+    (areas, primary)
 }
 
 fn load_window_state(app: &tauri::AppHandle) -> Option<WindowStateFile> {
-    let path = app.path().app_data_dir().ok()?.join("window-state.json");
-    let text = std::fs::read_to_string(path).ok()?;
-    let saved: WindowStateFile = serde_json::from_str(&text).ok()?;
-    if saved.width < 900.0 || saved.height < 600.0 || saved.width > 10000.0 || saved.height > 10000.0
-    {
-        return None;
+    let dir = app.path().app_data_dir().ok()?;
+    let read = |name: &str| -> Option<WindowStateFile> {
+        let bytes = read_capped_file(&dir.join(name), DATA_MAX_BYTES).ok()??;
+        serde_json::from_slice(&bytes).ok()
+    };
+    // Angka rusak tidak ditolak di sini; clamp_window_geometry
+    // memutuskan fallback aman di satu tempat.
+    read("window-state.json").or_else(|| read("window-state.json.bak"))
+}
+
+fn read_config_value_opt(app: &tauri::AppHandle) -> Option<serde_json::Value> {
+    let dir = app.path().app_data_dir().ok()?;
+    read_config_file(&dir.join("config.json")).ok().flatten()
+}
+
+/// Mode buka tersimpan dari config.json, dibaca sebelum
+/// window dibuat. Kembalikan (mode efektif, bawaan).
+/// Pengguna lama dikenali dari window-state atau config
+/// yang sudah ada; instalasi baru mulai tengah 50%.
+fn saved_window_open_mode(
+    app: &tauri::AppHandle,
+    has_saved_state: bool,
+) -> (WindowOpenMode, WindowOpenMode) {
+    let config = read_config_value_opt(app);
+    saved_window_open_mode_from(config.as_ref(), has_saved_state)
+}
+fn saved_window_open_mode_from(
+    config: Option<&serde_json::Value>,
+    has_saved_state: bool,
+) -> (WindowOpenMode, WindowOpenMode) {
+    let explicit = config.as_ref().and_then(|value| {
+        WindowOpenMode::parse(value.get("data")?.get("sodium.windowOpenMode")?.as_str())
+    });
+    let default = default_open_mode(has_saved_state || config.is_some());
+    (explicit.unwrap_or(default), default)
+}
+
+/// Mode buka efektif untuk Pengaturan: pilihan eksplisit di
+/// config menang, selain itu bawaan yang diputuskan setup.
+#[tauri::command]
+fn window_open_mode(app: tauri::AppHandle, state: State<'_, AppState>) -> String {
+    let explicit = read_config_value_opt(&app).and_then(|value| {
+        WindowOpenMode::parse(value.get("data")?.get("sodium.windowOpenMode")?.as_str())
+    });
+    if let Some(mode) = explicit {
+        return mode.as_str().to_string();
     }
-    if let (Some(x), Some(y)) = (saved.x, saved.y) {
-        if x < -10000.0 || x > 10000.0 || y < -10000.0 || y > 10000.0 {
-            return None;
-        }
+    let captured = state.open_mode_default.lock().unwrap().clone();
+    if !captured.is_empty() {
+        return captured;
     }
-    Some(saved)
+    let has_saved_state = load_window_state(&app).is_some();
+    saved_window_open_mode(&app, has_saved_state).0.as_str().to_string()
 }
 
 fn save_window_state(app: &tauri::AppHandle, window: &tauri::Window) {
-    let (Ok(size), Ok(pos)) = (window.inner_size(), window.outer_position()) else {
+    if window.is_minimized().unwrap_or(false) {
         return;
-    };
-    let scale = window.scale_factor().unwrap_or(1.0);
-    let saved = WindowStateFile {
-        width: size.width as f64 / scale,
-        height: size.height as f64 / scale,
-        x: Some(pos.x as f64 / scale),
-        y: Some(pos.y as f64 / scale),
+    }
+    let maximized = window.is_maximized().unwrap_or(false);
+    let saved = if maximized {
+        // Bounds normal sebelumnya dipertahankan; hanya flag
+        // yang berubah. Menyimpan persegi maximized sebagai
+        // bounds normal membuat buka berikut raksasa.
+        match load_window_state(app) {
+            Some(prev) => WindowStateFile { maximized: true, ..prev },
+            None => WindowStateFile {
+                width: 1280.0,
+                height: 800.0,
+                x: None,
+                y: None,
+                maximized: true,
+            },
+        }
+    } else {
+        let (Ok(size), Ok(pos)) = (window.inner_size(), window.outer_position()) else {
+            return;
+        };
+        let scale = window.scale_factor().unwrap_or(1.0);
+        let scale = if scale > 0.0 { scale } else { 1.0 };
+        WindowStateFile {
+            width: size.width as f64 / scale,
+            height: size.height as f64 / scale,
+            x: Some(pos.x as f64 / scale),
+            y: Some(pos.y as f64 / scale),
+            maximized: false,
+        }
     };
     if let Ok(dir) = app.path().app_data_dir() {
-        let _ = std::fs::create_dir_all(&dir);
         if let Ok(text) = serde_json::to_string(&saved) {
-            let _ = std::fs::write(dir.join("window-state.json"), text);
+            let _ = write_atomic(&dir.join("window-state.json"), text.as_bytes(), true);
         }
+    }
+}
+
+/// Caption buttons of the custom title bar. The UI owns the
+/// buttons; Rust owns the window. Returns the maximized state
+/// after the action so the icon can flip to restore (diagonal
+/// B). Close goes through the normal CloseRequested path.
+#[tauri::command]
+fn window_control(state: State<'_, AppState>, action: String) -> bool {
+    let Some(window) = state.main_window.lock().unwrap().clone() else {
+        return false;
+    };
+    match action.as_str() {
+        "minimize" => { let _ = window.minimize(); }
+        "toggle-maximize" => {
+            if window.is_maximized().unwrap_or(false) {
+                let _ = window.unmaximize();
+            } else {
+                let _ = window.maximize();
+            }
+        }
+        "close" => { let _ = window.close(); }
+        _ => {}
+    }
+    window.is_maximized().unwrap_or(false)
+}
+
+#[tauri::command]
+fn window_is_maximized(state: State<'_, AppState>) -> bool {
+    state.main_window.lock().unwrap().clone()
+        .map(|w| w.is_maximized().unwrap_or(false)).unwrap_or(false)
+}
+
+/// Drag the window from an empty title-bar or brand area.
+/// HTML caption buttons are not native caption buttons, so
+/// the Windows 11 snap flyout on hover does not appear;
+/// Win+arrow and drag-to-edge snapping stay with the OS.
+#[tauri::command]
+fn window_drag_start(state: State<'_, AppState>) {
+    if let Some(window) = state.main_window.lock().unwrap().clone() {
+        let _ = window.start_dragging();
+    }
+}
+
+/// Resize handles (Dev 0.27.14, varian B): invisible HTML
+/// grips at three corners and the UI-open edges call this;
+/// the OS owns the drag, minimum size, and snapping.
+/// NorthEast is deliberately not accepted: the top-right
+/// corner belongs to the close button. Maximized and
+/// fullscreen windows refuse, unknown directions refuse.
+#[tauri::command]
+fn window_resize_start(state: State<'_, AppState>, direction: String) {
+    use tauri_runtime::ResizeDirection;
+    let dir = match direction.as_str() {
+        "North" => ResizeDirection::North,
+        "South" => ResizeDirection::South,
+        "East" => ResizeDirection::East,
+        "West" => ResizeDirection::West,
+        "NorthWest" => ResizeDirection::NorthWest,
+        "SouthEast" => ResizeDirection::SouthEast,
+        "SouthWest" => ResizeDirection::SouthWest,
+        _ => return,
+    };
+    if let Some(window) = state.main_window.lock().unwrap().clone() {
+        if window.is_maximized().unwrap_or(false)
+            || window.is_fullscreen().unwrap_or(false)
+        {
+            return;
+        }
+        let _ = window.start_resize_dragging(dir);
     }
 }
 
@@ -2372,13 +3872,13 @@ fn save_window_state(app: &tauri::AppHandle, window: &tauri::Window) {
 /// the drawer's width, like the active service (v0.11.1): the popup
 /// is a native webview above the UI webview, so at full width it
 /// would cover the drawer. Position, height, and margins unchanged.
-fn popup_bounds(window: &tauri::Window, drawer_open: bool) -> (LogicalPosition<f64>, LogicalSize<f64>) {
+fn popup_bounds(window: &tauri::Window, drawer_open: bool, rail_w: f64, drawer_pref_w: f64) -> (LogicalPosition<f64>, LogicalSize<f64>) {
     let size = logical_inner_size(window);
-    let x = SIDEBAR_W + 24.0;
+    let x = rail_w + 24.0;
     let y = TOPBAR_H + LINKBAR_H + 16.0;
-    let mut w = (size.width - x - 24.0).max(200.0);
+    let mut w = (size.width - x - 24.0 - RIGHT_RAIL_W).max(200.0);
     if drawer_open {
-        w = (w - drawer_width(window)).max(200.0);
+        w = (w - drawer_width(window, rail_w, drawer_pref_w)).max(200.0);
     }
     let h = (size.height - y - 24.0).max(200.0);
     (LogicalPosition::new(x, y), LogicalSize::new(w, h))
@@ -2551,6 +4051,7 @@ fn create_service_webview(
     // so the first frame the user sees already has final
     // bounds; the caller applies zoom while it is still
     // parked, then layout only moves it into place.
+    let create_started = Instant::now();
     let incarnation = begin_load_state(app, state, id, url);
     load_incarnation_slot.store(incarnation, std::sync::atomic::Ordering::SeqCst);
     let size = initial_service_size(state, window, role);
@@ -2588,6 +4089,14 @@ fn create_service_webview(
     // channel as the bridge — see attach_download_observer
     // for the observe-only discipline.
     attach_download_observer(app, &wv, id, Some(incarnation));
+    startup_log_metric(
+        match role {
+            InitialRole::Main => "webview_create_active_ms",
+            InitialRole::Companion => "webview_create_companion_ms",
+            InitialRole::Parked => "webview_create_hidden_ms",
+        },
+        create_started.elapsed().as_millis() as u64,
+    );
     Ok(())
 }
 
@@ -2737,31 +4246,51 @@ fn attach_bridge(app: &tauri::AppHandle, wv: &tauri::Webview, id: &str) {
                         let clamp = |text: String, max: usize| {
                             text.chars().take(max).collect::<String>()
                         };
-                        let note = PageNotification {
+                        let quiet = {
+                            let state = native_app.state::<AppState>();
+                            *state.global_mute.lock().unwrap()
+                                || *state.app_locked.lock().unwrap()
+                        };
+                        // Quiet/locked: do not even read title,
+                        // body or tag into the store. Metadata
+                        // is service, time and count only.
+                        let (title, body, tag) = if quiet {
+                            (String::new(), String::new(), String::new())
+                        } else {
+                            (
+                                clamp(read(&|p| unsafe { notif.Title(p) }), 300),
+                                clamp(read(&|p| unsafe { notif.Body(p) }), 1000),
+                                clamp(read(&|p| unsafe { notif.Tag(p) }), 200),
+                            )
+                        };
+                        static NOTIF_SEQ: std::sync::atomic::AtomicU64 =
+                            std::sync::atomic::AtomicU64::new(1);
+                        let at_ms = unix_ms();
+                        let seq = NOTIF_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let mut note = PageNotification {
+                            id: format!("{}-{}-{}", native_id, at_ms, seq),
                             service_id: native_id.clone(),
-                            title: clamp(read(&|p| unsafe { notif.Title(p) }), 300),
-                            body: clamp(read(&|p| unsafe { notif.Body(p) }), 1000),
-                            at_ms: unix_ms(),
-                            tag: clamp(read(&|p| unsafe { notif.Tag(p) }), 200),
+                            title,
+                            body,
+                            at_ms,
+                            tag,
+                            group_key: String::new(),
+                            group_name: String::new(),
+                            read: false,
+                            quiet,
                             source: "native".to_string(),
                         };
+                        normalize_notification(&mut note);
                         let outcome = {
                             let state = native_app.state::<AppState>();
                             let mut list = state.page_notifications.lock().unwrap();
                             let outcome = record_notification(&mut list, note.clone());
-                            if list.len() > 200 {
-                                let excess = list.len() - 200;
-                                list.drain(..excess);
-                            }
+                            prune_notifications(&mut list, at_ms);
                             outcome
                         };
                         match outcome {
                             NotifRecord::Added => {
                                 let _ = native_app.emit_to(UI_LABEL, "notif-added", note);
-                                schedule_persist_notifications(&native_app);
-                            }
-                            NotifRecord::Replaced => {
-                                let _ = native_app.emit_to(UI_LABEL, "notif-replaced", note);
                                 schedule_persist_notifications(&native_app);
                             }
                             NotifRecord::Dropped => {}
@@ -4344,61 +5873,67 @@ fn files_exist(paths: Vec<String>) -> Vec<bool> {
         .collect()
 }
 
-/// What record_notification did with one report (v0.14.1).
+/// What record_notification did with one report.
 enum NotifRecord {
-    /// A genuinely new entry was appended.
     Added,
-    /// A tagged entry was replaced by its update.
-    Replaced,
-    /// A duplicate report was refused; the store is unchanged.
     Dropped,
 }
 
-/// Insert one recorded notification into the store,
-/// applying the v0.14.1 dedupe rules, and report what
-/// happened. Live reports and the startup load both go
-/// through here, so a store already holding doubled
-/// entries cleans itself on the first start after the
-/// update.
-///
-/// Why this exists: v0.14.0 and earlier could record one
-/// visible notification twice — the root cause was double
-/// handler registration (see attach_bridge), fixed there,
-/// but the store takes no chances: a duplicate is refused
-/// here however it arrived twice (double delivery, two
-/// frames reporting the same event, a page calling both
-/// hooked doors for one event).
-///
-/// Rules, in order:
-/// - Tag (Notification API semantics): a report with a
-///   non-empty tag whose tag matches the most recent entry
-///   from the same service REPLACES that entry — contents
-///   and time refreshed, the entry moves to the newest
-///   position, the count is unchanged.
-/// - Identical repeat: a report identical to one already
-///   stored (same service, tag, title and body) whose
-///   stored time is within the last 5 s is dropped. The
-///   tag is part of the identity: the same text under a
-///   different tag is a different notification (two chats
-///   both saying "OK" seconds apart), never a duplicate.
-///   A genuinely repeated message after the window is a
-///   new entry, as it should be.
-fn record_notification(list: &mut Vec<PageNotification>, note: PageNotification) -> NotifRecord {
-    if !note.tag.is_empty() {
-        if let Some(pos) = list
-            .iter()
-            .rposition(|n| n.service_id == note.service_id && n.tag == note.tag)
-        {
-            list.remove(pos);
-            list.push(note);
-            return NotifRecord::Replaced;
-        }
+const NOTIF_MAX_TOTAL: usize = 500;
+const NOTIF_MAX_PER_SERVICE: usize = 250;
+const NOTIF_MAX_AGE_MS: u64 = 14 * 24 * 60 * 60 * 1000;
+
+fn normalize_notification(note: &mut PageNotification) {
+    // Bound every stored string, not only content: a crafted
+    // or corrupt store must not bloat memory or the panel.
+    note.service_id = note.service_id.chars().take(64).collect();
+    note.id = note.id.chars().take(200).collect();
+    note.source = note.source.chars().take(32).collect();
+    if note.source.is_empty() { note.source = "hook".to_string(); }
+    if note.id.is_empty() {
+        note.id = format!("{}-{}-legacy", note.service_id, note.at_ms);
+    }
+    note.title = note.title.chars().take(300).collect();
+    note.body = note.body.chars().take(1000).collect();
+    note.tag = note.tag.chars().take(200).collect();
+    if note.quiet {
+        note.title.clear();
+        note.body.clear();
+        note.tag.clear();
+        note.group_name.clear();
+        note.group_key = format!("{}|quiet", note.service_id);
+        return;
+    }
+    note.group_name = if note.title.trim().is_empty() {
+        note.service_id.clone()
+    } else {
+        note.title.clone()
+    };
+    note.group_key = if !note.tag.is_empty() {
+        format!("{}|tag|{}", note.service_id, note.tag)
+    } else {
+        format!("{}|title|{}", note.service_id, note.title.trim().to_lowercase())
+    };
+}
+
+/// Tag is only a group key (Dev 0.27.0). Only a technical
+/// duplicate inside 5 seconds is dropped; the same text
+/// later, or a new message under the same tag, is kept.
+fn record_notification(list: &mut Vec<PageNotification>, mut note: PageNotification) -> NotifRecord {
+    normalize_notification(&mut note);
+    // Quiet/locked entries are metadata counts only: every
+    // one counts, consecutive quiet entries inside 5 seconds
+    // must not merge into one and lose the count.
+    if note.quiet {
+        list.push(note);
+        return NotifRecord::Added;
     }
     let duplicate = list.iter().any(|n| {
         n.service_id == note.service_id
             && n.tag == note.tag
             && n.title == note.title
             && n.body == note.body
+            && n.quiet == note.quiet
             && note.at_ms >= n.at_ms
             && note.at_ms - n.at_ms <= 5_000
     });
@@ -4409,11 +5944,46 @@ fn record_notification(list: &mut Vec<PageNotification>, note: PageNotification)
     NotifRecord::Added
 }
 
+fn prune_notifications(list: &mut Vec<PageNotification>, now_ms: u64) {
+    // A future timestamp (clock skew, crafted store) must
+    // not defeat the 14-day retention forever: clamp it to
+    // now, so it ages out like any other entry.
+    for n in list.iter_mut() { if n.at_ms > now_ms { n.at_ms = now_ms; } }
+    let cutoff = now_ms.saturating_sub(NOTIF_MAX_AGE_MS);
+    list.retain(|n| n.at_ms >= cutoff);
+    // Per-service cap, keeping newest (list is chronological).
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut keep = vec![true; list.len()];
+    for i in (0..list.len()).rev() {
+        let c = counts.entry(list[i].service_id.clone()).or_insert(0);
+        *c += 1;
+        if *c > NOTIF_MAX_PER_SERVICE { keep[i] = false; }
+    }
+    let mut idx = 0;
+    list.retain(|_| { let k = keep[idx]; idx += 1; k });
+    if list.len() > NOTIF_MAX_TOTAL {
+        let excess = list.len() - NOTIF_MAX_TOTAL;
+        list.drain(..excess);
+    }
+}
+
 /// Pure decision for the shared data guard (v0.19.5): the
 /// named mutex already existing means the other Sodium
 /// build is running on the same data folder.
 fn data_guard_allows(already_exists: bool) -> bool {
     !already_exists
+}
+
+/// Stable FNV-1a for the data-folder mutex name. DefaultHasher
+/// does not promise the same output across Rust releases, and
+/// Dev and standard builds may not share a toolchain.
+fn stable_path_hash(key: &str) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in key.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
 }
 
 /// Shared data guard (v0.19.5): Dev and standard builds
@@ -4427,11 +5997,38 @@ fn data_guard_allows(already_exists: bool) -> bool {
 /// is leaked on purpose: the OS releases it when the
 /// process dies, crash included.
 #[cfg(target_os = "windows")]
-fn claim_data_guard() -> bool {
-    use windows::core::w;
+fn claim_data_guard(app: &tauri::AppHandle) -> bool {
+    use windows::core::HSTRING;
     use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows::Win32::System::Threading::CreateMutexW;
-    let handle = unsafe { CreateMutexW(None, false, w!("Local\\SodiumDataGuard")) };
+    // Guard the data folder, not the build identity: Dev and
+    // standard with separate folders run side by side, while
+    // two builds pointed at one folder through a junction
+    // still refuse each other.
+    let dir = app
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("sodium-dev"));
+    // Create the folder first: canonicalize on a missing
+    // folder fails and the junction spelling would hash
+    // differently from the real target, letting two builds
+    // share one folder unnoticed on first run.
+    let _ = std::fs::create_dir_all(&dir);
+    let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
+    let mut key = canonical.to_string_lossy().to_lowercase();
+    if let Some(rest) = key.strip_prefix(r"\\?\unc\") {
+        key = format!(r"\\{}", rest);
+    } else if let Some(rest) = key.strip_prefix(r"\\?\") {
+        key = rest.to_string();
+    }
+    while key.len() > 3 && key.ends_with('\\') {
+        key.pop();
+    }
+    let name = HSTRING::from(format!(
+        "Local\\SodiumDataGuard-{:016x}",
+        stable_path_hash(&key)
+    ));
+    let handle = unsafe { CreateMutexW(None, false, &name) };
     match handle {
         Ok(h) => {
             let exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
@@ -4445,7 +6042,7 @@ fn claim_data_guard() -> bool {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn claim_data_guard() -> bool {
+fn claim_data_guard(_app: &tauri::AppHandle) -> bool {
     true
 }
 
@@ -4458,8 +6055,8 @@ fn data_guard_refused_message() {
     unsafe {
         MessageBoxW(
             None,
-            w!("Sodium lain sedang berjalan dan memakai folder data yang sama. Tutup dulu aplikasi itu, lalu buka lagi."),
-            w!("Sodium"),
+            w!("Sodium lain sedang berjalan dan memakai folder data yang sama. Tutup dulu aplikasi itu, lalu buka lagi.\n\nAnother Sodium is already running with the same data folder. Close that app first, then open this one again."),
+            w!("Sodium Dev"),
             MB_OK | MB_ICONINFORMATION,
         );
     }
@@ -4557,133 +6154,595 @@ fn handle_bridge_message(app: &tauri::AppHandle, id: &str, text: &str) {
     }
 }
 
-/// Path of the durable notification store (v0.11.0): its own
-/// file next to config.json, so the panel's history survives
-/// restarts (and a config reset does not take it along).
-fn notifications_path(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
-    app.path()
-        .app_data_dir()
-        .ok()
-        .map(|d| d.join("notifications.json"))
+fn notifications_plain_path(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
+    app.path().app_data_dir().ok().map(|d| d.join("notifications.json"))
+}
+fn notifications_encrypted_path(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
+    app.path().app_data_dir().ok().map(|d| d.join("notifications.dpapi"))
 }
 
-/// Load the persisted notification store at startup. A missing
-/// or damaged file is not an error: the panel simply starts
-/// empty. The in-memory cap is re-applied, keeping the newest.
-fn load_notifications(app: &tauri::AppHandle) -> Vec<PageNotification> {
-    let Some(path) = notifications_path(app) else {
-        return Vec::new();
-    };
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let Ok(raw) = serde_json::from_str::<Vec<PageNotification>>(&text) else {
-        return Vec::new();
-    };
-    // v0.14.1: stores written by older versions can hold
-    // the doubled entries the duplicate bug produced. Run
-    // them through the same dedupe as live reports (the
-    // file is chronological, as written) so the panel
-    // cleans itself on the first start after the update.
-    let mut list = Vec::with_capacity(raw.len());
-    for note in raw {
-        record_notification(&mut list, note);
+/// Serialize for disk. Windows: DPAPI CurrentUser blob of
+/// the JSON, no key file beside it. Non-Windows: honest
+/// metadata-only JSON in the .dpapi-named file is avoided;
+/// callers get an error and bodies are stripped by
+/// metadata_only_notifications before a plain fallback in
+/// notifications.meta.json (see persist_notifications).
+fn encode_notifications(list: &[PageNotification]) -> Result<Vec<u8>, String> {
+    let json = serde_json::to_vec(list).map_err(|e| e.to_string())?;
+    dpapi_protect(&json, None)
+}
+fn decode_notifications(bytes: &[u8]) -> Result<Vec<PageNotification>, String> {
+    let json = dpapi_unprotect(bytes, None)?;
+    serde_json::from_slice(&json).map_err(|e| e.to_string())
+}
+fn metadata_only_notifications(list: &[PageNotification]) -> Vec<PageNotification> {
+    list.iter().map(|n| {
+        let mut m = n.clone();
+        m.title.clear(); m.body.clear(); m.tag.clear(); m.group_name.clear();
+        m.group_key = format!("{}|metadata", m.service_id);
+        m
+    }).collect()
+}
+fn notifications_meta_path(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
+    app.path().app_data_dir().ok().map(|d| d.join("notifications.meta.json"))
+}
+
+/// Remove one history file. Already gone is success; any
+/// other failure is real and must surface, never be
+/// swallowed (plaintext left behind, clear that did not
+/// clear). No path or content is logged.
+fn remove_history_file(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err("notification-store-blocked".to_string()),
     }
-    if list.len() > 200 {
-        let excess = list.len() - 200;
-        list.drain(..excess);
+}
+fn remove_history_files(paths: &[std::path::PathBuf]) -> bool {
+    // Try every file even when one fails, so a clear removes
+    // as much as it can; report whether all are gone.
+    let mut all_gone = true;
+    for path in paths {
+        if remove_history_file(path).is_err() { all_gone = false; }
     }
+    all_gone
+}
+/// Block the notification store honestly: flag, log stage
+/// only (no content), and tell the UI so the panel shows
+/// the failure instead of pretending history saved.
+fn block_notif_store(app: &tauri::AppHandle, stage: &'static str) {
+    let state = app.state::<AppState>();
+    state.notif_store_blocked.store(true, Ordering::SeqCst);
+    *state.notif_store_blocked_reason.lock().unwrap() = stage.to_string();
+    startup_log(stage);
+    let _ = app.emit_to(UI_LABEL, "notif-store-blocked", stage);
+}
+/// Plaintext notifications.json and its .bak must not
+/// survive migration or sit beside the encrypted store.
+/// Failure blocks the store and is reported, not ignored.
+fn ensure_plaintext_removed(app: &tauri::AppHandle) -> Result<(), String> {
+    let Some(plain) = notifications_plain_path(app) else { return Ok(()) };
+    let bak = plain.with_file_name("notifications.json.bak");
+    if remove_history_files(&[plain, bak]) { Ok(()) } else {
+        block_notif_store(app, "notifications_plaintext_remove_failed");
+        Err("notification-plaintext-left".to_string())
+    }
+}
+
+fn finish_loaded_notifications(raw: Vec<PageNotification>) -> Vec<PageNotification> {
+    finish_loaded_notifications_at(raw, unix_ms())
+}
+/// Load path must stay fast even for a 16 MB store full of
+/// small entries: normalize and age-filter first, sort once,
+/// dedup through a hash map keyed by the technical-duplicate
+/// identity (never a scan of the whole list per entry), then
+/// prune to the caps. Quiet entries always count.
+fn finish_loaded_notifications_at(raw: Vec<PageNotification>, now_ms: u64) -> Vec<PageNotification> {
+    let cutoff = now_ms.saturating_sub(NOTIF_MAX_AGE_MS);
+    let mut notes: Vec<PageNotification> = raw.into_iter().filter_map(|mut note| {
+        normalize_notification(&mut note);
+        if note.at_ms > now_ms { note.at_ms = now_ms; }
+        if note.at_ms >= cutoff { Some(note) } else { None }
+    }).collect();
+    notes.sort_by_key(|n| n.at_ms);
+    let mut last_kept: HashMap<(String, String, String, String), u64> = HashMap::new();
+    let mut list: Vec<PageNotification> = Vec::with_capacity(notes.len().min(NOTIF_MAX_TOTAL * 2));
+    for note in notes {
+        if !note.quiet {
+            let key = (note.service_id.clone(), note.tag.clone(), note.title.clone(), note.body.clone());
+            if let Some(&prev) = last_kept.get(&key) {
+                if note.at_ms >= prev && note.at_ms - prev <= 5_000 { continue; }
+            }
+            last_kept.insert(key, note.at_ms);
+        }
+        list.push(note);
+    }
+    prune_notifications(&mut list, now_ms);
+    list
+}
+/// Merge saved history with live entries queued before the
+/// store was loaded (boot locked). Saved first, live through
+/// the same dedup, caps applied once at the end.
+fn merge_loaded_notifications(saved: Vec<PageNotification>, live: Vec<PageNotification>) -> Vec<PageNotification> {
+    let mut list = saved;
+    for note in live { record_notification(&mut list, note); }
+    prune_notifications(&mut list, unix_ms());
     list
 }
 
-/// Write the notification store atomically (temp file +
-/// rename), the same pattern as save_config.
-fn persist_notifications(app: &tauri::AppHandle) {
-    let Some(path) = notifications_path(app) else {
-        return;
-    };
-    let Some(dir) = path.parent() else {
-        return;
-    };
-    let state = app.state::<AppState>();
-    let text = {
-        let list = state.page_notifications.lock().unwrap();
-        serde_json::to_string(&*list).unwrap_or_else(|_| "[]".to_string())
-    };
-    let _ = std::fs::create_dir_all(dir);
-    let tmp = dir.join("notifications.json.tmp");
-    if std::fs::write(&tmp, text).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
+/// Load encrypted history, migrating the old plaintext
+/// notifications.json once: read, encrypt, verify by
+/// decrypting, only then delete plaintext and its .bak.
+/// Any failure blocks persisting (no silent overwrite, no
+/// new body saved) and is reported to the UI.
+/// A load result is only merged when no Clear happened
+/// since the load started (same generation). A stale result
+/// is discarded whole: merging it would resurrect history
+/// the user just cleared.
+fn merge_loaded_if_current(saved: Vec<PageNotification>, live: Vec<PageNotification>, gen_at_start: u64, gen_now: u64) -> Option<Vec<PageNotification>> {
+    if gen_at_start != gen_now { return None; }
+    Some(merge_loaded_notifications(saved, live))
+}
+fn load_notifications(app: &tauri::AppHandle) -> Result<Vec<PageNotification>, String> {
+    match load_notifications_inner(app) {
+        Ok(list) => Ok(list),
+        Err(e) => {
+            // Every read/migrate failure blocks persisting, so
+            // queued live entries can never overwrite a store
+            // that could not be read. Keep a specific reason
+            // (plaintext left / plaintext corrupt) for the UI
+            // banner instead of flattening it to load failed.
+            let stage = match e.as_str() {
+                "notification-plaintext-left" => "notifications_plaintext_remove_failed",
+                "notification-plaintext-corrupt" => "notifications_plaintext_corrupt",
+                "notification-plaintext-beside-encrypted" => "notifications_plaintext_beside_encrypted",
+                _ => "notifications_load_failed",
+            };
+            block_notif_store(app, stage);
+            Err(e)
+        }
     }
 }
+/// Encrypted store unreadable: is old plaintext still beside
+/// it? Checked, never auto-deleted in that state: deleting
+/// the only readable copy while the encrypted store cannot
+/// be decrypted would destroy the recovery path. The banner
+/// names the plaintext files instead.
+fn plaintext_beside_encrypted(app: &tauri::AppHandle) -> bool {
+    match notifications_plain_path(app) {
+        Some(plain) => plain.exists() || plain.with_file_name("notifications.json.bak").exists(),
+        None => false,
+    }
+}
+/// Every encrypted-store failure (read error, oversize, not a
+/// plain file, missing bytes, decode failure) goes through
+/// here: if plaintext still sits beside the unreadable
+/// encrypted store, the blocked reason names it so the banner
+/// can offer recovery. Plaintext is never auto-deleted in
+/// this state; it may be the only readable copy left.
+fn encrypted_store_unreadable(app: &tauri::AppHandle) -> String {
+    let state = app.state::<AppState>();
+    state.notif_store_blocked.store(true, Ordering::SeqCst);
+    if plaintext_beside_encrypted(app) {
+        *state.notif_store_blocked_reason.lock().unwrap() =
+            "notifications_plaintext_beside_encrypted".to_string();
+        "notification-plaintext-beside-encrypted".to_string()
+    } else {
+        "notification-store-blocked".to_string()
+    }
+}
+fn load_notifications_inner(app: &tauri::AppHandle) -> Result<Vec<PageNotification>, String> {
+    let state = app.state::<AppState>();
+    if let Some(path) = notifications_encrypted_path(app) {
+        if path.exists() {
+            // Read failure (permission, oversize, not a plain
+            // file) is checked for plaintext beside it exactly
+            // like a decode failure, never a generic block that
+            // hides leftover plaintext from the banner.
+            let bytes = match read_capped_file(&path, DATA_MAX_BYTES) {
+                Ok(Some(b)) => b,
+                _ => return Err(encrypted_store_unreadable(app)),
+            };
+            // Decryption proven first; only then may leftover
+            // plaintext from a crashed migration be removed.
+            // Removal failure blocks, never silently remains.
+            return match decode_notifications(&bytes) {
+                Ok(raw) => {
+                    ensure_plaintext_removed(app)?;
+                    Ok(finish_loaded_notifications(raw))
+                }
+                Err(_) => Err(encrypted_store_unreadable(app)),
+            };
+        }
+    }
+    // Non-Windows metadata fallback from a previous run.
+    if cfg!(not(windows)) {
+        if let Some(path) = notifications_meta_path(app) {
+            if path.exists() {
+                let bytes = match read_capped_file(&path, DATA_MAX_BYTES) {
+                    Ok(Some(b)) => b,
+                    _ => return Err(encrypted_store_unreadable(app)),
+                };
+                let raw: Vec<PageNotification> = match serde_json::from_slice(&bytes) {
+                    Ok(v) => v,
+                    Err(_) => return Err(encrypted_store_unreadable(app)),
+                };
+                ensure_plaintext_removed(app)?;
+                return Ok(finish_loaded_notifications(raw));
+            }
+        }
+    }
+    let Some(plain) = notifications_plain_path(app) else { return Ok(Vec::new()) };
+    let bak = plain.with_file_name("notifications.json.bak");
+    // Plaintext recovery, honestly: a corrupt notifications.json
+    // falls back to its .bak; a .bak alone (crash mid-write)
+    // migrates the same way. Only when neither parses is the
+    // store blocked as plaintext-corrupt, and the banner then
+    // names the plaintext files and the recovery choices.
+    let parse_file = |path: &Path| -> Option<Vec<PageNotification>> {
+        match read_capped_file(path, DATA_MAX_BYTES) {
+            Ok(Some(b)) => serde_json::from_slice(&b).ok(),
+            _ => None,
+        }
+    };
+    let plain_exists = plain.exists();
+    let bak_exists = bak.exists();
+    let raw: Vec<PageNotification> = match parse_file(&plain).or_else(|| parse_file(&bak)) {
+        Some(v) => v,
+        None if !plain_exists && !bak_exists => return Ok(Vec::new()),
+        None => {
+            state.notif_store_blocked.store(true, Ordering::SeqCst);
+            return Err("notification-plaintext-corrupt".to_string());
+        }
+    };
+    let list = finish_loaded_notifications(raw);
+    if cfg!(windows) {
+        let encoded = encode_notifications(&list).map_err(|_| {
+            state.notif_store_blocked.store(true, Ordering::SeqCst);
+            "notification-store-blocked".to_string()
+        })?;
+        // Verify content, not only count, before deleting
+        // plaintext: the decrypted form must serialize back
+        // to exactly the migrated list.
+        let verified = decode_notifications(&encoded)
+            .map(|v| serde_json::to_string(&v).ok() == serde_json::to_string(&list).ok()
+                && serde_json::to_string(&list).is_ok())
+            .unwrap_or(false);
+        if !verified {
+            state.notif_store_blocked.store(true, Ordering::SeqCst);
+            return Err("notification-store-blocked".to_string());
+        }
+        let enc_path = notifications_encrypted_path(app)
+            .ok_or_else(|| "notification-store-blocked".to_string())?;
+        write_atomic(&enc_path, &encoded, false).map_err(|_| {
+            state.notif_store_blocked.store(true, Ordering::SeqCst);
+            "notification-store-blocked".to_string()
+        })?;
+        ensure_plaintext_removed(app)?;
+    } else {
+        // Honest fallback: keep metadata only, drop bodies,
+        // remove plaintext after the metadata file lands.
+        let meta = metadata_only_notifications(&list);
+        let text = serde_json::to_vec(&meta).unwrap_or_else(|_| b"[]".to_vec());
+        if let Some(mp) = notifications_meta_path(app) {
+            write_atomic(&mp, &text, false).map_err(|_| {
+                block_notif_store(app, "notifications_persist_failed");
+                "notification-store-blocked".to_string()
+            })?;
+        }
+        ensure_plaintext_removed(app)?;
+        return Ok(meta);
+    }
+    Ok(list)
+}
 
-/// Debounced persist (v0.11.0): notifications can arrive in
-/// bursts (a chatty group chat), so each new entry only bumps
-/// the generation and arms a single worker thread; the worker
-/// snapshots whatever the store holds once the generation has
-/// stayed quiet for a full debounce window (~400 ms). One
-/// worker per burst, never one thread per entry (one-worker
-/// pattern adopted from PR #2; same shape as
-/// schedule_gate_check).
+/// Persist now and report the outcome: true only when the
+/// store on disk matches memory. Blocked store or load not
+/// done yet is false, never a silent success, so delete,
+/// mark, and clear commands can answer honestly.
+fn persist_notifications(app: &tauri::AppHandle) -> bool {
+    let state = app.state::<AppState>();
+    if state.notif_store_blocked.load(Ordering::SeqCst) { return false; }
+    // Gate: until the saved store is loaded and merged, live
+    // entries only queue in memory. Persisting now would
+    // overwrite history still on disk (boot locked case).
+    if !state.notifications_load_done.load(Ordering::SeqCst) { return false; }
+    let _guard = state.notif_persist_lock.lock().unwrap();
+    persist_notifications_locked(app)
+}
+/// Caller holds notif_persist_lock (Clear holds it across
+/// file removal plus the empty persist, so a debounced
+/// writer can never land an older snapshot afterwards).
+fn persist_notifications_locked(app: &tauri::AppHandle) -> bool {
+    let state = app.state::<AppState>();
+    if state.notif_store_blocked.load(Ordering::SeqCst) { return false; }
+    if !state.notifications_load_done.load(Ordering::SeqCst) { return false; }
+    let mut list = state.page_notifications.lock().unwrap().clone();
+    prune_notifications(&mut list, unix_ms());
+    if cfg!(windows) {
+        let Some(path) = notifications_encrypted_path(app) else {
+            block_notif_store(app, "notifications_persist_failed");
+            return false;
+        };
+        match encode_notifications(&list) {
+            Ok(bytes) => {
+                if write_atomic(&path, &bytes, false).is_err() {
+                    block_notif_store(app, "notifications_persist_failed");
+                    return false;
+                }
+            }
+            Err(_) => {
+                block_notif_store(app, "notifications_persist_failed");
+                return false;
+            }
+        }
+    } else {
+        let Some(path) = notifications_meta_path(app) else {
+            block_notif_store(app, "notifications_persist_failed");
+            return false;
+        };
+        let meta = metadata_only_notifications(&list);
+        let text = serde_json::to_vec(&meta).unwrap_or_else(|_| b"[]".to_vec());
+        if write_atomic(&path, &text, false).is_err() {
+            block_notif_store(app, "notifications_persist_failed");
+            return false;
+        }
+    }
+    true
+}
+
 fn schedule_persist_notifications(app: &tauri::AppHandle) {
     let state = app.state::<AppState>();
-    state
-        .notif_save_gen
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    if state
-        .notif_save_worker
-        .swap(true, std::sync::atomic::Ordering::SeqCst)
-    {
-        return;
-    }
+    state.notif_save_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if state.notif_save_worker.swap(true, std::sync::atomic::Ordering::SeqCst) { return; }
     let handle = app.clone();
     std::thread::spawn(move || {
         let state = handle.state::<AppState>();
         loop {
             std::thread::sleep(std::time::Duration::from_millis(400));
-            let gen = state
-                .notif_save_gen
-                .load(std::sync::atomic::Ordering::SeqCst);
+            let gen = state.notif_save_gen.load(std::sync::atomic::Ordering::SeqCst);
             std::thread::sleep(std::time::Duration::from_millis(400));
-            if state
-                .notif_save_gen
-                .load(std::sync::atomic::Ordering::SeqCst)
-                == gen
-            {
-                // Release the worker slot BEFORE writing, so
-                // the flag can never wedge shut if the write
-                // panics; a later entry simply arms a fresh
-                // worker.
-                state
-                    .notif_save_worker
-                    .store(false, std::sync::atomic::Ordering::SeqCst);
-                persist_notifications(&handle);
+            if state.notif_save_gen.load(std::sync::atomic::Ordering::SeqCst) == gen {
+                state.notif_save_worker.store(false, std::sync::atomic::Ordering::SeqCst);
+                let _ = persist_notifications(&handle);
                 return;
             }
         }
     });
 }
 
-/// The notification panel's snapshot (v0.11.0): newest first,
-/// the order the panel renders.
 #[tauri::command]
-fn notifications_list(state: State<'_, AppState>) -> Vec<PageNotification> {
+async fn notifications_list(app: tauri::AppHandle) -> Result<Vec<PageNotification>, String> {
+    // History load is blocking work: file read, DPAPI,
+    // migration write with sync_data, and a persist of queued
+    // live entries, all under std mutexes. Run it on the
+    // blocking pool so it can never occupy an async worker
+    // that startup service creation also needs (field report
+    // Dev 0.27.6: Not Responding at first open).
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        notifications_list_blocking(&app, &state)
+    }).await.map_err(|_| "notification-store-blocked".to_string())?
+}
+fn notifications_list_blocking(app: &tauri::AppHandle, state: &AppState) -> Result<Vec<PageNotification>, String> {
+    if *state.app_locked.lock().unwrap() { return Ok(Vec::new()); }
+    // Load under a lock, and only mark done after success:
+    // a failed load (file locked, transient IO) can retry on
+    // the next panel open in the same session instead of
+    // staying blocked until restart.
+    let _load_guard = state.notif_load_lock.lock().unwrap();
+    if !state.notifications_load_done.load(Ordering::SeqCst) {
+        let gen_at_start = state.notif_load_gen.load(Ordering::SeqCst);
+        let started = Instant::now();
+        let saved = load_notifications(app)?;
+        startup_log_metric("notifications_load_ms", started.elapsed().as_millis() as u64);
+        startup_log_metric("notifications_count", saved.len() as u64);
+        let had_live = {
+            let mut list = state.page_notifications.lock().unwrap();
+            let live = std::mem::take(&mut *list);
+            let had_live = !live.is_empty();
+            // Clear bumps the generation under this same load
+            // lock; a result from before a Clear is discarded
+            // instead of resurrecting cleared history. Live
+            // entries queued meanwhile always survive.
+            match merge_loaded_if_current(saved, live.clone(), gen_at_start, state.notif_load_gen.load(Ordering::SeqCst)) {
+                Some(merged) => { *list = merged; }
+                None => { *list = live; }
+            }
+            had_live
+        };
+        state.notifications_loaded.store(true, Ordering::SeqCst);
+        state.notifications_load_done.store(true, Ordering::SeqCst);
+        state.notif_store_blocked.store(false, Ordering::SeqCst);
+        state.notif_store_blocked_reason.lock().unwrap().clear();
+        // Queued live entries (boot locked) now persist merged
+        // with saved history instead of overwriting it.
+        if had_live { let _ = persist_notifications(app); }
+    }
+    if state.notif_store_blocked.load(Ordering::SeqCst) {
+        let reason = state.notif_store_blocked_reason.lock().unwrap().clone();
+        return Err(if reason.is_empty() { "notification-store-blocked".to_string() } else { reason });
+    }
     let list = state.page_notifications.lock().unwrap();
-    list.iter().rev().cloned().collect()
+    Ok(list.iter().rev().cloned().collect())
 }
 
-/// Empty the notification store (v0.11.0) and its file. The
-/// write goes out immediately, not on the debounce, so a
-/// restart right after clearing cannot resurrect the list;
-/// bumping the generation first retires any debounced writer
-/// still in flight.
 #[tauri::command]
-fn notifications_clear(app: tauri::AppHandle, state: State<'_, AppState>) {
+async fn notifications_clear(app: tauri::AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        notifications_clear_blocking(&app, &state)
+    }).await.map_err(|_| "notifications_clear_failed".to_string())?
+}
+fn notifications_clear_blocking(app: &tauri::AppHandle, state: &AppState) -> Result<(), String> {
+    // Same serial lock as load (and delete/mark): Clear can
+    // never interleave a retry load, so a load finishing
+    // after Clear cannot resurrect cleared history. The
+    // generation bump also discards any load result captured
+    // before this Clear. Persist lock is held across file
+    // removal and the empty persist, so a debounced writer
+    // cannot land an older snapshot after the clear.
+    let _serial = state.notif_load_lock.lock().unwrap();
+    state.notif_load_gen.fetch_add(1, Ordering::SeqCst);
+    state.notif_save_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let _persist_guard = state.notif_persist_lock.lock().unwrap();
+    // Clear is the recovery path for a blocked store too:
+    // remove every history file, then persist empty. A file
+    // that cannot be removed is a failed clear, reported
+    // honestly; memory is only emptied once disk is clean.
+    let mut paths: Vec<std::path::PathBuf> = Vec::new();
+    for p in [notifications_plain_path(app), notifications_encrypted_path(app), notifications_meta_path(app)] {
+        if let Some(p) = p {
+            paths.push(p.with_file_name("notifications.json.bak"));
+            paths.push(p);
+        }
+    }
+    if !remove_history_files(&paths) {
+        block_notif_store(app, "notifications_clear_failed");
+        return Err("notifications_clear_failed".to_string());
+    }
     state.page_notifications.lock().unwrap().clear();
-    state
-        .notif_save_gen
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    persist_notifications(&app);
+    state.notif_store_blocked.store(false, Ordering::SeqCst);
+    state.notif_store_blocked_reason.lock().unwrap().clear();
+    state.notifications_loaded.store(true, Ordering::SeqCst);
+    state.notifications_load_done.store(true, Ordering::SeqCst);
+    // Success is only reported once the empty store is
+    // persisted (store recovered); a persist failure after
+    // the files are gone is its own honest error.
+    if !persist_notifications_locked(app) {
+        return Err("notifications_persist_failed".to_string());
+    }
+    Ok(())
+}
+
+fn delete_one_notification(list: &mut Vec<PageNotification>, service_id: &str, at_ms: u64, tag: &str, title: &str, body: &str) -> bool {
+    let pos = list.iter().rposition(|n| n.service_id == service_id && n.at_ms == at_ms && n.tag == tag && n.title == title && n.body == body);
+    match pos { Some(i) => { list.remove(i); true } None => false }
+}
+fn delete_service_notifications(list: &mut Vec<PageNotification>, service_id: &str) -> usize {
+    let before = list.len();
+    list.retain(|n| n.service_id != service_id);
+    before - list.len()
+}
+fn delete_group_notifications(list: &mut Vec<PageNotification>, service_id: &str, group_key: &str) -> usize {
+    let before = list.len();
+    list.retain(|n| !(n.service_id == service_id && n.group_key == group_key));
+    before - list.len()
+}
+/// Delete only the entries the user confirmed by id. A new
+/// entry arriving while the confirm dialog is open is not
+/// in the confirmed set and survives, so the dialog count
+/// can never silently cover more than it showed.
+fn delete_group_notifications_by_ids(list: &mut Vec<PageNotification>, service_id: &str, group_key: &str, ids: &HashSet<String>) -> usize {
+    let before = list.len();
+    list.retain(|n| !(n.service_id == service_id && n.group_key == group_key && ids.contains(&n.id)));
+    before - list.len()
+}
+
+/// Run one in-memory mutation and persist it before
+/// reporting success. Serialized with load and Clear under
+/// the same lock. When persist fails (blocked store, disk
+/// error) the mutation is rolled back and the command
+/// errors, so the UI never shows a delete or mark that a
+/// restart would undo. Returns the mutation's own result.
+fn mutate_notifications<T>(app: &tauri::AppHandle, state: &AppState, changed: impl Fn(&T) -> bool, mutate: impl FnOnce(&mut Vec<PageNotification>) -> T) -> Result<T, String> {
+    let _serial = state.notif_load_lock.lock().unwrap();
+    let backup = state.page_notifications.lock().unwrap().clone();
+    let result = { let mut list = state.page_notifications.lock().unwrap(); mutate(&mut list) };
+    if !changed(&result) { return Ok(result); }
+    state.notif_save_gen.fetch_add(1, Ordering::SeqCst);
+    if persist_notifications(app) { return Ok(result); }
+    // Roll back only what this mutation touched: entries
+    // that arrived live meanwhile are not in the backup and
+    // must survive the rollback.
+    {
+        let mut list = state.page_notifications.lock().unwrap();
+        let live_new: Vec<PageNotification> = list.iter()
+            .filter(|n| !backup.iter().any(|b| b.id == n.id)).cloned().collect();
+        *list = backup;
+        for note in live_new { record_notification(&mut list, note); }
+    }
+    Err("notifications_persist_failed".to_string())
+}
+
+#[tauri::command]
+async fn notifications_delete(app: tauri::AppHandle, service_id: String, at_ms: u64, tag: String, title: String, body: String) -> Result<bool, String> {
+    // Persist is DPAPI plus sync_data write; a sync command
+    // would run it on the main thread and freeze the window.
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        notifications_delete_blocking(&app, &state, service_id, at_ms, tag, title, body)
+    }).await.map_err(|_| "notifications_persist_failed".to_string())?
+}
+fn notifications_delete_blocking(app: &tauri::AppHandle, state: &AppState, service_id: String, at_ms: u64, tag: String, title: String, body: String) -> Result<bool, String> {
+    if !valid_id(&service_id) || tag.chars().count() > 200 || title.chars().count() > 300 || body.chars().count() > 1000 { return Ok(false); }
+    mutate_notifications(app, state, |r: &bool| *r, |list| delete_one_notification(list, &service_id, at_ms, &tag, &title, &body))
+}
+#[tauri::command]
+async fn notifications_delete_id(app: tauri::AppHandle, id: String) -> Result<bool, String> {
+    // Persist is DPAPI plus sync_data write; a sync command
+    // would run it on the main thread and freeze the window.
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        notifications_delete_id_blocking(&app, &state, id)
+    }).await.map_err(|_| "notifications_persist_failed".to_string())?
+}
+fn notifications_delete_id_blocking(app: &tauri::AppHandle, state: &AppState, id: String) -> Result<bool, String> {
+    if id.is_empty() || id.len() > 200 { return Ok(false); }
+    mutate_notifications(app, state, |r: &bool| *r, |list| { let b=list.len(); list.retain(|n| n.id != id); list.len()!=b })
+}
+#[tauri::command]
+async fn notifications_delete_group(app: tauri::AppHandle, service_id: String, group_key: String, ids: Vec<String>) -> Result<usize, String> {
+    // Persist is DPAPI plus sync_data write; a sync command
+    // would run it on the main thread and freeze the window.
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        notifications_delete_group_blocking(&app, &state, service_id, group_key, ids)
+    }).await.map_err(|_| "notifications_persist_failed".to_string())?
+}
+fn notifications_delete_group_blocking(app: &tauri::AppHandle, state: &AppState, service_id: String, group_key: String, ids: Vec<String>) -> Result<usize, String> {
+    if !valid_id(&service_id) || group_key.len() > 500 { return Ok(0); }
+    if ids.is_empty() || ids.len() > NOTIF_MAX_TOTAL || ids.iter().any(|i| i.is_empty() || i.len() > 200) { return Ok(0); }
+    let id_set: HashSet<String> = ids.into_iter().collect();
+    mutate_notifications(app, state, |r: &usize| *r > 0, |list| delete_group_notifications_by_ids(list, &service_id, &group_key, &id_set))
+}
+#[tauri::command]
+async fn notifications_delete_service(app: tauri::AppHandle, service_id: String) -> Result<usize, String> {
+    // Persist is DPAPI plus sync_data write; a sync command
+    // would run it on the main thread and freeze the window.
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        notifications_delete_service_blocking(&app, &state, service_id)
+    }).await.map_err(|_| "notifications_persist_failed".to_string())?
+}
+fn notifications_delete_service_blocking(app: &tauri::AppHandle, state: &AppState, service_id: String) -> Result<usize, String> {
+    if !valid_id(&service_id) { return Ok(0); }
+    mutate_notifications(app, state, |r: &usize| *r > 0, |list| delete_service_notifications(list, &service_id))
+}
+#[tauri::command]
+async fn notifications_mark_read(app: tauri::AppHandle, id: String, read: bool) -> Result<bool, String> {
+    // Persist is DPAPI plus sync_data write; a sync command
+    // would run it on the main thread and freeze the window.
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        notifications_mark_read_blocking(&app, &state, id, read)
+    }).await.map_err(|_| "notifications_persist_failed".to_string())?
+}
+fn notifications_mark_read_blocking(app: &tauri::AppHandle, state: &AppState, id: String, read: bool) -> Result<bool, String> {
+    if id.is_empty() || id.len() > 200 { return Ok(false); }
+    mutate_notifications(app, state, |r: &bool| *r, |list| { let mut c=false; for n in list.iter_mut() { if n.id==id && n.read!=read { n.read=read; c=true; } } c })
+}
+#[tauri::command]
+async fn notifications_mark_all_read(app: tauri::AppHandle) -> Result<usize, String> {
+    // Persist is DPAPI plus sync_data write; a sync command
+    // would run it on the main thread and freeze the window.
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        notifications_mark_all_read_blocking(&app, &state)
+    }).await.map_err(|_| "notifications_persist_failed".to_string())?
+}
+fn notifications_mark_all_read_blocking(app: &tauri::AppHandle, state: &AppState) -> Result<usize, String> {
+    mutate_notifications(app, state, |r: &usize| *r > 0, |list| { let mut c=0; for n in list.iter_mut() { if !n.read { n.read=true; c+=1; } } c })
 }
 
 /// Forget a service's per-webview bridge state (its webview
@@ -4754,9 +6813,61 @@ async fn start_service_hidden(
 fn show_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_window("main") {
         let _ = window.unminimize();
+        // Perbaiki geometri di luar layar sebelum tampil
+        // (klik tray, menu Buka, peluncuran kedua): monitor
+        // dicabut tidak boleh membuat jendela hilang.
+        if !window.is_maximized().unwrap_or(false) {
+            if let (Ok(size), Ok(pos)) = (window.inner_size(), window.outer_position()) {
+                let scale = window.scale_factor().unwrap_or(1.0);
+                let scale = if scale > 0.0 { scale } else { 1.0 };
+                let rect = (
+                    pos.x as f64 / scale,
+                    pos.y as f64 / scale,
+                    size.width as f64 / scale,
+                    size.height as f64 / scale,
+                );
+                let (areas, primary) = monitor_work_areas(app);
+                if let Some((x, y, w, h)) = repair_show_geometry(rect, &areas, primary) {
+                    let _ = window.set_position(LogicalPosition::new(x, y));
+                    let _ = window.set_size(LogicalSize::new(w, h));
+                }
+            }
+        }
         let _ = window.show();
         let _ = window.set_focus();
+        let state = app.state::<AppState>();
+        layout_services(app, &state, &window);
     }
+}
+
+/// Bahasa aktif dari UI (hasil akhir "id" | "en"): tray
+/// mengikuti langsung tanpa restart.
+#[tauri::command]
+fn set_app_language(app: tauri::AppHandle, state: State<'_, AppState>, language: String) {
+    let next = if language == "en" { "en" } else { "id" }.to_string();
+    let changed = {
+        let mut slot = state.language.lock().unwrap();
+        let changed = *slot != next;
+        *slot = next;
+        changed
+    };
+    if changed {
+        refresh_tray_menu(&app, &state);
+    }
+}
+
+#[tauri::command]
+fn autostart_status(app: tauri::AppHandle) -> Result<autostart::Status, String> {
+    autostart::status(&app.config().identifier)
+}
+
+#[tauri::command]
+fn set_autostart(
+    app: tauri::AppHandle,
+    enabled: bool,
+    tray: bool,
+) -> Result<autostart::Status, String> {
+    autostart::set(&app.config().identifier, enabled, tray)
 }
 
 /// Graceful shutdown: close every service webview (and the link
@@ -4775,6 +6886,9 @@ fn begin_graceful_shutdown(app: &tauri::AppHandle) {
         .swap(true, std::sync::atomic::Ordering::SeqCst)
     {
         return;
+    }
+    if let Some(window) = app.get_window("main") {
+        save_window_state(app, &window);
     }
     for wv in app.webviews().values() {
         if wv.label().starts_with("service-") || wv.label() == POPUP_LABEL {
@@ -4804,13 +6918,20 @@ fn make_tray_menu(
     app: &tauri::AppHandle,
     muted: bool,
     lock_configured: bool,
+    english: bool,
 ) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
     use tauri::menu::{CheckMenuItem, MenuBuilder, MenuItem};
-    let open_item = MenuItem::with_id(app, "tray-open", "Buka Sodium", true, None::<&str>)?;
+    let open_item = MenuItem::with_id(
+        app,
+        "tray-open",
+        if english { "Open Sodium Dev" } else { "Buka Sodium Dev" },
+        true,
+        None::<&str>,
+    )?;
     let mute_item = CheckMenuItem::with_id(
         app,
         "tray-mute",
-        "Mode Senyap",
+        if english { "Quiet mode" } else { "Mode Senyap" },
         true,
         muted,
         None::<&str>,
@@ -4822,15 +6943,15 @@ fn make_tray_menu(
     let lock_item = MenuItem::with_id(
         app,
         "tray-lock",
-        "Kunci Sodium",
+        if english { "Lock Sodium Dev" } else { "Kunci Sodium Dev" },
         lock_configured,
         None::<&str>,
     )?;
     // "Bebaskan RAM" (v0.18.0): forwarded to the UI as an event,
     // exactly like tray-mute — the UI owns the action and its
     // toast (see the "free-ram" event).
-    let free_ram_item = MenuItem::with_id(app, "tray-free-ram", "Bebaskan RAM", true, None::<&str>)?;
-    let quit_item = MenuItem::with_id(app, "tray-quit", "Keluar", true, None::<&str>)?;
+    let free_ram_item = MenuItem::with_id(app, "tray-free-ram", if english { "Free up RAM" } else { "Bebaskan RAM" }, true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "tray-quit", if english { "Quit" } else { "Keluar" }, true, None::<&str>)?;
     MenuBuilder::new(app)
         .item(&open_item)
         .item(&mute_item)
@@ -4843,9 +6964,14 @@ fn make_tray_menu(
 
 fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-    let menu = make_tray_menu(app, false, false)?;
+    let state = app.state::<AppState>();
+    let muted = *state.global_mute.lock().unwrap();
+    let lock_on = *state.lock_configured.lock().unwrap();
+    let english = state.language.lock().unwrap().as_str() == "en";
+    let menu = make_tray_menu(app, muted, lock_on, english)?;
+    *state.tray_menu_key.lock().unwrap() = Some((muted, lock_on, english));
     let mut builder = TrayIconBuilder::with_id("main-tray")
-        .tooltip("Sodium")
+        .tooltip("Sodium Dev")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
@@ -5177,10 +7303,137 @@ fn set_services_parked(app: tauri::AppHandle, state: State<'_, AppState>, parked
 /// flag can never outlive a drawer.
 #[tauri::command]
 fn set_drawer_open(app: tauri::AppHandle, state: State<'_, AppState>, open: bool) {
-    *state.drawer_open.lock().unwrap() = open;
-    if let Some(window) = state.main_window.lock().unwrap().clone() {
-        layout_services(&app, &state, &window);
+    let changed = {
+        let mut slot = state.drawer_open.lock().unwrap();
+        let changed = *slot != open;
+        *slot = open;
+        changed
+    };
+    if changed {
+        if let Some(window) = state.main_window.lock().unwrap().clone() {
+            layout_services(&app, &state, &window);
+        }
     }
+}
+
+/// Set the shared drawer strip width. The UI persists the
+/// preference (sodium.drawerWidth); Rust only clamps and
+/// relayouts so the active service widens as the panel
+/// narrows. During a drag the polling thread owns the width
+/// and this command stands aside, so two drivers never queue
+/// full layouts against each other.
+#[tauri::command]
+fn set_drawer_width(app: tauri::AppHandle, state: State<'_, AppState>, width: f64) {
+    if state.drawer_dragging.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let w = clamp_drawer_width(width).round();
+    let changed = {
+        let mut cur = state.drawer_w.lock().unwrap();
+        let changed = (*cur - w).abs() > 0.5;
+        *cur = w;
+        changed
+    };
+    if changed {
+        if let Some(window) = state.main_window.lock().unwrap().clone() {
+            layout_services(&app, &state, &window);
+        }
+    }
+}
+
+/// Begin a drawer resize drag. Rust is the single drag
+/// owner: the thread polls the cursor about once per frame
+/// (a UI pointermove drag would die the moment the cursor
+/// crossed a native service webview), reads only the latest
+/// position, ignores unchanged widths, relayouts, and
+/// reports the width to the UI as "drawer-width". The
+/// session ends when the left button comes up, the drawer
+/// closes, or drawer_drag_stop lands; the final width goes
+/// out as "drawer-drag-end" for the UI to persist. Cancel
+/// restores the start width. A heartbeat event keeps the
+/// UI watchdog from killing a long still hold.
+#[tauri::command]
+fn drawer_drag_start(app: tauri::AppHandle, state: State<'_, AppState>, grab_offset: f64) {
+    if state
+        .drawer_dragging
+        .swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        return;
+    }
+    state
+        .drawer_drag_cancel
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    *state.drawer_drag_start_w.lock().unwrap() = *state.drawer_w.lock().unwrap();
+    let grab = if grab_offset.is_finite() {
+        grab_offset.clamp(0.0, 24.0)
+    } else {
+        0.0
+    };
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let mut last_alive = std::time::Instant::now();
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(16));
+            let state = app.state::<AppState>();
+            let stop = !state.drawer_dragging.load(std::sync::atomic::Ordering::SeqCst)
+                || !left_button_down()
+                || !*state.drawer_open.lock().unwrap()
+                || std::time::Instant::now() > deadline;
+            if stop {
+                state
+                    .drawer_dragging
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                if state
+                    .drawer_drag_cancel
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    *state.drawer_w.lock().unwrap() =
+                        clamp_drawer_width(*state.drawer_drag_start_w.lock().unwrap());
+                }
+                let w = *state.drawer_w.lock().unwrap();
+                if let Some(window) = state.main_window.lock().unwrap().clone() {
+                    layout_services(&app, &state, &window);
+                }
+                let _ = app.emit_to(UI_LABEL, "drawer-drag-end", w);
+                return;
+            }
+            let window = match state.main_window.lock().unwrap().clone() {
+                Some(w) => w,
+                None => continue,
+            };
+            let Ok(pos) = window.cursor_position() else {
+                continue;
+            };
+            let scale = window.scale_factor().unwrap_or(1.0);
+            if scale <= 0.0 {
+                continue;
+            }
+            let size = logical_inner_size(&window);
+            let x = pos.x / scale;
+            let current = *state.drawer_w.lock().unwrap();
+            if let Some(w) = drawer_drag_next_width(current, size.width, x, grab) {
+                *state.drawer_w.lock().unwrap() = w;
+                layout_services(&app, &state, &window);
+                let _ = app.emit_to(UI_LABEL, "drawer-width", w);
+                last_alive = std::time::Instant::now();
+            } else if last_alive.elapsed() >= std::time::Duration::from_secs(5) {
+                let _ = app.emit_to(UI_LABEL, "drawer-drag-alive", current);
+                last_alive = std::time::Instant::now();
+            }
+        }
+    });
+}
+
+#[tauri::command]
+fn drawer_drag_stop(state: State<'_, AppState>, cancel: bool) {
+    if cancel {
+        state
+            .drawer_drag_cancel
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    state
+        .drawer_dragging
+        .store(false, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Open the link popup over the active service, or navigate it if it is
@@ -5255,7 +7508,7 @@ async fn open_link_popup(
         let incarnation = restart_load_state(&app, &state, POPUP_LABEL, &url);
         attach_popup_watchers(&app, &wv, incarnation);
         let _ = wv.navigate(parsed);
-        let (pos, size) = popup_bounds(&window, *state.drawer_open.lock().unwrap());
+        let (pos, size) = popup_bounds(&window, *state.drawer_open.lock().unwrap(), sidebar_w(&state), *state.drawer_w.lock().unwrap());
         set_bounds_logical(&wv, pos, size);
         let _ = wv.show();
     } else {
@@ -5346,7 +7599,7 @@ async fn open_link_popup(
                     _ => PermissionResponse::Default,
                 }
             });
-        let (pos, size) = popup_bounds(&window, *state.drawer_open.lock().unwrap());
+        let (pos, size) = popup_bounds(&window, *state.drawer_open.lock().unwrap(), sidebar_w(&state), *state.drawer_w.lock().unwrap());
         // Initial load state before add_child (v0.19.1),
         // like services: the first NavigationStarting may
         // fire before the watchers attach.
@@ -5453,6 +7706,9 @@ fn register_update_installer(
     size: u64,
     version: String,
 ) -> Result<(), String> {
+    let _ = (&sha256, size, &version);
+    return Err("Pembaruan dimatikan pada Sodium Dev.".to_string());
+    #[allow(unreachable_code)]
     validate_installer_registration(&sha256, size, &version, env!("CARGO_PKG_VERSION"))?;
     *state.pending_installer.lock().unwrap() = Some(PendingInstaller {
         sha256: sha256.to_ascii_lowercase(),
@@ -5551,6 +7807,9 @@ fn clear_pending_installer_if(state: &AppState, snapshot: &PendingInstaller) {
 /// fully waits for Authenticode signing.
 #[tauri::command]
 fn run_installer(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let _ = (&app, &state);
+    return Err("Pembaruan dimatikan pada Sodium Dev.".to_string());
+    #[allow(unreachable_code)]
     let pending = state.pending_installer.lock().unwrap().clone();
     let Some(pending) = pending else {
         return Err(
@@ -5947,11 +8206,18 @@ fn set_global_mute(app: tauri::AppHandle, state: State<'_, AppState>, muted: boo
 /// Rebuild the tray menu from the current mute + lock state
 /// (its two stateful items). Called whenever either flips.
 fn refresh_tray_menu(app: &tauri::AppHandle, state: &AppState) {
+    let muted = *state.global_mute.lock().unwrap();
+    let lock_on = *state.lock_configured.lock().unwrap();
+    let english = state.language.lock().unwrap().as_str() == "en";
+    let key = (muted, lock_on, english);
+    if *state.tray_menu_key.lock().unwrap() == Some(key) {
+        return;
+    }
     if let Some(tray) = app.tray_by_id("main-tray") {
-        let muted = *state.global_mute.lock().unwrap();
-        let lock_on = *state.lock_configured.lock().unwrap();
-        if let Ok(menu) = make_tray_menu(app, muted, lock_on) {
-            let _ = tray.set_menu(Some(menu));
+        if let Ok(menu) = make_tray_menu(app, muted, lock_on, english) {
+            if tray.set_menu(Some(menu)).is_ok() {
+                *state.tray_menu_key.lock().unwrap() = Some(key);
+            }
         }
     }
 }
@@ -6067,13 +8333,47 @@ fn split_set_picking(app: tauri::AppHandle, state: State<'_, AppState>, picking:
     }
 }
 
+/// Whether a split role swap may run: split is on and the
+/// gate passes, nothing owns the screen over the panes
+/// (lock, hidden services, modal park, link popup), and the
+/// two panes are distinct live choices. Pure for tests.
+fn split_swap_allowed(
+    split_on: bool,
+    gate_ok: bool,
+    blocked: bool,
+    active: &Option<String>,
+    companion: &Option<String>,
+) -> bool {
+    split_on
+        && gate_ok
+        && !blocked
+        && matches!((active, companion), (Some(a), Some(c)) if a != c)
+}
+
 /// Swap the two split panes: the companion becomes the main
 /// service (Rust's active) and the main becomes the companion.
 /// Both webviews already exist, so this is a pure relayout.
+/// Only the explicit "Tukar peran" choice reaches this
+/// command; Rust re-validates the state, and a refusal
+/// leaves both roles exactly as they were.
 #[tauri::command]
-fn split_swap(app: tauri::AppHandle, state: State<'_, AppState>) {
+fn split_swap(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let active = state.active.lock().unwrap().clone();
     let companion = state.companion.lock().unwrap().clone();
+    let blocked = *state.app_locked.lock().unwrap()
+        || *state.services_hidden.lock().unwrap()
+        || *state.services_parked.lock().unwrap()
+        || *state.link_open.lock().unwrap();
+    let allowed = split_swap_allowed(
+        *state.split_mode.lock().unwrap(),
+        *state.gate_ok.lock().unwrap(),
+        blocked,
+        &active,
+        &companion,
+    );
+    if !allowed {
+        return Err("split-swap-blocked".into());
+    }
     if let (Some(a), Some(c)) = (active, companion) {
         *state.active.lock().unwrap() = Some(c);
         *state.companion.lock().unwrap() = Some(a);
@@ -6082,6 +8382,7 @@ fn split_swap(app: tauri::AppHandle, state: State<'_, AppState>) {
     if let Some(window) = state.main_window.lock().unwrap().clone() {
         layout_services(&app, &state, &window);
     }
+    Ok(())
 }
 
 /// Set the split ratio (divider keyboard control, double-click
@@ -6180,18 +8481,19 @@ fn split_drag_start(app: tauri::AppHandle, state: State<'_, AppState>) {
             // against the full width and the panes would jump
             // when the drawer closed.
             let drawer_w = if *state.drawer_open.lock().unwrap() {
-                drawer_width(&window)
+                drawer_width(&window, sidebar_w(&state), *state.drawer_w.lock().unwrap())
             } else {
                 0.0
             };
-            let content_w = size.width - SIDEBAR_W - drawer_w;
+            let rail_w = sidebar_w(&state);
+            let content_w = size.width - rail_w - RIGHT_RAIL_W - drawer_w;
             if content_w <= DIVIDER_W + 2.0 {
                 continue;
             }
             // cursor_position is relative to the window's client
             // area, in physical pixels: to logical content
             // coordinates, then to a (clamped) ratio.
-            let x = pos.x / scale - SIDEBAR_W;
+            let x = pos.x / scale - rail_w;
             let ratio = clamp_split_ratio(x / (content_w - DIVIDER_W), content_w);
             let changed = {
                 let mut r = state.split_ratio.lock().unwrap();
@@ -6565,69 +8867,199 @@ fn set_adblock_enabled(state: State<'_, AppState>, enabled: bool) {
     *state.adblock_enabled.lock().unwrap() = enabled;
 }
 
-/// Read the durable settings file (config.json), if it exists.
-/// The UI keeps its working copy in localStorage, which dies with
-/// the webview profile data; this file survives that.
+#[derive(serde::Serialize)]
+struct StartupState {
+    config: Option<String>,
+    config_error: bool,
+    lock: LockStatus,
+    split_gate: bool,
+    maximized: bool,
+}
+/// Patch 4: satu invoke startup mengganti load_config,
+/// lock_status, split_gate, dan window_is_maximized awal.
+/// Config berasal dari satu baca setup; snapshot dikonsumsi
+/// sekali supaya save/import sesudahnya membaca disk segar.
 #[tauri::command]
-fn load_config(app: tauri::AppHandle) -> Option<String> {
-    let path = app.path().app_data_dir().ok()?.join("config.json");
-    std::fs::read_to_string(path).ok()
+async fn startup_state(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<StartupState, String> {
+    let started = Instant::now();
+    let snapshot = state.startup_config.lock().unwrap().take();
+    let (config, config_error, lock) = match snapshot {
+        Some(result) => {
+            let lock = lock_status_from_state(lock_state_from_config(&result));
+            match result {
+                Ok(Some(value)) => (serde_json::to_string(&value).ok(), false, lock),
+                Ok(None) => (None, false, lock),
+                Err(_) => (None, true, lock),
+            }
+        }
+        None => {
+            let result = read_config_value(&app);
+            let lock = lock_status_from_state(lock_state_from_config(&result));
+            match result {
+                Ok(Some(value)) => (serde_json::to_string(&value).ok(), false, lock),
+                Ok(None) => (None, false, lock),
+                Err(_) => (None, true, lock),
+            }
+        }
+    };
+    if let Some(text) = &config {
+        startup_log_metric("config_bytes", text.len() as u64);
+    }
+    startup_log_metric("startup_state_ms", started.elapsed().as_millis() as u64);
+    let window = state.main_window.lock().unwrap().clone();
+    Ok(StartupState {
+        config,
+        config_error,
+        lock,
+        split_gate: *state.gate_ok.lock().unwrap(),
+        maximized: window.as_ref().map(|w| w.is_maximized().unwrap_or(false)).unwrap_or(false),
+    })
+}
+#[derive(serde::Deserialize)]
+struct StartupPolicy {
+    id: String,
+    notif: String,
+    media: String,
+}
+/// Patch 4: batch pinned, policy, max alive, mute, drawer,
+/// sidebar, dan saklar YouTube dalam satu invoke. Policy
+/// siap sebelum webview layanan pertama dibuat.
+#[tauri::command]
+async fn startup_apply(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    max_alive: usize,
+    pinned_ids: Vec<String>,
+    policies: Vec<StartupPolicy>,
+    muted: bool,
+    drawer_width: f64,
+    sidebar_width: f64,
+    yt_enabled: bool,
+) -> Result<(), String> {
+    let started = Instant::now();
+    let _lifecycle = state.lifecycle.lock().unwrap();
+    *state.max_alive.lock().unwrap() = max_alive;
+    *state.pinned.lock().unwrap() = pinned_ids.iter().cloned().collect();
+    {
+        let mut notif = state.notif_policy.lock().unwrap();
+        let mut media = state.media_policy.lock().unwrap();
+        for policy in &policies {
+            notif.insert(policy.id.clone(), match policy.notif.as_str() { "default" | "deny" => policy.notif.clone(), _ => "allow".to_string() });
+            media.insert(policy.id.clone(), match policy.media.as_str() { "default" | "deny" => policy.media.clone(), _ => "allow".to_string() });
+        }
+    }
+    *state.adblock_enabled.lock().unwrap() = yt_enabled;
+    *state.drawer_w.lock().unwrap() = clamp_drawer_width(drawer_width).round();
+    *state.sidebar_w.lock().unwrap() = if (sidebar_width - SIDEBAR_W_SMALL).abs() < 0.5 { SIDEBAR_W_SMALL } else { SIDEBAR_W };
+    let mute_flipped = {
+        let mut flag = state.global_mute.lock().unwrap();
+        let flipped = *flag != muted;
+        *flag = muted;
+        flipped
+    };
+    if mute_flipped { refresh_tray_menu(&app, &state); }
+    startup_log_metric("startup_apply_policies", policies.len() as u64);
+    startup_log_metric("startup_apply_pinned", pinned_ids.len() as u64);
+    startup_log_metric("startup_apply_ms", started.elapsed().as_millis() as u64);
+    Ok(())
+}
+/// Read the durable settings file (config.json), if it exists.
+/// Missing is None. Existing but unreadable, linked, oversize,
+/// or damaged config is an error so the UI does not overwrite
+/// it with a local snapshot.
+#[tauri::command]
+async fn load_config(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let started = Instant::now();
+    let snapshot = {
+        let state = app.state::<AppState>();
+        let snapshot = state.startup_config.lock().unwrap().take();
+        snapshot
+    };
+    let value = match snapshot {
+        Some(result) => result?,
+        None => {
+            let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+            read_config_file(&dir.join("config.json"))?
+        }
+    };
+    startup_log_metric("config_load_ms", started.elapsed().as_millis() as u64);
+    match value {
+        // Serialize the value already read under the cap; a
+        // second uncapped read could race a growing file.
+        Some(value) => serde_json::to_string(&value)
+            .map(Some)
+            .map_err(|e| e.to_string()),
+        None => Ok(None),
+    }
 }
 
-/// Write the settings file atomically (temp file + rename), so a
-/// crash mid-write cannot corrupt the only copy.
-///
-/// The app-lock credential (v0.15.0) lives in this same file
-/// under the top-level "sodium.lock" key but is managed ONLY by
-/// the lock commands — the UI's snapshot never contains it, so
-/// without preservation every UI save would wipe the PIN. The
-/// existing key is carried over verbatim; when the lock has
-/// been disabled the key is absent from disk and nothing is
-/// resurrected.
+/// Write settings atomically with a backup of the previous
+/// file. Unknown keys from a newer build and the on-disk lock
+/// credential are preserved. Damaged existing config fails
+/// closed and is left untouched.
 #[tauri::command]
-fn save_config(app: tauri::AppHandle, data: String) -> Result<(), String> {
-    // S27: serialize with write_lock_store — both write
-    // config.json through the same .tmp file.
-    // (E0716 fix: bind the state first so the guard's borrow
-    // outlives the temporary `app.state::<AppState>()`.)
+async fn save_config(app: tauri::AppHandle, data: String) -> Result<(), String> {
+    if data.len() as u64 > CONFIG_MAX_BYTES {
+        return Err("config terlalu besar".to_string());
+    }
+    let incoming: serde_json::Value =
+        serde_json::from_str(&data).map_err(|_| "config tidak valid".to_string())?;
+    let known_values_ok = incoming
+        .get("data")
+        .and_then(|v| v.as_object())
+        .map(|data| {
+            KNOWN_CFG_KEYS
+                .iter()
+                .all(|key| data.get(*key).map(|v| v.is_string()).unwrap_or(true))
+        })
+        .unwrap_or(false);
+    if !incoming.is_object()
+        || !known_values_ok
+        || incoming
+            .get("schemaVersion")
+            .map(|v| v.as_u64() != Some(1))
+            .unwrap_or(true)
+        || incoming
+            .get("rev")
+            .map(|v| {
+                v.as_f64()
+                    .map(|n| !n.is_finite() || n < 0.0)
+                    .unwrap_or(true)
+            })
+            .unwrap_or(true)
+    {
+        return Err("config tidak valid".to_string());
+    }
     let state = app.state::<AppState>();
     let _config_guard = state.config_lock.lock().unwrap();
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let data = preserve_lock_key(&dir.join("config.json"), data);
-    let tmp = dir.join("config.json.tmp");
-    std::fs::write(&tmp, data).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, dir.join("config.json")).map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-/// Carry the top-level "sodium.lock" entry of the on-disk
-/// config over into an incoming UI snapshot that lacks it.
-/// Any parse failure along the way leaves the incoming data
-/// untouched (the pre-v0.15.0 behaviour).
-fn preserve_lock_key(path: &std::path::Path, data: String) -> String {
-    let Ok(mut incoming) = serde_json::from_str::<serde_json::Value>(&data) else {
-        return data;
-    };
-    let Some(obj) = incoming.as_object_mut() else {
-        return data;
-    };
-    if obj.contains_key("sodium.lock") {
-        return data;
-    }
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return data;
-    };
-    let Ok(existing) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return data;
-    };
-    if let Some(lock) = existing.get("sodium.lock") {
-        obj.insert("sodium.lock".to_string(), lock.clone());
-        if let Ok(out) = serde_json::to_string(&incoming) {
-            return out;
+    let path = dir.join("config.json");
+    let existing = read_config_file(&path)?;
+    // If this process started with a lock credential, a
+    // config save must not silently recreate config.json
+    // without it after the file or sodium.lock was removed
+    // externally. The documented reset happens while the
+    // app is closed; while it runs, fail honestly instead.
+    if *state.lock_configured.lock().unwrap() {
+        let lock_present = existing
+            .as_ref()
+            .and_then(|cfg| cfg.get("sodium.lock"))
+            .map(|raw| {
+                serde_json::from_value::<LockStore>(raw.clone())
+                    .map(|store| store.v == 1 && !store.pin.is_empty())
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if !lock_present {
+            return Err(
+                "config tidak disimpan: data kunci hilang atau rusak saat aplikasi berjalan"
+                    .to_string(),
+            );
         }
     }
-    data
+    let merged = merge_preserving_foreign_config(existing.as_ref(), incoming)?;
+    let text = serialize_config_capped(&merged)?;
+    write_atomic(&path, text.as_bytes(), true)
 }
 
 // ------------------------------------------------------------------
@@ -6639,7 +9071,7 @@ fn preserve_lock_key(path: &std::path::Path, data: String) -> String {
 // file's top-level "sodium.lock" key, managed ONLY by the
 // commands below: the key never enters the UI's CFG_KEYS
 // mirror (so it is never exported), imports ignore it, and
-// save_config carries it over verbatim (see preserve_lock_key
+// save_config carries it over verbatim (see merge_preserving_foreign_config
 // above). Unlocking = a trial decryption: DPAPI integrity
 // makes a wrong PIN fail, a right one succeed. Windows Hello
 // is the alternative opener: a second blob of the SAME token,
@@ -6674,44 +9106,77 @@ fn config_file_path(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
     app.path().app_data_dir().ok().map(|d| d.join("config.json"))
 }
 
-fn read_config_value(app: &tauri::AppHandle) -> serde_json::Value {
-    let Some(path) = config_file_path(app) else {
-        return serde_json::Value::Null;
-    };
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return serde_json::Value::Null;
-    };
-    serde_json::from_str(&text).unwrap_or(serde_json::Value::Null)
+fn read_config_value(app: &tauri::AppHandle) -> Result<Option<serde_json::Value>, String> {
+    let path = config_file_path(app).ok_or("folder data tidak tersedia")?;
+    read_config_file(&path)
 }
 
 fn write_config_value(app: &tauri::AppHandle, value: &serde_json::Value) -> Result<(), String> {
-    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let tmp = dir.join("config.json.tmp");
-    let text = serde_json::to_string(value).map_err(|e| e.to_string())?;
-    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, dir.join("config.json")).map_err(|e| e.to_string())?;
-    Ok(())
+    let path = config_file_path(app).ok_or("folder data tidak tersedia")?;
+    let text = serialize_config_capped(value)?;
+    write_atomic(&path, text.as_bytes(), true)
 }
 
+enum LockState {
+    Missing,
+    Valid(LockStore),
+    Invalid,
+}
+
+fn read_lock_state(app: &tauri::AppHandle) -> LockState {
+    let cfg = match read_config_value(app) {
+        Ok(Some(cfg)) => cfg,
+        Ok(None) => return LockState::Missing,
+        Err(_) => return LockState::Invalid,
+    };
+    match cfg.get("sodium.lock") {
+        None => LockState::Missing,
+        Some(raw) => match serde_json::from_value::<LockStore>(raw.clone()) {
+            Ok(store) if store.v == 1 && !store.pin.is_empty() => LockState::Valid(store),
+            _ => LockState::Invalid,
+        },
+    }
+}
+
+fn lock_state_from_config(
+    cfg: &Result<Option<serde_json::Value>, String>,
+) -> LockState {
+    let cfg = match cfg {
+        Ok(Some(cfg)) => cfg,
+        Ok(None) => return LockState::Missing,
+        Err(_) => return LockState::Invalid,
+    };
+    match cfg.get("sodium.lock") {
+        None => LockState::Missing,
+        Some(raw) => match serde_json::from_value::<LockStore>(raw.clone()) {
+            Ok(store) if store.v == 1 && !store.pin.is_empty() => LockState::Valid(store),
+            _ => LockState::Invalid,
+        },
+    }
+}
+fn lock_status_from_state(state: LockState) -> LockStatus {
+    match state {
+        LockState::Valid(s) => LockStatus { configured: true, hello_on: s.hello_on && s.hello.is_some(), invalid: false },
+        LockState::Invalid => LockStatus { configured: true, hello_on: false, invalid: true },
+        LockState::Missing => LockStatus { configured: false, hello_on: false, invalid: false },
+    }
+}
 fn read_lock_store(app: &tauri::AppHandle) -> Option<LockStore> {
-    let cfg = read_config_value(app);
-    serde_json::from_value(cfg.get("sodium.lock")?.clone()).ok()
+    match read_lock_state(app) {
+        LockState::Valid(store) => Some(store),
+        _ => None,
+    }
 }
 
 fn write_lock_store(app: &tauri::AppHandle, store: Option<&LockStore>) -> Result<(), String> {
-    // S27: serialize with save_config — both write config.json
-    // through the same .tmp file. Callers must not hold
-    // config_lock already (write_config_value does not take it).
-    // (E0716 fix: bind the state first so the guard's borrow
-    // outlives the temporary `app.state::<AppState>()`.)
     let state = app.state::<AppState>();
     let _config_guard = state.config_lock.lock().unwrap();
-    let mut cfg = read_config_value(app);
-    if !cfg.is_object() {
-        cfg = serde_json::json!({});
-    }
-    let obj = cfg.as_object_mut().expect("config object");
+    write_lock_store_locked(app, store)
+}
+
+fn write_lock_store_locked(app: &tauri::AppHandle, store: Option<&LockStore>) -> Result<(), String> {
+    let mut cfg = read_config_value(app)?.unwrap_or_else(|| serde_json::json!({}));
+    let obj = cfg.as_object_mut().ok_or("config.json rusak")?;
     match store {
         Some(s) => {
             obj.insert(
@@ -6908,27 +9373,19 @@ fn unlock_token(store: &LockStore, pin: &str) -> Option<Vec<u8>> {
     }
 }
 
-#[derive(serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 struct LockStatus {
     configured: bool,
     hello_on: bool,
+    invalid: bool,
 }
 
 /// Whether a PIN credential exists, and whether the Windows
 /// Hello opener is armed. The UI asks at boot (the startup
 /// gate) and whenever Settings → Umum is painted.
 #[tauri::command]
-fn lock_status(app: tauri::AppHandle) -> LockStatus {
-    match read_lock_store(&app) {
-        Some(s) => LockStatus {
-            configured: true,
-            hello_on: s.hello_on && s.hello.is_some(),
-        },
-        None => LockStatus {
-            configured: false,
-            hello_on: false,
-        },
-    }
+async fn lock_status(app: tauri::AppHandle) -> LockStatus {
+    lock_status_from_state(read_lock_state(&app))
 }
 
 /// Create the credential: mint the token, encrypt it with the
@@ -6943,10 +9400,17 @@ fn lock_setup(
     if !valid_pin(&pin) {
         return Err("PIN harus 4–6 digit angka.".to_string());
     }
+    let _config_guard = state.config_lock.lock().unwrap();
     // R42: setup must not silently replace an existing PIN —
     // changing the PIN goes through lock_change (old PIN first).
-    if read_lock_store(&app).is_some() {
-        return Err("PIN sudah diatur — pakai Ganti PIN.".to_string());
+    match read_lock_state(&app) {
+        LockState::Missing => {}
+        LockState::Valid(_) => {
+            return Err("PIN sudah diatur — pakai Ganti PIN.".to_string());
+        }
+        LockState::Invalid => {
+            return Err("Data kunci rusak atau tidak terbaca. PIN tidak direset.".to_string());
+        }
     }
     let token = random_token()?;
     let blob = dpapi_protect(&token, Some(pin.as_bytes()))?;
@@ -6956,7 +9420,8 @@ fn lock_setup(
         hello: None,
         hello_on: false,
     };
-    write_lock_store(&app, Some(&store))?;
+    write_lock_store_locked(&app, Some(&store))?;
+    *state.lock_reset_permit.lock().unwrap() = None;
     *state.lock_configured.lock().unwrap() = true;
     refresh_tray_menu(&app, &state);
     Ok(())
@@ -6980,6 +9445,10 @@ fn lock_verify(
     state: State<'_, AppState>,
     pin: String,
 ) -> LockVerifyResult {
+    // Hold the config lock across read and verify so a
+    // concurrent PIN change or disable cannot make this
+    // answer succeed against a stale credential.
+    let _config_guard = state.config_lock.lock().unwrap();
     let Some(store) = read_lock_store(&app) else {
         return LockVerifyResult {
             ok: false,
@@ -6997,18 +9466,24 @@ fn lock_verify(
 /// token with the new one. A Hello blob, if any, stays valid —
 /// it wraps the same token.
 #[tauri::command]
-fn lock_change(app: tauri::AppHandle, old_pin: String, new_pin: String) -> Result<bool, String> {
+fn lock_change(app: tauri::AppHandle, state: State<'_, AppState>, old_pin: String, new_pin: String) -> Result<bool, String> {
+    let _config_guard = state.config_lock.lock().unwrap();
     if !valid_pin(&new_pin) {
         return Err("PIN baru harus 4–6 digit angka.".to_string());
     }
-    let Some(mut store) = read_lock_store(&app) else {
-        return Ok(false);
+    let mut store = match read_lock_state(&app) {
+        LockState::Valid(s) => s,
+        LockState::Invalid => {
+            return Err("Data kunci rusak atau tidak terbaca. PIN tidak direset.".to_string());
+        }
+        LockState::Missing => return Ok(false),
     };
     let Some(token) = unlock_token(&store, &old_pin) else {
         return Ok(false);
     };
     store.pin = b64_encode(&dpapi_protect(&token, Some(new_pin.as_bytes()))?);
-    write_lock_store(&app, Some(&store))?;
+    write_lock_store_locked(&app, Some(&store))?;
+    *state.lock_reset_permit.lock().unwrap() = None;
     Ok(true)
 }
 
@@ -7020,13 +9495,19 @@ fn lock_disable(
     state: State<'_, AppState>,
     pin: String,
 ) -> Result<bool, String> {
-    let Some(store) = read_lock_store(&app) else {
-        return Ok(false);
+    let _config_guard = state.config_lock.lock().unwrap();
+    let store = match read_lock_state(&app) {
+        LockState::Valid(s) => s,
+        LockState::Invalid => {
+            return Err("Data kunci rusak atau tidak terbaca. PIN tidak direset.".to_string());
+        }
+        LockState::Missing => return Ok(false),
     };
     if unlock_token(&store, &pin).is_none() {
         return Ok(false);
     }
-    write_lock_store(&app, None)?;
+    write_lock_store_locked(&app, None)?;
+    *state.lock_reset_permit.lock().unwrap() = None;
     *state.lock_configured.lock().unwrap() = false;
     *state.app_locked.lock().unwrap() = false;
     refresh_tray_menu(&app, &state);
@@ -7086,14 +9567,14 @@ fn hello_available_blocking() -> bool {
 /// no window to attach to from a desktop app). True only when
 /// the system reports the user Verified.
 #[cfg(windows)]
-fn hello_verify_blocking(hwnd: windows::Win32::Foundation::HWND) -> bool {
+fn hello_verify_blocking(hwnd: windows::Win32::Foundation::HWND, english: bool) -> bool {
     use windows::Security::Credentials::UI::{UserConsentVerificationResult, UserConsentVerifier};
     use windows::Win32::System::WinRT::IUserConsentVerifierInterop;
     use windows_future::IAsyncOperation;
     (|| -> windows::core::Result<bool> {
         let interop: IUserConsentVerifierInterop =
             windows::core::factory::<UserConsentVerifier, IUserConsentVerifierInterop>()?;
-        let message = windows::core::HSTRING::from("Buka kunci Sodium");
+        let message = windows::core::HSTRING::from(if english { "Unlock Sodium Dev" } else { "Buka kunci Sodium Dev" });
         let op: IAsyncOperation<UserConsentVerificationResult> =
             unsafe { interop.RequestVerificationForWindowAsync(hwnd, &message) }?;
         Ok(op.join()? == UserConsentVerificationResult::Verified)
@@ -7102,7 +9583,7 @@ fn hello_verify_blocking(hwnd: windows::Win32::Foundation::HWND) -> bool {
 }
 
 #[cfg(not(windows))]
-fn hello_verify_blocking(_hwnd: ()) -> bool {
+fn hello_verify_blocking(_hwnd: (), _english: bool) -> bool {
     false
 }
 
@@ -7119,16 +9600,22 @@ fn lock_hello_available() -> bool {
 /// the second blob. From then on the OS verification is the
 /// only gate on that blob.
 #[tauri::command]
-fn lock_hello_setup(app: tauri::AppHandle, pin: String) -> Result<bool, String> {
-    let Some(mut store) = read_lock_store(&app) else {
-        return Ok(false);
+fn lock_hello_setup(app: tauri::AppHandle, state: State<'_, AppState>, pin: String) -> Result<bool, String> {
+    let _config_guard = state.config_lock.lock().unwrap();
+    let mut store = match read_lock_state(&app) {
+        LockState::Valid(s) => s,
+        LockState::Invalid => {
+            return Err("Data kunci rusak atau tidak terbaca. PIN tidak direset.".to_string());
+        }
+        LockState::Missing => return Ok(false),
     };
     let Some(token) = unlock_token(&store, &pin) else {
         return Ok(false);
     };
     store.hello = Some(b64_encode(&dpapi_protect(&token, None)?));
     store.hello_on = true;
-    write_lock_store(&app, Some(&store))?;
+    write_lock_store_locked(&app, Some(&store))?;
+    *state.lock_reset_permit.lock().unwrap() = None;
     Ok(true)
 }
 
@@ -7136,13 +9623,32 @@ fn lock_hello_setup(app: tauri::AppHandle, pin: String) -> Result<bool, String> 
 /// flagged off, so nothing recoverable without the PIN stays
 /// behind.
 #[tauri::command]
-fn lock_hello_disable(app: tauri::AppHandle) -> Result<(), String> {
-    if let Some(mut store) = read_lock_store(&app) {
-        store.hello = None;
-        store.hello_on = false;
-        write_lock_store(&app, Some(&store))?;
+fn lock_hello_disable(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    pin: String,
+) -> Result<bool, String> {
+    // Disarming Hello destroys the recovery opener, so it
+    // asks for the PIN like setup and disable do. An open
+    // but unattended app must not lose its Hello path to a
+    // stray click.
+    let _config_guard = state.config_lock.lock().unwrap();
+    match read_lock_state(&app) {
+        LockState::Valid(mut store) => {
+            if unlock_token(&store, &pin).is_none() {
+                return Ok(false);
+            }
+            store.hello = None;
+            store.hello_on = false;
+            write_lock_store_locked(&app, Some(&store))?;
+            *state.lock_reset_permit.lock().unwrap() = None;
+            Ok(true)
+        }
+        LockState::Invalid => {
+            Err("Data kunci rusak atau tidak terbaca. PIN tidak direset.".to_string())
+        }
+        LockState::Missing => Ok(false),
     }
-    Ok(())
 }
 
 /// Open via Windows Hello: the system verification must
@@ -7173,10 +9679,12 @@ fn lock_hello_verify(app: tauri::AppHandle, state: State<'_, AppState>) -> bool 
         // value as a usize and rebuild the HWND inside the
         // closure (the standard pattern for HWND + threads).
         let hwnd_raw = hwnd.0 as usize;
+        let english = state.language.lock().unwrap().as_str() == "en";
         let verified = run_on_com_thread(move || {
-            hello_verify_blocking(windows::Win32::Foundation::HWND(
-                hwnd_raw as *mut std::ffi::c_void,
-            ))
+            hello_verify_blocking(
+                windows::Win32::Foundation::HWND(hwnd_raw as *mut std::ffi::c_void),
+                english,
+            )
         })
         .unwrap_or(false);
         if !verified {
@@ -7184,6 +9692,19 @@ fn lock_hello_verify(app: tauri::AppHandle, state: State<'_, AppState>) -> bool 
         }
     }
     #[cfg(not(windows))]
+    {
+        return false;
+    }
+    // The Hello prompt can stay open while the credential
+    // changes through another path. Re-read under the config
+    // lock and require the exact same store before opening.
+    let _config_guard = state.config_lock.lock().unwrap();
+    let Some(current) = read_lock_store(&app) else {
+        return false;
+    };
+    if !current.hello_on
+        || current.pin != store.pin
+        || current.hello.as_deref() != Some(blob_b64.as_str())
     {
         return false;
     }
@@ -7216,8 +9737,84 @@ fn set_lock_idle(state: State<'_, AppState>, minutes: u32) {
 /// The UI pushes its locked state so the idle watcher does
 /// not re-fire the lock event at a locked UI.
 #[tauri::command]
-fn set_app_locked(state: State<'_, AppState>, locked: bool) {
+fn set_app_locked(state: State<'_, AppState>, locked: bool, gen: u64) -> bool {
+    // Generation gate: only the newest lock/unlock cycle
+    // may move the flag. An older call arriving late (a
+    // background unlock retry, a relock correction) is
+    // rejected and reports false so the UI knows its
+    // generation was superseded, not applied.
+    {
+        let mut applied = state.app_locked_gen.lock().unwrap();
+        if gen < *applied {
+            return false;
+        }
+        *applied = gen;
+    }
+    if locked {
+        // Mengunci lagi membatalkan permit reset yang belum
+        // dipakai: jalan Lupa PIN harus ditempuh ulang.
+        *state.lock_reset_permit.lock().unwrap() = None;
+    }
     *state.app_locked.lock().unwrap() = locked;
+    true
+}
+
+/// Lupa PIN lewat Windows Hello (tahap 7): verifikasi yang
+/// sama seperti buka kunci Hello, dan keberhasilan memberi
+/// permit reset satu kali (10 menit, hanya memori).
+#[tauri::command]
+fn lock_forgot_hello_verify(app: tauri::AppHandle, state: State<'_, AppState>) -> bool {
+    let ok = lock_hello_verify(app.clone(), app.state::<AppState>());
+    let mut permit = state.lock_reset_permit.lock().unwrap();
+    *permit = if ok { Some(Instant::now()) } else { None };
+    ok
+}
+
+/// Atur PIN baru tanpa PIN lama, hanya sesudah permit
+/// Lupa PIN Hello. Permit habis pada percobaan pertama,
+/// berhasil atau gagal. Token yang sama dipertahankan,
+/// jadi blob Hello tetap sah.
+#[tauri::command]
+fn lock_reset_pin(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    new_pin: String,
+) -> Result<bool, String> {
+    let permit = state.lock_reset_permit.lock().unwrap().take();
+    let Some(granted) = permit else {
+        return Ok(false);
+    };
+    if granted.elapsed() > Duration::from_secs(600) {
+        return Ok(false);
+    }
+    if !valid_pin(&new_pin) {
+        return Err("PIN baru harus 4–6 digit angka.".to_string());
+    }
+    let _config_guard = state.config_lock.lock().unwrap();
+    let mut store = match read_lock_state(&app) {
+        LockState::Valid(s) => s,
+        LockState::Invalid => {
+            return Err("Data kunci rusak atau tidak terbaca. PIN tidak direset.".to_string());
+        }
+        LockState::Missing => return Ok(false),
+    };
+    if !store.hello_on {
+        return Ok(false);
+    }
+    let Some(blob_b64) = store.hello.clone() else {
+        return Ok(false);
+    };
+    let Some(blob) = b64_decode(&blob_b64) else {
+        return Err("Data kunci rusak atau tidak terbaca. PIN tidak direset.".to_string());
+    };
+    let token = dpapi_unprotect(&blob, None)
+        .ok()
+        .filter(|t| t.len() == 32)
+        .ok_or_else(|| "Data kunci rusak atau tidak terbaca. PIN tidak direset.".to_string())?;
+    store.pin = b64_encode(&dpapi_protect(&token, Some(new_pin.as_bytes()))?);
+    write_lock_store_locked(&app, Some(&store))?;
+    state.lock_attempts.lock().unwrap().reset();
+    Ok(true)
 }
 
 /// Seconds since the last keyboard/mouse input anywhere in
@@ -7273,6 +9870,26 @@ fn spawn_idle_watcher(app: tauri::AppHandle) {
 /// Returns false when the dialog was cancelled.
 #[tauri::command]
 fn export_config(data: String) -> Result<bool, String> {
+    if data.len() as u64 > CONFIG_MAX_BYTES {
+        return Err("Data ekspor tidak valid.".to_string());
+    }
+    // Parse instead of substring search: a unicode-escaped
+    // "sodium.lock" key must not slip past, and the words
+    // inside a service name must not block a clean export.
+    let value: serde_json::Value =
+        serde_json::from_str(&data).map_err(|_| "Data ekspor tidak valid.".to_string())?;
+    fn has_lock_key(v: &serde_json::Value) -> bool {
+        match v {
+            serde_json::Value::Object(map) => {
+                map.contains_key("sodium.lock") || map.values().any(has_lock_key)
+            }
+            serde_json::Value::Array(items) => items.iter().any(has_lock_key),
+            _ => false,
+        }
+    }
+    if !value.is_object() || has_lock_key(&value) {
+        return Err("Data ekspor tidak valid.".to_string());
+    }
     let Some(path) = rfd::FileDialog::new()
         .set_file_name("sodium-config.json")
         .add_filter("JSON", &["json"])
@@ -7280,7 +9897,7 @@ fn export_config(data: String) -> Result<bool, String> {
     else {
         return Ok(false);
     };
-    std::fs::write(&path, data).map_err(|e| e.to_string())?;
+    write_atomic(&path, data.as_bytes(), false)?;
     Ok(true)
 }
 
@@ -7297,34 +9914,150 @@ fn import_config() -> Result<Option<String>, String> {
     else {
         return Ok(None);
     };
-    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    if size > 16 * 1024 * 1024 {
-        return Err("Berkas terlalu besar (maks 16 MB).".to_string());
+    let bytes = read_capped_file(&path, CONFIG_MAX_BYTES)
+        .map_err(|_| "Berkas terlalu besar (maks 16 MB).".to_string())?
+        .ok_or("Berkas konfigurasi tidak valid.")?;
+    let text = String::from_utf8(bytes).map_err(|_| "Berkas konfigurasi tidak valid.".to_string())?;
+    // Shape gate in Rust too: JSON.parse in the UI turns
+    // 1e999 into Infinity, so a non-finite rev must die
+    // here, and a lock credential never rides an import,
+    // escaped key or not.
+    let value: serde_json::Value =
+        serde_json::from_str(&text).map_err(|_| "Berkas konfigurasi tidak valid.".to_string())?;
+    let obj = value
+        .as_object()
+        .ok_or("Berkas konfigurasi tidak valid.")?;
+    if obj.contains_key("sodium.lock")
+        || obj
+            .get("data")
+            .and_then(|d| d.as_object())
+            .map(|d| d.contains_key("sodium.lock"))
+            .unwrap_or(false)
+        || obj
+            .get("schemaVersion")
+            .map(|v| v.as_u64().map(|n| n < 1).unwrap_or(true))
+            .unwrap_or(false)
+        || obj
+            .get("rev")
+            .map(|v| {
+                v.as_f64()
+                    .map(|n| !n.is_finite() || n < 0.0)
+                    .unwrap_or(true)
+            })
+            .unwrap_or(false)
+    {
+        return Err("Berkas konfigurasi tidak valid.".to_string());
     }
-    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
     Ok(Some(text))
+}
+
+
+/// Import one custom theme file (tahap akhir, pola Dev).
+/// The UI validates the JSON token schema; Rust only caps
+/// the size at 128 KB and reads text, refusing links like
+/// every other durable read in this build.
+#[tauri::command]
+fn import_theme_file(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    let en = state.language.lock().unwrap().as_str() == "en";
+    let Some(path) = rfd::FileDialog::new()
+        .set_title(if en { "Import theme" } else { "Impor tema" })
+        .add_filter(if en { "Sodium theme" } else { "Tema Sodium" }, &["json"])
+        .pick_file()
+    else {
+        return Ok(None);
+    };
+    let bytes = read_capped_file(&path, 128 * 1024)
+        .map_err(|_| {
+            if en {
+                "Theme file is too large, maximum 128 KB.".to_string()
+            } else {
+                "File tema terlalu besar, maksimal 128 KB.".to_string()
+            }
+        })?
+        .ok_or(if en {
+            "Theme file could not be read."
+        } else {
+            "File tema tidak bisa dibaca."
+        })?;
+    let text = String::from_utf8(bytes).map_err(|_| {
+        if en {
+            "Theme file is not valid.".to_string()
+        } else {
+            "File tema tidak valid.".to_string()
+        }
+    })?;
+    Ok(Some(text))
+}
+
+/// Export the active custom theme. Capped at 128 KB like
+/// the import; the suggested file name is sanitised to a
+/// plain basename before the save dialog, and the write
+/// is atomic like export_config.
+#[tauri::command]
+fn export_theme_file(
+    state: State<'_, AppState>,
+    data: String,
+    file_name: String,
+) -> Result<bool, String> {
+    let en = state.language.lock().unwrap().as_str() == "en";
+    if data.len() > 128 * 1024 {
+        return Err(if en {
+            "Theme is too large to export.".to_string()
+        } else {
+            "Tema terlalu besar untuk diekspor.".to_string()
+        });
+    }
+    let safe: String = file_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(80)
+        .collect();
+    let safe = if safe.is_empty() || safe.starts_with('.') {
+        "custom.sodium-theme.json".to_string()
+    } else {
+        safe
+    };
+    let Some(path) = rfd::FileDialog::new()
+        .set_title(if en { "Export active theme" } else { "Ekspor tema aktif" })
+        .set_file_name(&safe)
+        .add_filter(if en { "Sodium theme" } else { "Tema Sodium" }, &["json"])
+        .save_file()
+    else {
+        return Ok(false);
+    };
+    write_atomic(&path, data.as_bytes(), false)?;
+    Ok(true)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let _ = process_start();
+    touch_main_heartbeat();
+    startup_log("process_start");
+    spawn_heartbeat_watchdog();
     tauri::Builder::default()
         // Single instance: a second launch must not fight the first one
         // over the same WebView2 profile folders (they are locked per
         // process). Focus the existing window instead. This plugin has
         // to be registered first.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = app.get_window("main") {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            // Peluncuran kedua dengan --tray (autostart saat
+            // Sodium sudah jalan) tidak menampilkan jendela.
+            if autostart::start_in_tray(&args) {
+                return;
             }
+            show_main_window(app);
         }))
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
                     use tauri_plugin_global_shortcut::{Code, Modifiers, ShortcutState};
                     if event.state() == ShortcutState::Pressed {
-                        if shortcut.key == Code::Space && shortcut.mods == Modifiers::ALT {
+                        let quick = {
+                            let state = app.state::<AppState>();
+                            parse_quick_shortcut(&current_quick_shortcut(&state))
+                        };
+                        if quick.map(|q| q.key == shortcut.key && q.mods == shortcut.mods).unwrap_or(false) {
                             // Focus the UI webview first (v0.16.7): the
                             // event alone only reaches the page — while
                             // the user sits inside a service webview,
@@ -7375,40 +10108,96 @@ pub fn run() {
             profile_gen: Mutex::new(HashMap::new()),
             gate_check_worker: std::sync::atomic::AtomicBool::new(false),
             notif_save_worker: std::sync::atomic::AtomicBool::new(false),
+            drawer_w: Mutex::new(DRAWER_W_MAX),
+            drawer_drag_start_w: Mutex::new(DRAWER_W_MAX),
             ..Default::default()
         })
         .setup(|app| {
+            startup_log("setup_enter");
+            touch_main_heartbeat();
+            if let Ok(dir) = app.path().app_data_dir() {
+                startup_log_init(dir);
+            }
             // Shared data guard (v0.19.5): refuse to start
             // while the other Sodium build runs on the same
             // data folder. Runs after single-instance, so a
             // second launch of this same build never lands
             // here.
-            if !claim_data_guard() {
+            if !claim_data_guard(app.handle()) {
+                startup_log("data_guard_refused");
                 data_guard_refused_message();
                 std::process::exit(0);
             }
+            startup_log("data_guard_done");
             // The main window is built here as a plain `tauri::Window`
             // (tauri.conf.json declares no windows) because only `Window`
             // supports `add_child`; a config-created window is a
             // WebviewWindow, which cannot host service webviews.
-            let mut win_builder = tauri::window::WindowBuilder::new(app, "main")
-                .title("Sodium")
-                .inner_size(1280.0, 800.0)
-                .min_inner_size(900.0, 600.0);
-            if let Some(saved) = load_window_state(app.handle()) {
-                win_builder = win_builder.inner_size(saved.width, saved.height);
-                if let (Some(x), Some(y)) = (saved.x, saved.y) {
-                    win_builder = win_builder.position(x, y);
-                }
-            }
-            let window = win_builder.build()?;
+            // Startup Windows (tahap 6): --tray mulai diam,
+            // jendela tidak ditampilkan sampai klik tray atau
+            // menu Buka. Path exe di registry diperbaiki
+            // tanpa mengubah pilihan pengguna.
+            let args: Vec<String> = std::env::args().collect();
+            let start_tray = autostart::start_in_tray(&args);
+            autostart::refresh_path(&app.config().identifier);
+            // Ukuran buka (tahap 6): Ingat terakhir, Tengah
+            // 50% area kerja utama, atau Full area kerja
+            // (maximized normal, bukan fullscreen).
+            let saved = load_window_state(app.handle());
+            // Patch 3: config dibaca satu kali di setup.
+            // Hasil yang sama dipakai mode buka, bahasa,
+            // lock seed, dan startup_state UI.
+            let config_started = Instant::now();
+            let startup_config = read_config_value(app.handle());
+            startup_log_metric("config_read_ms", config_started.elapsed().as_millis() as u64);
+            let config_ref = startup_config.as_ref().ok().and_then(|v| v.as_ref());
+            let (open_mode, open_default) =
+                saved_window_open_mode_from(config_ref, saved.is_some());
             {
-                use tauri_plugin_global_shortcut::GlobalShortcutExt;
-                let _ = app
-                    .handle()
-                    .global_shortcut()
-                    .register_multiple(focus_shortcuts());
+                let state = app.state::<AppState>();
+                *state.open_mode_default.lock().unwrap() =
+                    open_default.as_str().to_string();
+                if let Some(lang) = config_ref.and_then(|v| {
+                    v.get("data")?
+                        .get("sodium.language")?
+                        .as_str()
+                        .map(|s| s.to_string())
+                }) {
+                    if lang == "en" || lang == "id" {
+                        *state.language.lock().unwrap() = lang;
+                    }
+                }
+                if !matches!(lock_state_from_config(&startup_config), LockState::Missing) {
+                    *state.lock_configured.lock().unwrap() = true;
+                }
+                *state.startup_config.lock().unwrap() = Some(startup_config);
             }
+            startup_log("phase_config_lock");
+            let (areas, primary) = monitor_work_areas(app.handle());
+            let (gx, gy, gw, gh, gmax) =
+                open_geometry(open_mode, saved.as_ref(), &areas, primary);
+            let win_builder = tauri::window::WindowBuilder::new(app, "main")
+                .title("Sodium Dev")
+                .inner_size(gw, gh)
+                .position(gx, gy)
+                .min_inner_size(900.0_f64.min(gw), 600.0_f64.min(gh))
+                .visible(!start_tray)
+                .maximized(gmax)
+                .decorations(!cfg!(target_os = "windows"));
+            startup_log("window_create_start");
+            let window = win_builder.build()?;
+            startup_log("window_created");
+            startup_log_metric("window_maximized", if gmax { 1 } else { 0 });
+            startup_log_metric("start_tray", if start_tray { 1 } else { 0 });
+            touch_main_heartbeat();
+            // Shortcut fokus hanya bila jendela tampil;
+            // mulai diam di tray tidak mencuri tombol
+            // aplikasi lain. Combo ganti cepat tidak pernah
+            // didaftarkan di setup: UI init yang meminta.
+            if !start_tray {
+                schedule_focus_shortcuts(app.handle(), true);
+            }
+            startup_log("shortcuts_done");
             let size = window.inner_size()?;
             let state = app.state::<AppState>();
             // The split gate's initial value, so the very first
@@ -7417,10 +10206,9 @@ pub fn run() {
             // The notification panel's history (v0.11.0):
             // reload the persisted store so it survives the
             // restart. A missing or damaged file starts empty.
-            let saved_notifs = load_notifications(app.handle());
-            if !saved_notifs.is_empty() {
-                *state.page_notifications.lock().unwrap() = saved_notifs;
-            }
+            // Patch 3: riwayat notifikasi dimuat malas saat
+            // panel/list pertama sesudah shell ready.
+            startup_log("notifications_deferred");
             // The UI webview gets the download handler too (source
             // "sodium-update") so update installers download inside
             // Sodium instead of opening the system browser.
@@ -7430,7 +10218,11 @@ pub fn run() {
                     state.download_dir.clone(),
                     "sodium-update".to_string(),
                 ));
+            startup_log("ui_webview_create_start");
             let ui_wv = window.add_child(ui_builder, LogicalPosition::new(0.0, 0.0), size)?;
+            startup_log("ui_webview_created");
+            startup_log("phase_shell");
+            touch_main_heartbeat();
             // Download observer (v0.14.0) for the UI webview
             // too — but its downloads are the app's own
             // update installers (source "sodium-update"),
@@ -7445,6 +10237,17 @@ pub fn run() {
                 state
                     .tray_ok
                     .store(true, std::sync::atomic::Ordering::Relaxed);
+                startup_log("tray_done");
+            } else {
+                startup_log("tray_failed");
+                // Tanpa tray, mulai diam berarti terjebak:
+                // tampilkan jendela supaya ada jalan masuk.
+                if start_tray {
+                    if let Some(window) = state.main_window.lock().unwrap().clone() {
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                    }
+                }
             }
             // App lock (v0.15.0): seed the in-memory configured
             // flag from the credential store (the tray menu's
@@ -7452,11 +10255,19 @@ pub fn run() {
             // then start the auto-lock watcher. The tray menu
             // was built before this seeding, so rebuild it once
             // with the real lock state.
-            if read_lock_store(app.handle()).is_some() {
-                *state.lock_configured.lock().unwrap() = true;
-                refresh_tray_menu(app.handle(), &state);
-            }
+            startup_log("lock_seed_done");
             spawn_idle_watcher(app.handle().clone());
+            {
+                let handle = app.handle().clone();
+                let _ = std::thread::Builder::new()
+                    .name("sodium-heartbeat-ping".to_string())
+                    .spawn(move || loop {
+                        std::thread::sleep(Duration::from_secs(1));
+                        let _ = handle.run_on_main_thread(|| touch_main_heartbeat());
+                    });
+            }
+            startup_log("setup_done");
+            touch_main_heartbeat();
             Ok(())
         })
         // Allow notification requests (unanswered, WebView2 denies
@@ -7473,6 +10284,9 @@ pub fn run() {
             set_services_visible,
             set_services_parked,
             set_drawer_open,
+            set_drawer_width,
+            drawer_drag_start,
+            drawer_drag_stop,
             close_service,
             close_webview,
             free_ram,
@@ -7512,14 +10326,24 @@ pub fn run() {
             download_resume,
             download_live_ids,
             files_exist,
+            startup_state,
+            startup_apply,
             load_config,
             save_config,
             export_config,
             import_config,
+            export_theme_file,
+            import_theme_file,
             set_adblock_script,
             set_adblock_enabled,
             notifications_list,
             notifications_clear,
+            notifications_delete,
+            notifications_delete_service,
+            notifications_delete_id,
+            notifications_delete_group,
+            notifications_mark_read,
+            notifications_mark_all_read,
             lock_status,
             lock_setup,
             lock_verify,
@@ -7529,24 +10353,54 @@ pub fn run() {
             lock_hello_setup,
             lock_hello_disable,
             lock_hello_verify,
+            lock_forgot_hello_verify,
+            lock_reset_pin,
             set_lock_idle,
-            set_app_locked
+            set_app_locked,
+            startup_log_stage,
+            window_control,
+            window_is_maximized,
+            window_drag_start,
+            window_resize_start,
+            set_app_language,
+            set_sidebar_width,
+            autostart_status,
+            set_autostart,
+            window_open_mode,
+            set_quick_shortcut,
+            quick_shortcut_state
         ])
         .on_window_event(|window, event| {
             if window.label() != "main" {
                 return;
             }
+            touch_main_heartbeat();
+            match event {
+                WindowEvent::Focused(true) => {
+                    if !FIRST_FOCUSED_LOGGED.swap(true, Ordering::Relaxed) {
+                        startup_log("window_first_focused");
+                    }
+                }
+                WindowEvent::Resized(_) => {
+                    if !FIRST_RESIZED_LOGGED.swap(true, Ordering::Relaxed) {
+                        startup_log("window_first_resized");
+                    }
+                }
+                _ => {}
+            }
             {
-                use tauri_plugin_global_shortcut::GlobalShortcutExt;
                 match event {
                     // Ctrl+1..9, Alt+Space and Ctrl+, belong to Sodium only
                     // while its window is focused; release them when
                     // it blurs.
                     WindowEvent::Focused(true) => {
-                        let _ = window
-                            .app_handle()
-                            .global_shortcut()
-                            .register_multiple(focus_shortcuts());
+                        schedule_focus_shortcuts(&window.app_handle(), true);
+                        {
+                            let handle = window.app_handle();
+                            let state = handle.state::<AppState>();
+                            *state.quick_shortcut_focused.lock().unwrap() = true;
+                        }
+                        schedule_quick_shortcut_worker(&window.app_handle());
                         // v0.18.0: re-run the layout pass on focus
                         // regain (alt-tab back, tray restore,
                         // restore from minimize). A restore first
@@ -7556,13 +10410,24 @@ pub fn run() {
                         // pass restores the full bounds once the
                         // size is healthy again. Layout is
                         // idempotent, so the extra call is cheap.
-                        apply_window_layout(&window.app_handle(), window);
+                        schedule_window_layout(&window.app_handle());
+                        // Focus regain is also when a restore
+                        // from minimize settles at its real
+                        // size: recheck the split gate then.
+                        // The check itself skips degenerate
+                        // sizes, so Split view survives the
+                        // minimize and is only judged at the
+                        // healthy restored size.
+                        schedule_gate_check(&window.app_handle());
                     }
                     WindowEvent::Focused(false) => {
-                        let _ = window
-                            .app_handle()
-                            .global_shortcut()
-                            .unregister_multiple(focus_shortcuts());
+                        schedule_focus_shortcuts(&window.app_handle(), false);
+                        {
+                            let handle = window.app_handle();
+                            let state = handle.state::<AppState>();
+                            *state.quick_shortcut_focused.lock().unwrap() = false;
+                        }
+                        schedule_quick_shortcut_worker(&window.app_handle());
                     }
                     WindowEvent::CloseRequested { api, .. } => {
                         save_window_state(&window.app_handle(), window);
@@ -7581,7 +10446,7 @@ pub fn run() {
                 }
             }
             if let WindowEvent::Resized(_) = event {
-                apply_window_layout(&window.app_handle(), window);
+                schedule_window_layout(&window.app_handle());
             }
             // Moving between monitors can flip the split gate
             // either way; recheck it (debounced inside
@@ -7596,6 +10461,7 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Sodium")
         .run(|app, event| {
+            touch_main_heartbeat();
             // Intercept exit requests (Windows shutdown/logoff and
             // any app.exit land here): hold the exit until the
             // service webviews have been closed gracefully, so
@@ -7620,9 +10486,12 @@ mod tests {
     use super::{
         check_service_url, clamp_split_ratio, companion_rect, crash_action, installer_gate,
         is_loopback_host, layout_order, load_tick, load_transition, lock_verify_decision,
-        main_pane_size, modal_park_active, pane_rect_for, parse_unread,
-        data_guard_allows, download_guard_decision, download_guard_should_arm, media_permission_response, record_notification, record_session_download, NotifRecord,
-        session_download_allowed, PageNotification, split_pane_widths,
+        main_pane_size, modal_park_active, pane_rect_for, parse_unread, service_content_size,
+        clamp_drawer_width, data_guard_allows, delete_group_notifications, delete_group_notifications_by_ids, delete_one_notification, delete_service_notifications, finish_loaded_notifications_at, merge_loaded_if_current, merge_loaded_notifications, metadata_only_notifications, normalize_notification, remove_history_file, remove_history_files, prune_notifications, NOTIF_MAX_AGE_MS,
+        download_guard_decision, download_guard_should_arm, drawer_drag_next_width, media_permission_response, record_notification, record_session_download, split_swap_allowed, NotifRecord,
+        merge_preserving_foreign_config, read_config_file, serialize_config_capped, stable_path_hash, session_download_allowed,
+        startup_log_line, write_atomic, PageNotification, split_gate_decision, split_pane_widths,
+        SplitGateDecision,
         unresponsive_should_mark, valid_id, valid_url, validate_installer_registration,
         CrashAction, InstallerGate, LoadEvent, LoadPhase, LoadState, LockAttempts,
         LogicalPosition, LogicalSize, PaneRect, INSTALLER_MAX_BYTES, INSTALLER_MIN_BYTES,
@@ -7632,6 +10501,204 @@ mod tests {
     use std::collections::{HashMap, HashSet, VecDeque};
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn stable_path_hash_is_fixed() {
+        assert_eq!(stable_path_hash(""), 0xcbf29ce484222325);
+        assert_eq!(stable_path_hash("a"), 0xaf63dc4c8601ec8c);
+    }
+
+    #[test]
+    fn split_gate_minimized_keeps_state() {
+        // Taskbar minimize: degenerate size must not flip the
+        // gate, collapse split, or emit a failure.
+        assert_eq!(
+            split_gate_decision(true, true, false, true),
+            SplitGateDecision::Keep
+        );
+        assert_eq!(
+            split_gate_decision(true, false, true, false),
+            SplitGateDecision::Keep
+        );
+    }
+
+    #[test]
+    fn split_gate_healthy_fail_collapses() {
+        // A window really shrunk below the gate still
+        // collapses Split view, as before.
+        assert_eq!(
+            split_gate_decision(false, true, false, true),
+            SplitGateDecision::Collapse
+        );
+        // Gate failing with split already off only hides the
+        // button.
+        assert_eq!(
+            split_gate_decision(false, true, false, false),
+            SplitGateDecision::Update(false)
+        );
+    }
+
+    #[test]
+    fn split_gate_healthy_pass_shows_button() {
+        assert_eq!(
+            split_gate_decision(false, false, true, false),
+            SplitGateDecision::Update(true)
+        );
+        assert_eq!(
+            split_gate_decision(false, true, true, true),
+            SplitGateDecision::Keep
+        );
+    }
+
+    #[test]
+    fn split_gate_restore_after_minimize_keeps_split() {
+        // Minimize (degenerate, computed fail) then restore at
+        // the healthy size (computed pass): split stays on.
+        let mut gate_ok = true;
+        let mut split_mode = true;
+        for (degenerate, computed) in [(true, false), (false, true)] {
+            match split_gate_decision(degenerate, gate_ok, computed, split_mode) {
+                SplitGateDecision::Keep => {}
+                SplitGateDecision::Update(ok) => gate_ok = ok,
+                SplitGateDecision::Collapse => {
+                    gate_ok = false;
+                    split_mode = false;
+                }
+            }
+        }
+        assert!(gate_ok);
+        assert!(split_mode);
+    }
+
+    #[test]
+    fn merged_config_over_cap_is_refused() {
+        let big = "x".repeat(17 * 1024 * 1024);
+        let value = serde_json::json!({"data": {"sodium.future": big}});
+        assert!(serialize_config_capped(&value).is_err());
+    }
+
+    #[test]
+    fn foreign_config_keys_survive_base_save() {
+        let existing = serde_json::json!({
+            "schemaVersion": 1,
+            "rev": 9,
+            "futureTop": {"keep": true},
+            "sodium.lock": {"v": 1, "pin": "disk"},
+            "data": {
+                "sodium.services": "[]",
+                "sodium.theme": "graphite",
+                "sodium.futureSetting": "keep",
+                "sodium.lock": {"pin": "foreign"}
+            }
+        });
+        let incoming = serde_json::json!({
+            "schemaVersion": 1,
+            "rev": 10,
+            "sodium.lock": {"pin": "incoming"},
+            "data": {
+                "sodium.services": "[{\"id\":\"wa\"}]",
+                "sodium.lock": {"pin": "incoming-data"}
+            }
+        });
+        let merged = merge_preserving_foreign_config(Some(&existing), incoming).unwrap();
+        assert_eq!(merged["futureTop"]["keep"], true);
+        assert_eq!(merged["sodium.lock"]["pin"], "disk");
+        assert_eq!(merged["data"]["sodium.futureSetting"], "keep");
+        assert!(merged["data"].get("sodium.lock").is_none());
+        assert!(merged["data"].get("sodium.theme").is_none());
+        let existing = serde_json::json!({
+            "schemaVersion": 2, "rev": 50, "futureTop": "disk",
+            "data": {"sodium.futureSetting": "disk"}
+        });
+        let incoming = serde_json::json!({
+            "schemaVersion": 1, "rev": 3, "futureTop": "incoming",
+            "data": {"sodium.futureSetting": "incoming"}
+        });
+        let merged = merge_preserving_foreign_config(Some(&existing), incoming).unwrap();
+        assert_eq!(merged["schemaVersion"], 2);
+        assert_eq!(merged["rev"], 50);
+        assert_eq!(merged["futureTop"], "disk");
+        assert_eq!(merged["data"]["sodium.futureSetting"], "disk");
+    }
+
+    #[test]
+    fn damaged_config_fails_closed_and_atomic_write_backs_up() {
+        let dir = std::env::temp_dir().join(format!(
+            "sodium-base-config-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(&path, "{rusak").unwrap();
+        assert!(read_config_file(&path).is_err());
+        std::fs::write(&path, "{\"rev\":1}").unwrap();
+        write_atomic(&path, b"{\"rev\":2}", true).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"rev\":2}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("config.json.bak")).unwrap(),
+            "{\"rev\":1}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_numeric_disk_schema_rev_survive_merge() {
+        let existing = serde_json::json!({
+            "schemaVersion": "future", "rev": "future",
+            "data": {"sodium.futureSetting": "disk"}
+        });
+        let incoming = serde_json::json!({
+            "schemaVersion": 1, "rev": 99,
+            "data": {"sodium.services": "[]"}
+        });
+        let merged = merge_preserving_foreign_config(Some(&existing), incoming).unwrap();
+        assert_eq!(merged["schemaVersion"], "future");
+        assert_eq!(merged["rev"], "future");
+        assert_eq!(merged["data"]["sodium.futureSetting"], "disk");
+        // Incoming non-numeric never overwrites numeric disk.
+        let existing = serde_json::json!({"schemaVersion": 2, "rev": 50, "data": {}});
+        let incoming = serde_json::json!({"schemaVersion": "x", "rev": null, "data": {}});
+        let merged = merge_preserving_foreign_config(Some(&existing), incoming).unwrap();
+        assert_eq!(merged["schemaVersion"], 2);
+        assert_eq!(merged["rev"], 50);
+    }
+
+    #[test]
+    fn remove_history_file_missing_ok_directory_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "sodium-notif-remove-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Already gone is success (clear and migration rely
+        // on it), a real file is removed, and a directory in
+        // place of the file is a failure that must surface.
+        assert!(remove_history_file(&dir.join("notifications.json")).is_ok());
+        let plain = dir.join("notifications.json");
+        std::fs::write(&plain, b"[]").unwrap();
+        assert!(remove_history_file(&plain).is_ok());
+        assert!(!plain.exists());
+        let stuck = dir.join("notifications.dpapi");
+        std::fs::create_dir_all(&stuck).unwrap();
+        assert!(remove_history_file(&stuck).is_err());
+        // Clear helper tries every path and reports not-all-gone.
+        let other = dir.join("notifications.meta.json");
+        std::fs::write(&other, b"[]").unwrap();
+        assert!(!remove_history_files(&[stuck.clone(), other.clone()]));
+        assert!(!other.exists());
+        assert!(stuck.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_log_line_has_stage_only() {
+        let line = startup_log_line("setup_done", Some(12));
+        assert!(line.contains("stage=setup_done"));
+        assert!(line.contains("detail_ms=12"));
+        assert!(!line.contains("config"));
+    }
 
     #[test]
     fn unread_from_titles() {
@@ -7727,6 +10794,35 @@ mod tests {
         assert_eq!(
             rect,
             PaneRect { x: 651.0, y: 76.0, w: 569.0, h: 768.0 }
+        );
+    }
+
+    #[test]
+    fn bottom_frame_shortens_every_service_pane() {
+        // 1920x1080 window, 76px sidebar: content stops
+        // 6px above the bottom (1080 - 44 topbar - 6
+        // frame = 1030), maximized or not; the geometry
+        // has no maximized branch.
+        let content = service_content_size(LogicalSize::new(1920.0, 1080.0), 76.0);
+        assert_eq!(content, LogicalSize::new(1792.0, 1030.0));
+        // Main pane, drawer-pushed pane, and parked pane
+        // all keep the framed height.
+        assert_eq!(main_pane_size(content, false, 0.0, 0.5).height, 1030.0);
+        assert_eq!(main_pane_size(content, false, 360.0, 0.5).height, 1030.0);
+        assert_eq!(main_pane_size(content, true, 360.0, 0.5).height, 1030.0);
+        // Companion ends at the same framed bottom:
+        // y 44 + 32 strip + h = 1080 - 6.
+        let rect = companion_rect(LogicalPosition::new(76.0, 44.0), content, 360.0, 0.5);
+        assert_eq!(rect.y + rect.h, 1074.0);
+        // Small sidebar and a short window keep the
+        // 100px service floor above the frame.
+        assert_eq!(
+            service_content_size(LogicalSize::new(900.0, 600.0), 60.0),
+            LogicalSize::new(788.0, 550.0)
+        );
+        assert_eq!(
+            service_content_size(LogicalSize::new(900.0, 120.0), 76.0).height,
+            100.0
         );
     }
 
@@ -8200,44 +11296,202 @@ mod tests {
         assert!(!data_guard_allows(true));
     }
 
+    fn test_note(svc: &str, at: u64, tag: &str, title: &str, body: &str) -> PageNotification {
+        let mut n = PageNotification { id: format!("{svc}-{at}-{tag}-{body}"), service_id: svc.into(), title: title.into(), body: body.into(), at_ms: at, tag: tag.into(), group_key: String::new(), group_name: String::new(), read: false, quiet: false, source: "native".into() };
+        normalize_notification(&mut n); n
+    }
+
     #[test]
-    fn native_record_dedupes_and_replaces_tag() {
-        let note = |at: u64, tag: &str| PageNotification {
-            service_id: "wa".to_string(),
-            title: "Rizqi".to_string(),
-            body: "dimatiin".to_string(),
-            at_ms: at,
-            tag: tag.to_string(),
-            source: "native".to_string(),
-        };
+    fn history_tag_same_keeps_every_message() {
+        // WhatsApp synthetic: chat A 3 same tag, group B 2, chat C 1.
         let mut list = Vec::new();
-        assert!(matches!(
-            record_notification(&mut list, note(1000, "")),
-            NotifRecord::Added
-        ));
-        // Identical repeat inside the dedupe window drops.
-        assert!(matches!(
-            record_notification(&mut list, note(2000, "")),
-            NotifRecord::Dropped
-        ));
+        for (at, tag, body) in [(1000,"a","satu"),(2000,"a","dua"),(3000,"a","tiga"),(4000,"b","grup1"),(5000,"b","grup2"),(6000,"c","sendiri")] {
+            assert!(matches!(record_notification(&mut list, test_note("wa", at, tag, "Chat", body)), NotifRecord::Added));
+        }
+        assert_eq!(list.len(), 6);
+        assert_eq!(list.iter().filter(|n| n.group_key=="wa|tag|a").count(), 3);
+        assert_eq!(list.iter().filter(|n| n.group_key=="wa|tag|b").count(), 2);
+        // Technical duplicate inside 5s drops; same text later keeps.
+        assert!(matches!(record_notification(&mut list, test_note("wa", 6500, "c", "Chat", "sendiri")), NotifRecord::Dropped));
+        assert!(matches!(record_notification(&mut list, test_note("wa", 12000, "c", "Chat", "sendiri")), NotifRecord::Added));
+        // No tag / empty tag groups by title, still kept.
+        assert!(matches!(record_notification(&mut list, test_note("gmail", 13000, "", "Pengirim", "ringkasan 5 email")), NotifRecord::Added));
+        assert!(matches!(record_notification(&mut list, test_note("gmail", 20000, "", "Pengirim", "ringkasan 6 email")), NotifRecord::Added));
+    }
+
+    #[test]
+    fn history_limits_and_quiet_metadata() {
+        let now = 100 * 24 * 60 * 60 * 1000u64;
+        let mut list = Vec::new();
+        for i in 0..300u64 { list.push(test_note("wa", now - i*1000, "a", "Chat", &format!("m{i}"))); }
+        list.reverse();
+        list.push(test_note("wa", now - NOTIF_MAX_AGE_MS - 1, "old", "Chat", "lama"));
+        prune_notifications(&mut list, now);
+        assert_eq!(list.iter().filter(|n| n.service_id=="wa").count(), 250);
+        assert!(list.iter().all(|n| n.body != "lama"));
+        let mut q = test_note("wa", now, "secret-tag", "Nama Rahasia", "isi rahasia");
+        q.quiet = true; normalize_notification(&mut q);
+        assert!(q.title.is_empty() && q.body.is_empty() && q.tag.is_empty() && q.group_name.is_empty());
+        assert_eq!(q.group_key, "wa|quiet");
+        let meta = metadata_only_notifications(&[test_note("gmail", now, "t", "Subjek", "badan")]);
+        assert!(meta[0].title.is_empty() && meta[0].body.is_empty() && meta[0].tag.is_empty());
+    }
+
+    #[test]
+    fn quiet_consecutive_entries_all_count() {
+        // Senyap/locked beruntun di dalam 5 detik: hitungan
+        // tidak boleh hilang tergabung jadi satu.
+        let now = 100 * 24 * 60 * 60 * 1000u64;
+        let mut list = Vec::new();
+        for i in 0..4u64 {
+            let mut q = test_note("wa", now + i * 1000, "tag", "Nama", "isi");
+            q.quiet = true;
+            assert!(matches!(record_notification(&mut list, q), NotifRecord::Added));
+        }
+        assert_eq!(list.len(), 4);
+        assert!(list.iter().all(|n| n.quiet && n.title.is_empty() && n.body.is_empty()));
+    }
+
+    #[test]
+    fn merge_saved_with_queued_live_keeps_both() {
+        // Boot terkunci: notif live antre sebelum store dimuat,
+        // sesudah unlock gabungan menyimpan lama dan live.
+        let now = unix_ms_for_test();
+        let saved = vec![test_note("wa", now - 60_000, "a", "Chat", "lama")];
+        let mut locked = test_note("wa", now - 1_000, "tag", "Nama", "isi");
+        locked.quiet = true;
+        let merged = merge_loaded_notifications(saved, vec![locked]);
+        assert_eq!(merged.len(), 2);
+        assert!(merged.iter().any(|n| n.body == "lama"));
+        assert!(merged.iter().any(|n| n.quiet));
+    }
+    #[test]
+    fn clear_generation_discards_stale_retry_load() {
+        // Balapan Clear lawan retry load: hasil load yang
+        // dimulai sebelum Clear (generasi lama) dibuang utuh,
+        // history lama tidak hidup lagi. Entri live yang antre
+        // tetap selamat. Generasi sama: gabungan normal jalan.
+        let now = unix_ms_for_test();
+        let saved = vec![test_note("wa", now - 60_000, "a", "Chat", "lama")];
+        let live = vec![test_note("wa", now - 1_000, "b", "Chat", "baru")];
+        assert!(merge_loaded_if_current(saved.clone(), live.clone(), 3, 4).is_none());
+        let merged = merge_loaded_if_current(saved, live, 4, 4).unwrap();
+        assert_eq!(merged.len(), 2);
+        // Serial lock yang sama: Clear yang memegang kunci
+        // membuat retry load menunggu, lalu generasi berubah
+        // sebelum load membaca hasil lamanya.
+        let lock = std::sync::Mutex::new(());
+        let gen = std::sync::atomic::AtomicU64::new(0);
+        {
+            let _clear_guard = lock.lock().unwrap();
+            gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        let _load_guard = lock.lock().unwrap();
+        assert_eq!(gen.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+    fn unix_ms_for_test() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn finish_loaded_large_store_caps_without_quadratic_dedup() {
+        // Store besar sintetis: 20000 entri kecil, banyak
+        // duplikat teknis dan Senyap beruntun. Hasil wajib
+        // kena batas total 500 dan per layanan 250.
+        let now = 100 * 24 * 60 * 60 * 1000u64;
+        let mut raw = Vec::new();
+        for i in 0..20_000u64 {
+            let svc = format!("svc{}", i % 20);
+            let mut n = test_note(&svc, now - 20_000 + i, "t", "Judul", &format!("isi{}", i % 50));
+            if i % 10 == 0 { n.quiet = true; }
+            raw.push(n);
+        }
+        let list = finish_loaded_notifications_at(raw, now);
+        assert!(list.len() <= 500, "total {}", list.len());
+        for s in 0..20 {
+            let svc = format!("svc{s}");
+            assert!(list.iter().filter(|n| n.service_id == svc).count() <= 250);
+        }
+        // Duplikat teknis persis di dalam 5 detik terbuang;
+        // yang ketiga 7 detik sesudah yang pertama tetap
+        // baris sendiri. Timestamp masa depan tidak dipakai
+        // di sini karena di-clamp ke now dan ikut jendela.
+        let dup = vec![
+            test_note("wa", now - 9000, "a", "Chat", "sama"),
+            test_note("wa", now - 8000, "a", "Chat", "sama"),
+            test_note("wa", now - 2000, "a", "Chat", "sama"),
+        ];
+        assert_eq!(finish_loaded_notifications_at(dup, now).len(), 2);
+    }
+
+    #[test]
+    fn drawer_width_clamps_and_drag_coalesces() {
+        assert_eq!(clamp_drawer_width(360.0), 360.0);
+        assert_eq!(clamp_drawer_width(999.0), 360.0);
+        assert_eq!(clamp_drawer_width(280.0), 280.0);
+        assert_eq!(clamp_drawer_width(100.0), 280.0);
+        assert_eq!(clamp_drawer_width(f64::NAN), 360.0);
+        assert_eq!(clamp_drawer_width(f64::INFINITY), 360.0);
+        assert_eq!(drawer_drag_next_width(360.0, 1600.0, 1248.0, 0.0), Some(300.0));
+        assert_eq!(drawer_drag_next_width(300.0, 1600.0, 1248.0, 0.0), None);
+        assert_eq!(drawer_drag_next_width(300.0, 1600.0, 1248.4, 0.0), None);
+        assert_eq!(drawer_drag_next_width(300.0, 1600.0, 1240.0, 4.0), Some(312.0));
+        assert_eq!(drawer_drag_next_width(300.0, 1600.0, 100.0, 0.0), Some(360.0));
+        assert_eq!(drawer_drag_next_width(300.0, 1600.0, 1500.0, 0.0), Some(280.0));
+    }
+
+    #[test]
+    fn delete_group_by_confirmed_ids_keeps_new_arrival() {
+        // Dialog confirmed 2 ids; a third entry in the same
+        // group arrived while it was open and must survive.
+        let mut list = vec![test_note("wa",1000,"a","Chat","satu"), test_note("wa",2000,"a","Chat","dua"), test_note("wa",3000,"a","Chat","baru")];
+        let ids: HashSet<String> = list[..2].iter().map(|n| n.id.clone()).collect();
+        assert_eq!(delete_group_notifications_by_ids(&mut list, "wa", "wa|tag|a", &ids), 2);
         assert_eq!(list.len(), 1);
-        // Same tag replaces instead of adding.
-        assert!(matches!(
-            record_notification(&mut list, note(3000, "chat-1")),
-            NotifRecord::Added
-        ));
-        assert!(matches!(
-            record_notification(&mut list, note(4000, "chat-1")),
-            NotifRecord::Replaced
-        ));
-        assert_eq!(list.len(), 2);
-        // Same text under a different tag is a different
-        // notification, even inside the dedupe window.
-        assert!(matches!(
-            record_notification(&mut list, note(4500, "chat-2")),
-            NotifRecord::Added
-        ));
-        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].body, "baru");
+    }
+
+    #[test]
+    fn future_timestamp_clamped_and_fields_bounded() {
+        let now = 100 * 24 * 60 * 60 * 1000u64;
+        let mut list = vec![test_note("wa", now + 365 * 24 * 60 * 60 * 1000, "a", "Chat", "masa depan")];
+        prune_notifications(&mut list, now);
+        assert_eq!(list[0].at_ms, now);
+        // Eight days later it ages out like everything else.
+        prune_notifications(&mut list, now + NOTIF_MAX_AGE_MS + 1);
+        assert!(list.is_empty());
+        let mut n = test_note(&"s".repeat(200), now, "a", "Chat", "isi");
+        n.id = "i".repeat(500);
+        n.source = "x".repeat(200);
+        normalize_notification(&mut n);
+        assert!(n.service_id.chars().count() <= 64);
+        assert!(n.id.chars().count() <= 200);
+        assert!(n.source.chars().count() <= 32);
+    }
+
+    #[test]
+    fn notification_delete_one_group_and_service() {
+        let mut list = vec![test_note("wa",1000,"a","Judul","a"), test_note("tg",2000,"b","Judul","b"), test_note("wa",3000,"a","Judul","c")];
+        assert!(delete_one_notification(&mut list, "wa", 1000, "a", "Judul", "a"));
+        assert_eq!(delete_group_notifications(&mut list, "wa", "wa|tag|a"), 1);
+        assert_eq!(delete_service_notifications(&mut list, "tg"), 1);
+        assert!(list.is_empty());
+    }
+
+    #[test]
+    fn split_swap_guard() {
+        let a = Some("service-a".to_string());
+        let c = Some("service-c".to_string());
+        assert!(split_swap_allowed(true, true, false, &a, &c));
+        assert!(!split_swap_allowed(false, true, false, &a, &c));
+        assert!(!split_swap_allowed(true, false, false, &a, &c));
+        assert!(!split_swap_allowed(true, true, true, &a, &c));
+        assert!(!split_swap_allowed(true, true, false, &a, &a));
+        assert!(!split_swap_allowed(true, true, false, &a, &None));
+        assert!(!split_swap_allowed(true, true, false, &None, &c));
     }
 
     #[test]

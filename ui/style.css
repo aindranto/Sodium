@@ -15,44 +15,21 @@
      tombol tambah grup, dulu literal #3a3d46 di dua tempat) */
   --border:#22242a; --border-strong:#2c2e36; --border-dash:#3a3d46;
   /* on-surface text: primary / secondary / muted / faint */
-  --text:#f2f3f5; --text-2:#c9cdd4; --muted:#9ba1ab; --faint:#6e727c;
+  --text:#f2f3f5; --text-2:#c9cdd4; --muted:#9ba1ab; --faint:#838995;
   /* accent (Sodium yellow): rest / hover / press / dim wash /
      text on accent */
   --accent:#f5c518; --accent-hover:#ffd23d; --accent-press:#e0af14;
   --accent-dim:rgba(245,197,24,.12); --on-accent:#14161a;
   /* danger: wash / wash hover / text; badge (unread, update dot) */
   --danger-bg:rgba(229,72,77,.14); --danger-bg-hover:rgba(229,72,77,.2);
-  --danger-text:#f09399; --badge:#e5484d;
+  --danger-text:#f09399; --badge:#d63a40;
   /* elevation */
-  --shadow:0 12px 40px rgba(0,0,0,.5);
+  --shadow:0 2px 8px rgba(0,0,0,.35);
   /* motion */
   --ease-out:cubic-bezier(0.23,1,0.32,1);
   --ease-in-out:cubic-bezier(0.77,0,0.175,1);
   /* geometry: service tile / small tile */
   --svc:48px; --svc-sm:28px}
-/* Tema Glass (v0.18.1, Level 1 — CSS saja, tanpa ubah Rust,
-   tanpa jendela transparan, tanpa restart): menimpa permukaan
-   opak Obsidian dengan rgba semi transparan dan memberi blur
-   pada chrome + panel mengambang. Tanpa atribut data-theme,
-   atau data-theme="obsidian", CSS di atas berlaku persis
-   seperti sebelumnya. Aksen, badge, dan token lain tidak
-   disentuh. Konten layanan tidak ikut berubah. */
-:root[data-theme="glass"]{
-  --bg:rgba(14,15,18,.88); --chrome:rgba(21,23,28,.72);
-  --panel:rgba(23,25,31,.78); --raised:rgba(31,33,39,.62);
-  --hover:rgba(38,40,47,.72); --pressed:rgba(26,28,33,.8);
-  --border:rgba(255,255,255,.09); --border-strong:rgba(255,255,255,.16);
-  --border-dash:rgba(255,255,255,.22)}
-:root[data-theme="glass"] #sidebar,
-:root[data-theme="glass"] #topbar,
-:root[data-theme="glass"] #linkBar,
-:root[data-theme="glass"] #companionBar,
-:root[data-theme="glass"] #splitPicker,
-:root[data-theme="glass"] #crashPanel,
-:root[data-theme="glass"] .picker,
-:root[data-theme="glass"] .drawer,
-:root[data-theme="glass"] .popMenu,
-:root[data-theme="glass"] #toast{backdrop-filter:blur(20px) saturate(1.4);-webkit-backdrop-filter:blur(20px) saturate(1.4)}
 *{box-sizing:border-box}
 /* Text selection is off across the app UI (5 Des 2026): Sodium is a
    desktop app, not a web page, so labels, buttons and panel text must
@@ -66,8 +43,11 @@ body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--
 #sidebar{position:fixed;left:0;top:0;bottom:0;width:76px;background:var(--chrome);display:flex;flex-direction:column;align-items:center;padding:10px 0;gap:8px;z-index:10}
 #activePill{position:absolute;left:3px;top:0;width:4px;height:24px;border-radius:2px;background:var(--accent);transition:transform .18s var(--ease-in-out),opacity .15s ease;z-index:11;pointer-events:none}
 #servicesWrap{position:relative;flex:1;min-height:0;width:100%;display:flex;flex-direction:column;align-items:center}
-#services{display:flex;flex-direction:column;gap:8px;overflow-y:auto;overscroll-behavior:contain;flex:1;min-height:0}
+#services{display:flex;flex-direction:column;gap:8px;overflow-y:auto;overscroll-behavior:contain;flex:1;min-height:0;scroll-snap-type:y proximity}
+#services .svc{scroll-snap-align:start}
+.svcEndSpacer{flex:none;width:1px;height:0}
 .svcFade{position:absolute;left:0;right:0;height:28px;pointer-events:none;z-index:2}
+.svcFade[hidden]{display:none}
 #svcFadeTop{top:0;background:linear-gradient(var(--chrome),transparent)}
 #svcFadeBottom{bottom:0;background:linear-gradient(transparent,var(--chrome))}
 .svc{width:var(--svc);height:var(--svc);flex:none;border-radius:14px;border:2px solid transparent;background:var(--raised);color:var(--text);font-size:calc(var(--svc)*.375);font-weight:700;cursor:pointer;position:relative;overflow:hidden;padding:0}
@@ -156,7 +136,7 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .topLeft{display:flex;align-items:center;gap:8px;min-width:0}
 .topLeft #backBtn,.topLeft #fwdBtn,.topLeft #reloadBtn,.topLeft #copyUrlBtn{flex:none}
 #activeName{font-weight:600;font-size:14px;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.naTile{width:56px;height:56px;border-radius:14px;background:var(--accent);color:var(--on-accent);font-size:26px;font-weight:800;display:flex;align-items:center;justify-content:center;margin:0 0 16px}
+.naTile{width:56px;height:56px;margin:0 0 16px}.naTile svg{display:block}
 ::-webkit-scrollbar{width:10px;height:10px}
 ::-webkit-scrollbar-thumb{background:var(--border-strong);border-radius:5px;border:2px solid var(--bg)}
 ::-webkit-scrollbar-track{background:transparent}
@@ -174,8 +154,8 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .crashBtns button{padding:9px 16px;border-radius:8px;border:0;font-weight:600;cursor:pointer;font-size:13px}
 #linkBar{position:fixed;left:76px;right:0;top:44px;height:40px;background:var(--panel);border-bottom:1px solid var(--border-strong);display:flex;align-items:center;gap:12px;padding:0 12px;z-index:9}
 #linkBar[hidden]{display:none}
-body.drawerOccupied #linkBar{right:min(380px,calc(100vw - 108px))}
-body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
+body.drawerOccupied #linkBar{right:min(var(--drawer-w,360px),calc(100vw - 108px))}
+body.drawerOccupied #welcome{margin-right:min(var(--drawer-w,360px),calc(100vw - 108px))}
 #linkUrlText{flex:1;font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .linkBtns{display:flex;gap:6px}
 .linkBtns button{background:var(--raised);color:var(--text);border:1px solid var(--border-strong);border-radius:8px;padding:5px 10px;font-size:12px;font-weight:600;cursor:pointer}
@@ -247,14 +227,14 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
 .inboxBadge.pop{transform:scale(1.25)}
 .inboxBadge[hidden]{display:none}
 /* Notification drawer (v0.11.1): a right-side drawer under
-   the top bar, NOT a centred modal. Rust shrinks the active
+   the topbar, NOT a centred modal. Rust shrinks the active
    service by the same width (the drawer pushes it); in split
    mode both panes share the remaining width (v0.19.0), so a
    pinned drawer never parks the companion. The width formula
    is mirrored in Rust (drawer_width, shared with the
    downloads drawer since v0.14.0) — keep the two in step.
    The header stays fixed; only the list scrolls. */
-.drawer{position:fixed;top:44px;right:0;bottom:0;width:min(380px,calc(100vw - 108px));background:var(--panel);color:var(--text);border-left:1px solid var(--border-strong);z-index:30;display:flex;flex-direction:column;box-shadow:var(--shadow)}
+.drawer{position:fixed;top:44px;right:0;bottom:0;width:min(var(--drawer-w,360px),calc(100vw - 108px));background:var(--panel);color:var(--text);border-left:1px solid var(--border-strong);z-index:30;display:flex;flex-direction:column;box-shadow:var(--shadow)}
 .drawer[hidden]{display:none}
 .drawer:not([hidden]){animation:drawerIn .18s var(--ease-out)}
 .drawer.noDrawerAnim:not([hidden]){animation:none}
@@ -262,7 +242,7 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
 @keyframes drawerIn{from{opacity:0;transform:translateX(14px)}to{opacity:1;transform:translateX(0)}}
 .drawerHead{position:relative;display:flex;align-items:center;gap:6px;padding:12px 10px 12px 16px;border-bottom:1px solid var(--border);flex:none}
 .drawerHead h2{margin:0;font-size:16px;font-weight:600;flex:1;min-width:0}
-.inboxSearch{display:flex;align-items:center;gap:6px;padding:10px 12px;border-bottom:1px solid var(--border);flex:none}
+.inboxSearch{position:relative;display:flex;align-items:center;gap:6px;padding:10px 12px;border-bottom:1px solid var(--border);flex:none}
 #inboxSearch{flex:1;min-width:0;padding:9px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg);color:var(--text)}
 .inboxSearchCount{font-size:11px;color:var(--muted);white-space:nowrap}
 .inboxSearchCount:empty{display:none}
@@ -280,9 +260,9 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
 .inboxMain{flex:1;min-width:0}
 .inboxHead{display:flex;gap:8px;align-items:center}
 .inboxSvc{flex:1;min-width:0;font-size:11px;color:var(--muted);font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.inboxTime{font-size:11px;color:var(--muted);white-space:nowrap}
+.inboxTime{flex:none;font-size:11px;color:var(--muted);white-space:nowrap}
 .inboxDot{width:8px;height:8px;border-radius:50%;background:var(--accent);flex:none}
-.inboxTitle{font-size:13px;font-weight:600;margin-top:1px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.inboxTitle{flex:1;min-width:0;font-size:13px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .inboxBody{font-size:12px;color:var(--muted);margin-top:2px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .inboxEmpty{display:flex;flex-direction:column;align-items:center;text-align:center;gap:8px;padding:40px 24px}
 .inboxEmptyIcon{color:var(--faint);display:flex}
@@ -356,7 +336,7 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
    its name, an "Aktifkan" pill that fills on hover/focus,
    and a corner button for the same context menu as
    right-click. Colours come from the theme tokens, so
-   Obsidian Na and Glass share the layout. No unread badge
+   Obsidian flat layout. No unread badge
    is ever drawn for a service that is not running. */
 #parkedPanel{width:min(480px,calc(100vw - 108px));padding:28px 16px 16px}
 .parkedHead{align-items:flex-start;padding:0 12px}
@@ -401,7 +381,7 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
 .pickerFoot button{padding:8px 14px;border-radius:8px;border:0;font-weight:600;cursor:pointer}
 
 #maxAlive,#defaultZoomSel{background:var(--raised);color:var(--text);border:1px solid var(--border-strong);border-radius:8px;padding:4px 6px;font-size:12px}
-/* Mode Senyap (v0.13.0): moon toggle in the top bar lights
+/* Mode Senyap (v0.13.0): moon toggle in the right rail lights
    up with the accent while silence is effective; the Umum
    controls reuse the settings selects/buttons and add only
    the row layout, the schedule block and the day chips. */
@@ -437,6 +417,7 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
 .qRow:hover{background:var(--hover)}
 .qRow.sel{background:var(--hover)}
 .qRow.off{opacity:.55}
+.qHead{position:sticky;top:0;z-index:1;padding:8px 10px 2px;font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);background:var(--panel,transparent)}
 .qTile{width:32px;height:32px;border-radius:9px;font-size:16px;flex:none}
 .qInfo{flex:1;min-width:0}
 .qName{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -731,3 +712,361 @@ body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
 @media (prefers-reduced-motion: reduce){
   #lockPin.shake{animation:none}
 }
+
+/* Shell Obsidian rata: Gelap/Terang, brand Sodium DEV,
+   sidebar ikon saja, rel kanan, caption menyatu topbar.
+   UI berlapis Graphite/Glass dimatikan 28 Des 2026. */
+:root{--rail-w:76px;--right-rail-w:52px;--topbar-h:44px;--radius-s:8px;--radius-m:12px;--radius-l:16px;--radius-xl:18px;--accent-text:var(--accent);--focus-ring:var(--accent)}
+:root[data-theme="obsidian-light"]{color-scheme:light;--bg:#f4f2ec;--chrome:#ebe8df;--panel:#fbfaf6;--raised:#efede6;--hover:#e3e0d5;--pressed:#d8d4c7;--border:#d8d4c8;--border-strong:#b9b4a5;--border-dash:#8f8a7a;--text:#1d1f24;--text-2:#33363d;--muted:#4d5158;--faint:#5d6169;--accent-dim:rgba(245,197,24,.28);--accent-text:#6e5200;--focus-ring:#6e5200;--danger-bg:rgba(214,58,64,.12);--danger-bg-hover:rgba(214,58,64,.2);--danger-text:#a61e26;--shadow:0 2px 8px rgba(40,36,20,.18)}
+:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
+#brand{position:fixed;left:14px;top:0;width:136px;height:44px;display:flex;align-items:center;gap:8px;z-index:12;color:var(--text);cursor:default}
+#brand svg{flex:none;display:block}
+.brandName{font-size:17px;font-weight:600;letter-spacing:.2px;line-height:1;white-space:nowrap}
+.brandDev{font-size:10px;font-weight:700;letter-spacing:1px;color:var(--accent);line-height:1}
+:root[data-theme="obsidian-light"] #brand{color:#1c1a14}
+:root[data-theme="obsidian-light"] .brandDev{color:#8a6400}
+#sidebar{top:44px;border-right:1px solid var(--border)}
+#topbar{left:160px;right:var(--right-rail-w)}
+.svcName{display:none!important}
+body.showNames .svc{height:var(--svc)}
+#addBtn{flex:none;display:flex;align-items:center;justify-content:center}
+#rightRail{position:fixed;right:0;top:0;bottom:0;width:var(--right-rail-w);background:var(--chrome);border-left:1px solid var(--border);display:flex;flex-direction:column;align-items:center;padding:50px 0 10px;gap:4px;z-index:11;overflow-y:auto;overflow-x:hidden;scrollbar-width:none}
+#rightRail::-webkit-scrollbar{display:none}
+.railSep{width:24px;flex:none;border-top:1px solid var(--border-strong);margin:3px 0}
+.railSpacer{flex:1 1 auto;min-height:8px}
+#rightRail .rightRailBtn{position:relative;width:44px;min-width:44px;height:44px;flex:none;padding:0;display:flex;align-items:center;justify-content:center;border-radius:12px;border:1px solid transparent;background:transparent;color:var(--muted);cursor:pointer}
+#rightRail .rightRailBtn:hover,#rightRail .rightRailBtn:focus-visible{background:var(--hover);color:var(--text);border-color:var(--border-strong)}
+#rightRail .rightRailBtn[aria-expanded="true"]{color:var(--text)}
+#rightRail .rightRailBtn[aria-expanded="true"]::before{content:"";position:absolute;left:-4px;top:10px;bottom:10px;width:3px;border-radius:2px;background:var(--accent)}
+#rightRail #muteBtn.on{background:var(--accent-dim);color:var(--accent-text)}
+#infoBtn .updateDot{position:absolute;top:7px;right:7px;width:8px;height:8px;border-radius:50%;background:var(--accent);pointer-events:none}
+body.locked #updateDot{display:none!important}
+#crashPanel,#linkBar,#scrim{right:var(--right-rail-w)}
+#welcome{margin-right:var(--right-rail-w)}
+.drawer{right:var(--right-rail-w);width:min(var(--drawer-w,360px),calc(100vw - 160px))}
+body.drawerOccupied #linkBar{right:calc(var(--right-rail-w) + min(var(--drawer-w,360px),calc(100vw - 160px)))}
+body.drawerOccupied #welcome{margin-right:calc(var(--right-rail-w) + min(var(--drawer-w,360px),calc(100vw - 160px)))}
+#winControls{flex:0 0 138px;display:flex;height:44px;margin-left:8px;position:relative;z-index:2}
+.winBtn{width:46px;height:44px;flex:none;display:flex;align-items:center;justify-content:center;background:transparent;border:0;color:var(--text);cursor:pointer;padding:0}
+.winBtn:hover{background:var(--hover)}
+.winBtn:active{background:var(--pressed)}
+.winClose:hover{background:#c42b1c;color:#fff}
+.topLeft{flex:1 1 auto;overflow:hidden}
+.topTools{flex:0 1 auto;overflow:hidden;justify-content:flex-end}
+#activeName{flex:1 1 auto}
+@media (max-width:1100px){.brandDev{display:none}#brand{width:112px}#topbar{left:136px}}
+@media (max-width:900px){.brandName,.brandDev{display:none}#brand{width:36px;left:10px}#topbar{left:56px}}
+@media (forced-colors:active){.railSep{border-top-color:CanvasText}#rightRail .rightRailBtn[aria-expanded="true"]::before{background:Highlight}}
+
+/* Drawer kanan geser rata, peek notifikasi, label pendamping,
+   tukar peran, resize ringan. */
+#services{align-items:center}
+.svcCompanionLabel{flex:none;margin-top:2px;padding-top:8px;border-top:1px dashed var(--border-dash);width:60px;max-width:100%;text-align:center;font-size:8px;font-weight:700;letter-spacing:.02em;text-transform:uppercase;color:var(--muted);white-space:nowrap;overflow:hidden}
+.svc.companionTile{border-color:var(--border-dash);border-style:dashed;overflow:visible}
+.svc.companionTile .svcImg{border-radius:12px}
+.svc .companionMark{position:absolute;bottom:-5px;left:-5px;min-width:17px;height:17px;border-radius:9px;background:var(--accent-dim);color:var(--accent-text);border:1px solid var(--accent-text);font-size:10px;font-weight:800;display:flex;align-items:center;justify-content:center;padding:0 4px;z-index:2}
+.splitSwapPanel{width:min(360px,calc(100vw - 108px));left:calc(76px + 204px)}
+.splitSwapPanel h2{margin:0;font-size:17px;font-weight:650}
+.splitSwapBody{margin:10px 0 0;line-height:1.55;font-size:13.5px}
+@media (max-width:640px){.splitSwapPanel{left:calc(76px + (100vw - 76px)/2)}}
+.drawerResize{position:absolute;left:0;top:0;bottom:0;width:12px;cursor:ew-resize;touch-action:none;z-index:6}
+.drawerResize::after{content:"";position:absolute;left:3px;top:50%;width:3px;height:44px;transform:translateY(-50%);border-radius:2px;background:var(--border-strong);opacity:0;transition:opacity .15s}
+.drawerResize:hover::after,.drawerResize:focus-visible::after,.drawerResize.dragging::after{opacity:1;background:var(--accent)}
+.drawerResize:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+body.drawerResizing{cursor:ew-resize}
+body.drawerResizing *{cursor:ew-resize!important}
+.inboxSvcBtn{background:transparent;border:0;padding:0;font:inherit;text-align:left;cursor:pointer}
+.inboxSvcBtn:hover{color:var(--text);text-decoration:underline;text-underline-offset:2px}
+.inboxIconBtn{width:32px;height:32px;flex:none;display:grid;place-items:center;padding:0;border-radius:50%;border:1px solid var(--border-strong);background:transparent;color:var(--text-2);cursor:pointer}
+.inboxIconBtn:hover{border-color:var(--muted);color:var(--text)}
+.inboxIconBtn:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.inboxDeleteBtn:hover,.inboxDeleteBtn:focus-visible{color:#ff8a8a;border-color:#ff8a8a}
+.inboxBodyHidden{font-style:italic;color:var(--muted)}
+#peekScrim{position:fixed;left:76px;top:44px;right:var(--right-rail-w);bottom:0;background:rgba(0,0,0,.45);z-index:24}
+#peekScrim[hidden]{display:none}
+.inboxPeek{position:absolute;inset:0;z-index:7;background:var(--panel);color:var(--text);display:flex;flex-direction:column;padding:14px 16px;gap:10px;border-radius:inherit}
+.inboxPeek[hidden]{display:none}
+.inboxPeekHead{display:flex;align-items:center;gap:8px}
+.inboxPeekMeta{flex:1;min-width:0;display:flex;gap:8px;font-size:11px;color:var(--muted);font-weight:600}
+.inboxPeekMeta span:first-child{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.inboxPeek h3{margin:0;font-size:15px;line-height:1.4;overflow-wrap:anywhere}
+.inboxPeekBody{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13.5px;line-height:1.6;color:var(--text-2);-webkit-user-select:text;user-select:text;padding-right:2px}
+.inboxPeekNote{margin:0;font-size:11.5px;line-height:1.5;color:var(--muted)}
+.inboxPeekBtns{display:flex;justify-content:space-between;gap:8px}
+.inboxPeekBtns button{padding:8px 14px;border-radius:8px;border:1px solid var(--border-strong);font:inherit;font-size:13px;cursor:pointer}
+/* Resize jendela dan drag panel/pembatas: blur, bayangan,
+   transisi, animasi berat berhenti selama drag. */
+body.windowResizing *,body.windowResizing *::before,body.windowResizing *::after,
+body.drawerResizing *,body.drawerResizing *::before,body.drawerResizing *::after,
+body.splitResizing *,body.splitResizing *::before,body.splitResizing *::after{
+  backdrop-filter:none!important;-webkit-backdrop-filter:none!important;
+  box-shadow:none!important;transition:none!important;animation-play-state:paused!important}
+@media (forced-colors:active){.drawerResize:hover::after,.drawerResize:focus-visible::after{background:Highlight}.svc .companionMark{border-color:CanvasText}}
+
+/* Tahap 5-7: Pengaturan delapan seksi + pencarian, bahasa,
+   ikon Sangat kecil (rel 60px), status performa/RAM/simpan/
+   update/data. Token tema tahap 1 tidak diubah; tema custom
+   tahap berikut, jadi tidak ada kartu custom di sini. */
+.srOnly{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+#sidebar{width:var(--rail-w)}
+#welcome{margin-left:var(--rail-w)}
+#crashPanel,#linkBar,#scrim,#peekScrim{left:var(--rail-w)}
+#loadBarMain{left:var(--rail-w)}
+.picker{left:calc(var(--rail-w) + (100vw - var(--rail-w))/2)}
+.splitSwapPanel{left:calc(var(--rail-w) + 204px)}
+.drawer{width:min(var(--drawer-w,360px),calc(100vw - var(--rail-w) - 84px))}
+body.drawerOccupied #linkBar{right:calc(var(--right-rail-w) + min(var(--drawer-w,360px),calc(100vw - var(--rail-w) - 84px)))}
+body.drawerOccupied #welcome{margin-right:calc(var(--right-rail-w) + min(var(--drawer-w,360px),calc(100vw - var(--rail-w) - 84px)))}
+.settingsSearch{display:flex;align-items:center;gap:8px;flex:1;min-width:0;margin:0 12px}
+#settingsSearch{flex:1;min-width:0;height:36px;padding:8px 10px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg);color:var(--text);font:inherit;font-size:13.5px}
+.settingsSearchCount{font-size:12px;color:var(--muted);white-space:nowrap}
+.settingsSearchResults{display:flex;flex-direction:column;gap:6px;margin-top:12px;max-height:220px;overflow-y:auto;overscroll-behavior:contain}
+.settingsSearchResults[hidden]{display:none}
+.settingsSearchHit{display:flex;justify-content:space-between;gap:12px;align-items:center;padding:10px 12px;border:1px solid var(--border-strong);border-radius:10px;background:var(--raised);color:var(--text);cursor:pointer;text-align:left;font:inherit}
+.settingsSearchHit:hover,.settingsSearchHit:focus-visible{background:var(--hover)}
+.settingsSearchHit span{font-size:12px;color:var(--muted)}
+.settingsSearchEmpty{display:flex;justify-content:space-between;gap:12px;align-items:center;padding:10px 12px;border:1px dashed var(--border-dash);border-radius:10px;color:var(--text-2);font-size:13.5px}
+.searchHit{outline:2px solid var(--focus-ring);outline-offset:3px;background:var(--accent-dim);border-radius:10px}
+.settingsSectionPick{display:none}
+.setDetails{margin:8px 0}
+.setDetails summary{cursor:pointer;font-size:13px;font-weight:600;color:var(--text);padding:6px 0}
+.setDetails summary:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
+.lockForgotSteps{text-align:left;margin:8px 0;padding-left:20px;line-height:1.55}
+.segRow{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
+.segRow button{min-height:36px;padding:7px 12px;border-radius:8px;border:1px solid var(--border-strong);background:var(--raised);color:var(--text);font:inherit;font-size:13px;cursor:pointer}
+.segRow button.sel{background:var(--accent-dim);color:var(--accent-text);border-color:var(--accent-text);font-weight:700}
+.btnDangerText{color:var(--danger-text)}
+.settingsFoot .savedNow{color:var(--accent-text);font-weight:600}
+#settingsPanel .setRow{flex-wrap:wrap}
+#settingsPanel select,#settingsPanel input[type="time"]{max-width:100%}
+@media (max-width:900px){.settingsSearch{margin:0 6px}.settingsSearchCount{display:none}}
+@media (max-width:640px){
+  .splitSwapPanel{left:calc(var(--rail-w) + (100vw - var(--rail-w))/2)}
+  #settingsPanel{width:calc(100vw - 16px);padding:14px}
+  .settingsNav{display:none}
+  .settingsSectionPick{display:block;padding:10px 0 0}
+  .settingsSectionPick select{width:100%;min-height:40px;padding:8px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg);color:var(--text);font:inherit}
+  .pickerHead{flex-wrap:wrap}
+  .settingsSearch{order:3;flex-basis:100%;margin:8px 0 0}
+}
+@media (forced-colors:active){.searchHit{outline:2px solid Highlight}}
+
+/* Tahap akhir tema custom add-on (port Dev): kartu tema,
+   stiker paket, pratinjau, blur custom, tooltip nama
+   layanan, scrollbar sidebar kustom. Token tema tahap 1
+   diselaraskan Dev (--faint/--badge Obsidian, radius s/m). */
+/* Stiker add-on tema: SVG tersanitasi, dekorasi murni.
+   Tidak menerima klik, tidak masuk urutan Tab, disembunyikan
+   dari pembaca layar lewat aria-hidden di markup. */
+.nySticker{display:none;pointer-events:none;flex:none}.nySticker svg{display:block;width:100%;height:100%}
+body[data-ny-stickers="1"] .nySticker{display:block}
+.nySidebar{width:44px;height:44px;animation:nyBob 3.2s ease-in-out infinite alternate}
+.nySettings{position:absolute;top:2px;right:8px;width:64px;height:64px;opacity:.95;animation:nyBob 3.8s ease-in-out infinite alternate}
+#secTampilan{position:relative}
+.nyEmpty{width:76px;height:76px;margin:0 auto 4px;animation:nyBob 3.4s ease-in-out infinite alternate}
+.nyEmpty svg{display:block}
+.nyToggleRow{min-height:36px}
+@keyframes nyBob{from{transform:translateY(0) rotate(-1.5deg)}to{transform:translateY(-3px) rotate(1.5deg)}}
+@media (max-height:640px){.nySidebar{width:32px;height:32px}.nySidebar svg{width:32px;height:32px}}
+@media (max-height:520px){body[data-ny-stickers="1"] .nySidebar{display:none}}
+@media (max-width:640px){.nySettings{width:44px;height:44px}.nySettings svg{width:44px;height:44px}}
+@media (max-width:420px){body[data-ny-stickers="1"] .nySettings{display:none}}
+@media (prefers-reduced-motion:reduce){.nySticker{animation:none}}
+/* Scrollbar melayang: bawaan disembunyikan, thumb kustom
+   tipis di kanan rel, muncul hover, scroll, fokus di
+   sidebar. Lebar target seret 12px, batang terlihat 4px. */
+#services{scrollbar-width:none;align-items:center;width:100%}
+#services::-webkit-scrollbar{display:none;width:0;height:0}
+#svcScrollThumb{
+  position:absolute;right:1px;top:0;width:12px;min-height:36px;
+  border-radius:6px;cursor:grab;touch-action:none;z-index:3;
+  background:linear-gradient(to right,transparent 4px,var(--border-strong) 4px,var(--border-strong) 8px,transparent 8px);
+  opacity:0;transition:opacity .15s ease;
+}
+#svcScrollThumb[hidden]{display:none}
+#servicesWrap:hover #svcScrollThumb,
+#sidebar:focus-within #svcScrollThumb,
+#svcScrollThumb.show{opacity:1}
+#svcScrollThumb:active{cursor:grabbing}
+/* Tooltip nama layanan (v0.20.1): tampil hover dan fokus
+   keyboard tanpa jeda, supaya akun mirip bisa dibedakan
+   sebelum klik. Elemen tetap di body, tidak terpotong
+   gulir sidebar. */
+#svcTip{
+  position:fixed;z-index:60;max-width:280px;padding:6px 10px;
+  border-radius:8px;border:1px solid var(--border-strong);
+  background:var(--panel);color:var(--text);font-size:12px;
+  line-height:1.4;pointer-events:none;box-shadow:var(--shadow);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+#svcTip[hidden]{display:none}
+/* v0.22.0 custom theme */
+.customThemeBox{margin-top:12px;border-top:1px solid var(--border);padding-top:12px}
+.customThemeBtns{flex-wrap:wrap}
+.themePreviewBox{margin-top:12px;padding:12px;border:1px solid var(--border-strong);border-radius:var(--radius-m);background:var(--raised)}
+.themePreviewBox .mgSetItem{margin-top:10px}
+.themePreviewWarn{margin:10px 0;padding-left:18px;color:var(--danger-text);font-size:var(--text-s);line-height:1.5}
+.themePreviewWarn:empty{display:none}
+.themeCards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));grid-auto-rows:min-content;align-items:start;gap:8px;margin:6px 0 14px}
+.themeCard{display:flex;flex-direction:row;align-items:center;gap:10px;min-height:52px;height:100%;padding:8px 10px;border-radius:10px;border:1px solid var(--border-strong);background:var(--raised);color:var(--text);font:inherit;text-align:left;cursor:pointer}
+.themeCard strong{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}
+.themeCard span{font-size:12px;color:var(--muted);flex:none;max-width:40%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.themeCard.sel{outline:2px solid var(--focus-ring);outline-offset:1px;background:var(--accent-dim)}
+.themeCard.sel::after{content:"\2713";flex:none;font-weight:700;color:var(--accent-text)}
+.themeCard:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
+.themeCard:disabled{opacity:.5;cursor:not-allowed}
+.themeSwatch{width:34px;height:34px;flex:none;border-radius:8px;border:1px solid var(--border-strong)}
+.swObsidian{background:linear-gradient(135deg,#14161a,#262a33)}
+.swLight{background:linear-gradient(135deg,#fbfaf6,#e7e3d8)}
+.swCustom{background:linear-gradient(135deg,var(--accent-dim),var(--raised))}
+@media (max-width:640px){.themeCards{grid-template-columns:1fr}}
+
+/* Caption fix: controls fixed on body (moved out of topbar),
+   above every panel, full hit area, icons never eat clicks.
+   Caption rata menempel tepi kanan atas, tanpa pill. */
+#winControls{position:fixed;top:0;right:0;width:138px;height:44px;margin-left:0;z-index:80;pointer-events:auto;background:var(--chrome)}
+#winControls svg[hidden]{display:none!important}
+#winControls .winBtn{pointer-events:auto}
+#winControls .winBtn svg{pointer-events:none}
+#topbar{padding-right:152px}
+
+/* Patch 1/5 shell ready + status layanan */
+#shellStatus{margin-top:14px;font-size:13px}
+body:not(.shellReady) #welcome .featureCards{opacity:.72}
+.svc{position:relative}
+.svcStatus{position:absolute;right:5px;bottom:5px;width:8px;height:8px;border-radius:50%;background:#8a8f98;box-shadow:0 0 0 2px var(--bg,#14161a);pointer-events:none}
+.svcStatus.loading{background:#f5c518}
+.svcStatus.ready{background:#3fb96f}
+.svcStatus.failed{background:#e05252}
+.svcStatus.waiting{background:#8a8f98}
+
+/* Dev 0.25.0: satu garis chrome kontinu ujung ke ujung.
+   Strip chrome di belakang brand/topbar/caption, garis bawah
+   tunggal di y=43 menembus brand, topbar, rel kanan, caption.
+   Caption transparan supaya garis terlihat; hover tetap per
+   tombol. Padding kanan topbar 98px: topbar berhenti 52px
+   sebelum tepi kanan, jadi isi berakhir 150px dari kanan,
+   napas 12px sebelum cluster caption 138px. */
+body::before{content:"";position:fixed;left:0;right:0;top:0;height:44px;background:var(--chrome);z-index:0;pointer-events:none}
+body::after{content:"";position:fixed;left:0;right:0;top:43px;height:1px;background:var(--border);z-index:12;pointer-events:none}
+#brand{background:var(--chrome)}
+#winControls{background:transparent}
+#winControls .winBtn{color:var(--text);opacity:1}
+#winControls .winBtn svg{opacity:1}
+#topbar{padding-right:98px;border-bottom:0}
+.loadBar{z-index:13}
+
+/* Tombol bawah sidebar se gaya rel kanan: ikon garis,
+   transparan, hover sama, target klik 44px. */
+#addBtn,#parkedBtn{width:44px;height:44px;border:1px solid transparent;border-radius:12px;background:transparent;color:var(--muted)}
+#addBtn:hover,#addBtn:focus-visible,#parkedBtn:hover,#parkedBtn:focus-visible{background:var(--hover);color:var(--text);border-color:var(--border-strong)}
+#addBtn svg,#parkedBtn svg{width:18px;height:18px}
+
+/* Loading awal Dev 0.26.0: overlay di bawah caption (44px)
+   dan layar kunci. Token tema aktif, gerak ringan. */
+#bootLoading{position:fixed;left:0;right:0;top:44px;bottom:0;background:var(--bg);z-index:70;display:flex;align-items:center;justify-content:center}
+#bootLoading[hidden]{display:none}
+.bootCard{display:flex;flex-direction:column;align-items:center;gap:14px;padding:24px;text-align:center}
+.bootName{font-size:22px;font-weight:650;color:var(--text)}
+.bootName span{font-size:11px;font-weight:700;letter-spacing:1px;color:var(--accent-text);vertical-align:2px}
+.bootStage{margin:0;font-size:13.5px;color:var(--muted);min-height:20px}
+.bootBar{width:min(260px,70vw);height:4px;border-radius:2px;background:var(--border);overflow:hidden}
+.bootBarFill{width:40%;height:100%;border-radius:2px;background:var(--accent);animation:bootSlide 1.2s ease-in-out infinite alternate}
+@keyframes bootSlide{from{transform:translateX(-60%)}to{transform:translateX(210%)}}
+@media (prefers-reduced-motion: reduce){.bootBarFill{animation:none;width:100%}}
+
+.inboxTools{display:flex;gap:6px;align-items:center;padding:8px 12px;border-bottom:1px solid var(--border);flex:none}
+.inboxToolBtn{font:inherit;font-size:12px;padding:5px 9px;border-radius:99px;border:1px solid var(--border-strong);background:transparent;color:var(--text-2);cursor:pointer}
+/* Dev 0.27.16 filter funnel B: tombol ikon 36px mengganti
+   select 104px, search dapat +68px. Indikator aksen dan
+   titik hanya bila filter bukan Semua. */
+.inboxFilterBtn{position:relative;flex:none;width:36px;height:36px;padding:0;display:grid;place-items:center;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg);color:var(--text-2);cursor:pointer}
+.inboxFilterBtn:hover{color:var(--text);border-color:var(--muted)}
+.inboxFilterBtn:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.inboxFilterBtn.on{color:var(--accent);border-color:var(--accent);background:var(--accent-dim)}
+.inboxFilterDot{position:absolute;right:4px;top:4px;width:6px;height:6px;border-radius:50%;background:var(--accent)}
+.inboxFilterDot[hidden]{display:none}
+#inboxFilterMenu{position:absolute;left:12px;top:calc(100% + 4px);width:180px;transform-origin:top left}
+.inboxFilterCheck{width:16px;flex:none;text-align:center;visibility:hidden;color:var(--accent)}
+.inboxFilterItem.on .inboxFilterCheck{visibility:visible}
+.inboxChatGroup{display:flex;flex-direction:column;gap:6px}
+.inboxChatHead{display:flex;gap:9px;align-items:flex-start;width:100%;text-align:left;background:var(--raised);border:1px solid var(--border-strong);border-radius:12px;padding:10px;color:var(--text);font:inherit;cursor:pointer}
+.inboxChatHead:hover{border-color:var(--muted)}
+.inboxGroupMain{flex:1;min-width:0}
+.inboxGroupName{font-size:13px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.inboxGroupSvc{font-size:11px;color:var(--muted);font-weight:600}
+.inboxGroupSnippet{font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+.inboxCountBadge{min-width:20px;height:20px;border-radius:10px;background:var(--badge);color:#fff;font-size:11px;font-weight:700;display:flex;align-items:center;justify-content:center;padding:0 6px;flex:none}
+.inboxChevron{color:var(--muted);flex:none;font-size:14px}
+.inboxGroupActions{display:flex;justify-content:flex-end}
+.inboxEntryActions{display:flex;gap:6px;margin-top:6px;justify-content:flex-end}
+.inboxRow{margin-left:14px}
+mark.inboxMark{background:var(--accent-dim);color:inherit;border-radius:3px;padding:0 1px}
+
+/* Dev 0.27.11 pagination panel notifikasi */
+.inboxNewMarker{flex:none;margin:8px 12px 0;padding:6px 10px;border-radius:99px;border:1px solid var(--accent);background:var(--accent-dim);color:var(--text);font:inherit;font-size:12px;cursor:pointer}
+.inboxLoading{flex:none;display:flex;align-items:center;gap:8px;padding:7px 12px;font-size:12px;color:var(--muted)}
+.inboxLoading[hidden]{display:none}
+.inboxSpinner{width:14px;height:14px;flex:none;border-radius:50%;border:2px solid var(--border-strong);border-top-color:var(--accent);animation:inboxSpin .8s linear infinite}
+@keyframes inboxSpin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion: reduce){.inboxSpinner{animation:none}}
+#inboxList.inboxDim{opacity:.55}
+.inboxFoot{flex:none;display:flex;align-items:center;gap:8px;padding:8px 12px;border-top:1px solid var(--border)}
+.inboxFoot[hidden]{display:none}
+.inboxFoot .inboxSearchCount{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.inboxPages{display:flex;gap:4px;flex:none}
+.inboxPageBtn{font:inherit;font-size:12px;min-width:28px;height:28px;padding:0 6px;border-radius:8px;border:1px solid var(--border-strong);background:transparent;color:var(--text-2);cursor:pointer}
+.inboxPageBtn[aria-current="page"]{background:var(--accent-dim);color:var(--text);border-color:var(--accent);font-weight:700}
+.inboxPageBtn:disabled{opacity:.4;cursor:default}
+
+/* Dev 0.27.14 resize handles varian B: pojok 16x16 kiri
+   atas, kiri bawah, kanan bawah; tepi 8px atas, kiri,
+   kanan; bawah hanya segmen sidebar dan rel kanan karena
+   tengah tertutup webview layanan native. Pojok kanan
+   atas tanpa handle, close aman: tepi atas berhenti
+   sebelum caption 138px, tepi kanan mulai di bawah
+   caption 44px. Mati saat maximized. */
+.winResize{position:fixed;z-index:95;touch-action:none;background:transparent}
+body.winMaximized .winResize{display:none}
+.rzNW{left:0;top:0;width:16px;height:16px;cursor:nwse-resize}
+.rzSW{left:0;bottom:0;width:16px;height:16px;cursor:nesw-resize}
+.rzSE{right:0;bottom:0;width:16px;height:16px;cursor:nwse-resize}
+.rzN{left:16px;right:138px;top:0;height:8px;cursor:ns-resize}
+.rzW{left:0;top:16px;bottom:16px;width:8px;cursor:ew-resize}
+.rzE{right:0;top:44px;bottom:16px;width:8px;cursor:ew-resize}
+.rzS{bottom:0;height:8px;cursor:ns-resize}
+.rzSLeft{left:16px;width:calc(var(--rail-w) - 16px)}
+.rzSRight{right:16px;width:calc(var(--right-rail-w) - 16px)}
+
+/* Efek Tahun Baru schema 3: partikel DOM hanya chrome,
+   di belakang tombol, tidak menerima klik atau fokus. */
+.nyFx{position:absolute;inset:0;overflow:hidden;pointer-events:none;z-index:0}
+#topbar button,#sidebar button,#rightRail button,.drawerHead button,#activeName,.drawerHead h2{position:relative;z-index:1}
+.nyParticle{position:absolute;display:block;pointer-events:none;opacity:.85;animation:nyTwinkle 3s ease-in-out infinite alternate}
+.nyDot{border-radius:50%}
+.nyConfetti{border-radius:1px}
+.nyStar{clip-path:polygon(50% 0,62% 38%,100% 50%,62% 62%,50% 100%,38% 62%,0 50%,38% 38%)}
+.nyBurstP{animation-name:nyBurst;animation-iteration-count:infinite}
+@keyframes nyTwinkle{from{transform:translateY(0) rotate(0deg);opacity:.35}to{transform:translateY(-3px) rotate(35deg);opacity:.95}}
+@keyframes nyBurst{from{transform:translate(0,0) rotate(0deg);opacity:1}to{transform:translate(var(--dx,0),var(--dy,0)) rotate(160deg);opacity:.15}}
+.nyCountdown{color:var(--accent-text);font-weight:600}
+@media (prefers-reduced-motion:reduce){.nyParticle{animation:none}}
+
+/* Dev 0.28.1 frame bawah varian A: strip chrome 6px
+   di bawah area layanan, supaya webview layanan tidak
+   mentok tepi bawah window dan taskbar Windows.
+   Geometri native di Rust (BOTTOM_FRAME_H) mengakhiri
+   layanan utama, companion split, dan pane parkir 6px
+   di atas bawah; strip ini hanya mengecat celahnya
+   dengan --chrome tema aktif (Obsidian, Graphite,
+   Glass, custom, Midnight New Year). Drawer berhenti
+   di atas frame yang sama. Resize tepi bawah tengah
+   kini hidup karena celah UI terbuka; pojok tetap.
+   Maximized tetap berframe. */
+:root{--bottom-frame-h:6px}
+#bottomFrame{position:fixed;left:var(--rail-w);right:var(--right-rail-w);bottom:0;height:var(--bottom-frame-h);background:var(--chrome);border-top:1px solid var(--border);z-index:8;pointer-events:none}
+.drawer{bottom:var(--bottom-frame-h)}
+#welcome{min-height:calc(100vh - 44px - var(--bottom-frame-h))}
+#crashPanel{bottom:var(--bottom-frame-h)}
+#peekScrim{bottom:var(--bottom-frame-h)}
+.rzSMiddle{left:var(--rail-w);right:var(--right-rail-w)}
