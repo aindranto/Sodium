@@ -1,10 +1,14 @@
-# Snapshot Sodium Dev 0.27.15
+# Snapshot Sodium Dev 0.27.16
 
-Cabang `test/base-v0.19.9-dev`. Basis Dev 0.27.14 commit `da3c6b5`. Main `744619fd6f8e566e57ede56c84bb95df4611b6f4` v0.25.0 tidak disentuh. Tidak publish, tidak merge, tidak tag, tidak rilis, website tidak diubah. Pengecekan hanya Floria. Panel rata tanpa grup dari 0.27.8 tetap.
+Cabang `test/base-v0.19.9-dev`. Basis Dev 0.27.15 commit `98601a2`. Main `744619fd6f8e566e57ede56c84bb95df4611b6f4` v0.25.0 tidak disentuh. Tidak publish, tidak merge, tidak tag, tidak rilis, website tidak diubah. Pengecekan hanya Floria. Panel rata tanpa grup dari 0.27.8 tetap.
 
-Identitas Dev: productName Sodium Dev, identifier `id.sodium.dev`, versi 0.27.15 di `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, dan paket sodium di `src-tauri/Cargo.lock`. README cabang menyebut Sodium Dev 0.27.15.
+Identitas Dev: productName Sodium Dev, identifier `id.sodium.dev`, versi 0.27.16 di `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, dan paket sodium di `src-tauri/Cargo.lock`. README cabang menyebut Sodium Dev 0.27.16.
 
 Keputusan Agung 30 Des 2026 yang diteruskan: history semua notifikasi, grup per chat, isi hanya sesudah enkripsi DPAPI di Windows (metadata saja non-Windows), batas awal 500 total dan 100 per layanan dan 7 hari, diganti 500 total, 250 per layanan, 14 hari, Senyap metadata saja, cari dan filter, Gmail apa adanya bukan inbox, klik membuka layanan saja cukup Dev pertama. Ekspor pengaturan tanpa history.
+
+## Dev 0.27.16 filter funnel B
+
+Keputusan Agung 31 Des 2026 gas B funnel indikator. Select filter 104px diganti tombol funnel 36x36 di kiri search, search dapat +68px di panel 280/340/360. Menu dropdown Semua, Belum dibaca, Hari ini, Kemarin dengan centang aktif. Filter bukan Semua: funnel aksen plus titik indikator. Tooltip dan aria dinamis dwibahasa menyebut nilai aktif. Keyboard panah, Home, End, Enter, Space, Escape dan Tab menutup dengan fokus kembali ke tombol funnel, klik luar menutup. Pilihan memanggil inboxReloadSnapshot yang sama, pagination dan search 500 tidak berubah. Menu tanpa hitungan per filter supaya Senyap dan PIN tidak bocor.
 
 ## Dev 0.27.15 perbaikan resize pojok kiri atas
 

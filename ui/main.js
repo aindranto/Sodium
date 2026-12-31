@@ -2437,6 +2437,7 @@ const inboxPanel = el("inboxPanel");
 // parent panel and is shown / hidden by hand (hideInboxMenu),
 // so the panel machinery never tears the drawer down under it.
 const inboxMenu = el("inboxMenu");
+const inboxFilterMenu = el("inboxFilterMenu");
 // Same for the downloads drawer's ⋯ menu (v0.14.0).
 const dlMenu = el("dlMenu");
 const updatePanel = el("updatePanel");
@@ -2956,6 +2957,7 @@ document.addEventListener("click", (e) => {
   // it) dismisses the menu only — the drawer itself is judged
   // by the panel logic below.
   if (!inboxMenu.hidden && !path.includes(inboxMenu) && !path.includes(el("inboxMenuBtn"))) hideInboxMenu();
+  if (!inboxFilterMenu.hidden && !path.includes(inboxFilterMenu) && !path.includes(el("inboxFilterBtn"))) hideInboxFilterMenu(false);
   // The downloads drawer's ⋯ menu gets the same treatment.
   if (!dlMenu.hidden && !path.includes(dlMenu) && !path.includes(el("dlMenuBtn"))) hideDlMenu();
   if (!groupMenu.hidden) {
@@ -5103,6 +5105,7 @@ function pushLanguageToRust() {
 }
 function repaintLanguageChrome() {
   paintLanguageSel();
+  paintInboxFilter();
   paintMuteChrome(false);
   paintMuteSettings();
   paintQuickShortcut();
@@ -5290,6 +5293,12 @@ document.addEventListener("keydown", (e) => {
     if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
     else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
     else if (!el("lockScreen").contains(document.activeElement)) { e.preventDefault(); first.focus(); }
+    return;
+  }
+  // Filter funnel: Tab menutup menu dan kembali ke tombol,
+  // lalu Tab alami lanjut ke search atau kontrol sebelum.
+  if (!inboxFilterMenu.hidden) {
+    hideInboxFilterMenu(true);
     return;
   }
   // S21: a floating menu open means the tab cycle belongs to it.
@@ -6941,6 +6950,45 @@ function inboxGroupKey(n) { return n.group_key || (n.service_id + "|title|" + (n
 function hideInboxMenu() {
   inboxMenu.hidden = true;
   el("inboxMenuBtn").setAttribute("aria-expanded", "false");
+  hideInboxFilterMenu(false);
+}
+// Dev 0.27.16 filter funnel B. Nama filter saja yang tampil,
+// tanpa hitungan per filter: hitungan bisa membocorkan isi
+// saat Senyap atau terkunci PIN.
+function inboxFilterLabelKey(value) {
+  if (value === "unread") return "inbox.filterUnread";
+  if (value === "today") return "inbox.filterToday";
+  if (value === "yesterday") return "inbox.filterYesterday";
+  return "inbox.filterAll";
+}
+function paintInboxFilter() {
+  const btn = el("inboxFilterBtn");
+  if (!btn) return;
+  const active = inboxFilter !== "all";
+  btn.classList.toggle("on", active);
+  const dot = btn.querySelector(".inboxFilterDot");
+  if (dot) dot.hidden = !active;
+  const label = t("inbox.filterAria") + ": " + t(inboxFilterLabelKey(inboxFilter));
+  btn.title = label;
+  btn.setAttribute("aria-label", label);
+  for (const item of inboxFilterMenu.querySelectorAll("[data-filter]")) {
+    const on = item.dataset.filter === inboxFilter;
+    item.classList.toggle("on", on);
+    item.setAttribute("aria-checked", on ? "true" : "false");
+  }
+}
+function hideInboxFilterMenu(returnFocus) {
+  if (!inboxFilterMenu || inboxFilterMenu.hidden) return;
+  inboxFilterMenu.hidden = true;
+  el("inboxFilterBtn").setAttribute("aria-expanded", "false");
+  if (returnFocus) el("inboxFilterBtn").focus();
+}
+function showInboxFilterMenu() {
+  paintInboxFilter();
+  inboxFilterMenu.hidden = false;
+  el("inboxFilterBtn").setAttribute("aria-expanded", "true");
+  const current = inboxFilterMenu.querySelector('[data-filter="' + inboxFilter + '"]');
+  if (current) current.focus();
 }
 
 function inboxUnreadCount() {
@@ -7445,7 +7493,21 @@ el("inboxSearchClear").addEventListener("click", () => {
 // The pin button itself only toggles the preference: pinning
 // keeps the panel where it is; unpinning leaves it open as a
 // temporary drawer that the next outside press dismisses.
-el("inboxFilter").addEventListener("change", () => { inboxFilter = el("inboxFilter").value; inboxReloadSnapshot(); });
+paintInboxFilter();
+el("inboxFilterBtn").addEventListener("click", () => {
+  if (inboxFilterMenu.hidden) { hideInboxMenu(); showInboxFilterMenu(); }
+  else hideInboxFilterMenu(false);
+});
+inboxFilterMenu.addEventListener("click", (e) => {
+  const item = e.target.closest ? e.target.closest("[data-filter]") : null;
+  if (!item) return;
+  const next = item.dataset.filter;
+  const changed = next !== inboxFilter;
+  inboxFilter = next;
+  paintInboxFilter();
+  hideInboxFilterMenu(true);
+  if (changed) inboxReloadSnapshot();
+});
 el("inboxNewMarker").addEventListener("click", () => inboxReloadSnapshot());
 el("inboxPinBtn").addEventListener("click", async () => {
   inboxPinnedPref = !inboxPinnedPref;
@@ -7461,6 +7523,7 @@ el("inboxPinBtn").addEventListener("click", async () => {
 el("inboxMenuBtn").addEventListener("click", () => {
   const show = inboxMenu.hidden;
   if (show) {
+    hideInboxFilterMenu(false);
     inboxMenu.hidden = false;
     el("inboxMenuBtn").setAttribute("aria-expanded", "true");
     // S20: the arrow-key handler only works on a focused menu —
@@ -10522,6 +10585,7 @@ window.addEventListener("keydown", async (e) => {
     // that is parked behind the picker (v0.9.1).
     if (splitPicking) { await cancelSplitPick(); return; }
     if (!groupMenu.hidden) { hideGroupMenu(); return; }
+    if (!inboxFilterMenu.hidden) { hideInboxFilterMenu(true); return; }
     if (!inboxMenu.hidden) { hideInboxMenu(); return; }
     if (!dlMenu.hidden) { hideDlMenu(); return; }
     if (linkPopupOpen) { await closeLinkPopup(); return; }

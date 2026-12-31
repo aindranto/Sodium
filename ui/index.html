@@ -612,12 +612,13 @@
       </div>
     </div>
     <div class="inboxSearch">
-      <select id="inboxFilter" class="inboxFilter" aria-label="Filter notifikasi" data-i18n-aria-label="inbox.filterAria">
-        <option value="all" data-i18n="inbox.filterAll">Semua</option>
-        <option value="unread" data-i18n="inbox.filterUnread">Belum dibaca</option>
-        <option value="today" data-i18n="inbox.filterToday">Hari ini</option>
-        <option value="yesterday" data-i18n="inbox.filterYesterday">Kemarin</option>
-      </select>
+      <button id="inboxFilterBtn" class="inboxFilterBtn" title="Filter notifikasi: Semua" aria-label="Filter notifikasi: Semua" aria-haspopup="menu" aria-expanded="false" aria-controls="inboxFilterMenu"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16l-6 7v5l-4 2v-7z"/></svg><span class="inboxFilterDot" hidden></span></button>
+      <div id="inboxFilterMenu" class="popMenu inboxFilterMenu" hidden role="menu" aria-label="Filter notifikasi" data-i18n-aria-label="inbox.filterAria">
+        <button class="popItem inboxFilterItem on" role="menuitemradio" aria-checked="true" data-filter="all"><span class="inboxFilterCheck" aria-hidden="true">✓</span><span data-i18n="inbox.filterAll">Semua</span></button>
+        <button class="popItem inboxFilterItem" role="menuitemradio" aria-checked="false" data-filter="unread"><span class="inboxFilterCheck" aria-hidden="true">✓</span><span data-i18n="inbox.filterUnread">Belum dibaca</span></button>
+        <button class="popItem inboxFilterItem" role="menuitemradio" aria-checked="false" data-filter="today"><span class="inboxFilterCheck" aria-hidden="true">✓</span><span data-i18n="inbox.filterToday">Hari ini</span></button>
+        <button class="popItem inboxFilterItem" role="menuitemradio" aria-checked="false" data-filter="yesterday"><span class="inboxFilterCheck" aria-hidden="true">✓</span><span data-i18n="inbox.filterYesterday">Kemarin</span></button>
+      </div>
       <input id="inboxSearch" maxlength="100" aria-controls="inboxList" placeholder="Cari notifikasi…" aria-label="Cari notifikasi" data-i18n-aria-label="inbox.searchAria" data-i18n-placeholder="inbox.searchPlaceholder"/>
       <button id="inboxSearchClear" class="toolBtn" title="Bersihkan pencarian" aria-label="Bersihkan pencarian notifikasi" hidden data-i18n-title="settings.clearSearch" data-i18n-aria-label="inbox.clearSearchAria"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
     </div>

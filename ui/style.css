@@ -242,7 +242,7 @@ body.drawerOccupied #welcome{margin-right:min(var(--drawer-w,360px),calc(100vw -
 @keyframes drawerIn{from{opacity:0;transform:translateX(14px)}to{opacity:1;transform:translateX(0)}}
 .drawerHead{position:relative;display:flex;align-items:center;gap:6px;padding:12px 10px 12px 16px;border-bottom:1px solid var(--border);flex:none}
 .drawerHead h2{margin:0;font-size:16px;font-weight:600;flex:1;min-width:0}
-.inboxSearch{display:flex;align-items:center;gap:6px;padding:10px 12px;border-bottom:1px solid var(--border);flex:none}
+.inboxSearch{position:relative;display:flex;align-items:center;gap:6px;padding:10px 12px;border-bottom:1px solid var(--border);flex:none}
 #inboxSearch{flex:1;min-width:0;padding:9px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg);color:var(--text)}
 .inboxSearchCount{font-size:11px;color:var(--muted);white-space:nowrap}
 .inboxSearchCount:empty{display:none}
@@ -976,8 +976,19 @@ body::after{content:"";position:fixed;left:0;right:0;top:43px;height:1px;backgro
 @media (prefers-reduced-motion: reduce){.bootBarFill{animation:none;width:100%}}
 
 .inboxTools{display:flex;gap:6px;align-items:center;padding:8px 12px;border-bottom:1px solid var(--border);flex:none}
-.inboxToolBtn,.inboxFilter{font:inherit;font-size:12px;padding:5px 9px;border-radius:99px;border:1px solid var(--border-strong);background:transparent;color:var(--text-2);cursor:pointer}
-.inboxFilter{flex:none;width:104px;max-width:104px;text-overflow:ellipsis;background:var(--bg)}
+.inboxToolBtn{font:inherit;font-size:12px;padding:5px 9px;border-radius:99px;border:1px solid var(--border-strong);background:transparent;color:var(--text-2);cursor:pointer}
+/* Dev 0.27.16 filter funnel B: tombol ikon 36px mengganti
+   select 104px, search dapat +68px. Indikator aksen dan
+   titik hanya bila filter bukan Semua. */
+.inboxFilterBtn{position:relative;flex:none;width:36px;height:36px;padding:0;display:grid;place-items:center;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg);color:var(--text-2);cursor:pointer}
+.inboxFilterBtn:hover{color:var(--text);border-color:var(--muted)}
+.inboxFilterBtn:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.inboxFilterBtn.on{color:var(--accent);border-color:var(--accent);background:var(--accent-dim)}
+.inboxFilterDot{position:absolute;right:4px;top:4px;width:6px;height:6px;border-radius:50%;background:var(--accent)}
+.inboxFilterDot[hidden]{display:none}
+#inboxFilterMenu{position:absolute;left:12px;top:calc(100% + 4px);width:180px;transform-origin:top left}
+.inboxFilterCheck{width:16px;flex:none;text-align:center;visibility:hidden;color:var(--accent)}
+.inboxFilterItem.on .inboxFilterCheck{visibility:visible}
 .inboxChatGroup{display:flex;flex-direction:column;gap:6px}
 .inboxChatHead{display:flex;gap:9px;align-items:flex-start;width:100%;text-align:left;background:var(--raised);border:1px solid var(--border-strong);border-radius:12px;padding:10px;color:var(--text);font:inherit;cursor:pointer}
 .inboxChatHead:hover{border-color:var(--muted)}
