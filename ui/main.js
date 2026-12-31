@@ -7307,13 +7307,16 @@ function renderInbox() {
     }
     const acts = document.createElement("div"); acts.className = "inboxEntryActions";
     if (!n.quiet && !quietNow) {
-      const readBtn = document.createElement("button"); readBtn.type = "button"; readBtn.className = "inboxReadBtn";
-      readBtn.textContent = t("inbox.readBtn"); readBtn.dataset.inboxFocus = "read:" + n.id;
+      const readBtn = document.createElement("button"); readBtn.type = "button"; readBtn.className = "inboxReadBtn inboxIconBtn";
+      readBtn.title = t("inbox.readBtn"); readBtn.setAttribute("aria-label", t("inbox.readBtn"));
+      readBtn.innerHTML = '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>';
+      readBtn.dataset.inboxFocus = "read:" + n.id;
       readBtn.addEventListener("click", (e) => { e.stopPropagation(); openInboxPeek(n, svc, readBtn); });
       acts.append(readBtn);
     }
-    const delBtn = document.createElement("button"); delBtn.type = "button"; delBtn.className = "inboxDeleteBtn";
-    delBtn.textContent = t("common.delete"); delBtn.setAttribute("aria-label", t("inbox.deleteEntry"));
+    const delBtn = document.createElement("button"); delBtn.type = "button"; delBtn.className = "inboxDeleteBtn inboxIconBtn";
+    delBtn.title = t("inbox.deleteEntry"); delBtn.setAttribute("aria-label", t("inbox.deleteEntry"));
+    delBtn.innerHTML = '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + DL_ICONS.trash + "</svg>";
     delBtn.dataset.inboxFocus = "del:" + n.id;
     delBtn.addEventListener("click", (e) => {
       e.stopPropagation();

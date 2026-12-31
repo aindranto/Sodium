@@ -435,7 +435,7 @@ window.SODIUM_LANG_EN = {
   "inbox.clearAllCount": "All {count} history entries in the notification panel are deleted. Windows notifications from the services themselves are not affected.",
   "panel.resizeAria": "Panel width — drag, or focus and use the left/right arrow keys. Double-click for the default size",
   "inbox.read": "Read notification",
-  "inbox.readBtn": "Read",
+  "inbox.readBtn": "Read notification text",
   "inbox.readFrom": "Read notification from {name}",
   "inbox.deleteFailed": "Notification could not be deleted.",
   "inbox.closePeekAria": "Close notification reading view",

@@ -777,8 +777,10 @@ body.drawerResizing{cursor:ew-resize}
 body.drawerResizing *{cursor:ew-resize!important}
 .inboxSvcBtn{background:transparent;border:0;padding:0;font:inherit;text-align:left;cursor:pointer}
 .inboxSvcBtn:hover{color:var(--text);text-decoration:underline;text-underline-offset:2px}
-.inboxReadBtn{margin-top:6px;padding:4px 10px;border-radius:99px;border:1px solid var(--border-strong);background:transparent;color:var(--text-2);font:inherit;font-size:11.5px;cursor:pointer}
-.inboxReadBtn:hover{border-color:var(--muted);color:var(--text)}
+.inboxIconBtn{width:32px;height:32px;flex:none;display:grid;place-items:center;padding:0;border-radius:50%;border:1px solid var(--border-strong);background:transparent;color:var(--text-2);cursor:pointer}
+.inboxIconBtn:hover{border-color:var(--muted);color:var(--text)}
+.inboxIconBtn:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.inboxDeleteBtn:hover,.inboxDeleteBtn:focus-visible{color:#ff8a8a;border-color:#ff8a8a}
 .inboxBodyHidden{font-style:italic;color:var(--muted)}
 #peekScrim{position:fixed;left:76px;top:44px;right:var(--right-rail-w);bottom:0;background:rgba(0,0,0,.45);z-index:24}
 #peekScrim[hidden]{display:none}
@@ -986,8 +988,7 @@ body::after{content:"";position:fixed;left:0;right:0;top:43px;height:1px;backgro
 .inboxCountBadge{min-width:20px;height:20px;border-radius:10px;background:var(--badge);color:#fff;font-size:11px;font-weight:700;display:flex;align-items:center;justify-content:center;padding:0 6px;flex:none}
 .inboxChevron{color:var(--muted);flex:none;font-size:14px}
 .inboxGroupActions{display:flex;justify-content:flex-end}
-.inboxDeleteBtn{font:inherit;font-size:11.5px;padding:4px 10px;border-radius:99px;border:1px solid var(--border-strong);background:transparent;color:var(--text-2);cursor:pointer}
-.inboxEntryActions{display:flex;gap:6px;margin-top:6px}
+.inboxEntryActions{display:flex;gap:6px;margin-top:6px;justify-content:flex-end}
 .inboxRow{margin-left:14px}
 mark.inboxMark{background:var(--accent-dim);color:inherit;border-radius:3px;padding:0 1px}
 

@@ -435,7 +435,7 @@ window.SODIUM_LANG_ID = {
   "inbox.clearAllCount": "Seluruh {count} riwayat di panel notifikasi dihapus. Notifikasi Windows dari layanannya sendiri tidak terpengaruh.",
   "panel.resizeAria": "Lebar panel — seret, atau fokus lalu pakai tombol panah kiri/kanan. Klik dua kali untuk ukuran bawaan",
   "inbox.read": "Baca notifikasi",
-  "inbox.readBtn": "Baca",
+  "inbox.readBtn": "Baca isi notifikasi",
   "inbox.readFrom": "Baca notifikasi dari {name}",
   "inbox.deleteFailed": "Notifikasi gagal dihapus.",
   "inbox.closePeekAria": "Tutup bacaan notifikasi",
