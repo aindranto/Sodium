@@ -3237,7 +3237,7 @@ dependencies = [
 
 [[package]]
 name = "sodium"
-version = "0.25.0"
+version = "0.28.0"
 dependencies = [
  "rfd",
  "serde",
@@ -3247,6 +3247,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-global-shortcut",
  "tauri-plugin-single-instance",
+ "tauri-runtime",
  "webview2-com",
  "windows",
  "windows-future",
