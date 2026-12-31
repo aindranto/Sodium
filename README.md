@@ -67,23 +67,20 @@ Uji lapangan 12 Desember 2026 pada Sodium 0.18.1 di PC Intel Core i5-8300H, RAM 
 
 ## Tampilan
 
-![Layar sambutan Sodium](docs/screenshots/welcome.png)
-*Layar sambutan — tiga kartu fitur utama.*
+![Sodium v0.28.0 layar sambutan dan panel history notifikasi tema Midnight New Year / Sodium v0.28.0 welcome screen and notification history panel with the Midnight New Year theme](docs/screenshots/sodium-0.28.0-welcome-notifications.svg)
+*Layar sambutan Sodium v0.28.0 dengan panel history notifikasi dan tema Midnight New Year. / Sodium v0.28.0 welcome screen with the notification history panel and Midnight New Year theme.*
 
-![Pemilih layanan](docs/screenshots/picker.png)
-*Pemilih layanan — layanan populer sekali klik, plus custom URL.*
+![Sodium v0.28.0 WhatsApp split view dan panel history notifikasi tema Midnight New Year / Sodium v0.28.0 WhatsApp split view and notification history panel with the Midnight New Year theme](docs/screenshots/sodium-0.28.0-split-notifications.svg)
+*Split view dan history notifikasi Sodium v0.28.0, pagination halaman terlihat di kaki panel. / Sodium v0.28.0 split view and notification history, with page pagination in the panel footer.*
 
-![Split view](docs/screenshots/split-view.png)
-*Split view — dua layanan berdampingan dalam satu jendela.*
+![Sodium v0.28.0 Pengaturan Keamanan kunci PIN / Sodium v0.28.0 Security settings and PIN app lock](docs/screenshots/sodium-0.28.0-settings-security.svg)
+*Pengaturan Keamanan Sodium v0.28.0, kunci aplikasi dengan PIN dan penjelasan batasnya. / Sodium v0.28.0 Security settings, PIN app lock with an honest explanation of its limits.*
 
-![Pengaturan layanan](docs/screenshots/settings-layanan.png)
-*Pengaturan → Layanan — semua layanan terdaftar, tersusun per kelompok, lengkap dengan status pin dan nonaktif.*
+![Sodium v0.28.0 pemilih layanan tema Midnight New Year / Sodium v0.28.0 service picker with the Midnight New Year theme](docs/screenshots/sodium-0.28.0-choose-service.svg)
+*Pemilih layanan Sodium v0.28.0, katalog sekali klik plus custom URL. / Sodium v0.28.0 service picker, one-click catalog plus custom URL.*
 
-![Panel unduhan](docs/screenshots/downloads-drawer.png)
-*Panel Unduhan — riwayat unduhan berkepala hari, dengan tombol Buka file dan Buka folder.*
-
-![Pengaturan keamanan](docs/screenshots/settings-keamanan.png)
-*Pengaturan → Keamanan — kunci aplikasi dengan PIN dan Windows Hello, dengan penjelasan batasnya yang jujur.*
+![Sodium v0.28.0 layanan nonaktif tema Midnight New Year / Sodium v0.28.0 inactive services with the Midnight New Year theme](docs/screenshots/sodium-0.28.0-inactive-services.svg)
+*Layanan nonaktif Sodium v0.28.0 diparkir di grid dan bisa diaktifkan lagi. / Sodium v0.28.0 inactive services are parked in a grid and can be activated again.*
 
 ## Cara pasang
 
