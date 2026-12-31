@@ -1,10 +1,14 @@
-# Snapshot Sodium Dev 0.27.17
+# Snapshot Sodium Dev 0.27.18
 
-Cabang `test/base-v0.19.9-dev`. Basis Dev 0.27.16 commit `a66097dd8b3900849bbd3f9479789911fc48c22a`. Main `744619fd6f8e566e57ede56c84bb95df4611b6f4` v0.25.0 tidak disentuh. Tidak publish, tidak merge, tidak tag, tidak rilis, website tidak diubah. Pengecekan hanya Floria. Panel rata tanpa grup dari 0.27.8 tetap.
+Cabang `test/base-v0.19.9-dev`. Basis Dev 0.27.17 commit `1df59c13996cda5b0e5331e8a40897a696adc5ad`. Main `744619fd6f8e566e57ede56c84bb95df4611b6f4` v0.25.0 tidak disentuh. Tidak publish, tidak merge, tidak tag, tidak rilis, website tidak diubah. Pengecekan hanya Floria. Panel rata tanpa grup dari 0.27.8 tetap.
 
-Identitas Dev: productName Sodium Dev, identifier `id.sodium.dev`, versi 0.27.17 di `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, dan paket sodium di `src-tauri/Cargo.lock`. README dan website tidak diubah pada Dev ini.
+Identitas Dev: productName Sodium Dev, identifier `id.sodium.dev`, versi 0.27.18 di `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, dan paket sodium di `src-tauri/Cargo.lock`. README dan website tidak diubah pada Dev ini.
 
 Keputusan Agung 30 Des 2026 yang diteruskan: history semua notifikasi, grup per chat, isi hanya sesudah enkripsi DPAPI di Windows (metadata saja non-Windows), batas awal 500 total dan 100 per layanan dan 7 hari, diganti 500 total, 250 per layanan, 14 hari, Senyap metadata saja, cari dan filter, Gmail apa adanya bukan inbox, klik membuka layanan saja cukup Dev pertama. Ekspor pengaturan tanpa history.
+
+## Dev 0.27.18 tema custom tersimpan sesudah restart
+
+Laporan lapangan Agung 31 Des 2026: tema Tahun Baru bagus, tetapi close full lalu buka lagi kembali Obsidian Dark. Akar terbukti: sanitizeThemeSvg menambah aria-hidden=true dan focusable=false di root svg, tetapi allowlist atribut tidak memuatnya, jadi validator menolak simpanan dan ekspornya sendiri saat startup dan tema custom jatuh ke Obsidian. Patch: dua atribut itu diterima hanya di root svg dengan nilai persis aman, ditulis ulang kanonis di akhir root tanpa duplikat, ditolak di elemen anak dan nilai lain. Simpanan dan ekspor 0.27.17 terbaca lagi tanpa migrasi atau impor ulang. applyConfigFromRust dan reloadImportedState kini memuat ulang themeEffects dari sodium.newYearEffects seperti themeStickers. Schema 1, schema 2 tanpa dan dengan stiker, schema 3 tanpa stiker dan lengkap idempoten dua restart pada harness validator asli. Paket berbahaya aria anak, nilai salah, script, event, href, id, class, style tetap ditolak.
 
 ## Dev 0.27.17 tema Tahun Baru B plus C
 

@@ -556,7 +556,7 @@ function themeEmptySticker(slot) {
   return d;
 }
 
-// Efek Tahun Baru schema 3 (Dev 0.27.17, gas B plus C):
+// Efek Tahun Baru schema 3 (Dev 0.27.17, gas B plus C; simpan tema diperbaiki 0.27.18):
 // paket hanya menyatakan preset aman, aplikasi yang
 // menggambar partikel DOM di chrome Sodium. Tidak ada
 // partikel di atas webview layanan atau isi chat.
@@ -784,9 +784,18 @@ function sanitizeThemeSvg(svg, slot) {
       const am = rest.match(/^\s+([A-Za-z][A-Za-z0-9-]*)\s*=\s*"([^"]*)"/);
       if (!am) fail(t("theme.invalidSvg"));
       const name = am[1], value = am[2]; rest = rest.slice(am[0].length);
-      if (!THEME_SVG_ATTRS.has(name) || /^on/i.test(name) || /^(id|class|style|href|tabindex|role)$/i.test(name) || /href/i.test(name)) fail(t("pattern.themeAttrRejected", { name }));
       if (seenAttrs.has(name)) fail(t("theme.invalidSvg"));
       seenAttrs.add(name);
+      // Hasil sanitasi lama membawa dua atribut aman ini di root.
+      // Terima hanya nilai persisnya di root, lalu tulis ulang
+      // kanonis di akhir root: validasi ulang idempoten, ekspor
+      // lama terbaca, anak dan nilai lain tetap ditolak.
+      if (name === "aria-hidden" || name === "focusable") {
+        const want = name === "aria-hidden" ? "true" : "false";
+        if (tag !== "svg" || value !== want) fail(t("pattern.themeAttrRejected", { name }));
+        continue;
+      }
+      if (!THEME_SVG_ATTRS.has(name) || /^on/i.test(name) || /^(id|class|style|href|tabindex|role)$/i.test(name) || /href/i.test(name)) fail(t("pattern.themeAttrRejected", { name }));
       if (/[<>"'`\\]/.test(value)) fail(t("theme.invalidSvg"));
       if (["fill","stroke","stop-color"].includes(name) && !/^(none|currentColor|#[0-9a-fA-F]{3,8}|rgba?\([\d\s.,%]+\))$/.test(value)) fail(t("theme.invalidSvg"));
       if (["width","height","r","rx","ry","stroke-width"].includes(name) && !/^\d+(?:\.\d+)?%?$/.test(value)) fail(t("theme.invalidSvg"));
@@ -10624,6 +10633,7 @@ async function reloadImportedState(oldUrls, oldPinned) {
   theme = normalizeThemeValue(localStorage.getItem("sodium.theme") || "obsidian", !!customTheme);
   if (localStorage.getItem("sodium.theme") !== theme) localStorage.setItem("sodium.theme", theme);
   themeStickers = localStorage.getItem("sodium.newYearStickers") !== "0";
+  themeEffects = localStorage.getItem("sodium.newYearEffects") !== "0";
   applyTheme();
   applyDrawerWidthPref();
   try { zoomByService = JSON.parse(localStorage.getItem("sodium.zoomByService") || "{}"); } catch { zoomByService = {}; }
@@ -11054,6 +11064,7 @@ async function applyConfigFromRust(prefetched) {
     theme = normalizeThemeValue(localStorage.getItem("sodium.theme") || "obsidian", !!customTheme);
     if (localStorage.getItem("sodium.theme") !== theme) localStorage.setItem("sodium.theme", theme);
     themeStickers = localStorage.getItem("sodium.newYearStickers") !== "0";
+    themeEffects = localStorage.getItem("sodium.newYearEffects") !== "0";
     applyTheme();
     applyDrawerWidthPref();
     try { zoomByService = JSON.parse(localStorage.getItem("sodium.zoomByService") || "{}"); } catch { zoomByService = {}; }
