@@ -414,6 +414,12 @@
               </div>
               <label class="mgSetItem nyToggleRow"><span data-i18n="theme.newYearStickers">Stiker tema</span><input type="checkbox" id="newYearStickersToggle"/><span class="switchVisual" aria-hidden="true"></span></label>
               <p class="setHelp" data-i18n="theme.newYearStickersHelp">Stiker tampil hanya saat add-on tema dengan stiker aktif. Matikan untuk tampilan bersih.</p>
+              <div id="nyEffectsBox" hidden>
+                <label class="mgSetItem nyToggleRow"><span data-i18n="theme.newYearEffects">Efek Tahun Baru</span><input type="checkbox" id="newYearEffectsToggle"/><span class="switchVisual" aria-hidden="true"></span></label>
+                <p class="setHelp" data-i18n="theme.newYearEffectsHelp">Bintang dan confetti hanya di tepi Sodium, bukan di isi chat. Matikan untuk tampilan bersih.</p>
+                <p class="setHelp nyCountdown" id="nyCountdown" role="status"></p>
+                <div class="setBtnRow"><button id="nyBurstPreview" class="btnGhost" type="button" data-i18n="theme.previewBurst">Pratinjau ledakan tengah malam</button></div>
+              </div>
               <label class="mgSetItem srOnly"><span data-i18n="common.theme">Tema</span>
                 <select id="themeSel" aria-label="Tema tampilan" data-i18n-aria-label="appearance.themeAria">
                   <option value="obsidian" data-i18n="theme.obsidianDark">Obsidian Gelap (datar dan ringan)</option>

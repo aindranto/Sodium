@@ -1,10 +1,14 @@
-# Snapshot Sodium Dev 0.27.16
+# Snapshot Sodium Dev 0.27.17
 
-Cabang `test/base-v0.19.9-dev`. Basis Dev 0.27.15 commit `98601a2`. Main `744619fd6f8e566e57ede56c84bb95df4611b6f4` v0.25.0 tidak disentuh. Tidak publish, tidak merge, tidak tag, tidak rilis, website tidak diubah. Pengecekan hanya Floria. Panel rata tanpa grup dari 0.27.8 tetap.
+Cabang `test/base-v0.19.9-dev`. Basis Dev 0.27.16 commit `a66097dd8b3900849bbd3f9479789911fc48c22a`. Main `744619fd6f8e566e57ede56c84bb95df4611b6f4` v0.25.0 tidak disentuh. Tidak publish, tidak merge, tidak tag, tidak rilis, website tidak diubah. Pengecekan hanya Floria. Panel rata tanpa grup dari 0.27.8 tetap.
 
-Identitas Dev: productName Sodium Dev, identifier `id.sodium.dev`, versi 0.27.16 di `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, dan paket sodium di `src-tauri/Cargo.lock`. README cabang menyebut Sodium Dev 0.27.16.
+Identitas Dev: productName Sodium Dev, identifier `id.sodium.dev`, versi 0.27.17 di `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, dan paket sodium di `src-tauri/Cargo.lock`. README dan website tidak diubah pada Dev ini.
 
 Keputusan Agung 30 Des 2026 yang diteruskan: history semua notifikasi, grup per chat, isi hanya sesudah enkripsi DPAPI di Windows (metadata saja non-Windows), batas awal 500 total dan 100 per layanan dan 7 hari, diganti 500 total, 250 per layanan, 14 hari, Senyap metadata saja, cari dan filter, Gmail apa adanya bukan inbox, klik membuka layanan saja cukup Dev pertama. Ekspor pengaturan tanpa history.
+
+## Dev 0.27.17 tema Tahun Baru B plus C
+
+Keputusan Agung 31 Des 2026 gas B plus C ambient ledakan. Schema tema 3: paket hanya menyatakan effects preset new-year, density calm atau festive, zones topbar sidebar rail panel-header, countdown settings atau none, validasi allowlist ketat, kunci asing dan berbahaya ditolak, schema 1 dan 2 lama tetap bisa diimpor, effects pada schema di bawah 3 ditolak. Paket Tengah Malam diperbarui di luar repo menjadi schema 3 versi 2.0.0, palet lebih hidup, stiker SVG statis padat kembang api confetti bintang balon jam, sanitizer lama tetap menolak script URL event. Ambient maksimal 48 partikel DOM hanya chrome topbar sidebar rel kanan header panel, tidak di atas webview atau chat, pointer-events none, aria-hidden, animasi transform dan opacity saja. Countdown Pengaturan dwibahasa menuju 1 Januari lokal berikutnya, 1 Januari tampil ucapan tahun berjalan. Ledakan 31 Des 23.59.50 sampai 1 Jan 00.00.10 maksimal 90 partikel total 20 detik, tombol pratinjau ledakan di Pengaturan. Saklar Efek Tahun Baru hanya tampil saat tema effects aktif, partikel berhenti saat efek atau stiker mati, window hidden, atau terkunci, reduced motion membuat partikel diam. Tema custom lain tidak tertimpa.
 
 ## Dev 0.27.16 filter funnel B
 

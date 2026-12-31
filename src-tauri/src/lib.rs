@@ -494,6 +494,7 @@ const KNOWN_CFG_KEYS: &[&str] = &[
     "sodium.theme",
     "sodium.customTheme",
     "sodium.newYearStickers",
+    "sodium.newYearEffects",
     "sodium.quickShortcut",
     "sodium.language",
     "sodium.windowOpenMode",

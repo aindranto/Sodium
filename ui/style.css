@@ -1037,3 +1037,17 @@ body.winMaximized .winResize{display:none}
 .rzS{bottom:0;height:8px;cursor:ns-resize}
 .rzSLeft{left:16px;width:calc(var(--rail-w) - 16px)}
 .rzSRight{right:16px;width:calc(var(--right-rail-w) - 16px)}
+
+/* Efek Tahun Baru schema 3: partikel DOM hanya chrome,
+   di belakang tombol, tidak menerima klik atau fokus. */
+.nyFx{position:absolute;inset:0;overflow:hidden;pointer-events:none;z-index:0}
+#topbar button,#sidebar button,#rightRail button,.drawerHead button,#activeName,.drawerHead h2{position:relative;z-index:1}
+.nyParticle{position:absolute;display:block;pointer-events:none;opacity:.85;animation:nyTwinkle 3s ease-in-out infinite alternate}
+.nyDot{border-radius:50%}
+.nyConfetti{border-radius:1px}
+.nyStar{clip-path:polygon(50% 0,62% 38%,100% 50%,62% 62%,50% 100%,38% 62%,0 50%,38% 38%)}
+.nyBurstP{animation-name:nyBurst;animation-iteration-count:infinite}
+@keyframes nyTwinkle{from{transform:translateY(0) rotate(0deg);opacity:.35}to{transform:translateY(-3px) rotate(35deg);opacity:.95}}
+@keyframes nyBurst{from{transform:translate(0,0) rotate(0deg);opacity:1}to{transform:translate(var(--dx,0),var(--dy,0)) rotate(160deg);opacity:.15}}
+.nyCountdown{color:var(--accent-text);font-weight:600}
+@media (prefers-reduced-motion:reduce){.nyParticle{animation:none}}

@@ -157,7 +157,7 @@ function healDuplicateIds(list) {
 // version metadata (sodium.ytAdblockInfo, no script content) stay
 // in CFG_KEYS as ordinary settings.
 const t = window.SodiumI18n.t;
-const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.showNames", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.inboxPinned", "sodium.drawerWidth", "sodium.mute", "sodium.lockAuto", "sodium.lockTrigger", "sodium.theme", "sodium.customTheme", "sodium.newYearStickers", "sodium.quickShortcut", "sodium.language", "sodium.windowOpenMode"];
+const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.showNames", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.inboxPinned", "sodium.drawerWidth", "sodium.mute", "sodium.lockAuto", "sodium.lockTrigger", "sodium.theme", "sodium.customTheme", "sodium.newYearStickers", "sodium.newYearEffects", "sodium.quickShortcut", "sodium.language", "sodium.windowOpenMode"];
 let cfgRev = parseInt(localStorage.getItem("sodium.cfgRev") || "0", 10) || 0;
 function startupLog(stage) {
   try { invoke("startup_log_stage", { stage }).catch(() => {}); } catch {}
@@ -543,6 +543,7 @@ function paintThemeStickers() {
     const host = document.getElementById(id);
     if (host) host.innerHTML = on && pkg.stickers[slot] ? pkg.stickers[slot] : "";
   }
+  paintThemeEffects();
 }
 function themeEmptySticker(slot) {
   if (!themeStickersOn()) return null;
@@ -554,6 +555,130 @@ function themeEmptySticker(slot) {
   d.innerHTML = svg;
   return d;
 }
+
+// Efek Tahun Baru schema 3 (Dev 0.27.17, gas B plus C):
+// paket hanya menyatakan preset aman, aplikasi yang
+// menggambar partikel DOM di chrome Sodium. Tidak ada
+// partikel di atas webview layanan atau isi chat.
+let themeEffects = localStorage.getItem("sodium.newYearEffects") !== "0";
+let nyPreviewUntil = 0;
+let nyBurstPainted = false;
+let nyTimer = null;
+const NY_AMBIENT_MAX = 48;
+const NY_BURST_MAX = 90;
+const NY_COLORS = ["#f5c518", "#2dd4bf", "#ff6fb5", "#f4f1e6", "#7dd3fc"];
+function nyEffectsPkg() {
+  const pkg = activeThemePackage();
+  return pkg && pkg.effects && pkg.effects.preset === "new-year" ? pkg : null;
+}
+function nyReducedMotion() {
+  return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+function nyLockedNow() {
+  const ls = document.getElementById("lockScreen");
+  return !!(ls && !ls.hidden);
+}
+function nyBurstWindow(now) {
+  const y = now.getFullYear();
+  const start = new Date(y, 11, 31, 23, 59, 50);
+  const end = new Date(y + 1, 0, 1, 0, 0, 10);
+  const prevEnd = new Date(y, 0, 1, 0, 0, 10);
+  return (now >= start && now <= end) || now <= prevEnd && now >= new Date(y, 0, 1, 0, 0, 0);
+}
+function nyCountdownText(now) {
+  const d = now || new Date();
+  if (d.getMonth() === 0 && d.getDate() === 1) {
+    return t("pattern.newYearGreeting", { year: String(d.getFullYear()) });
+  }
+  const target = new Date(d.getFullYear() + 1, 0, 1, 0, 0, 0);
+  let sec = Math.max(0, Math.floor((target - d) / 1000));
+  const days = Math.floor(sec / 86400); sec %= 86400;
+  const hours = Math.floor(sec / 3600); sec %= 3600;
+  const minutes = Math.floor(sec / 60);
+  const seconds = sec % 60;
+  const pad = (n) => String(n).padStart(2, "0");
+  return t("pattern.newYearCountdown", { year: String(target.getFullYear()), days: String(days), hours: pad(hours), minutes: pad(minutes), seconds: pad(seconds) });
+}
+function nySeed(i, salt) {
+  let x = (i + 1) * 2654435761 + salt * 40503;
+  x = (x ^ (x >> 13)) >>> 0;
+  return (x % 10000) / 10000;
+}
+function nyParticle(i, burst) {
+  const s = document.createElement("span");
+  s.className = "nyParticle " + (i % 3 === 0 ? "nyStar" : i % 3 === 1 ? "nyConfetti" : "nyDot") + (burst ? " nyBurstP" : "");
+  s.setAttribute("aria-hidden", "true");
+  const size = burst ? 3 + Math.floor(nySeed(i, 7) * 5) : 2 + Math.floor(nySeed(i, 7) * 4);
+  s.style.left = (2 + nySeed(i, 1) * 96) + "%";
+  s.style.top = (4 + nySeed(i, 2) * 88) + "%";
+  s.style.width = size + "px";
+  s.style.height = (i % 3 === 1 ? Math.max(2, size - 1) : size) + "px";
+  s.style.background = NY_COLORS[i % NY_COLORS.length];
+  s.style.animationDelay = (nySeed(i, 3) * 3).toFixed(2) + "s";
+  s.style.animationDuration = (burst ? 1.6 + nySeed(i, 4) * 1.8 : 2.6 + nySeed(i, 4) * 2.4).toFixed(2) + "s";
+  if (burst) {
+    s.style.setProperty("--dx", Math.round((nySeed(i, 5) - 0.5) * 90) + "px");
+    s.style.setProperty("--dy", Math.round((nySeed(i, 6) - 0.5) * 70) + "px");
+  }
+  return s;
+}
+function nyZoneHosts(zones) {
+  const hosts = [];
+  const add = (zone, els, weight) => { if (zones.includes(zone)) for (const e of els) if (e) hosts.push({ el: e, weight: weight / els.length }); };
+  add("topbar", [document.getElementById("topbar")], 18);
+  add("sidebar", [document.getElementById("sidebar")], 10);
+  add("rail", [document.getElementById("rightRail")], 8);
+  add("panel-header", [...document.querySelectorAll(".drawerHead")], 12);
+  return hosts;
+}
+function paintThemeEffects() {
+  const pkg = nyEffectsPkg();
+  const box = document.getElementById("nyEffectsBox");
+  if (box) box.hidden = !pkg;
+  const tgl = document.getElementById("newYearEffectsToggle");
+  if (tgl) tgl.checked = themeEffects;
+  const cd = document.getElementById("nyCountdown");
+  if (cd) {
+    cd.hidden = !pkg || pkg.effects.countdown !== "settings";
+    if (!cd.hidden) cd.textContent = nyCountdownText(new Date());
+  }
+  const prev = document.getElementById("nyBurstPreview");
+  if (prev) prev.disabled = !pkg || !themeEffects || !themeStickers;
+  for (const h of document.querySelectorAll(".nyFx")) h.remove();
+  if (nyTimer) { clearInterval(nyTimer); nyTimer = null; }
+  if (!pkg) { nyPreviewUntil = 0; return; }
+  nyTimer = setInterval(() => {
+    const c = document.getElementById("nyCountdown");
+    if (c && !c.hidden) c.textContent = nyCountdownText(new Date());
+    const burstNow = nyBurstWindow(new Date()) || Date.now() < nyPreviewUntil;
+    if (burstNow !== nyBurstPainted) paintThemeEffects();
+  }, 1000);
+  const on = themeEffects && themeStickers && !document.hidden && !nyLockedNow();
+  if (!on) { nyBurstPainted = false; return; }
+  const burst = nyBurstWindow(new Date()) || Date.now() < nyPreviewUntil;
+  nyBurstPainted = burst;
+  const ambient = pkg.effects.density === "calm" ? 24 : NY_AMBIENT_MAX;
+  const total = burst ? NY_BURST_MAX : ambient;
+  const hosts = nyZoneHosts(pkg.effects.zones);
+  if (!hosts.length) return;
+  const weightSum = hosts.reduce((a, h) => a + h.weight, 0);
+  let made = 0;
+  hosts.forEach((h, hi) => {
+    const host = document.createElement("div");
+    host.className = "nyFx";
+    host.setAttribute("aria-hidden", "true");
+    const count = hi === hosts.length - 1 ? total - made : Math.round(total * h.weight / weightSum);
+    for (let i = 0; i < count; i++) host.appendChild(nyParticle(made + i, burst && made + i >= ambient));
+    made += count;
+    h.el.prepend(host);
+  });
+}
+document.addEventListener("visibilitychange", () => paintThemeEffects());
+if (window.matchMedia) {
+  const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+  if (mq.addEventListener) mq.addEventListener("change", () => paintThemeEffects());
+}
+
 let theme = normalizeThemeValue(localStorage.getItem("sodium.theme") || "obsidian", true);
 if (localStorage.getItem("sodium.theme") !== theme) localStorage.setItem("sodium.theme", theme);
 // Custom theme (v0.22.0): satu tema aktif, file JSON token
@@ -699,14 +824,35 @@ function validateThemeStickers(obj) {
   if (!Object.keys(out).length) throw new Error(t("theme.packageInvalid", { slot: "stickers" }));
   return out;
 }
+
+const THEME_EFFECT_ZONES = ["topbar", "sidebar", "rail", "panel-header"];
+function validateThemeEffects(obj, schemaVersion) {
+  if (obj === undefined) return undefined;
+  if (schemaVersion < 3) throw new Error(t("theme.packageSchema"));
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) throw new Error(t("theme.packageInvalid", { slot: "effects" }));
+  for (const k of Object.keys(obj)) {
+    if (["__proto__", "constructor", "prototype"].includes(k)) throw new Error(t("pattern.themeDangerousKey", { name: k }));
+    if (!["preset", "density", "zones", "countdown"].includes(k)) throw new Error(t("pattern.themeUnknownKey", { name: k }));
+  }
+  if (obj.preset !== "new-year") throw new Error(t("theme.packageInvalid", { slot: "effects" }));
+  const density = obj.density === undefined ? "festive" : obj.density;
+  if (!["calm", "festive"].includes(density)) throw new Error(t("theme.packageInvalid", { slot: "effects" }));
+  const zones = obj.zones === undefined ? [...THEME_EFFECT_ZONES] : obj.zones;
+  if (!Array.isArray(zones) || !zones.length || zones.length > THEME_EFFECT_ZONES.length
+      || zones.some(z => !THEME_EFFECT_ZONES.includes(z))
+      || new Set(zones).size !== zones.length) throw new Error(t("theme.packageInvalid", { slot: "effects" }));
+  const countdown = obj.countdown === undefined ? "settings" : obj.countdown;
+  if (!["settings", "none"].includes(countdown)) throw new Error(t("theme.packageInvalid", { slot: "effects" }));
+  return { preset: "new-year", density, zones: [...zones], countdown };
+}
 function validateCustomTheme(obj) {
   const fail = (msg) => { throw new Error(msg); };
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) fail(t("theme.notJsonObject"));
   for (const k of Object.keys(obj)) {
     if (["__proto__","constructor","prototype"].includes(k)) fail(t("pattern.themeDangerousKey", { name: k }));
-    if (!["schemaVersion","name","author","version","license","baseTheme","tokens","stickers"].includes(k)) fail(t("pattern.themeUnknownKey", { name: k }));
+    if (!["schemaVersion","name","author","version","license","baseTheme","tokens","stickers","effects"].includes(k)) fail(t("pattern.themeUnknownKey", { name: k }));
   }
-  if (![1,2].includes(obj.schemaVersion)) fail(obj.schemaVersion > 2 ? t("theme.schemaNewer") : t("theme.packageSchema"));
+  if (![1,2,3].includes(obj.schemaVersion)) fail(obj.schemaVersion > 3 ? t("theme.schemaNewer") : t("theme.packageSchema"));
   if (!BASE_THEMES.includes(obj.baseTheme) && !LEGACY_LAYERED_THEMES.includes(obj.baseTheme)) fail(t("theme.baseThemeMust"));
   const name = typeof obj.name === "string" ? obj.name.trim() : "";
   if (!name || name.length > 60) fail(t("theme.nameRequired"));
@@ -718,6 +864,7 @@ function validateCustomTheme(obj) {
   if (license === null || license.length > 40) fail(t("theme.licenseMax"));
   if (obj.schemaVersion === 1 && obj.stickers !== undefined) fail(t("theme.packageSchema"));
   const stickers = validateThemeStickers(obj.stickers);
+  const effects = validateThemeEffects(obj.effects, obj.schemaVersion);
   const tok = obj.tokens;
   if (!tok || typeof tok !== "object" || Array.isArray(tok)) fail(t("theme.tokensMissing"));
   const allowed = new Set([...Object.keys(CUSTOM_THEME_COLOR_TOKENS), ...Object.keys(CUSTOM_THEME_RADIUS), "blur", "shadow"]);
@@ -787,7 +934,7 @@ function validateCustomTheme(obj) {
   if (dist < 30) fail(t("theme.rejectedDanger"));
   const tokens = {};
   for (const k of Object.keys(tok)) tokens[k] = k === "shadow" ? shadow : tok[k];
-  return { schemaVersion: obj.schemaVersion, name, author, ...(version ? { version } : {}), ...(license ? { license } : {}), baseTheme: flatBaseTheme(obj.baseTheme), tokens, ...(stickers ? { stickers } : {}), warnings };
+  return { schemaVersion: obj.schemaVersion, name, author, ...(version ? { version } : {}), ...(license ? { license } : {}), baseTheme: flatBaseTheme(obj.baseTheme), tokens, ...(stickers ? { stickers } : {}), ...(effects ? { effects } : {}), warnings };
 }
 function loadStoredCustomTheme() {
   try {
@@ -4996,6 +5143,7 @@ const SETTINGS_INDEX = [
   { id:"limit", idLabel:"Batas layanan hidup", enLabel:"Running service limit", section:"performa", group:"hidup", target:"#maxAliveSeg", keys:"hidup bareng lemot memori limit memory slow batas keep awake", help:"Hanya menghitung layanan non-pin Counts non-pinned services only" },
   { id:"free-ram", idLabel:"Bebaskan RAM", enLabel:"Free up RAM", section:"performa", group:"ram", target:"#freeRamBtn", keys:"bersihkan memori tutup layanan free memory close services ram", help:"Menutup layanan yang tidak sedang dipakai Closes services you are not using" },
   { id:"theme", idLabel:"Tema", enLabel:"Theme", section:"tampilan", group:null, target:"#themeCards", keys:"warna gelap terang theme dark light obsidian custom galeri gallery tengah malam midnight musiman seasonal tahun baru new year", help:"Tema custom Custom theme Impor tema Import theme Stiker tema Theme stickers" },
+  { id:"theme-effects", idLabel:"Efek Tahun Baru", enLabel:"New Year effects", section:"tampilan", group:null, target:"#newYearEffectsToggle", keys:"efek effect tahun baru new year tengah malam midnight confetti kembang api fireworks countdown hitung mundur", help:"Efek tampil hanya saat tema Tengah Malam aktif Effects show only while the Tengah Malam theme is active" },
   { id:"theme-stickers", idLabel:"Stiker tema", enLabel:"Theme stickers", section:"tampilan", group:null, target:"#newYearStickersToggle", keys:"stiker sticker tahun baru new year tengah malam midnight musiman seasonal balon balloon kembang api fireworks", help:"Stiker tampil hanya saat add-on tema aktif Stickers show only while a theme add-on is active" },
   { id:"icon-size", idLabel:"Ukuran ikon sidebar", enLabel:"Sidebar icon size", section:"tampilan", group:null, target:"#iconSizeSel", keys:"ikon kecil ikon besar icon size sidebar", help:"Sangat kecil Kecil Sedang Besar Extra small Small Medium Large" },
   { id:"zoom", idLabel:"Zoom bawaan", enLabel:"Default zoom", section:"tampilan", group:"zoom", target:"#defaultZoomSel", keys:"perbesar ukuran teks scale text size zoom default bawaan", help:"Layanan dengan zoom sendiri tidak berubah Services with their own zoom do not change" },
@@ -5105,6 +5253,7 @@ function pushLanguageToRust() {
 }
 function repaintLanguageChrome() {
   paintLanguageSel();
+  paintThemeEffects();
   paintInboxFilter();
   paintMuteChrome(false);
   paintMuteSettings();
@@ -5431,6 +5580,18 @@ el("newYearStickersToggle").addEventListener("change", () => {
   renderDownloads();
   renderInbox();
 });
+el("newYearEffectsToggle").addEventListener("change", () => {
+  themeEffects = el("newYearEffectsToggle").checked;
+  localStorage.setItem("sodium.newYearEffects", themeEffects ? "1" : "0");
+  scheduleConfigSave();
+  if (!themeEffects) nyPreviewUntil = 0;
+  paintThemeEffects();
+});
+el("nyBurstPreview").addEventListener("click", () => {
+  if (!nyEffectsPkg() || !themeEffects || !themeStickers) return;
+  nyPreviewUntil = Date.now() + 20000;
+  paintThemeEffects();
+});
 // Custom theme UI (v0.22.0): galeri di website resmi alamat
 // tetap, impor file lokal, pratinjau, satu tema aktif.
 const THEME_GALLERY_URL = "https://aindranto.github.io/sodium-website/tema/";
@@ -5448,7 +5609,7 @@ el("themeImportBtn").addEventListener("click", async () => {
   catch (e) { showToast(e && e.message ? e.message : t("theme.fileInvalid")); return; }
   previewCustomTheme = parsed;
   applyTheme();
-  el("themePreviewTitle").textContent = t("theme.previewTitle") + " " + parsed.name + (parsed.version ? " v" + parsed.version : "") + " (" + t("theme.baseWord") + " " + parsed.baseTheme + (parsed.stickers ? ", " + t("theme.withStickers") : "") + ")" + (customTheme ? ". " + t("theme.previewReplaces", { name: customTheme.name }) : "");
+  el("themePreviewTitle").textContent = t("theme.previewTitle") + " " + parsed.name + (parsed.version ? " v" + parsed.version : "") + " (" + t("theme.baseWord") + " " + parsed.baseTheme + (parsed.stickers ? ", " + t("theme.withStickers") : "") + (parsed.effects ? ", " + t("theme.withEffects") : "") + ")" + (customTheme ? ". " + t("theme.previewReplaces", { name: customTheme.name }) : "");
   el("themePreviewName").value = parsed.name;
   const warn = el("themePreviewWarn");
   warn.innerHTML = "";
@@ -8294,6 +8455,7 @@ async function lockApp() {
   el("lockForgotText").hidden = true;
   el("lockHelloBtn").hidden = !lockHelloOn || lockInvalid;
   el("lockScreen").hidden = false;
+  paintThemeEffects();
   setShellInert(true);
   if (lockInvalid) lockMsg(lockInvalidText());
   paintLoadBars();
@@ -8349,6 +8511,7 @@ async function unlockApp() {
   evaluateMute();
   setShellInert(false);
   el("lockScreen").hidden = true;
+  paintThemeEffects();
   el("lockPin").value = "";
   if (deferredRestore) {
     // Restore boot belum jalan: loading tampil lagi dan
